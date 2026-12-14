@@ -77,6 +77,29 @@ test("explicit sync, one submission and a verified export use a single snapshot"
   assert.match(v.box.textContent,/副本不符/);
 });
 
+test("reopening an older copy reads its actual files without a new upload or job",async t=>{
+  const old={snapshot:"a".repeat(32),remoteId:"b".repeat(32)};
+  const latest={snapshot:"c".repeat(32),remoteId:"d".repeat(32)};
+  const ops=[];
+  const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":({op,target,password})=>{
+    ops.push(op);
+    if(op==="copy-history"){
+      assert.equal(password,"");
+      return {items:[latest,old]};
+    }
+    assert.equal(target.snapshot,old.snapshot);
+    return {remoteId:old.remoteId,artifacts:[{path:"files/old.R"},{path:"files/results.csv"}]};
+  }},Hosts,{initialSection:"ssh"});
+  await v.click("认证测试");await v.fill("SSH 密码或私钥口令","test");
+  await v.submit();await v.click("关闭");
+  await v.click("历史同步");
+  await v.fill("选择历史副本",old.snapshot);
+  assert.match(v.box.textContent,/old\.R/);
+  assert.match(v.box.textContent,/results\.csv/);
+  await v.click("刷新文件");
+  assert.deepEqual(ops,["copy-history","list-artifacts","list-artifacts"]);
+});
+
 async function screen(t,handlers={},View=Hosts,init={}) {
   const {root,box,find}=mount(t), calls=[];
   const api={

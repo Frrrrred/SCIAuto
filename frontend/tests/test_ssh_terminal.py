@@ -60,7 +60,8 @@ class RemoteTerminals(TestCase):
             self.assertEqual(item,invoke("create",**payload))
             create.assert_called_once()
             self.assertEqual(auth.call_args.args[1],"fixture")
-            self.assertIn("-tt",create.call_args.args[2])
+            self.assertEqual(create.call_args.args[2],
+                             ["ssh","-tt","-o","EscapeChar=none","--","example.invalid"])
             self.assertNotIn("fixture",str(create.call_args.args[2]))
             env=create.call_args.kwargs["environment"]
             self.assertNotIn("SCIAUTO_SSH_ONCE",env)
@@ -68,7 +69,15 @@ class RemoteTerminals(TestCase):
             with socket.create_connection(("127.0.0.1",int(env["SCIAUTO_PROMPT_PORT"])),timeout=3) as handoff:
                 handoff.sendall(env["SCIAUTO_PROMPT_NONCE"].encode()+b"\n")
                 self.assertEqual(handoff.recv(1024),b"fixture")
-            self.assertEqual(invoke("workspace")["sessions"][0]["id"],item["session"])
+            key=item["session"]
+            self.assertEqual(invoke("workspace")["sessions"][0]["id"],key)
+            self.assertEqual(invoke("reorder",session=key,after=None),invoke("workspace"))
+            channel=invoke("attach",session=key)["connection"]
+            create.return_value.output.return_value={"cursor":1,"text":"connected","closed":False}
+            self.assertEqual(invoke("read",session=channel,cursor=0)["text"],"connected")
+            self.assertTrue(invoke("detach",connection=channel)["detached"])
+            with self.assertRaises(KeyError):
+                invoke("read",session=channel,cursor=0)
             self.assertTrue(invoke("close",session=item["session"])["closed"])
             self.assertEqual(invoke("workspace")["sessions"],[])
             with self.assertRaises((KeyError,FileNotFoundError)):
