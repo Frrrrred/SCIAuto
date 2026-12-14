@@ -85,6 +85,11 @@ class SlurmFlow(TestCase):
         self.assertEqual(self.scheduler.effects,[["submit",self.scheduler.node,snapshot["directory"]]])
         self.assertTrue(call("status","721")["schedulerVerified"])
         self.assertEqual(self.action("status",job="721")["remoteId"],snapshot["remoteId"])
+        self.assertEqual([str(job["jobId"]) for job in call("queue")["jobs"]],["721"])
+        key="a"*32
+        self.lib.ssh_project("fixture",self.version,self.project["id"],"migrate","",{"snapshot":key})
+        self.assertEqual(call("queue")["jobs"],[])
+        self.assertEqual([str(job["jobId"]) for job in self.action("queue")["jobs"]],["721"])
         self.assertEqual(self.action("status")["state"],"not-submitted")
 
     def action(self, op, chat=None, job=""):

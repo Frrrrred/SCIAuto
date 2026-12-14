@@ -145,6 +145,10 @@ test("paused uploads resume the original snapshot, then submit an explicitly con
   assert.match(extra.script,/Rscript '\.\/data set\/mean\.R'/);
   await v.click("查询集群");
   assert.equal(v.actions().at(-1).extra.snapshot,extra.snapshot);
+  await v.fill("Slurm 操作模式","queue");
+  await v.click("查询集群");
+  assert.equal(v.actions().at(-1).extra.snapshot,extra.snapshot);
+  assert.equal(v.actions().at(-1).password,undefined);
 });
 
 async function screen(t,handlers={},View=Hosts,init={}) {

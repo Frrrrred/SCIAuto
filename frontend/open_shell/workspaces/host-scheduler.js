@@ -53,7 +53,7 @@ async function send(s,args,write) {
   try {
     const payload={...args};
     if (args.slurmOp!=="queue" && s.password) payload.password=s.password;
-    if (args.slurmOp!=="queue" && s.link) {
+    if (s.link) {
       payload.extra={...args.extra,snapshot:s.link.snapshot};
       if (["preflight","submit"].includes(args.slurmOp)) {
         payload.extra.gpus=Number(s.fields.gpus);

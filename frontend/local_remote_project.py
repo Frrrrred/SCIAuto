@@ -259,7 +259,7 @@ def submit_gpu(library,alias,version,project,node,partition,password,extra=None)
     return remote_action(library,alias,version,project,"gpu-submit",password,payload)
 
 
-def _job_history(library, project, chat, alias, version):
+def _job_history(library, project, chat, alias, version, snapshot=None):
     """Only this session's last observations. A live status requires a separate query."""
     with library.profile_scope(None) as (profile, lease), library.remote_source(project) as (source, access):
         with profile.transaction() as config, source.transaction() as db:
@@ -273,7 +273,15 @@ def _job_history(library, project, chat, alias, version):
                 rows = db.execute("""SELECT job,state,observed FROM monitored_slurm_jobs
                     WHERE chat=? AND actor=? AND generation=? AND host=? AND version=?
                     ORDER BY observed DESC, job""", (chat,access.sid,access.generation,row["alias"],version))
-                jobs = [dict(jobId=job,state=state,observedAt=int(at*1000)) for job,state,at in rows]
+                linked=None
+                if snapshot is not None:
+                    linked=set()
+                    if exists(config,"remote_job_copies"):
+                        linked={r[0] for r in config.execute("""SELECT job FROM remote_job_copies
+                            WHERE project=? AND chat=? AND version=? AND source=?""",
+                            (project,chat,version,project+":"+snapshot))}
+                jobs = [dict(jobId=job,state=state,observedAt=int(at*1000)) for job,state,at in rows
+                        if linked is None or str(job) in linked]
             return dict(jobs=jobs, source="session-history", schedulerVerified=False)
 
 
@@ -296,7 +304,10 @@ def slurm_action(library,alias,version,project,chat,op,node,partition,job,passwo
     token(chat)
     if op == "queue":
         token(project)
-        return _job_history(library,project,chat,alias,version)
+        snapshot=extra.get("snapshot") if isinstance(extra,dict) else None
+        if snapshot is not None:
+            token(snapshot)
+        return _job_history(library,project,chat,alias,version,snapshot)
     if op not in ("preflight","submit","status","cancel"):
         raise ValueError("未知 Slurm 操作")
     options=dict(extra) if isinstance(extra,dict) else extra
