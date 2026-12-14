@@ -1,4 +1,4 @@
-"""Launch the SCIAuto workbench for the current Windows user."""
+"""Launch the local SCIAuto workbench for the current user."""
 import logging
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -660,6 +660,10 @@ class DesktopServer(ThreadingHTTPServer):
         self.active_lock = Lock()
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        elif sys.platform == "darwin" and self.server_address[0] == "127.0.0.1":
+            # WebKit closes active connections on quit. Rebind through TIME_WAIT
+            # without allowing a second listener to share the running service.
+            self.allow_reuse_address = True
         super().server_bind()
 
     def process_request(self, request, client_address):

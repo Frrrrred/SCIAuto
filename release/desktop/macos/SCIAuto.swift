@@ -147,9 +147,7 @@ private final class Desktop: NSObject, NSApplicationDelegate {
         window.center()
         window.setFrameAutosaveName("SCIAutoWorkbench")
         let config = WKWebViewConfiguration()
-        let marker = "Object.defineProperty(window,'sciautoDesktop',{value:Object.freeze({platform:'darwin'})});"
-        config.userContentController.addUserScript(WKUserScript(
-            source: marker, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        installRuntimeBridge(config.userContentController)
         browser = WKWebView(frame: frame, configuration: config)
         browser.navigationDelegate = self
         browser.uiDelegate = self
@@ -284,7 +282,7 @@ private final class Desktop: NSObject, NSApplicationDelegate {
     }
 
     @MainActor @objc private func changeMode() {
-        guard !launching, !stopping else { return }
+        guard !smoke, !launching, !stopping, NSApp.modalWindow == nil else { return }
         showWindow()
         if let arguments = RuntimePicker().configuration() { start(configuration: arguments) }
     }
@@ -369,6 +367,67 @@ private final class Desktop: NSObject, NSApplicationDelegate {
     }
 }
 
+extension Desktop: WKScriptMessageHandler {
+    private static let runtimeCards = ["python", "docker", "r", "tex_typst", "container_sidecars"]
+
+    private func installRuntimeBridge(_ controller: WKUserContentController) {
+        let runtimeIDs = "['" + Self.runtimeCards.joined(separator: "','") + "']"
+        // Keep the native handler out of the page's JavaScript world. The shared
+        // DOM signals intent only during a real click on the matching card.
+        let trustedClicks = """
+        (() => {
+          const cards = \(runtimeIDs);
+          let pending;
+          window.addEventListener('click', event => {
+            pending = null;
+            if (!event.isTrusted || event.button !== 0) return;
+            const control = event.target?.closest?.('button[data-configure-environment]');
+            if (!control || control.disabled) return;
+            const id = control.getAttribute('data-configure-environment');
+            if (!cards.includes(id)) return;
+            pending = {event, id};
+            setTimeout(() => { if (pending?.event === event) pending = null; }, 0);
+          }, true);
+          for (const id of cards) {
+            window.addEventListener('sciauto:runtime:' + id, request => {
+              if (pending?.id !== id || !pending.event.eventPhase) return;
+              pending = null;
+              window.webkit.messageHandlers.runtimePicker.postMessage(id);
+              request.preventDefault();
+            }, true);
+          }
+        })();
+        """
+        let publicBridge = """
+        (() => {
+          const cards = \(runtimeIDs);
+          function openRuntimePicker(id) {
+            if (!cards.includes(id)) return false;
+            return !window.dispatchEvent(new Event('sciauto:runtime:' + id, {cancelable: true}));
+          }
+          Object.defineProperty(window, 'sciautoDesktop', {
+            value: Object.freeze({platform: 'darwin', openRuntimePicker})
+          });
+        })();
+        """
+        controller.add(self, contentWorld: .defaultClient, name: "runtimePicker")
+        controller.addUserScript(WKUserScript(source: trustedClicks, injectionTime: .atDocumentStart,
+                                               forMainFrameOnly: true, in: .defaultClient))
+        controller.addUserScript(WKUserScript(source: publicBridge, injectionTime: .atDocumentStart,
+                                               forMainFrameOnly: true))
+    }
+
+    @MainActor
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard !smoke, loaded, window.isKeyWindow, message.webView === browser,
+              message.name == "runtimePicker", message.frameInfo.isMainFrame, local(browser.url),
+              let id = message.body as? String, Self.runtimeCards.contains(id) else { return }
+        let origin = message.frameInfo.securityOrigin
+        guard origin.protocol == "http", origin.host == "127.0.0.1", origin.port == bootstrap?.port else { return }
+        changeMode()
+    }
+}
+
 extension Desktop: WKNavigationDelegate {
     private func local(_ url: URL?) -> Bool {
         guard let target = url, let base = bootstrap else { return false }
@@ -444,6 +503,9 @@ extension Desktop: WKNavigationDelegate {
 
     private func checkProjectAccess() {
         let script = """
+        const api = window.sciautoDesktop;
+        if (api?.platform !== 'darwin' || typeof api.openRuntimePicker !== 'function' ||
+            window.webkit?.messageHandlers?.runtimePicker || api.openRuntimePicker('docker')) return false;
         const key = sessionStorage.getItem('sciauto.window');
         if (!key) return false;
         const response = await fetch('/local/projects', {

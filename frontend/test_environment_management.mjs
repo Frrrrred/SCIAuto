@@ -1470,3 +1470,47 @@ test("Mac menu guidance matches the native Docker role selector even with a Linu
   assert.match(v.details().textContent,/科学计算/);
   assert.equal(v.details().all().filter(n=>n.tagName==="A").length,0);
 });
+
+test("macOS cards open the native picker without changing modes or claiming the user accepted",async t=>{
+  const previous=globalThis.sciautoDesktop, opened=[];
+  globalThis.sciautoDesktop={platform:"darwin",openRuntimePicker:id=>{opened.push(id);return true;}};
+  t.after(()=>{if(previous)globalThis.sciautoDesktop=previous;else delete globalThis.sciautoDesktop;});
+  const v=await screen(t,Settings,{read:()=>{
+    const sample={...report(true),platform:"linux",safeMode:false};
+    sample.checks.at(-1).components.forEach(part=>{part.ok=part.id!=="typesetter";});
+    return sample;
+  }});
+  const ids=["python","docker","r","tex_typst","container_sidecars"];
+  for (const id of ids) {
+    await v.click(v.card(id));
+    assert.ok(!opened.includes(id));
+    const button=v.find("data-configure-environment",id);
+    assert.equal(button?.textContent,"切换运行方式…");
+    await v.click(button);
+    assert.equal(opened.at(-1),id);
+    assert.ok(v.find("data-configure-environment",id));
+    assert.doesNotMatch(v.details().textContent,/已保存|已完成|等待配置|安装成功/);
+  }
+  assert.deepEqual(opened,ids);
+  assert.equal(v.calls.length,1);
+  await v.render({writable:false});
+  assert.equal(v.find("data-configure-environment","container_sidecars"),undefined);
+  assert.match(v.details().textContent,/只读/);
+  assert.deepEqual(opened,ids);
+});
+
+test("a disconnected Mac picker keeps the native menu fallback",async t=>{
+  const previous=globalThis.sciautoDesktop;
+  globalThis.sciautoDesktop={platform:"darwin",openRuntimePicker:()=>{throw Error("private detail");}};
+  t.after(()=>{if(previous)globalThis.sciautoDesktop=previous;else delete globalThis.sciautoDesktop;});
+  const v=await screen(t,Settings,{read:()=>({...report(false),platform:"darwin",safeMode:false})});
+  await v.click(v.card("python"));
+  await v.click(v.find("data-configure-environment","python"));
+  assert.match(v.details().textContent,/菜单栏/);
+  assert.doesNotMatch(v.details().textContent,/private detail|已完成/);
+  globalThis.sciautoDesktop.openRuntimePicker=()=>false;
+  await v.click(v.card("r"));
+  await v.click(v.find("data-configure-environment","r"));
+  assert.match(v.details().textContent,/菜单栏/);
+  assert.doesNotMatch(v.details().textContent,/已完成|已保存/);
+});

@@ -407,17 +407,30 @@ function configurationFeedback(action,id) {
   return {message:outcomes[action.result],configuring:action.result==="pending"};
 }
 
+function MacRuntimePicker({id,bridge,disabled}) {
+  const [unavailable,setUnavailable]=React.useState(false);
+  const role={r:"科学计算",tex_typst:"LaTeX 排版",container_sidecars:"论文工具"}[id];
+  const hint=role ? "可在「Docker 容器」中勾选「"+role+"」。" : "可切换本机与容器模式。";
+  if (unavailable || typeof bridge.openRuntimePicker!=="function")
+    return h("span",null,"在菜单栏选择「SCIAuto → 切换运行方式…」，",hint);
+  function open() {
+    // The native bridge checks the current user gesture. Acceptance only opens the dialog.
+    try { if (bridge.openRuntimePicker(id)===true) return; } catch { /* Use the menu instead. */ }
+    setUnavailable(true);
+  }
+  return h(React.Fragment,null,
+    h(Button,{type:"button",size:"sm",disabled,onClick:open,"data-configure-environment":id},"切换运行方式…"),
+    role && h("span",null,hint));
+}
+
 function ConfigureAction({id, writable, view, label, secondary, doctor}) {
   const {action} = view.snapshot();
   const bridge = globalThis.sciautoDesktop;
   if (!Object.hasOwn(controls,id)) return null;
   if (!writable) return h("span", null, "只读模式下无法更改运行环境。");
+  if (bridge?.platform==="darwin")
+    return h(MacRuntimePicker,{id,bridge,disabled:actionBusy(action)});
   if (typeof bridge?.configureEnvironment !== "function") {
-    if (bridge?.platform==="darwin") {
-      const role = {r:"科学计算",tex_typst:"LaTeX 排版",container_sidecars:"论文工具"}[id];
-      return h("span", null, "在菜单栏选择「SCIAuto → 切换运行方式…」，",
-        role ? "可在「Docker 容器」中勾选「"+role+"」。" : "可切换本机与容器模式。");
-    }
     if (doctor.platform==="darwin") return null;
     return h("span", null, "在 Windows 桌面端，右键单击托盘图标，选择「运行环境…」。");
   }
@@ -729,7 +742,7 @@ function DependencyActions({check,environment,tools,missing}) {
 }
 
 function EnvironmentActions({check,environment,container,onManageModels,writable,nativePython,tools,missing}) {
-  const id=configureTarget(check);
+  const id=globalThis.sciautoDesktop?.platform==="darwin" ? check.id : configureTarget(check);
   return h("div", {className:"sciauto-env-actions"},
     check.id === "gateway" && onManageModels &&
       h(Button, {type:"button", size:"sm", onClick:onManageModels}, "管理模型连接"),
