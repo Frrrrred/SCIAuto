@@ -10,6 +10,8 @@ PATTERNS={"alias":r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", "user":r"[A-Za-z0-9_][A-Za
           "hostName":r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}"}
 SCHEMA="""CREATE TABLE IF NOT EXISTS ssh_hosts(alias TEXT PRIMARY KEY COLLATE NOCASE, user TEXT NOT NULL,
     hostName TEXT NOT NULL, port INTEGER NOT NULL, note TEXT NOT NULL, version TEXT NOT NULL)"""
+# Older personal databases also carry hostKey. Leave extra columns private and intact.
+PROFILE_COLUMNS = "alias,user,hostName,port,note,version"
 
 
 def valid(fields):
@@ -24,7 +26,7 @@ def valid(fields):
 def listing(project,lease):
     with project.transaction() as db:
         project.authorize(db,lease,"manage")
-        rows=db.execute("SELECT * FROM ssh_hosts ORDER BY alias") if turns.exists(db,"ssh_hosts") else ()
+        rows=db.execute(f"SELECT {PROFILE_COLUMNS} FROM ssh_hosts ORDER BY alias") if turns.exists(db,"ssh_hosts") else ()
         return {"items":[dict(row) for row in rows]}
 
 
@@ -34,7 +36,9 @@ def save(project,lease,version,fields):
         db.execute(SCHEMA)
         fields=fields|{"version":uuid4().hex}
         if version is None:
-            changed=db.execute("INSERT OR IGNORE INTO ssh_hosts VALUES(:alias,:user,:hostName,:port,:note,:version)",fields)
+            changed=db.execute(f"""INSERT INTO ssh_hosts({PROFILE_COLUMNS})
+                                   VALUES(:alias,:user,:hostName,:port,:note,:version)
+                                   ON CONFLICT(alias) DO NOTHING""", fields)
         else:
             profiles.token(version)
             changed=db.execute("""UPDATE ssh_hosts SET user=:user,hostName=:hostName,port=:port,note=:note,version=:version
@@ -46,7 +50,7 @@ def save(project,lease,version,fields):
 def selected(db,alias,version):
     profiles.token(version)
     if turns.exists(db,"ssh_hosts"):
-        row=db.execute("SELECT * FROM ssh_hosts WHERE alias=? AND version=?",(alias,version)).fetchone()
+        row=db.execute(f"SELECT {PROFILE_COLUMNS} FROM ssh_hosts WHERE alias=? AND version=?",(alias,version)).fetchone()
         if row:return dict(row)
     raise Busy("服务器已修改或移除，请刷新")
 
