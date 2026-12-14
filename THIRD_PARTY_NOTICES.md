@@ -61,6 +61,13 @@ When a user selects local Docker deployment in the SCIAuto Setup Wizard, isolate
 
 ---
 
+### Optional OpenSSH client for Windows x64
+
+Windows builds with `SCIAutoOpenSSH.zip` include unmodified `ssh.exe`, `ssh-keyscan.exe`, and
+`libcrypto.dll` from [Microsoft Win32-OpenSSH 10.4.0.0p1-Preview](https://github.com/PowerShell/Win32-OpenSSH/releases/tag/10.4.0.0p1-Preview).
+The archive and the per-user client directory both contain the upstream `LICENSE.txt` and `NOTICE.txt`
+with copyright, redistribution terms and acknowledgments. The SSH server is excluded.
+
 ## 3. Permissive Open-Source Architectural & Methodological Acknowledgments (MIT / Apache-2.0)
 
 SCIAuto's harness protocols, 12 original MIT built-in skills (`sciauto/builtin_skills/`), 10 specialist toolpacks, and research MCP server (`workbench/research_mcp_server.py`) incorporate clean-room designs inspired by the following **MIT / Apache-2.0** open-source projects:

@@ -186,11 +186,13 @@ def new_vector(lib, key, intent, prompt):
 
 def ssh_hosts(lib):
     import local_ssh
+    from frontend.windows_ssh_client import inventory
 
     if not lib.personal_path.exists():
-        return {"items": []}
+        return {"items": []} | inventory()
     with lib.profile_scope(None) as (project, lease):
-        return local_ssh.listing(project, lease)
+        hosts = local_ssh.listing(project, lease)
+    return hosts | inventory()
 
 
 def _with_ssh_inv(lib, version, fn):

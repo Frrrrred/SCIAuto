@@ -161,7 +161,7 @@ function hostSnapshot(prev,quota,ssh) {
   const sshHosts=Array.isArray(hosts) && hosts.every(validHost) ? hosts : null;
   return {quota:quota.value,quotaFailed:quota.status==="rejected",
     sshHosts:sshHosts || [],hostError:sshHosts ? "" : (ssh.reason?.message || "主机目录回执不完整"),
-    auth:retainVerified(prev.auth,sshHosts || [])};
+    client:ssh.value?.client,auth:retainVerified(prev.auth,sshHosts || [])};
 }
 
 function useHostTelemetry(pid,request,cid,writable) {
@@ -178,6 +178,7 @@ function useHostTelemetry(pid,request,cid,writable) {
     ]);
     if (generation.current!==seq) return;
     publish(prev=>hostSnapshot(prev,hostsOnly ? {value:prev.quota,status:prev.quotaFailed?"rejected":"fulfilled"} : quota,ssh));
+    return ssh.value?.client;
   },[pid,request]);
   React.useEffect(()=>{
     loadHostTelemetry();
@@ -193,7 +194,7 @@ function retainVerified(auth,hosts) {
   return Object.fromEntries(hosts.filter(row=>auth[row.version]).map(row=>[row.version,auth[row.version]]));
 }
 
-function HostRow({sh,status,disabled,verify,remove,openTerminal}) {
+function HostRow({sh,status,disabled,missing,verify,remove,openTerminal}) {
   return h("li",{className:"sciauto-topo-tile"},
     h("div",{className:"min-w-0 flex-1"},
       h("div",{className:"flex items-center gap-1.5"},
@@ -204,7 +205,7 @@ function HostRow({sh,status,disabled,verify,remove,openTerminal}) {
     h("div",{className:"flex items-center gap-1"},
       status && h(Button,{size:"sm",variant:"outline","aria-label":"打开 "+sh.alias+" 终端",disabled,
         onClick:()=>openTerminal(sh)},"终端"),
-      h(Button,{size:"sm",variant:"outline","data-ssh-auth-trigger":sh.alias,disabled,
+      h(Button,{size:"sm",variant:"outline","data-ssh-auth-trigger":sh.alias,disabled:disabled||missing,
         onClick:()=>verify(sh),className:"rounded-full gap-1"},h(ActivityPulseSvg,{className:"size-3"}),"认证测试"),
       h("button",{type:"button","aria-label":"移除 SSH 主机 "+sh.alias,disabled,onClick:()=>remove(sh),
         className:"sciauto-icon-action sciauto-icon-action-danger"},h(TrashSvg,{className:"size-3.5"}))));
@@ -285,7 +286,44 @@ function HostList({view,editor}) {
   if (!sshHosts.length && view.loading) return h("p",{role:"status"},"正在读取主机…");
   if (!sshHosts.length) return !hostError && h("p",{className:"py-3 text-center text-muted-foreground"},"尚未配置 SSH 主机。");
   return h("ul",{className:"space-y-1.5"},sshHosts.map(sh=>
-    h(HostRow,{key:sh.version,sh,status:auth[sh.version],disabled,verify,remove,openTerminal:view.openTerminal})));
+    h(HostRow,{key:sh.version,sh,status:auth[sh.version],disabled,missing:view.client?.ready===false,
+      verify,remove,openTerminal:view.openTerminal})));
+}
+
+function ClientSetup({view,request,disabled}) {
+  const [state,set]=React.useState({});
+  const active=React.useRef(false);
+  const offline=view.client?.offline===true;
+  if (view.client?.ready!==false)
+    return state.done && view.client?.ready && h("p",{role:"status",className:"sciauto-banner-ok"},"SSH 客户端复检通过。");
+  async function check(install) {
+    if (active.current || disabled || view.loading) return;
+    active.current=true;
+    set({busy:true});
+    try {
+      if (install) {
+        const ack=await request("ssh-install-client",{});
+        if (ack?.ready!==true) throw Error("未能确认安装结果，请重新检测。");
+      }
+      const client=await view.loadHostTelemetry(true);
+      if (client?.ready!==true) throw Error("尚未检测到可用的 SSH 客户端。");
+      set({done:true});
+    } catch(err) {
+      set({error:err.message || "未能补充 SSH 客户端，请重试。"});
+    } finally { active.current=false; }
+  }
+  const busy=disabled || view.loading || !!state.busy;
+  return h("div",{className:"rounded-xl border p-3 space-y-2 text-xs","data-ssh-client":"missing"},
+    h("strong",null,"缺少 SSH 客户端"),
+    h("p",{className:"text-muted-foreground"},offline
+      ? "可离线补充微软 OpenSSH 10.4p1 预览版，仅供 SCIAuto 使用，无需管理员权限。"
+      : "请在 Windows 设置的「可选功能」中添加 OpenSSH 客户端，然后重新检测。"),
+    state.error && h("p",{role:"alert",className:"sciauto-banner-error"},state.error),
+    state.busy && h("p",{role:"status"},"正在校验 SSH 客户端…"),
+    h("div",{className:"flex flex-wrap gap-2"},
+      offline && h(Button,{type:"button",size:"sm",disabled:busy,"data-ssh-install-client":"true",
+        onClick:()=>check(true)},"离线补充并复检"),
+      h(Button,{type:"button",size:"sm",variant:"outline",disabled:busy,onClick:()=>check(false)},"重新检测")));
 }
 
 function profileMessage({error,receipt},{hostError,loading}) {
@@ -314,6 +352,7 @@ function HostProfiles(props) {
         h("strong",{className:"text-foreground"},"SSH 主机 ("+sshHosts.length+")")),
       h(Button,{size:"sm",variant:toggle.variant,disabled,onClick:()=>show(!edit),className:"rounded-full gap-1"},
         h(toggle.icon,{className:"size-3"}),toggle.label)),
+    writable && h(ClientSetup,{view,request,disabled}),
     edit && h(SshHostForm,{form,setForm,busy:disabled,onSubmit:e=>{e.preventDefault();change();}}),
     saving && h("p",{role:"status",className:"text-muted-foreground"},
       saving==="save"?"正在保存 SSH 主机…":"正在移除 SSH 主机…"),

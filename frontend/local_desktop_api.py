@@ -200,6 +200,7 @@ class DesktopApi:
     advance_join = _chat_rpc(_studio("advance_join"), "intent", "offset", "cancel")
     worker_member = _rpc(_studio("worker_member"), "project", "item")
     ssh_hosts = _rpc(_studio("ssh_hosts"))
+    ssh_install_client = _rpc(_lib_call("frontend.windows_ssh_client", "install"))
     put_ssh = _rpc(_studio("put_ssh"), "version", "fields")
     ssh_identity = _rpc(_studio("ssh_identity"), "alias", "version", "password")
     ssh_confirm_host = _rpc(_studio("ssh_confirm_host"), "alias", "version", "fingerprint")

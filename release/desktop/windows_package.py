@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess as sp
+import sys
 import uuid
 import zipfile
 
@@ -57,6 +58,27 @@ def python_payload(archive: Path | None) -> list[Path]:
         if hashlib.file_digest(source, "sha256").hexdigest() != spec["sha256"]:
             raise ValueError("Python archive SHA256 mismatch")
     return [archive]
+
+
+def openssh_payload(archive: Path | None, work: Path) -> list[Path]:
+    """Keep the client, fingerprint reader, crypto DLL and notices. Never include the SSH service."""
+    if archive is None:
+        return []
+    if not __package__:
+        sys.path.insert(0, str(HERE.parents[1]))
+    from frontend import windows_ssh_client as client
+
+    target = work / client.BUNDLE
+    with archive.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != client.SOURCE_HASH:
+            raise ValueError("OpenSSH archive SHA256 mismatch")
+        with zipfile.ZipFile(stream) as source, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as slim:
+            for name, expected in client.HASHES.items():
+                data = source.read("OpenSSH-Win64/" + name)
+                if hashlib.sha256(data).hexdigest() != expected:
+                    raise ValueError(f"OpenSSH SHA256 mismatch: {name}")
+                slim.writestr(zipfile.ZipInfo(name), data, zipfile.ZIP_DEFLATED)
+    return [target]
 
 
 def compile_exe(
@@ -218,6 +240,7 @@ def build(args) -> None:
         args.runtime / "install_runtime.py",
         args.runtime / ".dockerignore",
         *python_files,
+        *openssh_payload(getattr(args, "openssh_archive", None), work),
     ]
     for index, path in enumerate(root_files):
         comp = "Payload" + str(index)
@@ -313,4 +336,5 @@ if __name__ == "__main__":
     for key in ("runtime", "work", "out"):
         p.add_argument("--" + key, type=Path, required=True)
     p.add_argument("--python-archive", type=Path, help="Bundle the pinned official PythonCore x64 ZIP for offline setup")
+    p.add_argument("--openssh-archive", type=Path, help="Stage only the verified Windows x64 OpenSSH client and notices")
     build(p.parse_args())
