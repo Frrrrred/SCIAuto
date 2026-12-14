@@ -283,7 +283,7 @@ private final class Desktop: NSObject, NSApplicationDelegate {
         return alert.runModal() == .alertSecondButtonReturn
     }
 
-    @objc private func changeMode() {
+    @MainActor @objc private func changeMode() {
         guard !launching, !stopping else { return }
         showWindow()
         if let arguments = RuntimePicker().configuration() { start(configuration: arguments) }

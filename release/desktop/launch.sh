@@ -12,9 +12,10 @@ mkdir -p "$state"
 log="$state/startup.log"
 profile="$state/setup-profile.json"
 
-PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin"
 if [ "$(uname -s)" = Darwin ]; then
-  PATH="$PATH:/Library/TeX/texbin:/Library/Frameworks/R.framework/Resources/bin"
+  PATH="$PATH:/opt/homebrew/bin:/Library/TeX/texbin:/Library/Frameworks/R.framework/Resources/bin:/Applications/Docker.app/Contents/Resources/bin:$HOME/Applications/Docker.app/Contents/Resources/bin:/usr/local/bin"
+else
+  PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin"
 fi
 if [ -x "$root/python/bin/python3" ]; then
   unset PYTHONHOME PYTHONPATH

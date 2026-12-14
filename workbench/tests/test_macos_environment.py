@@ -57,6 +57,21 @@ class MacEnvironment(TestCase):
             with mock.patch.dict(os.environ, SCIAUTO_CONTAINER_MODE="1"):
                 self.assertIsNone(runtime_paths.find_tool("Rscript"))
 
+    def test_user_tools_in_a_finder_session_must_be_executable(self):
+        with mock.patch.object(runtime_paths, "_MACOS_ROOT", self.home / "System"):
+            for path in ("Applications/Docker.app/Contents/Resources/bin/docker",
+                         "Library/TinyTeX/bin/universal-darwin/xelatex"):
+                binary = self.executable(path)
+                self.assertEqual(runtime_paths.find_tool(binary.name), str(binary))
+                with mock.patch.object(os, "access", return_value=False):
+                    self.assertIsNone(runtime_paths.find_tool(binary.name))
+
+    def test_windows_docker_still_falls_back_to_its_desktop_installation(self):
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(runtime_paths, "_installed_windows_tool", return_value="desktop/docker.exe"):
+            cli = runtime_paths.resolve_container_cli(os_name="nt", env={}, pipe_exists_fn=lambda _: False)
+            self.assertEqual(cli["cli"], ["desktop/docker.exe"])
+
     def test_incomplete_cc_switch_bundle_does_not_break_environment_refresh(self):
         info = self.home / "Applications/CC Switch.app/Contents/Info.plist"
         info.parent.mkdir(parents=True)
@@ -64,13 +79,16 @@ class MacEnvironment(TestCase):
         with mock.patch.object(cc, "_MACOS_APPLICATIONS", self.home / "unused"):
             self.assertEqual(cc.detect_cc_switch_binary(), "")
             self.executable("Applications/CC Switch.app/Contents/other")
-            info.write_bytes(plistlib.dumps({"CFBundleExecutable": "../other"}))
-            self.assertEqual(cc.detect_cc_switch_binary(), "")
+            for name in ("../other", 42, ""):
+                info.write_bytes(plistlib.dumps({"CFBundleExecutable": name}))
+                self.assertEqual(cc.detect_cc_switch_binary(), "")
 
     def test_cc_switch_uses_bundle_executable_then_refreshes_port_from_user_database(self):
         binary = self.executable("Applications/CC Switch.app/Contents/MacOS/cc-switch")
         info = binary.parents[1] / "Info.plist"
         info.write_bytes(plistlib.dumps({"CFBundleExecutable": binary.name}, fmt=plistlib.FMT_BINARY))
+        with mock.patch.object(os, "access", return_value=False):
+            self.assertEqual(cc.detect_cc_switch_binary(), "")
         self.assertEqual(cc.detect_cc_switch_binary(), str(binary))
         self.assertEqual(cc.resolve_cc_switch_connection().port, cc.DEFAULT_CC_SWITCH_PORT)
         home = self.home / ".cc-switch"
