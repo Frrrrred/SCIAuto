@@ -3,6 +3,7 @@ import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { PlaySvg } from "./sciauto-icons.js";
 import { StudioSelect } from "../../ui/studio-primitives.js";
+import { makeIntent } from "../api/rpc-client.js";
 import { slurmQuery, checkSlurmQuery, SlurmQueryResult, validJobId } from "./slurm-query.js";
 
 const R=react(), h=R.createElement;
@@ -21,6 +22,11 @@ function operation(s,op,job) {
   }
   const args=slurmQuery({...scope,...s.fields,slurmOp:op==="submit"?"preflight":op,job});
   if (op!=="submit") return args;
+  if (s.link?.batchScript) {
+    const extra={batchScript:s.link.batchScript,batchAttempt:s.fields.batchAttempt};
+    if (s.fields.resumeJob) extra.resumeJob=s.fields.resumeJob;
+    return {...args,slurmOp:op,extra};
+  }
   if (!s.fields.script.trim()) throw Error("请填写要提交的作业脚本");
   return {...args,slurmOp:op,extra:{script:s.fields.script}};
 }
@@ -91,7 +97,8 @@ function start(s,op=s.fields.slurmOp,job=s.fields.job) {
 function Confirm({s}) {
   const cancel=s.pending.slurmOp==="cancel";
   const title=cancel?"确认取消作业 "+s.pending.job:"确认提交作业";
-  const info=cancel?"作业 "+s.pending.job:s.pending.node+" · "+s.pending.partition;
+  const resume=s.pending.extra?.resumeJob;
+  const info=cancel?"作业 "+s.pending.job:s.pending.node+" · "+s.pending.partition+(resume?" · 续算作业 "+resume:"");
   return h("div",{role:"alertdialog","aria-label":"核对集群操作",className:"flex flex-wrap items-center gap-2"},
     h("span",null,s.host.alias+" · "+info),
     action("返回修改",()=>s.update({pending:null}),s.busy,"ghost"),
@@ -99,8 +106,8 @@ function Confirm({s}) {
 }
 
 function useScheduler(props) {
-  const [state,set]=R.useState({fields:{slurmOp:props.link?"submit":"queue",partition:"",node:"",job:"",
-    script:props.link?.script||"",gpus:"0",walltime:"01:00:00"}});
+  const [state,set]=R.useState({fields:{slurmOp:props.link && !props.link.recover?"submit":"queue",partition:"",node:"",job:"",
+    script:props.link?.script||"",gpus:"0",walltime:"01:00:00",batchAttempt:props.link?.batchScript?makeIntent():null}});
   const guard=R.useRef({live:false,busy:false}).current;
   R.useLayoutEffect(()=>{guard.live=true;return ()=>{guard.live=false;};},[]);
   const s={...state,...props,guard,update:patch=>{if(guard.live)set(old=>({...old,...patch}));}};
@@ -129,13 +136,26 @@ function Fields({s}) {
 
 function SessionJobs(props) {
   const s=useScheduler(props);
+  const batch=s.link?.batchScript;
+  const canResume=batch && s.result?.schedulerVerified && s.result.sessionOwned &&
+    ["FAILED","TIMEOUT","PREEMPTED","OUT_OF_MEMORY","NODE_FAIL"].includes(s.result.state);
+  const resume=()=>s.ready() && s.update({result:null,pending:null,error:"",notice:"请核对计算节点和时限，确认后才会提交新作业。",
+    fields:{...s.fields,slurmOp:"submit",resumeJob:String(s.result.jobId),batchAttempt:makeIntent()}});
   return h("div",{className:"space-y-2"},
     h(Fields,{s}),
-    s.fields.slurmOp==="submit" && h("textarea",{...s.field("script","sbatch 作业脚本内容"),rows:4,
+    batch && h("div",{className:"flex flex-wrap items-center gap-2"},
+      h("span",{className:"break-all"},batch+(s.fields.resumeJob?" · 原作业 "+s.fields.resumeJob:" · 分批计算")),
+      action("查看断点",s.link.inspect,s.busy,"ghost")),
+    s.fields.slurmOp==="submit" && !batch && h("textarea",{...s.field("script","sbatch 作业脚本内容"),rows:4,
       placeholder:"填写作业脚本，确认后才会提交",className:"w-full font-mono text-[11px]"}),
     s.error && h("p",{role:"alert",className:"sciauto-banner-error rounded-lg p-2"},s.error),
     s.notice && h("p",{role:"status",className:"sciauto-banner-ok rounded-lg p-2"},s.notice),
     h(SlurmQueryResult,{result:s.result,onInspect:id=>start(s,"status",id)}),
+    s.result?.schedulerVerified && s.result.sessionOwned && typeof s.result.logTail==="string" && s.result.logTail &&
+      h("details",{className:"rounded-lg border p-2 text-xs"},
+        h("summary",{className:"cursor-pointer"},s.result.logTruncated?"作业日志 · 末尾 16 KiB":"作业日志"),
+        h("pre",{className:"mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-all"},s.result.logTail)),
+    canResume && action("从此作业续算",resume,s.busy || s.disabled),
     s.link && s.result?.schedulerVerified && s.result.sessionOwned && s.result.state==="COMPLETED" &&
       action("查看作业结果",s.link.results,s.busy),
     s.pending ? h(Confirm,{s}) : canCancel(s.result) && action("取消作业",()=>start(s,"cancel",s.result.jobId),s.disabled,"destructive"));
@@ -154,6 +174,6 @@ export function HostScheduler({hosts,pid,chat,request,writable,auth,busy,link,un
       h("strong",null,link.alias+" · 副本 "+link.remoteId.slice(0,8)),action("返回常规作业",unlink,busy,"ghost")) :
     h(StudioSelect,{"aria-label":"Slurm 目标集群",value:host.alias,onChange:e=>choose(e.target.value),className:"text-xs"},
       hosts.map(row=>h("option",{key:row.alias,value:row.alias},row.alias))),
-    h(SessionJobs,{key:JSON.stringify([pid,chat,host.alias,host.version,link?.snapshot,link?.script]),host,pid,chat,request,link,
+    h(SessionJobs,{key:JSON.stringify([pid,chat,host.alias,host.version,link?.snapshot,link?.script,link?.batchScript]),host,pid,chat,request,link,
       disabled:busy,password:auth[host.version]?.password}));
 }

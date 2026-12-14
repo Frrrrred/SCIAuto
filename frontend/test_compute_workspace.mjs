@@ -151,6 +151,55 @@ test("paused uploads resume the original snapshot, then submit an explicitly con
   assert.equal(v.actions().at(-1).password,undefined);
 });
 
+test("remote space inspection requires a second confirmation before cache cleanup",async t=>{
+  const ops=[],remoteId="5".repeat(32),confirmation="7".repeat(64);
+  const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":({op,target})=>{
+    ops.push(op);
+    if(op==="migrate")return {remoteId,source:"p",files:{"task.R":"a"}};
+    if(op==="storage-info")return {remoteId,snapshotBytes:1200,cacheBytes:1048576,blocks:1,confirmation};
+    assert.equal(target.confirmation,confirmation);
+    return {remoteId,removedBytes:1048576};
+  }},Hosts,{initialSection:"ssh"});
+  await v.click("认证测试");await v.submit();await v.click("关闭");
+  await v.click("同步工程");await v.click("管理空间");
+  assert.match(v.box.textContent,/1.0 MiB/);
+  await v.click("清理传输缓存");await v.click("保留缓存");
+  assert.deepEqual(ops,["migrate","storage-info"]);
+  await v.click("清理传输缓存");await v.click("确认清理缓存");
+  assert.match(v.box.textContent,/已清理/);
+  assert.equal(ops.at(-1),"clear-cache");
+});
+
+test("batch mode reads progress, resumes a direct R script and links an interrupted Slurm job",async t=>{
+  const remoteId="c".repeat(32),script="job.R",ops=[];
+  const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":({op,target})=>{
+    ops.push({op,target});
+    if(op==="migrate")return {source:"p",remoteId,files:{[script]:"x"}};
+    if(op==="batch-progress")return {remoteId,completed:2,total:5,available:true,running:false,finished:false};
+    if(op==="list-artifacts")return {remoteId,artifacts:[{path:"files/job.R"}]};
+    return {remoteId,command:target.command,exitCode:75};
+  },"lab-resources":({args})=>({...results[args.slurmOp],remoteId,...(args.slurmOp==="status"?{state:"TIMEOUT",logTail:"step 2 saved"}:{})})},Hosts,{initialSection:"ssh"});
+  await v.click("认证测试");await v.submit();await v.click("关闭");await v.click("同步工程");
+  await v.fill("脚本运行方式","batch");
+  assert.match(v.box.textContent,/2 \/ 5/);
+  await v.click("从断点继续");
+  const direct=ops.find(r=>r.op==="run-command").target;
+  assert.equal(direct.batchScript,script);
+  assert.match(direct.batchAttempt,/^[0-9a-f]{32}$/);
+  await v.click("用 Slurm 运行");
+  await v.fill("Slurm 计算节点",proof.node);await v.fill("Slurm 分区",proof.partition);
+  await v.fill("Slurm 操作模式","status");await v.fill("Slurm 作业号","721");await v.click("查询集群");
+  assert.match(v.box.textContent,/step 2 saved/);
+  await v.click("从此作业续算");
+  assert.equal(v.actions().length,1);
+  await v.click("提交作业");await v.click("确认提交作业");
+  const {extra}=v.actions().at(-1);
+  assert.equal(extra.batchScript,script);
+  assert.equal(extra.resumeJob,"721");
+  assert.equal(extra.script,undefined);
+  assert.match(extra.batchAttempt,/^[0-9a-f]{32}$/);
+});
+
 async function screen(t,handlers={},View=Hosts,init={}) {
   const {root,box,find}=mount(t), calls=[];
   const api={
