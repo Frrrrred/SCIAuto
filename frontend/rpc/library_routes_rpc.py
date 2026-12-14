@@ -520,7 +520,8 @@ def set_appearance(lib, theme, version):
             raise Busy("设置已在另一个窗口更新，请重新选择")
         fresh = secrets.token_hex(16)
         db.execute("CREATE TABLE IF NOT EXISTS appearance(id INTEGER PRIMARY KEY CHECK(id=1),theme TEXT NOT NULL,version TEXT NOT NULL)")
-        db.execute("INSERT OR REPLACE INTO appearance VALUES(1,?,?)", (theme, fresh))
+        db.execute("""INSERT INTO appearance(id,theme,version) VALUES(1,?,?)
+                      ON CONFLICT(id) DO UPDATE SET theme=excluded.theme,version=excluded.version""", (theme, fresh))
         return {"theme": theme, "version": fresh}
 
 

@@ -106,7 +106,7 @@ def store(project,lease,version,name,encoded,*,artifact=None):
         db.execute(SCHEMA)
         cleanup = prepare_replace(db,name,lease)
         if version is None:
-            cursor=db.execute("INSERT INTO mcp_connectors VALUES(?,?,?) ON CONFLICT(name) DO NOTHING",
+            cursor=db.execute("INSERT INTO mcp_connectors(name,config,version) VALUES(?,?,?) ON CONFLICT(name) DO NOTHING",
                               (name,encoded,fresh))
         else:
             profiles.token(version)

@@ -55,7 +55,8 @@ def update(library, selected, version):
         require_version(read_row(db), version)
         db.execute("""CREATE TABLE IF NOT EXISTS download_destination(
             id INTEGER PRIMARY KEY CHECK(id=1),path TEXT,identity TEXT,version TEXT NOT NULL)""")
-        db.execute("INSERT OR REPLACE INTO download_destination VALUES(1,?,?,?)",
+        db.execute("""INSERT INTO download_destination(id,path,identity,version) VALUES(1,?,?,?)
+                      ON CONFLICT(id) DO UPDATE SET path=excluded.path,identity=excluded.identity,version=excluded.version""",
                    (str(path) if path else None, identity, secrets.token_hex(16)))
         return read_row(db)
 

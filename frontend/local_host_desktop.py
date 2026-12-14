@@ -132,8 +132,12 @@ def set_preferences(library, changes, version):
             return current
         updated["version"] = secrets.token_hex(16)
         db.execute(
-            """INSERT OR REPLACE INTO desktop_preferences(id, locale, sound, notifications, version, auto_handoff, soft_watermark, hard_watermark, auto_handoff_explicit)
-               VALUES(1, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO desktop_preferences(id, locale, sound, notifications, version, auto_handoff, soft_watermark, hard_watermark, auto_handoff_explicit)
+               VALUES(1, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET locale=excluded.locale, sound=excluded.sound,
+                   notifications=excluded.notifications, version=excluded.version, auto_handoff=excluded.auto_handoff,
+                   soft_watermark=excluded.soft_watermark, hard_watermark=excluded.hard_watermark,
+                   auto_handoff_explicit=excluded.auto_handoff_explicit""",
             (
                 updated["locale"],
                 updated["sound"],

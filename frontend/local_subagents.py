@@ -246,7 +246,8 @@ def store(project,lease,filename,version,prepared):
         try:
             if filename is None and version is None:
                 filename=uuid4().hex
-                db.execute("INSERT INTO subagent_profiles VALUES(?,?,?,?)",(filename,name,new_version,content))
+                db.execute("INSERT INTO subagent_profiles(filename,name_key,version,fields) VALUES(?,?,?,?)",
+                           (filename,name,new_version,content))
             else:
                 token(filename)
                 token(version)
