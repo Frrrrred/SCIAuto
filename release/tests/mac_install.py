@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -105,6 +106,10 @@ def verify(dmg, home, commit):
         require("SCIAUTO_MAC_UI_OK" in native.stdout.splitlines(), "WebKit did not render the workbench")
         require(not (state / "local-server.json").exists(), "App did not stop service on exit")
         check_profile(state, resources, env, commit)
+        for name in ("mac-workbench.png", "mac-environment.png"):
+            capture = state / name
+            require(capture.is_file() and capture.stat().st_size > 12000, f"Missing {name}")
+            shutil.copyfile(capture, dmg.parent / name)
         print("Native WebKit, authenticated RPC, bundled Python and shutdown passed", flush=True)
         with workbench(resources / "launch.sh", env, state) as url:
             project = project_roundtrip(url)
@@ -115,6 +120,12 @@ def verify(dmg, home, commit):
             check_project(url, project)
         run("codesign", "--verify", "--strict", contents.parent)
         print("Project and conversation created, project recovered after reinstall", flush=True)
+        if os.environ.get("SCIAUTO_TEST_MAC_TOOLS") == "true":
+            from release.tests.mac_science import test_tools
+            test_tools(home, state, env, dmg.parent)
+            with workbench(resources / "launch.sh", env, state) as url:
+                check_project(url, project)
+            run("codesign", "--verify", "--strict", contents.parent)
     except Exception:
         for name in ("startup.log", "workbench.log"):
             path = state / name
@@ -124,7 +135,8 @@ def verify(dmg, home, commit):
                         print(line[:240], file=sys.stderr)
         raise
     return dict(macOS=platform.mac_ver()[0], architecture=platform.machine(), commit=commit,
-                nativeWindow=True, embeddedPython=True, offlineInstall=True, projectAfterReinstall=True)
+                nativeWindow=True, embeddedPython=True, packageIndexDisabled=True, projectAfterReinstall=True,
+                environmentPage=True, scienceSamples=os.environ.get("SCIAUTO_TEST_MAC_TOOLS") == "true")
 
 
 def main(dist, commit):
@@ -133,7 +145,7 @@ def main(dist, commit):
     with image.open("rb") as stream:
         sha = file_digest(stream, "sha256").hexdigest()
     require((dist / "SHA256SUMS").read_text().strip() == f"{sha}  {image.name}", "DMG hash mismatch")
-    with TemporaryDirectory(prefix="SCIAuto 验收 ") as temp:
+    with TemporaryDirectory(prefix="SCIAuto 验收 ", dir=os.environ.get("RUNNER_TEMP")) as temp:
         receipt = verify(image, Path(temp).resolve(), commit)
     receipt["sha256"] = sha
     (dist / "macOS-test.json").write_text(json.dumps(receipt, indent=2) + "\n")

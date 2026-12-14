@@ -51,6 +51,9 @@ jobs:
       - name: Build the self-contained app and disk image
         run: sh release/desktop/mac_build.sh "$RUNNER_TEMP/mac-build"
       - name: Mount, install, open WebKit, stop and reinstall
+        env:
+          SCIAUTO_RUNNER: ${{ runner.environment }}
+          SCIAUTO_TEST_MAC_TOOLS: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[mac-tools]')) }}
         run: python3 -B -m release.tests.mac_install "$RUNNER_TEMP/mac-build/dist" "$GITHUB_SHA"
       - name: Upload only verified builds
         uses: actions/upload-artifact@v4

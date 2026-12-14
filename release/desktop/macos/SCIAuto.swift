@@ -20,6 +20,21 @@ private func finishTest(_ error: String? = nil) -> Never {
     exit(EXIT_SUCCESS)
 }
 
+// The installation probe creates its own temporary HOME. Refuse to capture a
+// previous session or start a smoke run against a normal user's library.
+private func isolatedSmokeState() -> Bool {
+    let env = ProcessInfo.processInfo.environment
+    guard let home = env["HOME"], let temp = env["TMPDIR"], let state = env["SCIAUTO_DESKTOP_STATE"],
+          state.hasPrefix("/"), home.hasPrefix("/"), temp.hasPrefix("/") else { return false }
+    let root = URL(fileURLWithPath: home).resolvingSymlinksInPath().standardizedFileURL.path
+    let temporary = URL(fileURLWithPath: temp).resolvingSymlinksInPath().standardizedFileURL.path
+    let directory = stateDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+    guard root == temporary, root != "/", directory.hasPrefix(root + "/") else { return false }
+    let files = FileManager.default
+    if !files.fileExists(atPath: directory) { return true }
+    return (try? files.contentsOfDirectory(atPath: directory))?.isEmpty == true
+}
+
 // The launcher's stdout carries a private bootstrap URL. Never log it or pass it as a shell argument.
 private func runLauncher(_ arguments: [String]) -> String? {
     guard let resources = Bundle.main.resourceURL else { return nil }
@@ -118,6 +133,7 @@ private final class Desktop: NSObject, NSApplicationDelegate {
     private var attempt = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if smoke && !isolatedSmokeState() { finishTest("expected a fresh isolated state directory") }
         let values = try? Bundle.main.bundleURL.resourceValues(forKeys: [.volumeIsReadOnlyKey])
         if values?.volumeIsReadOnly == true {
             if smoke { finishTest("read-only application volume") }
@@ -147,6 +163,7 @@ private final class Desktop: NSObject, NSApplicationDelegate {
         window.center()
         window.setFrameAutosaveName("SCIAutoWorkbench")
         let config = WKWebViewConfiguration()
+        if smoke { config.websiteDataStore = .nonPersistent() }
         installRuntimeBridge(config.userContentController)
         browser = WKWebView(frame: frame, configuration: config)
         browser.navigationDelegate = self
@@ -266,7 +283,14 @@ private final class Desktop: NSObject, NSApplicationDelegate {
         showWindow()
         guard loaded else { return }
         browser.evaluateJavaScript("""
-            history.pushState(history.state, "", "/settings/environment");
+            if (location.pathname !== "/settings/environment") {
+              const state = {...history.state};
+              const parts = location.pathname.split("/");
+              if (parts[1] === "project" && parts[2]) {
+                state.sciautoSelection = {projectId: parts[2], chatId: parts[3] === "chat" ? parts[4] || "" : ""};
+              }
+              history.pushState(state, "", "/settings/environment");
+            }
             window.dispatchEvent(new PopStateEvent("popstate", {state: history.state}));
             """, completionHandler: nil)
     }
@@ -284,7 +308,9 @@ private final class Desktop: NSObject, NSApplicationDelegate {
     @MainActor @objc private func changeMode() {
         guard !smoke, !launching, !stopping, NSApp.modalWindow == nil else { return }
         showWindow()
-        if let arguments = RuntimePicker().configuration() { start(configuration: arguments) }
+        let picker = RuntimePicker()
+        let arguments = withExtendedLifetime(picker) { picker.configuration() }
+        if let arguments = arguments { start(configuration: arguments) }
     }
 
     private func stage(_ text: String) {
@@ -512,11 +538,89 @@ extension Desktop: WKNavigationDelegate {
           method: 'POST', headers: {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'},
           body: '{}', cache: 'no-store'
         });
-        return response.ok && (await response.json()) !== null;
+        return response.ok && Array.isArray(await response.json());
         """
         browser.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { result in
-            if case .success(let valid) = result, (valid as? Bool) == true { self.stop() }
+            if case .success(let valid) = result, (valid as? Bool) == true {
+                self.awaitSnapshot(.home)
+            }
             else { self.stop(testFailure: "project request failed") }
+        }
+    }
+
+    private enum SmokePage: String {
+        case home = "mac-workbench.png"
+        case environment = "mac-environment.png"
+
+        var ready: String {
+            switch self {
+            case .home:
+                return """
+                visible('main[data-empty-stage="true"] .sciauto-composer-dock [data-composer-send]')
+                """
+            case .environment:
+                return """
+                location.pathname === '/settings/environment' &&
+                ['python', 'r', 'docker'].every(id =>
+                  visible('[data-surface="settings"] [data-doctor-matrix] button[data-environment-check="' + id + '"]'))
+                """
+            }
+        }
+    }
+
+    private func awaitSnapshot(_ page: SmokePage, remaining: Int = 100) {
+        guard smoke, !stopping else { return }
+        guard remaining > 0 else { stop(testFailure: "page not ready for \(page.rawValue)"); return }
+        let script = """
+        const visible = selector => {
+          const element = document.querySelector(selector);
+          return element && element.getClientRects().length && getComputedStyle(element).visibility === 'visible';
+        };
+        if (!(\(page.ready))) return false;
+        await document.fonts.ready;
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        const key = sessionStorage.getItem('sciauto.window');
+        return !!key && !location.hash && !document.body.innerText.includes(key);
+        """
+        browser.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { result in
+            if case .success(let ready) = result, (ready as? Bool) == true {
+                self.capture(page)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    self.awaitSnapshot(page, remaining: remaining - 1)
+                }
+            }
+        }
+    }
+
+    private func capture(_ page: SmokePage) {
+        guard smoke, !stopping, local(browser.url) else {
+            stop(testFailure: "unexpected capture context")
+            return
+        }
+        let config = WKSnapshotConfiguration()
+        config.afterScreenUpdates = true
+        browser.takeSnapshot(with: config) { image, error in
+            guard error == nil,
+                  let frame = image?.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                  frame.width >= 640, frame.height >= 400,
+                  let png = NSBitmapImageRep(cgImage: frame).representation(using: .png, properties: [:]),
+                  png.count > 12_000 else {
+                self.stop(testFailure: "missing or empty \(page.rawValue)")
+                return
+            }
+            do {
+                try png.write(to: stateDirectory.appendingPathComponent(page.rawValue), options: .withoutOverwriting)
+            } catch {
+                self.stop(testFailure: "cannot save \(page.rawValue)")
+                return
+            }
+            if page == .home {
+                self.settings()
+                self.awaitSnapshot(.environment)
+            } else {
+                self.stop()
+            }
         }
     }
 
