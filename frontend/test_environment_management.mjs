@@ -616,6 +616,7 @@ test("Mac installer verifies all three scientific tools on the running workbench
   assert.deepEqual(invoked,[]);
   await v.click(install("r"));
   assert.match(v.card("r").textContent,/正在处理 R/);
+  assert.match(v.details().textContent,/确认安装 R，结束后自动检测/);
   await v.click(v.card("tex_typst"));
   assert.ok(install("typst").disabled && install("xelatex").disabled && v.button("切换运行方式…").disabled);
   assert.match(v.details().textContent,/BasicTeX/);
@@ -652,6 +653,7 @@ test("Mac installation cancellation, failed verification and recovery stay speci
   assert.deepEqual(links(),["https://tug.org/mactex/"]);
   await v.click(v.button("安装 Typst"));
   assert.ok(v.button("复制 Typst 安装命令"));
+  assert.deepEqual(links(),[], "the recovery command replaces the generic PyPI link");
   assert.match(v.details().textContent,/「终端」/);
   await v.click(v.button("安装 Typst"));
   assert.match(v.details().textContent,/仍未检测到 Typst/);

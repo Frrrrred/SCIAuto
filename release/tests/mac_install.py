@@ -174,15 +174,32 @@ def verify(dmg, home, commit):
                 scienceSamples=os.environ.get("SCIAUTO_TEST_MAC_TOOLS") == "true")
 
 
+def check_distribution(image, sha, *, signed):
+    record = image.parent / "notarization.json"
+    if not signed:
+        require(not record.exists(), "Unexpected signing receipt on a preview")
+        return "preview"
+    evidence = json.loads(record.read_bytes())
+    require(evidence.get("status") == "Accepted" and evidence.get("sha256") == sha, "Invalid Apple receipt")
+    require(evidence.get("nestedMachO", 0) > 0, "Missing runtime verification")
+    for key in ("stapled", "dmgGatekeeper", "appGatekeeper"):
+        require(evidence.get(key) is True, "Missing " + key)
+    run("xcrun", "stapler", "validate", image)
+    run("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", image)
+    return "notarized"
+
+
 def main(dist, commit):
     require(sys.platform == "darwin" and platform.machine() == "arm64", "Apple Silicon required")
     image, = dist.glob("*.dmg")
     with image.open("rb") as stream:
         sha = file_digest(stream, "sha256").hexdigest()
     require((dist / "SHA256SUMS").read_text().strip() == f"{sha}  {image.name}", "DMG hash mismatch")
+    distribution = check_distribution(image, sha, signed=os.environ.get("SCIAUTO_EXPECT_NOTARIZED") == "1")
     with TemporaryDirectory(prefix="SCIAuto 验收 ", dir=os.environ.get("RUNNER_TEMP")) as temp:
         receipt = verify(image, Path(temp).resolve(), commit)
     receipt["sha256"] = sha
+    receipt["distribution"] = distribution
     (dist / "macOS-test.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt))
 

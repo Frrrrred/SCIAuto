@@ -39,6 +39,11 @@ class MacSigning(unittest.TestCase):
         argv = list(map(str, args))
         self.commands.append(argv)
         self.assertTrue(kwargs["check"])
+        self.assertTrue(kwargs["text"])
+        capture = "find-identity" in argv or "submit" in argv
+        self.assertEqual(kwargs["stdout"], subprocess.PIPE if capture else None)
+        if "--verify" in argv:
+            self.assertEqual("--deep" in argv, Path(argv[-1]).suffix == ".app")
         if self.fail in argv:
             raise subprocess.CalledProcessError(1, argv)
         if "--entitlements" in argv:
@@ -72,6 +77,17 @@ class MacSigning(unittest.TestCase):
                 signing.configuration()
         self.assertFalse(self.commands)
 
+    def test_explicit_opt_in_and_missing_file_checks(self):
+        with patch.dict(os.environ), self.assertRaises(ValueError):
+            del os.environ["SCIAUTO_REQUIRE_NOTARIZATION"]
+            signing.configuration()
+        with patch.dict(os.environ, SCIAUTO_NOTARY_KEYCHAIN=str(self.root / "missing")), self.assertRaises(ValueError):
+            signing.configuration()
+        self.assertFalse(self.commands)
+        with patch.dict(os.environ):
+            del os.environ["SCIAUTO_NOTARY_KEYCHAIN"]
+            self.assertEqual(signing.configuration().keychain_args(), [])
+
     def test_wrong_certificate_and_wrong_team_are_rejected_before_signing(self):
         self.authority = "Apple Development: Example"
         with self.assertRaises(ValueError):
@@ -96,10 +112,11 @@ class MacSigning(unittest.TestCase):
             (python / "bin/alias").symlink_to(interpreter)
             (python / "link").symlink_to(self.root)
         identity = signing.configuration()
-        self.assertEqual(signing.sign_python(python, identity), len(files))
+        # macOS exposes both /var/folders and /private/var/folders for a staging directory.
+        self.assertEqual(signing.sign_python(python / ".." / "python", identity), len(files))
         signing.sign_app(self.app, identity)
         signed = [c for c in self.commands if "--sign" in c]
-        self.assertCountEqual([Path(c[-1]) for c in signed], [*files, self.app])
+        self.assertCountEqual([Path(c[-1]).resolve() for c in signed], [p.resolve() for p in [*files, self.app]])
         self.assertEqual([Path(c[-1]) for c in signed[-2:]], [interpreter, self.app])
         self.assertEqual(self.entitlements, {interpreter: {"com.apple.security.cs.disable-library-validation": True}})
         for c in signed:
@@ -110,6 +127,8 @@ class MacSigning(unittest.TestCase):
             self.assertIn(str(self.keychain), c)
 
     def test_missing_mach_o_entrypoint_cannot_be_submitted(self):
+        with self.assertRaises(FileNotFoundError):
+            signing.sign_python(self.root, signing.configuration())
         (self.root / "bin").mkdir()
         (self.root / "bin/python3").write_bytes(b"#!/bin/sh")
         with self.assertRaises(ValueError):
@@ -119,6 +138,8 @@ class MacSigning(unittest.TestCase):
         receipt = signing.finish_image(self.dmg, self.app, signing.configuration())
         self.assertEqual(receipt["id"], self.answer["id"])
         self.assertEqual(receipt["status"], "Accepted")
+        for key in ("dmgGatekeeper", "appGatekeeper", "stapled"):
+            self.assertTrue(receipt[key])
         self.assertEqual(receipt["sha256"], hashlib.sha256(b"stapled").hexdigest())
         self.assertNotIn(self.profile, json.dumps(receipt))
         submissions = [cmd for cmd in self.commands if "submit" in cmd]
@@ -170,6 +191,9 @@ class MacKeychain(unittest.TestCase):
         argv = [str(arg) for arg in args]
         self.commands.append(argv[:2])
         self.assertTrue(kwargs["check"])
+        if argv[0] != "sh":
+            self.assertTrue(kwargs["capture_output"])
+            self.assertTrue(kwargs["text"])
         env = kwargs["env"]
         self.assertFalse(any(key.startswith(("APPLE_", "GITHUB_")) for key in env))
         for key, val in self.settings.items():
@@ -205,6 +229,18 @@ class MacKeychain(unittest.TestCase):
                 self.failure = operation
                 signing.build_on_runner(self.output)
             self.assertNotIn("secret", str(caught.exception))
+            stage = "security import" if operation == "import" else "xcrun notarytool"
+            self.assertIn(stage, str(caught.exception))
             self.assertEqual(self.commands[-1], ["security", "delete-keychain"])
             self.assertFalse(list(self.output.parent.iterdir()))
         self.assertFalse(any(cmd[0] == "sh" for cmd in self.commands))
+
+    def test_malformed_and_cancelled_builds_fail_closed(self):
+        with patch.dict(os.environ, APPLE_API_KEY_P8_BASE64=self.settings["APPLE_API_KEY_P8_BASE64"] + "!"):
+            with self.assertRaises(ValueError):
+                signing.build_on_runner(self.output)
+        self.assertNotIn(["security", "import"], self.commands)
+        self.assertEqual(self.commands[-1], ["security", "delete-keychain"])
+        with self.assertRaises(SystemExit) as cancelled:
+            signing._stop(15, None)
+        self.assertEqual(cancelled.exception.code, 143)

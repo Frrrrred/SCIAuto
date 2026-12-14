@@ -9,6 +9,7 @@ import plistlib
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -57,15 +58,21 @@ def configuration(identity: str | None = None) -> Distribution | None:
     if required != "1":
         raise ValueError("Set SCIAUTO_REQUIRE_NOTARIZATION=1 for a signed and notarized distribution")
     fingerprint, team, profile, keychain = (v or "" for v in values)
-    if not re.fullmatch("[0-9A-Fa-f]{40}", fingerprint) or not re.fullmatch("[A-Z0-9]{10}", team):
-        raise ValueError("Expected a certificate SHA-1 fingerprint and a ten-character Apple Team ID")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", profile):
-        raise ValueError("Expected a keychain profile for notarytool")
-    if keychain and not (Path(keychain).is_absolute() and Path(keychain).is_file()):
-        raise ValueError("Expected an absolute path to the temporary keychain")
     config = Distribution(fingerprint.upper(), team, profile, keychain)
+    _validate(config)
     _check_identity(config)
     return config
+
+
+def _validate(config: Distribution):
+    fingerprint, team = config.identity, config.team
+    if not re.fullmatch("[0-9A-Fa-f]{40}", fingerprint) or not re.fullmatch("[A-Z0-9]{10}", team):
+        raise ValueError("Expected a certificate SHA-1 fingerprint and a ten-character Apple Team ID")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", config.profile):
+        raise ValueError("Expected a keychain profile for notarytool")
+    keychain = Path(config.keychain)
+    if config.keychain and not (keychain.is_absolute() and keychain.is_file()):
+        raise ValueError("Expected an absolute path to the temporary keychain")
 
 
 # Read actual file magic, including universal and byte-swapped Mach-O. Avoid
@@ -75,10 +82,10 @@ _MACHO = {bytes.fromhex(magic) for magic in (
 
 
 def _mach_files(root: Path):
-    for directory, _, names in os.walk(root, followlinks=False):
+    for directory, _, names in os.walk(root):
         for name in sorted(names):
             path = Path(directory) / name
-            if path.is_symlink() or not path.is_file():
+            if not stat.S_ISREG(path.lstat().st_mode):
                 continue
             with path.open("rb") as source:
                 if source.read(4) in _MACHO:
@@ -107,6 +114,7 @@ def _sign(path, config, *, entitlements=None, bundle=False, image=False):
 
 
 def sign_python(root: Path, config: Distribution | None) -> int:
+    root = root.resolve(strict=True)
     interpreter = (root / "bin/python3").resolve(strict=True)
     binaries = list(_mach_files(root))
     if interpreter not in binaries:

@@ -109,7 +109,7 @@ sciauto
 <details>
 <summary><strong>按需添加 R、排版工具或 Docker</strong></summary>
 
-在 Windows 本机模式下，打开「设置 → 环境管理」，点击 R、Typst 或 XeLaTeX 卡片，按提示安装并复检。
+在 Windows 或 Apple Silicon Mac 的本机工作台中，打开「设置 → 环境管理」。点开缺失的 R 或排版工具，选择「安装」。完成后工作台会自动复检。
 
 要隔离计算环境，选择「安装 Docker Desktop」，按提示处理许可和 WSL 2 设置。引擎就绪后，在「配置 SCIAuto 环境」中选择「Docker 容器」。首次构建需要联网。
 

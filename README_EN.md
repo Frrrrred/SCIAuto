@@ -111,7 +111,7 @@ sciauto
 <details>
 <summary><strong>Add R, typesetting tools or Docker</strong></summary>
 
-In Local Python mode on Windows, open **Settings → Environment**. Select R, Typst or XeLaTeX to install it and check that it works.
+In Local Python mode on Windows or Apple Silicon Mac, open **Settings → Environment**. Select a missing tool and choose **Install**. SCIAuto checks again when setup finishes.
 
 For isolated runs, choose **Install Docker Desktop** and follow the license and WSL 2 prompts. Once the engine is ready, select **Docker containers** in **Configure SCIAuto Environment**. The first build needs internet access.
 

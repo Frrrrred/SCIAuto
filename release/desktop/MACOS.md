@@ -13,8 +13,8 @@
 
 ## 继续工作
 
-- **查看环境**　按 ⌘, 打开「环境管理」。从 R、Docker 或排版工具卡片进入相应的下载页，安装完成后返回工作台复检。Apple Silicon 请优先选择 arm64 或 universal 安装包。
-- **安装 Typst**　使用默认本机环境时，在「LaTeX / Typst 编译器」卡片中展开「在工作台环境中补充 Typst」，复制命令到「终端」执行。它只会给工作台的专用环境安装 pip 和 Typst。安装完成后回到工作台查看结果。
+- **补充科研工具**　按 ⌘, 打开「环境管理」。在默认本机环境下，点开「R 环境」或「LaTeX / Typst 编译器」，选择需要安装的工具。确认下载后，SCIAuto 会核对文件、安装并自动复检。可以留在工作台做其他事情，安装结束前请勿退出。
+- **确认安装范围**　R 和 BasicTeX（含 XeLaTeX）会安装到这台 Mac，系统会要求管理员授权。Typst 仅安装到当前工作台专用 Python 环境。若安装失败，可按页面提示重试或使用官方下载入口。[当前 R 安装包](https://cran.r-project.org/bin/macosx/)要求 macOS 14 及以上，macOS 13 请从 CRAN 选择兼容版本。
 - **连接模型**　如已使用 CC Switch，在 CC Switch 中开启本地代理。进入「设置 → 模型服务 · 套餐」检测并同步，选择可用模型。应用不会替你下载 CC Switch 或启用付费渠道。
 - **切换计算环境**　在「SCIAuto → 切换运行方式」选择本机 Python 或 Docker，按需选择论文、科学计算和排版服务。Docker 模式需要本机 Docker Desktop 及运行中的 Linux ARM64 引擎。首次构建会联网。请先保存并等待任务结束，切换时会停止当前服务。本机项目和容器数据卷分开保存。
 - **保留运行中的任务**　关闭窗口后可通过菜单栏或程序坞重新打开。要完全退出，选择「停止服务并退出」。
@@ -35,7 +35,27 @@ python3 -B -m release.tests.mac_install "$out/dist" "$(git rev-parse HEAD)"
 
 在 GitHub Actions 中手动运行此工作流，或在推送到指定构建分支的最后一条提交信息中加入 `[mac-tools]`，可追加科研工具验收。仅在临时 Mac 上安装 R、BasicTeX 和 Python Typst，复检工作台环境，将 R 回归结果分别用 XeLaTeX 和 Typst 排版，再读回两份 PDF。产物包括 `science-test.json`、示例 PDF 及工作台截图。这三种工具需要按需另装。本机 Rscript 样例测试与智能体的隔离执行环境相互独立，智能体的 R 任务仍需计算容器。
 
-测试不模拟 Apple 对互联网下载的隔离策略，也不验证第三方账户、在线付费模型或 Docker Desktop 的实际虚拟化环境。
+验收会在原生窗口中触发 Typst 安装按钮并检查取消与复检。安装测试使用应用内的安装程序，临时测试机用非交互授权代替管理员密码框。`cc-switch-test.json` 记录在安装环境中调用本地模拟代理的结果。此过程不会下载或启动 CC Switch，也不使用真实账户或外部模型。测试不模拟互联网下载隔离策略或 Docker Desktop 的虚拟化环境。
+
+## 为正式分发准备签名
+
+普通构建只生成预览版。[Developer ID 与公证工作流](../../.github/workflows/macos-notarize.yml) 须手动运行。它只为通过主分支检查的指定提交构建签名产物，不会创建或替换 GitHub Release。
+
+1. 在 GitHub 仓库设置中创建 `production` 环境，将部署分支限为 `main`，设置必要的审核人。请将凭据保存在该环境的 Secrets 中，不要写入仓库或发送到聊天。
+2. 准备与团队匹配的 [Developer ID Application 证书](https://developer.apple.com/developer-id/)，导出包含私钥、受密码保护的 .p12。准备可用于公证的 App Store Connect 团队 API 密钥。按下表配置。
+3. 确认同一提交的 Mac 和跨平台检查均已通过，再从 Actions 手动选择主分支，填写已审核的完整提交 SHA。签名工作在临时钥匙串中完成，工作流结束后清理。
+4. 只有在 Apple 接受提交、票据装订成功、Gatekeeper 检查、安装及科研工具验收通过后，才会上传 `SCIAuto-macOS-notarized-arm64-…`。核对 `notarization.json` 的提交编号和 SHA-256 后再安排分发。任何步骤失败都要停止分发。
+
+| 环境 Secret | 内容 |
+| --- | --- |
+| `APPLE_CERTIFICATE_P12_BASE64` | 证书与私钥组成的 .p12 文件，用 Base64 编码 |
+| `APPLE_CERTIFICATE_PASSWORD` | .p12 导出密码 |
+| `APPLE_TEAM_ID` | 对应的 Apple 开发团队 ID |
+| `APPLE_API_KEY_P8_BASE64` | 团队 API 密钥 .p8 文件，用 Base64 编码 |
+| `APPLE_API_ISSUER_ID` | 团队 API 密钥的 Issuer ID |
+| `APPLE_API_KEY_ID` | 团队 API 密钥的 Key ID |
+
+参见 [Apple 公证流程](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow) 和 [GitHub 的证书管理说明](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications)。
 
 ## Apple Silicon preview
 
@@ -44,4 +64,5 @@ SCIAuto targets macOS 13 or newer on Apple Silicon. The automated install check 
 1. Sign in to GitHub and open the [latest successful Mac build on main](https://github.com/Frrrrred/SCIAuto/actions/workflows/macos-desktop.yml?query=branch%3Amain+is%3Asuccess). Download the `SCIAuto-macOS-arm64-…` artifact and unzip it. Artifacts expire after 30 days.
 2. From the extracted folder, run `shasum -a 256 -c SHA256SUMS` and check for `OK`. The preview uses an ad hoc signature and has no Apple Developer ID signature or notarization. macOS may prevent it from opening. Follow [Apple’s security guidance](https://support.apple.com/en-us/102445).
 3. Open the DMG, drag SCIAuto into Applications, eject the image and launch SCIAuto from Applications. Python is included. Local setup works without Homebrew or Docker.
-4. Press ⌘, to open Environment. Install optional research tools as needed and run the checks again. Closing the window keeps local tasks running. Use the app menu to stop the service and quit before replacing the app. Back up local projects in `~/Library/Application Support/SCIAuto/projects` before upgrading.
+4. Press ⌘, to open Environment. Choose a missing tool and select Install. R and BasicTeX require administrator approval. Typst goes into the app’s own Python environment. SCIAuto checks again after setup. The bundled download link for R requires macOS 14 or later.
+5. Closing the window keeps local tasks running. Use the app menu to stop the service and quit before replacing the app. Back up local projects in `~/Library/Application Support/SCIAuto/projects` before upgrading.

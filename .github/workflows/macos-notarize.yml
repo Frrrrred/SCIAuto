@@ -1,0 +1,79 @@
+name: macOS Developer ID and notarization
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Full SHA of the reviewed and tested main commit to notarize
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: sciauto-apple-notarization
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'Frrrrred/SCIAuto' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require this exact commit and successful main builds
+        env:
+          EXPECTED: ${{ inputs.reviewed_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "$EXPECTED" = "$GITHUB_SHA"
+          for workflow in macos-desktop.yml ci-and-ghcr.yml; do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?event=push&branch=main&head_sha=$GITHUB_SHA" --jq '.workflow_runs[0].conclusion')
+            test "$result" = success || { echo "Missing green build for $workflow"; exit 1; }
+          done
+
+  sign:
+    name: Sign, notarize and verify the Apple Silicon disk image
+    needs: verify
+    environment: production
+    runs-on: macos-15
+    timeout-minutes: 65
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+      NO_PROXY: 127.0.0.1,localhost
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Build and submit using a temporary keychain
+        env:
+          SCIAUTO_RUNNER: ${{ runner.environment }}
+          SCIAUTO_SIGNING_ENVIRONMENT: production
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+        run: sh release/desktop/mac_keychain.sh "$RUNNER_TEMP/mac-build"
+      - name: Verify the stapled image, install, exercise tools and reopen projects
+        env:
+          SCIAUTO_RUNNER: ${{ runner.environment }}
+          SCIAUTO_TEST_MAC_TOOLS: 'true'
+          SCIAUTO_EXPECT_NOTARIZED: '1'
+        run: python3 -B -m release.tests.mac_install "$RUNNER_TEMP/mac-build/dist" "$GITHUB_SHA"
+      - name: Upload notarized artifacts without creating a GitHub release
+        uses: actions/upload-artifact@v4
+        with:
+          name: SCIAuto-macOS-notarized-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/mac-build/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
