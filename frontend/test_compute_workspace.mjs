@@ -10,6 +10,41 @@ const history={source:"session-history",schedulerVerified:false,jobs:[{jobId:"72
 const results={queue:history,status:job,preflight:{state:"idle",directory:"work",schedulerVerified:true,idleCheck:proof},
   submit:{jobId:"721",state:"submitted",sessionOwned:true,idleCheck:proof},cancel:{jobId:"721",state:"cancel-requested",sessionOwned:true}};
 const settle=async()=>{await tick();await tick();};
+const verifiedHost=()=>({...host,host:"compute"});
+test("typing a password never restores the trigger until the dialog closes",async t=>{
+  const listeners=new Map();
+  let restores=0;
+  globalThis.window={addEventListener:(k,f)=>listeners.set(k,f),removeEventListener:k=>listeners.delete(k)};
+  globalThis.document={activeElement:{focus(){restores++;}}};
+  t.after(()=>{delete globalThis.window;delete globalThis.document;});
+  const v=await screen(t,{},Hosts,{initialSection:"ssh"});
+  await v.click("认证测试");
+  const label="SSH 密码或私钥口令", input=v.field(label);
+  globalThis.document.activeElement=input;
+  for(const c of "aZ2 #9?") {
+    await v.fill(label,input.value+c);
+    assert.equal(v.field(label),input);
+    assert.equal(restores,0);
+  }
+  listeners.get("keydown")({key:"Escape"});
+  await settle();
+  assert.ok(!v.field(label));
+  assert.equal(restores,1);
+});
+
+test("verified host opens a login terminal without project upload or local shell",async t=>{
+  const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-terminal":p=>p.op==="workspace"?{sessions:[]}:{}},Hosts,{initialSection:"ssh"});
+  await v.click("认证测试");
+  await v.fill("SSH 密码或私钥口令","fixture");
+  await v.submit();
+  await v.click("进入终端");
+  const actions=v.calls.filter(([k])=>k==="ssh-terminal").map(([,p])=>p);
+  assert.deepEqual(actions.map(p=>p.op),["workspace","create"]);
+  assert.ok(actions.every(p=>p.alias==="lab"&&p.version==="v1"&&p.args.direct));
+  assert.equal(actions[0].args.password,undefined);
+  assert.equal(actions[1].args.password,"fixture");
+  assert.ok(!v.calls.some(([k])=>k.startsWith("terminal-")||k==="ssh-project"));
+});
 async function screen(t,handlers={},View=Hosts,init={}) {
   const {root,box,find}=mount(t), calls=[];
   const api={

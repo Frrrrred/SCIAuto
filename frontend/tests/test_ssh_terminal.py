@@ -43,6 +43,29 @@ class RemoteTerminals(TestCase):
         for bad in ("../../other","a;exit",""):
             with self.assertRaises(ValueError):remote.peer_command(bad,self.a,"new")
 
+    def test_direct_shell_without_remote_copy_uses_pinned_client_once(self):
+        lib=Library(Path(self.enterContext(TemporaryDirectory())),[])
+        self.addCleanup(lib.remote_terminals.close_all)
+        entry=lib.create("fixture")
+        row=dict(alias="sample",hostName="example.invalid",user="user",port=22,note="")
+        profile=lib.put_ssh(None,row)
+        def invoke(op,**args):
+            return lib.ssh_terminal("sample",profile["version"],entry["id"],op,dict(direct=True,**args))
+        with patch.object(remote.ssh,"arguments",return_value=(["ssh","-T","--","example.invalid"],{"SCIAUTO_SSH_ONCE":"fixture"})) as auth, \
+                patch.object(remote,"Session") as create:
+            self.assertEqual(invoke("workspace")["sessions"],[])
+            payload=dict(intent=self.a,cols=80,rows=24,password="fixture")
+            item=invoke("create",**payload)
+            self.assertEqual(item,invoke("create",**payload))
+            create.assert_called_once()
+            self.assertEqual(auth.call_args.args[1],"fixture")
+            self.assertIn("-tt",create.call_args.args[2])
+            self.assertNotIn("fixture",str(create.call_args.args[2]))
+            self.assertEqual(create.call_args.kwargs["environment"]["SCIAUTO_SSH_ONCE"],"fixture")
+            self.assertEqual(invoke("workspace")["sessions"][0]["id"],item["session"])
+            self.assertTrue(invoke("close",session=item["session"])["closed"])
+            self.assertEqual(invoke("workspace")["sessions"],[])
+
     def test_workspace_lifecycle_using_owned_pty(self):
         row=dict(alias="sample",hostName="example.invalid",user="user",port=22)
         lib=Library(Path(self.enterContext(TemporaryDirectory())),[])

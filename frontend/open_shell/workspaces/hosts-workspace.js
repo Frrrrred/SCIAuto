@@ -145,6 +145,10 @@ function SshPasswordAuthModal(props) {
         "div",
         { className: "flex justify-end gap-2" },
         h(Button, { type: "button", size: "sm", variant: "ghost", onClick: onClose }, "关闭"),
+        result && h(Button,{type:"button",size:"sm",variant:"default",onClick:()=>{
+          onClose();
+          props.openTerminal(hostItem);
+        }},"进入终端"),
         !result && h(Button, { type: "submit", size: "sm", variant: "default", disabled: busy, className: "rounded-full" }, busy ? "连接中…" : "测试连通"),
       ),
     ),
@@ -188,7 +192,7 @@ function retainVerified(auth,hosts) {
   return Object.fromEntries(hosts.filter(row=>auth[row.version]).map(row=>[row.version,auth[row.version]]));
 }
 
-function HostRow({sh,status,disabled,verify,remove}) {
+function HostRow({sh,status,disabled,verify,remove,openTerminal}) {
   return h("li",{className:"sciauto-topo-tile"},
     h("div",{className:"min-w-0 flex-1"},
       h("div",{className:"flex items-center gap-1.5"},
@@ -197,6 +201,8 @@ function HostRow({sh,status,disabled,verify,remove}) {
         h("span",{className:"truncate font-mono text-[11px] text-muted-foreground"},sh.user+"@"+sh.hostName+":"+sh.port)),
       status && h("span",{className:"block font-mono text-[10px] text-emerald-600"},status.summary)),
     h("div",{className:"flex items-center gap-1"},
+      status && h(Button,{size:"sm",variant:"outline","aria-label":"打开 "+sh.alias+" 终端",disabled,
+        onClick:()=>openTerminal(sh)},"终端"),
       h(Button,{size:"sm",variant:"outline","data-ssh-auth-trigger":sh.alias,disabled,
         onClick:()=>verify(sh),className:"rounded-full gap-1"},h(ActivityPulseSvg,{className:"size-3"}),"认证测试"),
       h("button",{type:"button","aria-label":"移除 SSH 主机 "+sh.alias,disabled,onClick:()=>remove(sh),
@@ -278,7 +284,7 @@ function HostList({view,editor}) {
   if (!sshHosts.length && view.loading) return h("p",{role:"status"},"正在读取主机…");
   if (!sshHosts.length) return !hostError && h("p",{className:"py-3 text-center text-muted-foreground"},"尚未配置 SSH 主机。");
   return h("ul",{className:"space-y-1.5"},sshHosts.map(sh=>
-    h(HostRow,{key:sh.version,sh,status:auth[sh.version],disabled,verify,remove})));
+    h(HostRow,{key:sh.version,sh,status:auth[sh.version],disabled,verify,remove,openTerminal:view.openTerminal})));
 }
 
 function profileMessage({error,receipt},{hostError,loading}) {
@@ -322,7 +328,8 @@ function HostProfiles(props) {
 
 function VerifiedDialog({profile,request,view,verify}) {
   if (!view.sshHosts.some(sh=>sh.version===profile.version)) return null;
-  return h(SshPasswordAuthModal,{key:profile.version,hostItem:profile,request,onClose:()=>verify(null),onVerified:view.verified});
+  return h(SshPasswordAuthModal,{key:profile.version,hostItem:profile,request,onClose:()=>verify(null),
+    onVerified:view.verified,openTerminal:view.openTerminal});
 }
 
 // One traversal per visible column set. A manual refresh during a read requests one follow-up.
@@ -456,14 +463,16 @@ function HostSession({ project, session, writable = true, request, onNavigateSur
   const profileScope=JSON.stringify([pid,cid,project?.role,writable]);
   const queue=useProjectDownloads(pid,request,downloads);
   const managing=initialSection==="ssh";
-  const [showTerminal,setTerminalOpen]=React.useState(false);
-  React.useEffect(()=>{if (!managing) setTerminalOpen(false);},[managing]);
+  const [terminal,setTerminal]=React.useState(null);
+  const terminalPanel=React.useRef(null);
+  React.useEffect(()=>{if (terminal) terminalPanel.current?.scrollIntoView?.({block:"nearest"});},[terminal]);
   const {columnPaths, dirMap, selectedItem, preview, closePreview, backTo, selectEntryInColumn,
     handleFinderKeyDown, refreshColumns, clearIfSelected} = useHostFinder(pid, managing ? null : request, hostState);
   const [clipboard, setClipboard] = React.useState(null); // { mode: "copy" | "cut", item }
   const [inlinePrompt, setInlinePrompt] = React.useState(null); // { op: "new-file" | "new-dir" | "rename", folderPath, item, value }
   // Live host health, SSH & Slurm state
   const view=useHostTelemetry(pid,request,cid,writable);
+  view.openTerminal=host=>setTerminal(old=>({target:host?"ssh:"+host.alias:"__local__",id:(old?.id||0)+1}));
   const {quota,quotaFailed,sshHosts,loadHostTelemetry}=view;
   const [busy, setBusy] = React.useState(false);
   const [banner, setBanner] = React.useState(null);
@@ -826,11 +835,12 @@ function HostSession({ project, session, writable = true, request, onNavigateSur
         h(HostScheduler,{pid,chat:cid,request,writable,busy,hosts:sshHosts,auth:view.auth}))),
 
     // Reading the terminal inventory may start a local shell. SSH management alone doesn't need it.
-    managing && !showTerminal ? h(Button,{size:"sm",variant:"outline",onClick:()=>setTerminalOpen(true)},"打开终端") : h(
+    managing && !terminal ? h(Button,{size:"sm",variant:"outline",onClick:()=>view.openTerminal(sshHosts.find(sh=>view.auth[sh.version]))},"打开终端") : h(
       "section",
-      { className: "sciauto-rail-card space-y-2" },
+      { ref:terminalPanel,className: "sciauto-rail-card space-y-2" },
       h("strong", { className: "block text-foreground" }, "终端"),
-      h("div", { style: { minHeight: "19rem" }, className: "flex flex-col" }, h(HostTerminal, { visible: true, project, sshHosts, request })),
+      h("div", { style: { minHeight: "19rem" }, className: "flex flex-col" },
+        h(HostTerminal,{key:terminal?.id,initialTarget:terminal?.target,auth:view.auth,visible:true,project,sshHosts,request})),
     ),
   );
 }

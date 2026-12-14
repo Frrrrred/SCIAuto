@@ -244,19 +244,25 @@ function useTerminalView(request, scope, invoke, tab, refs, setError) {
   return {waiting, refresh};
 }
 
-function ptyRequest(request, target, alias, version, project) {
+function ptyRequest(request, target, alias, version, project, password) {
   if (!request) return () => Promise.reject(Error("RPC 未就绪"));
   if (target==="__local__") return request;
-  return (name,args={})=>request("ssh-terminal",{alias,version,project,op:name.replace(/^terminal-/,""),args});
+  return (name,args={})=>{
+    const op=name.replace(/^terminal-/,"");
+    const payload={...args,direct:true};
+    if (op==="create" && password) payload.password=password;
+    return request("ssh-terminal",{alias,version,project,op,args:payload});
+  };
 }
 
-export function HostTerminal({visible=true,project=null,sshHosts=[],request}) {
-  const [hostTarget,setHostTarget]=React.useState("__local__");
+export function HostTerminal({visible=true,project=null,sshHosts=[],request,initialTarget="__local__",auth={}}) {
+  const [hostTarget,setHostTarget]=React.useState(initialTarget);
   const local=hostTarget==="__local__";
   const selected=sshHosts.find(s=>"ssh:"+s.alias===hostTarget);
   const pid=project?.id || "";
   const {alias,version=""}=selected || {};
-  const invokePty=React.useMemo(()=>ptyRequest(request,hostTarget,alias,version,pid),[request,hostTarget,alias,version,pid]);
+  const password=auth[version]?.password;
+  const invokePty=React.useMemo(()=>ptyRequest(request,hostTarget,alias,version,pid,password),[request,hostTarget,alias,version,pid,password]);
   if (!visible) return null;
   // An SSH host can disappear during a profile refresh. Never redirect commands to the local shell.
   if (!local && !selected) return h("div",{

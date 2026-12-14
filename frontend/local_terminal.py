@@ -36,10 +36,12 @@ def command(cols, rows):
 
 
 class Session:
-    def __init__(self, cols, rows, program=None):
+    def __init__(self, cols, rows, program=None, *, environment=None):
         self.reader = None
         self._pty_master = None
-        env = {k: v for k, v in os.environ.items() if k.upper() not in {"NODE_OPTIONS", "NODE_PATH"}}
+        source = os.environ if environment is None else environment
+        env = {k: v for k, v in source.items() if k.upper() not in {"NODE_OPTIONS", "NODE_PATH"}}
+        self._remote_pipe = False
         env["TERM"] = "xterm-256color"
         with ExitStack() as resources:
             self.job = jobs.new_job(resources)
@@ -59,9 +61,17 @@ class Session:
             self.resources = resources.pop_all()
 
     def _start_helper(self, resources, cols, rows, program, env):
-        launch = command(cols, rows)
+        try:
+            launch = command(cols, rows)
+        except FileNotFoundError:
+            # OpenSSH -tt allocates a PTY on the server even on a standalone Windows install.
+            if not program or "-tt" not in program:
+                raise
+            launch = program
+            self._remote_pipe = True
         self.proc = subprocess.Popen(launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, cwd=Path.home(), env=env,
+                                     stderr=subprocess.STDOUT if self._remote_pipe else subprocess.DEVNULL,
+                                     cwd=Path.home(), env=env,
                                      creationflags=_NO_WINDOW)
         resources.callback(self._close_pipes)
         try:
@@ -72,7 +82,8 @@ class Session:
             self.proc.wait(timeout=4)
             raise
         resources.callback(self._reap, int(self.proc._handle))
-        self.send({"kind": "start", "program": program or [launch[3], "/d", "/q"]})
+        if not self._remote_pipe:
+            self.send({"kind": "start", "program": program or [launch[3], "/d", "/q"]})
 
     def _close_pipes(self):
         # The running reader owns stdout. Closing its buffered stream here can block job cleanup.
@@ -114,20 +125,25 @@ class Session:
             while self.size > 200000 and len(self.parts) > 1:
                 self.size -= len(self.parts.popleft()[1])
 
-    def _pty_text(self):
+    def _pty_text(self, fd):
         decode = getincrementaldecoder("utf-8")(errors="replace").decode
         with suppress(OSError):
-            while raw := os.read(self._pty_master, 4096):
+            while raw := os.read(fd, 4096):
                 yield decode(raw)
         yield decode(b"", final=True)
 
     def collect(self):
-        if os.name == "nt":
+        if self._remote_pipe:
+            with self.proc.stdout as stream:
+                for text in self._pty_text(stream.fileno()):
+                    if text:
+                        self._append_chunk(text)
+        elif os.name == "nt":
             with self.proc.stdout as stream:
                 for line in stream:
                     self._append_chunk(json.loads(line))
         else:
-            for text in self._pty_text():
+            for text in self._pty_text(self._pty_master):
                 if text:
                     self._append_chunk(text)
 
@@ -160,7 +176,12 @@ class Session:
                     fcntl.ioctl(self._pty_master, termios.TIOCSWINSZ, winsz)
             self.touched = monotonic()
             return
-        self.proc.stdin.write((json.dumps(data) + "\n").encode())
+        if self._remote_pipe:
+            if data.get("kind") != "input":
+                return
+            self.proc.stdin.write(data["text"].encode("utf-8"))
+        else:
+            self.proc.stdin.write((json.dumps(data) + "\n").encode())
         self.proc.stdin.flush()
         self.touched = monotonic()
 
@@ -189,11 +210,11 @@ class Terminals:
         self.number = 0
         self.shutdown = False
 
-    def _new(self, cols, rows, intent=None):
+    def _new(self, cols, rows, intent=None, factory=None):
         dimensions(cols, rows)
         if self.shutdown or len(self.sessions) >= 4:
             raise Busy("终端不可用或窗口已达上限")
-        session = Session(cols, rows)
+        session = (factory or Session)(cols, rows)
         self.number += 1
         session.number = self.number
         session.intent = intent
@@ -206,14 +227,18 @@ class Terminals:
         with self.lock:
             return {"session": self._new(cols, rows)}
 
-    def create(self, intent, cols, rows):
+    def create(self, intent, cols, rows, *, factory=None):
         if not isinstance(intent, str) or UUID(hex=intent).hex != intent:
             raise ValueError("终端创建标识无效")
         with self.lock:
             for key, session in self.sessions.items():
                 if session.intent == intent:
                     return {"session": key}
-            return {"session": self._new(cols, rows, intent)}
+            return {"session": self._new(cols, rows, intent, factory)}
+
+    def inventory(self):
+        with self.lock:
+            return self._listing()
 
     def _listing(self):
         return {"sessions": [{"id": key, "number": s.number} for key, s in self.sessions.items()]}

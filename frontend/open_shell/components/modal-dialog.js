@@ -18,21 +18,23 @@ export function ModalDialog({
   onClose,
   children,
 }) {
+  const close = React.useRef(onClose);
+  close.current = onClose;
   React.useEffect(() => {
     if (!open || typeof window === "undefined") return;
     const prevFocus = typeof document !== "undefined" ? document.activeElement : null;
     function onKey(e) {
       if (e.key === "Escape") {
         e.preventDefault?.();
-        onClose?.();
+        close.current?.();
       }
     }
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("keydown", onKey);
-      prevFocus?.focus?.();
+      if (prevFocus?.isConnected !== false) prevFocus?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

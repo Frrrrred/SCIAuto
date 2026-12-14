@@ -185,7 +185,42 @@ def close_terminal(library,scope,args):
         with pool.lock:pool.closing.discard(item)
 
 
+def login_shell(row, password, cols, rows):
+    argv, environment = ssh.arguments(row, password)
+    i = argv.index("-T")
+    argv[i:i+1] = ["-tt", "-o", "EscapeChar=none"]
+    return Session(cols, rows, argv, environment=environment)
+
+
+def login_action(space, row, op, args):
+    if op == "workspace":
+        return space.inventory()
+    if op == "create":
+        return space.create(args["intent"], args["cols"], args["rows"],
+                            factory=lambda c, r: login_shell(row, args.get("password", ""), c, r))
+    if op == "reorder":
+        return space.reorder(args["session"], args["after"])
+    if op == "close":
+        return space.close(args["session"])
+    if op == "detach":
+        return space.detach(args["connection"])
+    return view_action(space, op, args)
+
+
+def login_terminal(library, alias, version, project, op, args):
+    # A login shell belongs to the saved profile. It never prepares or uploads a project.
+    scope = "login:" + (ident(project) if project else "")
+    with library.profile_scope(None) as (profile, owner), library.remote_terminals.lock:
+        with profile.transaction() as db:
+            profile.authorize(db, owner, "manage")
+            row = local_ssh.selected(db, alias, version)
+            space = library.remote_terminals.space(scope, version)
+            return login_action(space, row, op, args)
+
+
 def remote_terminal(library,alias,version,project,op,args):
+    if args.get("direct") is True:
+        return login_terminal(library, alias, version, project, op, args)
     scope=(alias,version,project)
     if op=="close":return close_terminal(library,scope,args)
     with authorized(library,*scope) as (space,db,copy,row):
