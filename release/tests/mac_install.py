@@ -152,7 +152,7 @@ def verify(dmg, home, commit):
             with workbench(resources / "launch.sh", env, state) as url:
                 test_tools(home, state, env, dmg.parent, url, project)
                 check_project(url, project)
-            run("codesign", "--verify", "--strict", contents.parent)
+            run("codesign", "--verify", "--strict", "--verbose=2", contents.parent)
     except Exception:
         diagnostic_tail(state)
         raise

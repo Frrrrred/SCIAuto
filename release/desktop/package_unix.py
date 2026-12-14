@@ -169,6 +169,18 @@ def _mac_icon(resources: Path, temp: Path) -> None:
     subprocess.run(["iconutil", "-c", "icns", icons, "-o", resources / "SCIAuto.icns"], check=True)
 
 
+def _stage_mac_python(python_dir: Path, dest: Path) -> None:
+    if not (python_dir / "bin/python3").is_file():
+        raise ValueError("Missing macOS Python executable")
+    shutil.copytree(python_dir, dest, symlinks=True)
+    # A child started by ensurepip can lose the launcher's -B flag. Prevent
+    # bytecode caches in signed resources even when the user owns the app.
+    # The per-user virtual environment remains writable. Never follow symlinks.
+    for directory, _, _ in os.walk(dest, followlinks=False):
+        path = Path(directory)
+        path.chmod(path.stat().st_mode & 0o555)
+
+
 def mac(runtime: Path, out: Path, sign: str | None, *, python_dir: Path | None = None) -> None:
     if sys.platform != "darwin" or os.uname().machine != "arm64":
         raise SystemExit("Build the macOS disk image on an Apple Silicon Mac.")
@@ -181,9 +193,7 @@ def mac(runtime: Path, out: Path, sign: str | None, *, python_dir: Path | None =
         exe.parent.mkdir(parents=True, exist_ok=True)
         resources = contents / "Resources"
         if python_dir is not None:
-            if not (python_dir / "bin/python3").is_file():
-                raise ValueError("Missing macOS Python executable")
-            shutil.copytree(python_dir, resources / "python", symlinks=True)
+            _stage_mac_python(python_dir, resources / "python")
         _mac_icon(resources, Path(tmp))
         subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-O", "-target", "arm64-apple-macos13.0",
                         "-framework", "Cocoa", "-framework", "WebKit", HERE / "macos/SCIAuto.swift",

@@ -122,6 +122,27 @@ esac
                 self.assertEqual(result.returncode, status, result.stderr)
             self.assertEqual((state / "calls").read_text().splitlines(), ["stopped"] * 4)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS permissions")
+    def test_mac_python_staging_keeps_caches_out_of_signed_resources(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            exe = source / "bin/python3"
+            exe.parent.mkdir(parents=True)
+            exe.touch(mode=0o755)
+            lib = source / "lib/python3.13"
+            lib.mkdir(parents=True)
+            (lib / "module.py").touch()
+            (source / "bin/python").symlink_to("python3")
+            dest = root / "packaged"
+            package_unix._stage_mac_python(source, dest)
+            self.assertEqual((dest / "bin/python").readlink(), Path("python3"))
+            self.assertTrue(os.access(dest / "bin/python", os.X_OK))
+            self.assertTrue(os.access(lib, os.W_OK))
+            self.assertFalse(os.access(dest / "lib/python3.13", os.W_OK))
+            with self.assertRaises(PermissionError):
+                (dest / "lib/python3.13/__pycache__").mkdir()
+
     @unittest.skipUnless(shutil.which("sh"), "requires sh")
     def test_native_app_gets_only_its_private_url_and_stop_reports_failures(self):
         with TemporaryDirectory() as tmp:
