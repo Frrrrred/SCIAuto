@@ -165,6 +165,8 @@ def build(args) -> None:
         product_code=code,
         extra_refs=[work / "Microsoft.Web.WebView2.Core.dll", work / "Microsoft.Web.WebView2.WinForms.dll"],
     )
+    askpass = work / "SCIAutoAskPass.exe"
+    compile_exe(csc, HERE.parents[1] / "frontend/ssh-password.cs", askpass, version)
     msi = work / "SCIAuto.msi"
     msilib.Win64 = 1
     db = msilib.init_database(str(msi), schema, "SCIAuto", code, version, "SCIAuto")
@@ -204,6 +206,7 @@ def build(args) -> None:
 
     root_files = [
         app,
+        askpass,
         *wv2_staged,
         tray_ico,
         work / "desktop.env",

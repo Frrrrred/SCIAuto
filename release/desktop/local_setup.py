@@ -1144,6 +1144,9 @@ def _launch_local_python_workbench(state_dir: Path, profile: dict, port: int, ti
 
     env = dict(os.environ)
     env["SCIAUTO_BROWSER_URL_FILE"] = str(url_file)
+    if os.name == "nt":
+        helper = Path(__file__).resolve().with_name("SCIAutoAskPass.exe")
+        env["SCIAUTO_WINDOWS_ASKPASS"] = str(helper)
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     local_dist = ensure_local_renderer_dist()
@@ -1408,6 +1411,9 @@ def stop_host_pair_daemon(state_dir: Path | None = None) -> None:
 
 
 def stop_local_python_workbench(state_dir: Path, *, only_if_inactive=False) -> None:
+    if not only_if_inactive and (state_dir / "local-server.json").is_file():
+        # Invalidate interrupted-batch permissions before stopping the process tree.
+        (state_dir / "program-stop").write_bytes(os.urandom(32))
     _stop_recorded_process(state_dir / "local-server.json", only_if_inactive=only_if_inactive)
     (state_dir / "browser-url").unlink(missing_ok=True)
 

@@ -37,6 +37,6 @@ include = ["sciauto", "sciauto.builtin_skills", "workbench", "workbench.*", "doc
 
 [tool.setuptools.package-data]
 sciauto = ["builtin_skills/*/SKILL.md"]
-frontend = ["ui/*.js", "ui/*.mjs", "ui/*.css", "ui/brand-logo.svg", "ui/desktop-labels.json", "ui/thumbnail-checksums.json", "open_shell/*.js", "open_shell/*.css", "open_shell/*/*.js", "open_shell/*/*.css", "open_shell/fonts/*.woff2", "open_shell/fonts/*.txt", "package.json", "ssh-password.sh", "terminal-helper.cjs", "modules.mjs", "readable.mjs", "research-browser.mjs"]
+frontend = ["ui/*.js", "ui/*.mjs", "ui/*.css", "ui/brand-logo.svg", "ui/desktop-labels.json", "ui/thumbnail-checksums.json", "open_shell/*.js", "open_shell/*.css", "open_shell/*/*.js", "open_shell/*/*.css", "open_shell/fonts/*.woff2", "open_shell/fonts/*.txt", "package.json", "ssh-password.sh", "ssh-password.cs", "terminal-helper.cjs", "modules.mjs", "readable.mjs", "research-browser.mjs"]
 workbench = ["memory_weights/README.md", "memory_weights/source.json"]
 release = ["images.json", "medium.ps1", "make_medium.ps1", "SCIAutoTray.ico", "desktop/local_setup.py"]

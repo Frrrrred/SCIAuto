@@ -11,6 +11,7 @@ import shlex
 
 from local_subagents import InvalidProfile
 import local_ssh_trust as trust
+import gui_askpass
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -19,26 +20,37 @@ class RemoteProjectDenied(PermissionError):
     """Remote project refused this credential on a pinned SSH connection."""
 
 
+def _client_binary():
+    if os.name == "nt":
+        system = Path(os.environ["SystemRoot"]) / "System32/OpenSSH/ssh.exe"
+        if system.is_file():
+            return system, True
+        git = shutil.which("git.exe")
+        fallback = Path(git).parent.parent / "usr/bin/ssh.exe" if git else None
+        if fallback and fallback.is_file():
+            return fallback, False
+        raise InvalidProfile("请在 Windows 设置的「可选功能」中添加 OpenSSH 客户端。")
+    binary = shutil.which("ssh")
+    if not binary:
+        raise InvalidProfile("本机没有找到 OpenSSH 客户端")
+    return Path(binary), False
+
+
 def client(password):
-    if os.name != "nt":
-        ssh_bin = shutil.which("ssh")
-        if not ssh_bin:
-            raise InvalidProfile("本机没有找到 OpenSSH 客户端")
-        if not password:
-            return Path(ssh_bin), ["-o", "BatchMode=yes"], {}
-        helper = Path(__file__).with_name("ssh-password.sh")
-        args = ["-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=password"]
-        return Path(ssh_bin), args, {"SSH_ASKPASS": helper.as_posix(), "SSH_ASKPASS_REQUIRE": "force", "SCIAUTO_SSH_ONCE": password}
-    system = Path(os.environ["SystemRoot"])/"System32/OpenSSH/ssh.exe"
+    binary, native = _client_binary()
     if not password:
-        return system, ["-o","BatchMode=yes"], {}
-    git = shutil.which("git.exe")
-    binary = Path(git).parents[1]/"usr/bin/ssh.exe" if git else None
-    if not binary or not binary.is_file():
-        raise InvalidProfile("密码登录需要本机 Git for Windows 的 OpenSSH 客户端")
-    helper = Path(__file__).with_name("ssh-password.sh")
-    args = ["-o","NumberOfPasswordPrompts=1","-o","PreferredAuthentications=password"]
-    return binary,args,{"SSH_ASKPASS":helper.as_posix(),"SSH_ASKPASS_REQUIRE":"force","SCIAUTO_SSH_ONCE":password}
+        return binary, ["-o", "BatchMode=yes"], {}
+    helper = str(gui_askpass.windows_helper()) if native else Path(__file__).with_name("ssh-password.sh").as_posix()
+    args = ["-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=password"]
+    return binary, args, {"SSH_ASKPASS": helper, "SSH_ASKPASS_REQUIRE": "force"}
+
+
+def _auth_environment(extra, password):
+    env = os.environ | extra
+    if not password:
+        return env
+    env["SCIAUTO_SSH_ONCE"] = password
+    return gui_askpass.once(env) if os.name == "nt" else env
 
 
 def arguments(row,password):
@@ -58,7 +70,7 @@ def arguments(row,password):
             raise InvalidProfile("SSH ProxyJump 跳板主机格式无效")
         args.extend(["-J", pj])
     args.extend(["-p",str(row["port"]),"-l",row["user"],"--",row["hostName"]])
-    return args,os.environ|extra
+    return args, _auth_environment(extra, password)
 
 
 def connection_error(stderr):
@@ -162,6 +174,8 @@ def portable_module(name):
 
 def project_request(row,password,request):
     program=Path(__file__).with_name("remote_project_runtime.py").read_bytes()
+    if request["op"].startswith("block-"):
+        program=portable_module("remote_blocks")+program
     if request["op"].startswith("gpu-") or request["op"] in ("run","run-command"):
         shared=portable_module("slurm_policy")
         program=shared+(portable_module("gpu_slurm") if request["op"].startswith("gpu-") else b"")+program
@@ -171,7 +185,7 @@ def project_request(row,password,request):
         request=dict(request,worker=worker,kernelSha256=hashlib.sha256(KERNEL).hexdigest())
     loader="import sys; r=sys.stdin.buffer; exec(compile(r.read(int(r.readline())), '<SCIAuto>', 'exec'))"
     frame=str(len(program)).encode("ascii")+b"\n"+program+json.dumps(request).encode("ascii")
-    timeout=45
+    timeout=600 if request["op"] in ("block-plan","block-finish","block-get") else 45
     if request["op"]=="run-command":
         timeout=max(45,min(3600,int(request.get("timeoutSec") or 120))+30)
     raw=exchange(row,password,"python3 -I -c "+shlex.quote(loader),frame,timeout)

@@ -643,7 +643,7 @@ class LocalSetupInstallerTest(unittest.TestCase):
             )
             exe = out_dir / "SCIAuto-1.0.0-windows-x64.exe"
             with zipfile.ZipFile(out_dir / "SCIAuto-1.0.0-windows-x64-quick.zip") as quick:
-                for relative in ("SCIAuto.exe", "WebView2Loader.dll", "SCIAutoTray.ico", "components.json",
+                for relative in ("SCIAuto.exe", "SCIAutoAskPass.exe", "WebView2Loader.dll", "SCIAutoTray.ico", "components.json",
                                  "local_setup.py", "install_runtime.py", "third_party/webview2/LICENSE.txt"):
                     self.assertIn("SCIAuto/" + relative, quick.namelist())
                 self.assertEqual(quick.read("SCIAuto/SCIAuto.exe"), (work_dir / "SCIAuto.exe").read_bytes())
