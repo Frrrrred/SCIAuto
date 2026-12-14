@@ -109,6 +109,11 @@ def sanitize_runtime_wheel(raw_wheel: Path, out_wheel: Path, *, extra=None) -> s
             zi = zipfile.ZipInfo(filename=name, date_time=(2026, 1, 1, 0, 0, 0))
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = attrs or (0o644 << 16)
+            if name == "frontend/ssh-password.sh":
+                # Windows-built wheels also run under OpenSSH in Linux containers.
+                zi.create_system = 3
+                zi.external_attr = 0o100755 << 16
+                data = data.replace(b"\r\n", b"\n")
             zout.writestr(zi, data)
             # RECORD uses unpadded URL-safe base64. The outer installer manifest uses hex.
             digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
