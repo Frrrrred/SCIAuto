@@ -36,7 +36,7 @@ private func isolatedSmokeState() -> Bool {
 }
 
 // The launcher's stdout carries a private bootstrap URL. Never log it or pass it as a shell argument.
-private func runLauncher(_ arguments: [String]) -> String? {
+private func runLauncher(_ arguments: [String], onExit: (Int32) -> Void = { _ in }) -> String? {
     guard let resources = Bundle.main.resourceURL else { return nil }
     let task = Process()
     let output = Pipe()
@@ -49,6 +49,7 @@ private func runLauncher(_ arguments: [String]) -> String? {
     do { try task.run() } catch { return nil }
     let bytes = output.fileHandleForReading.readDataToEndOfFile()
     task.waitUntilExit()
+    onExit(task.terminationStatus)
     guard task.terminationStatus == 0 else { return nil }
     return String(data: bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
 }
@@ -322,7 +323,7 @@ private final class Desktop: NSObject, NSApplicationDelegate {
 
     @objc private func retry() { start() }
 
-    private func start(configuration: [String]? = nil) {
+    private func start(configuration: [String]? = nil, skipUnavailableDocker: Bool = false) {
         guard !launching, !stopping else { return }
         attempt += 1
         launching = true
@@ -331,8 +332,13 @@ private final class Desktop: NSObject, NSApplicationDelegate {
         stage(configuration?.contains("--mode=local-docker") == true ? "正在构建 Docker 环境…" : "正在准备本机工作台…")
         serviceQueue.async {
             if let options = configuration {
-                guard runLauncher(["--quiet", "--stop"]) != nil,
-                      runLauncher(["--quiet", "--configure"] + options) != nil else {
+                var unavailable = false
+                if !skipUnavailableDocker && runLauncher(["--quiet", "--stop"], onExit: { unavailable = $0 == 69 }) == nil {
+                    let canSwitch = unavailable && options.contains("--mode=local-python")
+                    DispatchQueue.main.async { self.stopFailed(canSwitch ? options : nil) }
+                    return
+                }
+                guard runLauncher(["--quiet", "--configure"] + options) != nil else {
                     DispatchQueue.main.async { self.failed("切换失败，请检查运行环境后重试。") }
                     return
                 }
@@ -340,6 +346,19 @@ private final class Desktop: NSObject, NSApplicationDelegate {
             let url = bootstrapAddress(runLauncher(["--native-url"]))
             DispatchQueue.main.async { self.connect(url) }
         }
+    }
+
+    private func stopFailed(_ localOptions: [String]?) {
+        guard !stopping else { return }
+        if let options = localOptions,
+           confirm("无法连接 Docker，仍要切换到本机 Python？",
+                   "原容器可能仍在运行。切换后请在 Docker Desktop 中检查并停止旧容器。原有数据卷会保留。",
+                   "切换到本机") {
+            launching = false
+            start(configuration: options, skipUnavailableDocker: true)
+            return
+        }
+        failed("未能确认原服务已停止，运行方式未更改。请查看启动记录后重试。")
     }
 
     private func connect(_ url: URL?) {
@@ -383,11 +402,14 @@ private final class Desktop: NSObject, NSApplicationDelegate {
             let success = runLauncher(["--quiet", "--stop"]) != nil
             DispatchQueue.main.async {
                 if smoke { finishTest(testFailure ?? (success ? nil : "service did not stop")) }
-                if !success {
+                let quit = success || self.confirm("无法确认服务已停止，仍要退出应用？",
+                    "后台服务或容器可能仍在运行。你可以取消退出，查看启动记录后重试。",
+                    "仅退出应用")
+                if !quit {
                     self.stopping = false
                     self.failed("停止服务失败，请查看启动记录。")
                 }
-                NSApp.reply(toApplicationShouldTerminate: success)
+                NSApp.reply(toApplicationShouldTerminate: quit)
             }
         }
     }

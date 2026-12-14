@@ -8,6 +8,8 @@ All application source code authored for SCIAuto is original MIT-licensed work, 
 
 ## 1. Embedded Third-Party Source & UI Runtime Components
 
+The Apple Silicon preview includes CPython from [Astral's python-build-standalone](https://github.com/astral-sh/python-build-standalone/releases/tag/20261211). The distribution retains its license files under `SCIAuto.app/Contents/Resources/python/`. The [runtime manifest](release/desktop/python-macos-arm64.json) records the source archive, version, size and SHA-256 digest.
+
 Desktop builds with a populated `desktopTools` manifest include the original [pypdf 5.9.0](https://pypi.org/project/pypdf/5.9.0/) (BSD-3-Clause) and [tzdata 2026.6](https://pypi.org/project/tzdata/2026.6/) (Apache-2.0) wheels under `release/desktop/tools/`. Each archive retains its copyright and license files in `*.dist-info/licenses/`. These packages support offline PDF verification and time-zone conversions.
 
 | Directory / File | Upstream Project | License | Purpose |

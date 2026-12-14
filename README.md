@@ -14,7 +14,7 @@
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Windows x64 and Linux amd64" src="https://img.shields.io/badge/Windows%20%7C%20Linux-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [全部下载](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2) · [English](README_EN.md)
+**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac 预览版](release/desktop/MACOS.md) · [正式版下载](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2) · [English](README_EN.md)
 
 [快速开始](#快速开始) · [工作流](#科研工作流) · [模型与扩展](#模型与扩展) · [安装指南](#安装与配置)
 
@@ -85,6 +85,8 @@ SCIAuto 会汇总已启用的代理提供的模型，不限厂商。
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | 需要 Python 3.11+ 和 venv。 |
 
 Windows 需要 WebView2。离线版可离线完成本机配置，云模型和在线检索仍需联网。[校验下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SHA256SUMS)
+
+**使用 M 系列 Mac？** [下载 Apple Silicon 预览版并查看安装说明](release/desktop/MACOS.md)。DMG 自带 Python，把应用拖入「应用程序」即可安装。预览版通过 GitHub Actions 提供，尚未经过 Apple 公证，系统可能阻止打开。
 
 **已安装 v1.0.0？** 保存工作，在托盘菜单选择「停止服务并退出」，再运行新版安装包。免安装版请解压到新目录。
 

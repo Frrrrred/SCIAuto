@@ -81,6 +81,48 @@ class MacDesktop(unittest.TestCase):
             self.assertTrue((dest / "third_party/hacl/CPython-LICENSE").is_file())
 
     @unittest.skipUnless(shutil.which("sh"), "requires sh")
+    def test_unavailable_engine_is_distinct_and_pair_is_stopped(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copyfile(Path(package_unix.__file__).with_name("launch.sh"), root / "launch.sh")
+            state = root / "state"
+            state.mkdir()
+            (state / "setup-profile.json").write_text('{"mode":"local-docker"}')
+            (state / "compose.active.json").write_text("{}")
+            (root / "architecture").write_text("arm64")
+            python = root / "python/bin/python3"
+            python.parent.mkdir(parents=True)
+            python.write_text("""#!/bin/sh
+case "$3" in
+  stop-host-pair) echo stopped >> state/calls ;;
+  ensure-docker) echo created > state/host-pair-daemon.json; exit 7 ;;
+  *) exit 9 ;;
+esac
+""", encoding="ascii")
+            python.chmod(0o755)
+            stub = python.parent / "docker"
+            stub.write_text("""#!/bin/sh
+case "$*" in
+  *" info "*) [ "$ENGINE" != unavailable ] || exit 1; echo linux/arm64 ;;
+  *" compose version") exit 0 ;;
+  *" down") [ "$ENGINE" = ready ] ;;
+  *) exit 9 ;;
+esac
+""", encoding="ascii")
+            stub.chmod(0o755)
+            def launch(engine, action):
+                env = dict(os.environ, SCIAUTO_DESKTOP_STATE="state", SCIAUTO_APP_ROOT=".",
+                           DOCKER_CONTEXT="", DOCKER_HOST="unix:///stub", ENGINE=engine)
+                return subprocess.run(["sh", "-c", 'PATH="$PWD/python/bin:$PATH" exec sh launch.sh --quiet "$1"',
+                                       "test", action], cwd=root, env=env, capture_output=True, timeout=10)
+            self.assertNotEqual(launch("ready", "--check").returncode, 0)
+            self.assertEqual((state / "calls").read_text().splitlines(), ["stopped"])
+            for engine, status in (("unavailable", 69), ("failed", 1), ("ready", 0)):
+                result = launch(engine, "--stop")
+                self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual((state / "calls").read_text().splitlines(), ["stopped"] * 4)
+
+    @unittest.skipUnless(shutil.which("sh"), "requires sh")
     def test_native_app_gets_only_its_private_url_and_stop_reports_failures(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

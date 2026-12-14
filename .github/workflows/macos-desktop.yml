@@ -45,7 +45,7 @@ jobs:
           xcrun swiftc -swift-version 5 -target arm64-apple-macos13.0 -typecheck release/desktop/macos/SCIAuto.swift
       - name: Check setup, environment detection and frontend
         run: |
-          python3 -B -m unittest -v release.tests.test_macos_desktop release.tests.test_desktop_service_identity release.tests.test_cold_start release.tests.test_slim_workbench_assets
+          python3 -B -m unittest -v release.tests.test_macos_desktop release.tests.test_mac_relocation release.tests.test_desktop_service_identity release.tests.test_cold_start release.tests.test_slim_workbench_assets
           python3 -B -m unittest -v workbench.tests.test_macos_environment workbench.tests.test_proxy_onboarding workbench.tests.test_cc_published_channels
           node --test frontend/test_environment_management.mjs frontend/test_ccswitch_entry.mjs
       - name: Build the self-contained app and disk image

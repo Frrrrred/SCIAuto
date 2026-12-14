@@ -55,10 +55,11 @@ for arg in "$@"; do
   esac
 done
 
+failure_code=1
 fail() {
   printf '%s\n' "$*" >&2
   printf '%s\n' "$*" >> "$log"
-  [ "$action" != "check" ] && [ "$quiet" -eq 0 ] || exit 1
+  [ "$action" != "check" ] && [ "$quiet" -eq 0 ] || exit "$failure_code"
   case "$(uname -s)" in
     Darwin) /usr/bin/osascript - "$*" <<'APPLESCRIPT' || :
 on run argv
@@ -71,7 +72,7 @@ APPLESCRIPT
          else xdg-open "$log" >/dev/null 2>&1 || :; fi
        fi ;;
   esac
-  exit 1
+  exit "$failure_code"
 }
 
 find_python311() {
@@ -89,7 +90,23 @@ find_python311() {
   return 1
 }
 
+stop_host_pair() {
+  [ -f "$state/host-pair-daemon.json" ] || return 0
+  pair_python=$(find_python311) || return 1
+  "$pair_python" -B "$root/local_setup.py" stop-host-pair --state "$state" >> "$log" 2>&1
+}
+
+guard_new_pair() {
+  # Leave a pre-existing bridge alone if launching a second window fails.
+  if [ ! -f "$state/host-pair-daemon.json" ]; then
+    trap 'rc=$?; if [ "$rc" -ne 0 ]; then stop_host_pair || printf "%s\n" "本机配对服务未停止。" >> "$log"; fi; exit "$rc"' EXIT
+  fi
+}
+
 resolve_docker_endpoint() {
+  # EX_UNAVAILABLE is distinct from a failed compose down. The Mac app
+  # can offer local mode only when it could not reach the engine.
+  if [ "$action" = "stop" ]; then failure_code=69; fi
   command -v docker >/dev/null 2>&1 || fail '未检测到本机 Docker，请先启动 Docker 或运行 sciauto --configure --mode=local-python 切换至本机 Python 模式。'
   docker_bin=$(command -v docker)
   if [ -n "${DOCKER_CONTEXT:-}" ]; then
@@ -102,6 +119,7 @@ resolve_docker_endpoint() {
   case "$endpoint" in unix:///*) ;; *) fail 'SCIAuto 需要本机 Docker 引擎 (Unix Socket)。' ;; esac
   unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
   engine=$("$docker_bin" --host "$endpoint" info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null) || fail '无法连接本机 Docker 引擎，请确认引擎已启动。'
+  failure_code=1
   case "$engine" in linux/x86_64|linux/amd64) arch=amd64 ;; linux/aarch64|linux/arm64) arch=arm64 ;; *) fail "不支持的 Docker 平台 $engine" ;; esac
   [ "$(cat "$root/architecture")" = "$arch" ] || fail '安装包与本机 Docker 引擎架构不一致。'
   "$docker_bin" --host "$endpoint" compose version >/dev/null 2>&1 || fail '请启用 Docker Compose v2。'
@@ -165,6 +183,7 @@ run_configure() {
   [ "$defer_build" -eq 0 ] || set -- "$@" --defer-build
   if [ "$cfg_mode" = "local-docker" ] && [ "$defer_build" -eq 0 ]; then
     resolve_docker_endpoint
+    guard_new_pair
     set -- "$@" --docker-bin "$docker_bin" --docker-host "$endpoint"
   fi
   "$py_bin" "$@" >> "$log" 2>&1 || fail "本地环境配置失败，详见 $log"
@@ -178,6 +197,7 @@ fi
 project="sciauto-desktop-$(id -u)"
 
 if [ "$action" = "stop" ]; then
+  stop_host_pair || fail "未能停止本机配对服务，详见 $log"
   if [ -f "$profile" ]; then
     py_bin=$(find_python311 || :)
     if grep -q '"local-python"' "$profile" 2>/dev/null; then
@@ -243,6 +263,7 @@ dock() { "$docker_bin" --host "$endpoint" "$@"; }
 recreate_flag=""
 ui_override=""
 if py_bin=$(find_python311 2>/dev/null); then
+  guard_new_pair
   ens_out=$("$py_bin" -B "$root/local_setup.py" ensure-docker --runtime "$root" --state "$state" --docker-bin "$docker_bin" --docker-host "$endpoint" 2>>"$log") || fail "本地容器镜像构建或升级失败，详见 $log"
   case "$ens_out" in *'"rebuilt": true'*) recreate_flag="--force-recreate" ;; esac
 elif [ ! -f "$state/compose.active.json" ] || grep -q '"imagesBuilt": false' "$profile" 2>/dev/null; then
@@ -294,6 +315,7 @@ else
   compose up -d --no-build --pull never >> "$log" 2>&1 || fail "工作台容器启动失败，详见 $log"
 fi
 
+trap - EXIT
 n=0
 url=''
 while [ "$n" -lt 90 ]; do

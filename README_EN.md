@@ -14,7 +14,7 @@ Keep the original data and scripts alongside each figure so you can redraw it du
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Windows x64 and Linux amd64" src="https://img.shields.io/badge/Windows%20%7C%20Linux-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Downloads](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2) · [中文](README.md)
+**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac preview](release/desktop/MACOS.md#apple-silicon-preview) · [Releases](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2) · [中文](README.md)
 
 [Quick start](#quick-start) · [Workflow](#research-workflow) · [Models](#models-and-tools) · [Install](#installation)
 
@@ -87,6 +87,8 @@ For a custom port, enter it in **Connection settings** and choose **Save and che
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | Requires Python 3.11+ and venv. |
 
 Windows requires WebView2. The offline installer sets up the local workbench without internet access. Cloud models and online searches still need a connection. [Verify your download](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SHA256SUMS)
+
+**Using an Apple Silicon Mac?** [Get the preview and installation guide](release/desktop/MACOS.md#apple-silicon-preview). The DMG includes Python. Drag SCIAuto into Applications to install it. Preview builds are available through GitHub Actions and have yet to be notarized by Apple, so macOS may block them.
 
 **Already using v1.0.0?** Save your work, stop the service and exit from the system tray, then run the updated installer. For the portable edition, extract the ZIP into a new folder.
 

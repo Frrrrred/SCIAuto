@@ -87,6 +87,18 @@ def check_profile(state, resources, env, commit):
     require(result.stdout.strip() == "arm64 5.9.0 2026.6", "Bundled desktop tools unavailable")
 
 
+def verify_relocation(home, contents, env, project, state, commit):
+    # Leave the original application present. Its Python must not be selected
+    # when a different copy opens the same local project.
+    other = home / "另一份 SCIAuto.app"
+    run("ditto", contents.parent, other)
+    resources = other / "Contents/Resources"
+    with workbench(resources / "launch.sh", env, state) as url:
+        check_profile(state, resources, env, commit)
+        check_project(url, project)
+    run("codesign", "--verify", "--strict", other)
+
+
 def verify(dmg, home, commit):
     apps = home / "Applications"
     apps.mkdir()
@@ -113,10 +125,12 @@ def verify(dmg, home, commit):
         print("Native WebKit, authenticated RPC, bundled Python and shutdown passed", flush=True)
         with workbench(resources / "launch.sh", env, state) as url:
             project = project_roundtrip(url)
+        verify_relocation(home, contents, env, project, state, commit)
         # Replace only this temporary copy of the app. The user library must be retained.
         contents.parent.rename(home / "first copy.app")
         install(dmg, home / "mounted", apps)
         with workbench(resources / "launch.sh", env, state) as url:
+            check_profile(state, resources, env, commit)
             check_project(url, project)
         run("codesign", "--verify", "--strict", contents.parent)
         print("Project and conversation created, project recovered after reinstall", flush=True)
@@ -136,7 +150,7 @@ def verify(dmg, home, commit):
         raise
     return dict(macOS=platform.mac_ver()[0], architecture=platform.machine(), commit=commit,
                 nativeWindow=True, embeddedPython=True, packageIndexDisabled=True, projectAfterReinstall=True,
-                environmentPage=True, scienceSamples=os.environ.get("SCIAUTO_TEST_MAC_TOOLS") == "true")
+                environmentPage=True, relocation=True, scienceSamples=os.environ.get("SCIAUTO_TEST_MAC_TOOLS") == "true")
 
 
 def main(dist, commit):

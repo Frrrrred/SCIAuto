@@ -373,6 +373,22 @@ def discover_python_interpreters() -> list[dict[str, str]]:
     return valid
 
 
+def _bundled_mac_python(runtime_dir: Path | None) -> Path | None:
+    if sys.platform != "darwin" or runtime_dir is None:
+        return None
+    python = runtime_dir.absolute() / "python/bin/python3"
+    return python if python.is_file() else None
+
+
+def _desktop_python(runtime_dir: Path | None) -> Path | None:
+    # On a clean Mac, probing /usr/bin/python3 can prompt to install developer tools.
+    bundled = _bundled_mac_python(runtime_dir)
+    if bundled:
+        return bundled
+    candidates = discover_python_interpreters()
+    return Path(candidates[0]["path"]) if candidates else None
+
+
 def _venv_python_path(venv_dir: Path) -> Path:
     return venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
@@ -584,10 +600,9 @@ def provision_local_python_env(
         raise ValueError(f"Bundled wheel SHA-256 mismatch for {wheel_name}")
 
     if base_python is None:
-        discovered = discover_python_interpreters()
-        if not discovered:
+        chosen_py = _desktop_python(runtime_dir)
+        if chosen_py is None:
             raise RuntimeError("未检测到 Python 3.11 或更高版本解释器，请先安装 Python >= 3.11 或选择本地 Docker 模式。")
-        chosen_py = Path(discovered[0]["path"])
     else:
         chosen_py = Path(base_python).absolute()
         if not chosen_py.is_file():
@@ -924,37 +939,53 @@ def _refresh_desktop_revision(runtime_dir, profile_path, profile, manifest):
     profile.update(update)
 
 
+def _custom_venv(profile: dict, state_dir: Path) -> Path | None:
+    if not profile.get("venvDir"):
+        return None
+    saved = Path(profile["venvDir"])
+    managed = profile.get("managedVenv")
+    if managed is None:
+        managed = saved == default_venv_dir(state_dir).resolve()
+    return None if managed else saved
+
+
+def _profile_matches(profile: dict, manifest: dict, python: Path) -> bool:
+    return (python == Path(profile.get("basePython") or "")
+            and profile.get("wheelSHA256") == manifest.get("wheelSHA256")
+            and Path(profile.get("venvPython", "")).is_file())
+
+
+def _python_profile(runtime_dir: Path, state_dir: Path, running: dict | None) -> dict:
+    path = state_dir / "setup-profile.json"
+    if not path.is_file():
+        if running:
+            raise RuntimeError(_STOP_BEFORE_CHANGE)
+        return provision_local_python_env(runtime_dir=runtime_dir, state_dir=state_dir)
+
+    profile = json.loads(path.read_bytes())
+    manifest = json.loads((runtime_dir / "components.json").read_bytes())
+    custom = _custom_venv(profile, state_dir)
+    bundled = None if custom else _bundled_mac_python(runtime_dir)
+    python = bundled or Path(profile.get("basePython") or "")
+    if _profile_matches(profile, manifest, python):
+        _refresh_desktop_revision(runtime_dir, path, profile, manifest)
+        return profile
+    if running:
+        raise RuntimeError(_STOP_BEFORE_CHANGE)
+    return provision_local_python_env(
+        runtime_dir=runtime_dir, state_dir=state_dir, venv_dir=custom,
+        base_python=python if python.is_file() else None,
+        port=int(profile.get("port", 56543)),
+        projects_dir=Path(profile["projectsDir"]) if profile.get("projectsDir") else None,
+    )
+
+
 def start_local_python_workbench(runtime_dir: Path, state_dir: Path, timeout_sec: int = 35) -> str:
     """Ensure local-python venv matches current runtime wheel, start background server if needed, and return bootstrap URL."""
-    profile_path = state_dir / "setup-profile.json"
     url_file = state_dir / "browser-url"
     pid_file = state_dir / "local-server.json"
     running = _live_record(pid_file)
-    if not profile_path.is_file():
-        if running:
-            raise RuntimeError(_STOP_BEFORE_CHANGE)
-        profile = provision_local_python_env(runtime_dir=runtime_dir, state_dir=state_dir)
-    else:
-        profile = json.loads(profile_path.read_text("utf-8"))
-        manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
-        if (
-            profile.get("wheelSHA256") != manifest.get("wheelSHA256")
-            or not Path(profile.get("venvPython", "")).is_file()
-        ):
-            if running:
-                raise RuntimeError(_STOP_BEFORE_CHANGE)
-            saved_dir = Path(profile["venvDir"]) if profile.get("venvDir") else None
-            managed = profile.get("managedVenv", saved_dir == default_venv_dir(state_dir).resolve())
-            profile = provision_local_python_env(
-                runtime_dir=runtime_dir,
-                state_dir=state_dir,
-                venv_dir=None if managed else saved_dir,
-                base_python=Path(profile["basePython"]) if profile.get("basePython") and Path(profile["basePython"]).is_file() else None,
-                port=int(profile.get("port", 56543)),
-                projects_dir=Path(profile["projectsDir"]) if profile.get("projectsDir") else None,
-            )
-        else:
-            _refresh_desktop_revision(runtime_dir, profile_path, profile, manifest)
+    profile = _python_profile(runtime_dir, state_dir, running)
 
     if running:
         return _running_url(running, profile, url_file)
@@ -1136,10 +1167,9 @@ def ensure_host_pair_daemon(
         except (OSError, ValueError, KeyError):
             pass
 
-    py_list = discover_python_interpreters()
-    if not py_list:
+    py_exe = _desktop_python(runtime_dir)
+    if py_exe is None:
         return None
-    py_exe = py_list[0]["path"]
     stop_host_pair_daemon(resolved_state)
     pair_json.unlink(missing_ok=True)
 
@@ -1163,7 +1193,7 @@ def ensure_host_pair_daemon(
     log_handle = log_path.open("ab")
     try:
         proc = subprocess.Popen(
-            [py_exe, "-B", str(Path(__file__).resolve()), "run-host-pair-daemon", "--pair-dir", str(pair_dir)],
+            [str(py_exe), "-B", str(Path(__file__).resolve()), "run-host-pair-daemon", "--pair-dir", str(pair_dir)],
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,

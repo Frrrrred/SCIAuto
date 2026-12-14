@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from release.tests.mac_install import require, run
 
@@ -58,7 +59,10 @@ def test_tools(home, state, env, dist):
     wheel = download(home, "typst")
     run(sys.executable, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
         "--python", python, "install", "--no-deps", "--no-index", "--no-cache-dir", wheel)
-    run(python, "-IB", Path(__file__).with_name("mac_samples.py"), cwd=home, env=env)
+    # R rejects spaces in R_TempDir. Keep the app, venv and output paths
+    # non-ASCII and space-containing, just like a real Application Support path.
+    with TemporaryDirectory(prefix="sciauto-r-", dir=runner) as tmp:
+        run(python, "-IB", Path(__file__).with_name("mac_samples.py"), cwd=home, env=dict(env, TMPDIR=tmp))
     receipt = json.loads((home / "result.json").read_bytes())
     receipt["dependencies"] = {name: data[0] for name, data in PACKAGES.items()}
     for name in ("typst.pdf", "xelatex.pdf"):
