@@ -718,9 +718,12 @@ function WorkflowBody({project,session,request,writable,workflows,pickedId,setPi
     setReview({nodes,approval,nodeOp,stamp,extra:{...extra,workflowRevision}});
   }
 
-  function answerReview(approved) {
+  function answerReview(approved,selected=[]) {
     if (review.stamp!==revision.current || pending.current) return;
-    if (approved) return runNodeOp("",review.nodeOp,{...review.extra,programApproval:review.approval});
+    if (approved) {
+      const programApproval=selected.length?{...review.approval,recoverInterrupted:selected}:review.approval;
+      return runNodeOp("",review.nodeOp,{...review.extra,programApproval});
+    }
     ++revision.current;
     setReview(null);
   }
@@ -866,7 +869,8 @@ function WorkflowBody({project,session,request,writable,workflows,pickedId,setPi
             executing.current || live ? "执行中…" : "▶ 运行就绪步骤"),
       ),
     ),
-    review && writable && h(ProgramReview,{review,cancel:()=>answerReview(false),confirm:()=>answerReview(true)}),
+    review && writable && h(ProgramReview,{key:review.approval.reviewId,review,cancel:()=>answerReview(false),
+      confirm:selected=>answerReview(true,selected)}),
     progressError && h("p",{role:"status",className:"text-[11px] text-muted-foreground"},progressError),
     ((recovery && !live) || unknown) && h("p", {role:"status", className:"text-[11px] text-muted-foreground"}, recoveryNotice(recovery,unknown)),
     canRun && curWf.hasCompletedOutputs &&

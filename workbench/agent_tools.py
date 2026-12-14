@@ -316,6 +316,10 @@ class ToolContext:
     program_input_hashes: dict | None = field(default=None, init=False, repr=False, compare=False)
     program_retry_limit: int = field(default=0, init=False, repr=False, compare=False)
     program_retry_count: int = field(default=0, init=False, repr=False, compare=False)
+    program_recovery: str | None = field(default=None, init=False, repr=False, compare=False)
+    program_watch: object = field(default=None, init=False, repr=False, compare=False)
+    program_claim: dict | None = field(default=None, init=False, repr=False, compare=False)
+    program_expected: dict | None = field(default=None, init=False, repr=False, compare=False)
     selected_mcp: object = None
     reviewer_policy: dict | None = None
     slurm_cancel: object = None

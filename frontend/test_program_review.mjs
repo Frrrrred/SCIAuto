@@ -90,6 +90,20 @@ for(const [label,nodeOp] of [["运行就绪步骤","resume_workflow"],["仅运�
   });
 }
 
+test("an interrupted batch resumes only when its own checkbox was explicitly selected",async t=>{
+  const nodes=[{...sample,canRecoverInterrupted:true},plot];
+  const v=await lab(t,n=>n===1?review({...first,nodes}):{ok:true});
+  await v.click("仅运行一批");
+  assert.ok(!v.find("aria-label","中断后自动续算 plot"));
+  const option=v.find("aria-label","中断后自动续算 sample");
+  assert.ok(option);
+  assert.ok(!option.checked);
+  option.checked=true;
+  option.fire(option.events.input?"input":"change");await settle();
+  await v.click("确认运行脚本");
+  assert.deepEqual(v.ops[1].programApproval.recoverInterrupted,["sample"]);
+});
+
 for(const drop of ["取消","切换流程","只读"]){
   test("a review expires on "+drop,async t=>{
     const v=await lab(t,()=>review(first));

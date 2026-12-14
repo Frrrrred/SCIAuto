@@ -647,6 +647,7 @@ def _run_node(root, ctx, state, step, *, recover_only=False):
     if sid in state.get("pilotGates", {}) and not dag_pilot.ready(root, state, sid):
         return dict(ok=False, error="先导证据在调度前改变"), None
     safe = tool in {"sciauto_read_file", "sciauto_project_info"}
+    resume = None
     if recover_only:
         safe = tool == "sciauto_read_file" and bool(reads) and not writes
         if not async_submit:
@@ -654,8 +655,11 @@ def _run_node(root, ctx, state, step, *, recover_only=False):
     with dag_receipts.transaction(root, ctx) as db:
         if recover_only:
             db.execute("PRAGMA busy_timeout=350")
+            if tool in _LANGUAGES and "checkpoint_id" in args:
+                from .program_recovery import redeem
+                resume = redeem(root, db, ctx, state, step, version)
         claim = dag_receipts.claim(db, state["id"], sid, state["nodeEpochs"].get(sid, 0), version, writes, reads,
-                                   safe=safe, queryable=callable(reconcile), recover_only=recover_only,
+                                   safe=safe or bool(resume), queryable=callable(reconcile), recover_only=recover_only,
                                    local_read=tool == "sciauto_read_file",
                                    supersedes=None if recover_only else state.get("explicitReplacements", {}).get(sid))
         if recover_only and safe and claim["mode"] == "dispatch":
@@ -677,6 +681,13 @@ def _run_node(root, ctx, state, step, *, recover_only=False):
     query = reconcile if claim["mode"] == "query" else None
     if grant is not None:
         review.authorize(child, step, grant)
+        child.program_claim = claim
+    if resume is not None:
+        child.consent_source = "human_named"
+        child.named_targets = (tool,)
+        child.program_input_hashes = resume["inputs"]
+        child.sandbox_only = resume["environment"] == "sandbox"
+        child.program_expected = resume
     with _executing_step(root, state["id"], sid):
         result, outcome = _execute_claim(child, step, state["tasks"], query, async_submit)
     result.update(durationMs=round((time.monotonic() - started) * 1000, 2), inputSha=version)
@@ -1189,6 +1200,8 @@ def _save_recovery(root, ctx, state, restored):
 
 
 def _recover_locked(root, ctx, workflow_id, state, jobs):
+    from .program_recovery import WorkerRunning
+
     try:
         if jobs:
             if _jobs_still_running(root, state, jobs):
@@ -1196,6 +1209,8 @@ def _recover_locked(root, ctx, workflow_id, state, jobs):
             restored = _reconcile_submissions(root, ctx, state, jobs)
         else:
             restored = _recover_wave(root, ctx, state)
+    except WorkerRunning:
+        return _checked_workflow(root, ctx, workflow_id), dict(state="active", restored=[])
     except sqlite3.OperationalError as exc:
         if (getattr(exc, "sqlite_errorcode", 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise

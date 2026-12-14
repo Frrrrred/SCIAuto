@@ -1,5 +1,6 @@
 """One-use confirmations for a concrete, resolved batch of desktop workflow steps."""
 from collections import OrderedDict
+import os
 from threading import Lock
 import time
 from uuid import uuid4
@@ -34,7 +35,9 @@ def _describe(root, task, step, inputs):
         raise DomainError("invalid_retries", "自动重试次数应为 0、1 或 2。", http_status=422)
     sandbox = language == "r" or args.get("use_docker") is True or (
         args.get("use_docker") is None and container_rpc.can_use_project_sandbox(root, is_typeset=False))
+    supported = not sandbox or os.name == "posix" and container_rpc.can_use_project_sandbox(root, is_typeset=False)
     return dict(id=step["id"], title=task.get("title", step["id"]), language=language,
+                canRecoverInterrupted=supported and "sci_run_batches" in args["code"],
                 code=args["code"], checkpointId=args["checkpoint_id"], inputs=inputs,
                 outputs=list(step.get("outputs") or ()), retries=retries,
                 environment="sandbox" if sandbox else "local")
@@ -59,6 +62,12 @@ def _consume(approval, fingerprint, revision, nodes):
         raise _changed()
     if approval.get("workflowRevision") != revision or approval.get("nodes") != [n["id"] for n in nodes]:
         raise _changed()
+    requested = approval.get("recoverInterrupted", [])
+    eligible = [node["id"] for node in nodes if node["canRecoverInterrupted"]]
+    if not isinstance(requested, list) or not all(item in eligible for item in requested):
+        raise _changed()
+    for node in nodes:
+        node["recoverInterrupted"] = node["id"] in requested
 
 
 class DesktopReview:
@@ -103,5 +112,7 @@ class DesktopReview:
         child.consent_source = "human_named"
         child.named_targets = (step["tool"],)
         child.program_retry_limit = node["retries"]
+        if node.get("recoverInterrupted"):
+            child.program_recovery = node["environment"]
         if node["environment"] == "sandbox":
             child.sandbox_only = True

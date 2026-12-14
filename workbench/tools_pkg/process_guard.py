@@ -499,6 +499,7 @@ def _run_guarded_process(
     allowed_slurm_job_ids: tuple[str, ...] = (),
     custom_env: dict | None = None,
     staged_container: bool = False,
+    on_started=None,
     policy_root: Path | None = None,
 ):
     from time import sleep
@@ -583,6 +584,8 @@ def _run_guarded_process(
 
     try:
         if stdin_bytes is not None and proc.stdin is not None:
+            if on_started is not None:
+                on_started(proc.pid)
             try:
                 mv = memoryview(stdin_bytes)
                 sent = 0

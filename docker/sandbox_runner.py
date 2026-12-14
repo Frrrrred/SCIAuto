@@ -16,14 +16,17 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -173,7 +176,39 @@ def _normalize_project_after_exec(proj_dir: Path, ident: tuple[int, int] | None)
                     pass
 
 
-def _run_child_subprocess(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout_sec: int, input_bytes: bytes | None = None):
+@contextmanager
+def _batch_lease(project, document):
+    token = document.get("checkpointLease") if isinstance(document, dict) else None
+    if token is None:
+        yield {}
+        return
+    if not isinstance(token, str) or not re.fullmatch("[a-f0-9]{32}", token):
+        raise ValueError("Invalid batch lease")
+    import fcntl
+    directory = os.open(project / ".sciauto-progress", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    name = ".worker-" + token
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_nlink != 1:
+                raise ValueError("Invalid batch marker")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                # A worker outliving the RPC handler must still block duplicate work.
+                yield {"pass_fds": (fd,)}
+            finally:
+                # A completed run, ordinary failure or timeout is never an interruption.
+                if os.path.samestat(info, os.stat(name, dir_fd=directory, follow_symlinks=False)):
+                    os.unlink(name, dir_fd=directory)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+
+
+def _run_child_subprocess(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout_sec: int,
+                          input_bytes: bytes | None = None, **options):
     return subprocess.run(
         cmd,
         input=input_bytes,
@@ -181,6 +216,7 @@ def _run_child_subprocess(cmd: list[str], *, cwd: Path, env: dict[str, str], tim
         env=env,
         capture_output=True,
         timeout=timeout_sec,
+        **options,
         **_child_subprocess_ugid_kwargs(),
     )
 
@@ -508,13 +544,10 @@ def _execute_sandbox_inner(proj_dir: Path, kind: str, payload: dict, timeout_sec
             code = str(payload.get("code") or "")
             if not code.strip() or len(code) > 250_000:
                 return {"ok": False, "exitCode": 2, "stdout": "", "stderr": "Invalid Python code payload", "role": default_role}
-            cp = _run_child_subprocess(
-                [sys.executable, "-I", "-B", "-"],
-                input_bytes=code.encode("utf-8"),
-                cwd=proj_dir,
-                env=env,
-                timeout_sec=timeout_sec,
-            )
+            with _batch_lease(proj_dir, payload.get("document")) as options:
+                cp = _run_child_subprocess(
+                    [sys.executable, "-I", "-B", "-"], input_bytes=code.encode("utf-8"),
+                    cwd=proj_dir, env=env, timeout_sec=timeout_sec, **options)
             return {
                 "ok": cp.returncode == 0,
                 "exitCode": cp.returncode,
@@ -531,13 +564,10 @@ def _execute_sandbox_inner(proj_dir: Path, kind: str, payload: dict, timeout_sec
             rscript = shutil.which("Rscript")
             if not rscript:
                 return {"ok": False, "exitCode": 127, "stdout": "", "stderr": "Rscript not installed in sandbox", "role": default_role}
-            cp = _run_child_subprocess(
-                [rscript, "--no-restore-data", "--no-save", "-"],
-                input_bytes=code.encode("utf-8"),
-                cwd=proj_dir,
-                env=env,
-                timeout_sec=timeout_sec,
-            )
+            with _batch_lease(proj_dir, payload.get("document")) as options:
+                cp = _run_child_subprocess(
+                    [rscript, "--no-restore-data", "--no-save", "-"], input_bytes=code.encode("utf-8"),
+                    cwd=proj_dir, env=env, timeout_sec=timeout_sec, **options)
             return {
                 "ok": cp.returncode == 0,
                 "exitCode": cp.returncode,

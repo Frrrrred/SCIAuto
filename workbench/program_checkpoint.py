@@ -198,7 +198,7 @@ def _take_budget(ctx, args):
     return requested if type(granted) is int and requested == granted else 0
 
 
-def _workspace_signature(ctx, program):
+def _workspace_signature(ctx, program, *, marker=None):
     """Detect local side effects outside the one checkpoint before restarting."""
     from workbench import member_io
 
@@ -207,7 +207,7 @@ def _workspace_signature(ctx, program):
         files = member_io.walk(program.root, root_key=getattr(ctx, "root_key", None),
                                excluded={".sciauto", *hooks.VCS_METADATA_DIRS}, skipped=skipped)
         for name, folder, size in files:
-            if name == program.relative:
+            if name == program.relative or name == marker:
                 continue
             info = (program.root / name).stat(follow_symlinks=False)
             entry = (name, folder, info.st_dev, info.st_ino, size, None if folder else info.st_mtime_ns)
@@ -241,12 +241,14 @@ def _dispatch_attempt(ctx, program, args, handler, retries, expected):
 
 
 def _run_program(ctx, program, args, handler, limit):
+    from . import program_recovery
     start = before = program.sequence()
-    signature = _workspace_signature(ctx, program) if limit else None
+    signature = _workspace_signature(ctx, program) if limit or getattr(ctx, "program_recovery", None) else None
     retries = []
     summary = None
     while True:
-        result = _dispatch_attempt(ctx, program, args, handler, retries, summary)
+        with program_recovery.monitor(ctx, program, signature, before):
+            result = _dispatch_attempt(ctx, program, args, handler, retries, summary)
         summary = program.snapshot(bind_state=len(retries) < limit) or {}
         end = summary.get("sequence", 0)
         if end < before:
@@ -260,6 +262,8 @@ def _run_program(ctx, program, args, handler, limit):
     summary.pop("_state_hash", None)
     result["checkpoint"] = dict(summary, id=program.name, resumed=bool(start or retries), sequence=end,
                                 saved=end > start, retryLimit=limit, retryCount=len(retries), retries=retries)
+    if getattr(ctx, "program_expected", None):
+        result["checkpoint"]["resumedAfterInterruption"] = True
     return result
 
 

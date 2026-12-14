@@ -69,7 +69,8 @@ def _run_python_program(ctx, root, args, progress):
         snaps = _guard_blind_placeholders(root)
         try:
             rpc_res = container_rpc.try_project_sandbox_exec(
-                root, kind="python", code=code, timeout_sec=max(timeout_sec, 45)
+                root, kind="python", code=code, timeout_sec=max(timeout_sec, 45),
+                **(ctx.program_watch.rpc_options() if getattr(ctx, "program_watch", None) else {})
             ) if rpc_avail else None
         finally:
             _restore_blind_placeholders(snaps)
@@ -86,6 +87,7 @@ def _run_python_program(ctx, root, args, progress):
             timeout_sec,
             stdin_bytes=code_bytes,
             allowed_slurm_job_ids=slurm_ids,
+            **({"on_started": ctx.program_watch.started} if getattr(ctx, "program_watch", None) else {}),
         )
         if not progress and rc != 0 and use_docker is None and "ModuleNotFoundError" in stderr and runtime_paths.find_tool("docker"):
             rc, stdout, stderr = _run_science_container(ctx, root, cname, timeout_sec, code=code_bytes)
@@ -111,7 +113,8 @@ def _run_r_program(ctx, root, args, progress):
     snaps = _guard_blind_placeholders(root)
     try:
         rpc_r = container_rpc.try_project_sandbox_exec(
-            root, kind="r", code=code, timeout_sec=timeout_sec
+            root, kind="r", code=code, timeout_sec=timeout_sec,
+            **(ctx.program_watch.rpc_options() if getattr(ctx, "program_watch", None) else {})
         ) if container_rpc.can_use_project_sandbox(root, is_typeset=False) else None
     finally:
         _restore_blind_placeholders(snaps)
