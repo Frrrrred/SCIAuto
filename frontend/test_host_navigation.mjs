@@ -57,12 +57,12 @@ test("the SSH profile draft and folder survive page changes without persisting c
   assert.equal(v.find("aria-label","SSH 主机别名"),undefined);
 });
 
-async function profileDesk(t) {
+async function profileDesk(t,readHosts=items=>({items})) {
   const ui=mount(t),hostState={},writes=[],calls=[];
   let rows=[];
   async function request(op,args) {
     calls.push(op);
-    if (op==="ssh-hosts") return {items:rows};
+    if (op==="ssh-hosts") return readHosts(rows);
     if (op!=="put-ssh") return {};
     const job=Promise.withResolvers();
     writes.push({...job,fields:args.fields});
@@ -76,9 +76,14 @@ async function profileDesk(t) {
   }
   const alias=()=>ui.find("aria-label","SSH 主机别名");
   const form=()=>ui.box.all().find(el=>el.tagName==="FORM"&&el.all().includes(alias()));
-  async function fill(name) {
-    ui.box.all().find(el=>el.tagName==="BUTTON"&&el.textContent.includes("添加 SSH 主机")).fire("click");
+  async function click(label) {
+    const button=ui.box.all().find(el=>el.tagName==="BUTTON"&&el.textContent.includes(label));
+    assert.ok(button,label);
+    button.fire("click");
     await settle();
+  }
+  async function fill(name) {
+    await click("添加 SSH 主机");
     for(const [field,value] of [["主机别名",name],["用户名","local-fixture"],["主机地址","node.invalid"]]){
       ui.find("aria-label","SSH "+field).fire("input",{target:{value}});
       await settle();
@@ -88,8 +93,56 @@ async function profileDesk(t) {
     writes[index].resolve({...writes[index].fields,version:"v"+index});await settle();
   }
   await render();await fill("node1");
-  return {...ui,alias,form,render,fill,finish,writes,calls,hostState};
+  return {...ui,alias,form,render,fill,finish,click,writes,calls,hostState};
 }
+
+test("a saved host stays unconfirmed until a fresh list matches both its alias and version",async t=>{
+  let next;
+  const ui=await profileDesk(t,items=>next ? next(items) : {items});
+  ui.form().fire("submit");await settle();
+  next=()=>({items:[]});
+  await ui.finish();
+  assert.match(ui.box.textContent,/node1.*保存回执/);
+  assert.doesNotMatch(ui.box.textContent,/尚未配置 SSH/);
+  assert.equal(ui.alias().value,"node1");
+  ui.form().fire("submit");await settle();
+  assert.equal(ui.writes.length,1);
+  const before=ui.calls.length;
+  for (const change of [{alias:"another"},{version:"v1"}]) {
+    next=([row])=>({items:[{...row,...change}]});
+    await ui.click("重新读取主机");
+    assert.match(ui.box.textContent,/保存回执/);
+  }
+  next=null;
+  await ui.click("重新读取主机");
+  assert.deepEqual(ui.calls.slice(before),["ssh-hosts","ssh-hosts","ssh-hosts"]);
+  assert.ok(ui.find("data-ssh-auth-trigger","node1"));
+  assert.doesNotMatch(ui.box.textContent,/保存回执/);
+  await ui.click("添加 SSH 主机");
+  assert.equal(ui.alias().value,"");
+});
+
+test("a failed read after a save preserves the draft and a later read cannot erase newer edits",async t=>{
+  const pending=Promise.withResolvers();
+  let retry=false;
+  const ui=await profileDesk(t,items=>{
+    if (!items.length) return {items};
+    if (!retry) throw Error("清单不可用");
+    return pending.promise.then(()=>({items}));
+  });
+  ui.form().fire("submit");await settle();await ui.render(null);
+  await ui.finish();await ui.render();
+  assert.match(ui.box.textContent,/node1.*保存回执.*清单不可用/);
+  assert.equal(ui.alias().value,"node1");
+  retry=true;
+  await ui.click("重新读取主机");
+  assert.match(ui.box.textContent,/正在核对 node1/);
+  ui.alias().fire("input",{target:{value:"node2"}});await settle();
+  pending.resolve();await settle();
+  assert.equal(ui.alias().value,"node2");
+  assert.equal(ui.writes.length,1);
+  assert.doesNotMatch(ui.box.textContent,/保存回执|清单不可用/);
+});
 
 test("leaving and returning while an SSH profile is saving joins the same write and refreshes only hosts",async t=>{
   const ui=await profileDesk(t);

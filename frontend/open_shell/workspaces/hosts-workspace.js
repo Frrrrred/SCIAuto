@@ -171,8 +171,8 @@ async function writeProfile(request,form,row) {
     await dropSshHost(request,row);
     return {};
   }
-  await putSshHost(request,form);
-  return {form:emptyHost,edit:false};
+  const {alias,version}=await putSshHost(request,form);
+  return {receipt:{alias,version}};
 }
 
 // A profile write can outlive the page. Credentials and removal confirmations stay on the page.
@@ -196,7 +196,8 @@ function createProfileEditor(scope) {
   return {scope,submit,snapshot:()=>state,
     subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn);},
     show:edit=>{if(!state.saving)update({edit});},
-    setForm:form=>{if(!state.saving)update({form,error:""});}};
+    confirm:receipt=>{if(state.receipt===receipt)update({receipt:null,edit:false,form:emptyHost});},
+    setForm:form=>{if(!state.saving)update({form,error:"",receipt:null});}};
 }
 
 function useHostEditor({view,request,writable,busy,hostState,scope}) {
@@ -206,16 +207,20 @@ function useHostEditor({view,request,writable,busy,hostState,scope}) {
     return hostState.editor;
   },[hostState,scope]);
   const state=React.useSyncExternalStore(store.subscribe,store.snapshot);
-  const {edit,form,saving,error,revision}=state;
+  const {edit,form,saving,error,revision,receipt}=state;
   const [profile,verify]=React.useState(null);
   const [pending,remove]=React.useState(null);
   const last=React.useRef(revision);
   React.useLayoutEffect(()=>{
-    if (last.current===revision) return;
-    last.current=revision;
-    remove(null);
-    view.loadHostTelemetry(true);
-  },[revision]);
+    if (last.current!==revision) {
+      last.current=revision;
+      remove(null);
+      view.loadHostTelemetry(true);
+      return;
+    }
+    if (receipt && !view.loading && view.sshHosts.some(row=>row.alias===receipt.alias && row.version===receipt.version))
+      store.confirm(receipt);
+  },[revision,receipt,view.loading,view.sshHosts]);
   const disabled=!writable || busy || !!saving;
   const current=React.useRef(null);
   const owner={};
@@ -223,18 +228,27 @@ function useHostEditor({view,request,writable,busy,hostState,scope}) {
   React.useLayoutEffect(()=>()=>{current.current=null;},[]);
   function change(row) {
     if (current.current!==owner) return;
+    if (!row && receipt) return view.loadHostTelemetry(true);
     return store.submit(request,state,row);
   }
-  return {disabled,edit,show:store.show,form,setForm:store.setForm,profile,verify,pending,remove,error,saving,change};
+  return {disabled,edit,show:store.show,form,setForm:store.setForm,profile,verify,pending,remove,error,saving,change,receipt};
 }
 
 function HostList({view,editor}) {
   const {verify,remove,disabled}=editor;
   const {sshHosts,hostError,auth}=view;
+  if (!sshHosts.length && editor.receipt) return null;
   if (!sshHosts.length && view.loading) return h("p",{role:"status"},"正在读取主机…");
   if (!sshHosts.length) return !hostError && h("p",{className:"py-3 text-center text-muted-foreground"},"尚未配置 SSH 主机。");
   return h("ul",{className:"space-y-1.5"},sshHosts.map(sh=>
     h(HostRow,{key:sh.version,sh,status:auth[sh.version],disabled,verify,remove})));
+}
+
+function profileMessage({error,receipt},{hostError,loading}) {
+  if (error || !receipt) return error || hostError;
+  if (loading) return "";
+  const reason=hostError || "主机清单中没有匹配的版本";
+  return "已收到 "+receipt.alias+" 的保存回执，但"+reason+"。请重新读取，无需再次保存。";
 }
 
 function HostProfiles(props) {
@@ -247,8 +261,8 @@ function HostProfiles(props) {
   },[props.reveal]);
   const {sshHosts,hostError}=view;
   const editor=useHostEditor(props);
-  const {disabled,edit,show,form,setForm,profile,verify,pending,remove,error,saving,change}=editor;
-  const message=error || hostError;
+  const {disabled,edit,show,form,setForm,profile,verify,pending,remove,saving,change,receipt}=editor;
+  const message=profileMessage(editor,view);
   const toggle=edit?{icon:CloseXSvg,label:"收起",variant:"secondary"}:{icon:PlusSvg,label:"添加 SSH 主机",variant:"outline"};
   return h("section",{ref:panel,tabIndex:-1,"data-ssh-profiles":"true","aria-label":"SSH 主机",className:"sciauto-rail-card space-y-2.5"},
     h("div",{className:"flex items-center justify-between gap-2"},
@@ -259,8 +273,9 @@ function HostProfiles(props) {
     edit && h(SshHostForm,{form,setForm,busy:disabled,onSubmit:e=>{e.preventDefault();change();}}),
     saving && h("p",{role:"status",className:"text-muted-foreground"},
       saving==="save"?"正在保存 SSH 主机…":"正在移除 SSH 主机…"),
+    receipt && view.loading && h("p",{role:"status"},"正在核对 "+receipt.alias+" 的保存结果…"),
     message && h("div",{role:"alert",className:"flex flex-wrap items-center gap-1 sciauto-banner-error"},message,
-      hostError && h(Button,{size:"sm",variant:"ghost",disabled:view.loading,onClick:()=>view.loadHostTelemetry(true)},"重新读取主机")),
+      (hostError || receipt) && h(Button,{size:"sm",variant:"ghost",disabled:view.loading,onClick:()=>view.loadHostTelemetry(true)},"重新读取主机")),
     pending && h("div",{role:"alertdialog",className:"flex items-center gap-2"},"移除 "+pending.alias+"？",
       h(Button,{size:"sm",variant:"ghost",disabled:!!saving,onClick:()=>remove(null)},"保留"),
       h(Button,{size:"sm",variant:"destructive",disabled,onClick:()=>change(pending)},"确认移除")),

@@ -194,7 +194,13 @@ test("host credentials do not follow another conversation or appear in a history
 });
 
 test("profile changes need verified receipts and a stale removal cannot be confirmed",async t=>{
-  const v=await screen(t,{"drop-ssh":()=>({removed:false}),"put-ssh":({fields})=>({...fields,version:"v2"})});
+  const hosts=[host];
+  const v=await screen(t,{"drop-ssh":()=>({removed:false}),"ssh-hosts":()=>({items:[...hosts]}),
+    "put-ssh":({fields})=>{
+      const row={...fields,version:"v2"};
+      hosts.push(row);
+      return row;
+    }});
   await v.click("移除 SSH 主机 lab");
   assert.ok(!v.calls.some(([k])=>k==="drop-ssh"));
   await v.click("确认移除");
