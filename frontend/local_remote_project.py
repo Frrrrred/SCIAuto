@@ -71,9 +71,18 @@ def endpoint_key(row):
 def copy_history(db,project,row):
     # Keep interrupted transfers discoverable. Opening an entry always checks the peer.
     db.execute(SCHEMA)
+    has_transfers=exists(db,"remote_transfer")
     rows=db.execute("""SELECT source,intent FROM remote_copies WHERE profile=? AND source LIKE ?
                        ORDER BY rowid DESC""",(endpoint_key(row),project+":%"))
-    return {"items":[{"snapshot":source.split(":",1)[1],"remoteId":intent} for source,intent in rows]}
+    items=[]
+    for source,intent in rows:
+        pending=[r[0] for r in db.execute("SELECT item FROM remote_transfer WHERE intent=?",(intent,))] if has_transfers else []
+        item=dict(snapshot=source.split(":",1)[1],remoteId=intent,pending="" in pending)
+        downloads=list(filter(None,pending))
+        if downloads:
+            item["downloads"]=downloads
+        items.append(item)
+    return {"items":items}
 
 
 def binding(db, project, row, operation):
@@ -231,6 +240,12 @@ def scoped_request(profile,lease,row,source,source_lease,record,op,password,targ
         check_reply(op,args,reply)
         if chat:
             reply = _observe(db,source_lease,row,op,args,reply,chat,attempt)
+            if reply.get("jobId") and reply.get("sessionOwned") is True and ":" in record["source"]:
+                config.execute("""CREATE TABLE IF NOT EXISTS remote_job_copies(
+                    project TEXT, chat TEXT, version TEXT, job TEXT, source TEXT,
+                    PRIMARY KEY(project,chat,version,job))""")
+                config.execute("INSERT OR REPLACE INTO remote_job_copies VALUES(?,?,?,?,?)",
+                               (source.id,chat,row["version"],str(reply["jobId"]),record["source"]))
         if op in ("grant","revoke"):
             config.execute("UPDATE remote_copies SET generation=?,active=? WHERE intent=?",
                            (reply["generation"],int(reply["reader"]),record["intent"]))
@@ -284,14 +299,18 @@ def slurm_action(library,alias,version,project,chat,op,node,partition,job,passwo
         return _job_history(library,project,chat,alias,version)
     if op not in ("preflight","submit","status","cancel"):
         raise ValueError("未知 Slurm 操作")
-    target = _job_target(op,job,node,partition,extra)
+    options=dict(extra) if isinstance(extra,dict) else extra
+    snapshot=options.pop("snapshot",None) if isinstance(options,dict) else None
+    target = _job_target(op,job,node,partition,options)
+    if snapshot is not None:
+        target["snapshot"]=snapshot
     return remote_action(library,alias,version,project,"gpu-"+op,password,target,chat)
 
 
-def snapshot_target(project,op,target):
+def snapshot_target(project,op,target,chat=None):
     if not isinstance(target,dict) or "snapshot" not in target:
         return project,target
-    if op not in ("migrate","list-artifacts","run-command","download-artifact"):
+    if op not in ("migrate","list-artifacts","run-command","download-artifact","fetch-result") and not (chat and op.startswith("gpu-")):
         raise ValueError("该操作不支持工程快照")
     options=dict(target)
     snapshot=options.pop("snapshot")
@@ -302,14 +321,15 @@ def snapshot_target(project,op,target):
 def remote_action(library,alias,version,project,op,password,target=None,chat=None):
     permitted=(
         op in DOWNLOADS
-        or op in ("copy-history","migrate","run","run-command","list-artifacts","download-artifact","reader-download-artifact","grant","revoke","gpu-status")
+        or op in ("copy-history","migrate","run","run-command","list-artifacts","download-artifact","reader-download-artifact","grant","revoke","gpu-status","fetch-result")
     )
     if not (permitted or (op=="gpu-submit" and target) or (chat and op in ("gpu-preflight","gpu-cancel"))):
         raise ValueError("未知远端工程操作")
     token(project)
-    source_key,target=snapshot_target(project,op,target)
+    source_key,target=snapshot_target(project,op,target,chat)
     if target is not None:
         allowed={
+            "migrate":{"chunked"},"fetch-result":{"artifact"},
             "run-command":{"command","timeoutSec"}, "download-artifact":{"artifact","path"}, "reader-download-artifact":{"artifact","path"},
             "gpu-preflight":{"node","partition","gpus","cpus","mem","walltime","script","allowMixed","allowMultiple"},
             "gpu-submit":{"node","partition","gpus","cpus","mem","walltime","script","allowMixed","allowMultiple"},
@@ -333,7 +353,21 @@ def remote_action(library,alias,version,project,op,password,target=None,chat=Non
             row=local_ssh.selected(db,alias,version)
             if op=="copy-history":
                 return copy_history(db,source.id,row)
+            if chat and source_key==project and (target or {}).get("jobId") and exists(db,"remote_job_copies"):
+                linked=db.execute("""SELECT source FROM remote_job_copies WHERE project=? AND chat=?
+                    AND version=? AND job=?""",(project,chat,version,target["jobId"])).fetchone()
+                if linked and linked[0].startswith(project+":"):
+                    token(linked[0].split(":",1)[1])
+                    source_key=linked[0]
             record=binding(db,source_key,row,op)
+        if op=="fetch-result" or (op=="migrate" and target and target.get("chunked") is True):
+            from local_remote_blocks import Transfer
+            if source_key==source.id:
+                raise ValueError("请选择工程副本")
+            item=target.get("artifact") if op=="fetch-result" and target else ""
+            if op=="fetch-result" and (not isinstance(item,str) or not item):
+                raise ValueError("请选择远程文件")
+            return Transfer(profile,lease,row,source,source_lease,record,password,item).step()
         attempt=None
         legacy=op=="gpu-submit" and chat is None
         if legacy:

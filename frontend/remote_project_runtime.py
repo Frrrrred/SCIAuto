@@ -61,7 +61,11 @@ def unpack(root, req):
 
 
 def initialize(stage, req, owner):
-    hashes = unpack(stage/"files", req)
+    if req["op"]=="block-finish":
+        import remote_blocks
+        hashes=remote_blocks.assemble(stage/"files",req,member)
+    else:
+        hashes = unpack(stage/"files", req)
     records = encoded(req["manifest"])
     (stage/"project.json").write_bytes(records)
     proof = {"source": req["manifest"]["source"], "title": req["manifest"]["title"],
@@ -93,6 +97,14 @@ def role(row, credential):
     raise GrantDenied(row[2])
 
 
+def file_hash(path):
+    hashed=hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda:stream.read(1024*1024),b""):
+            hashed.update(block)
+    return hashed.hexdigest()
+
+
 def verify_copy(path, manifest, proof):
     records = json.loads((path/"project.json").read_text("ascii"))
     require(records == manifest, "project records changed")
@@ -101,7 +113,7 @@ def verify_copy(path, manifest, proof):
     require(not any(p.is_symlink() for p in members), "unexpected link")
     directories = sorted(p.relative_to(folder).as_posix() for p in members if p.is_dir())
     require(directories == sorted(manifest["directories"]), "project directories changed")
-    hashes = {p.relative_to(folder).as_posix(): digest(p.read_bytes()) for p in members if p.is_file()}
+    hashes = {p.relative_to(folder).as_posix(): file_hash(p) for p in members if p.is_file()}
     require(hashes == proof["files"], "project files changed")
 
 
@@ -405,6 +417,9 @@ def operate(path, req, key):
         if req["op"] == "list-artifacts":
             return dict(list_artifacts(path), generation=current[2], role=subject, credentialTag=key[:16])
         owner_only(subject)
+        if req["op"]=="block-get":
+            import remote_blocks
+            return dict(remote_blocks.download(path,req,member),generation=current[2],role=subject,credentialTag=key[:16])
         if req["op"] in ("gpu-preflight","gpu-submit","gpu-status","gpu-cancel"):
             import gpu_slurm
             if req["op"]=="gpu-preflight":
@@ -431,6 +446,15 @@ def dispatch(home, req):
     else:
         path = home/("sciauto-r3-"+req["intent"])
     key = digest(req["credential"].encode("ascii"))
+    if req["op"] in ("block-plan","block-put"):
+        import remote_blocks
+        return remote_blocks.exchange(home,req)
+    if req["op"] == "block-finish":
+        import remote_blocks
+        try:
+            return migration(path, req, key)
+        except remote_blocks.MissingBlock:
+            return {"replan": True}
     if req["op"] == "migrate":
         return migration(path, req, key)
     return operate(path, req, key)
@@ -449,6 +473,8 @@ def main():
                  "credentialTag": digest(req["credential"].encode("ascii"))[:16]}
     except (ValueError, OSError, KeyError, sqlite3.Error, TypeError, subprocess.TimeoutExpired) as exc:
         reply = {"error": "invalid-project-or-task", "kind": type(exc).__name__}
+        if isinstance(exc,ValueError) and str(exc).startswith("集群计算请使用"):
+            reply["detail"]="这台主机使用集群调度。请选择「用 Slurm 运行」，填写计算节点和分区后提交。"
         if isinstance(exc,ValueError) and isinstance(req,dict) and str(req.get("op","")).startswith("gpu-"):
             reply["detail"]=str(exc)[:400]
     sys.stdout.buffer.write(encoded(reply))

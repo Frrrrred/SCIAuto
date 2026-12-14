@@ -51,8 +51,18 @@ async function send(s,args,write) {
   guard.busy=true;
   update({busy:true,error:"",notice:"",pending:null,result:null});
   try {
-    const payload=args.slurmOp!=="queue" && s.password ? {...args,password:s.password} : args;
+    const payload={...args};
+    if (args.slurmOp!=="queue" && s.password) payload.password=s.password;
+    if (args.slurmOp!=="queue" && s.link) {
+      payload.extra={...args.extra,snapshot:s.link.snapshot};
+      if (["preflight","submit"].includes(args.slurmOp)) {
+        payload.extra.gpus=Number(s.fields.gpus);
+        payload.extra.walltime=s.fields.walltime;
+      }
+    }
     const reply=await s.request("lab-resources",{project:s.pid,op:"r15-slurm-action",args:payload});
+    if (s.link && args.slurmOp!=="queue" && reply?.remoteId!==s.link.remoteId)
+      throw Error("集群作业与所选副本不符");
     if (write) {
       const notice=verifiedWrite(args,reply);
       update({notice,fields:{...s.fields,slurmOp:"status",job:String(reply.jobId)}});
@@ -89,7 +99,8 @@ function Confirm({s}) {
 }
 
 function useScheduler(props) {
-  const [state,set]=R.useState({fields:{slurmOp:"queue",partition:"",node:"",job:"",script:""}});
+  const [state,set]=R.useState({fields:{slurmOp:props.link?"submit":"queue",partition:"",node:"",job:"",
+    script:props.link?.script||"",gpus:"0",walltime:"01:00:00"}});
   const guard=R.useRef({live:false,busy:false}).current;
   R.useLayoutEffect(()=>{guard.live=true;return ()=>{guard.live=false;};},[]);
   const s={...state,...props,guard,update:patch=>{if(guard.live)set(old=>({...old,...patch}));}};
@@ -108,7 +119,10 @@ function Fields({s}) {
       modes.map(([key,label])=>h("option",{key,value:key},label))),
     mode==="status" && input("job","Slurm 作业号","留空查当前"),
     (mode==="preflight" || mode==="submit") && h(R.Fragment,null,
-      input("node","Slurm 计算节点","计算节点"),input("partition","Slurm 分区","分区")),
+      input("node","Slurm 计算节点","计算节点"),input("partition","Slurm 分区","分区"),
+      s.link && h(StudioSelect,{...s.field("gpus","计算资源"),className:"text-xs"},
+        h("option",{value:"0"},"仅 CPU"),h("option",{value:"1"},"1 张 GPU")),
+      s.link && input("walltime","最长运行时间","时:分:秒")),
     h(Button,{type:"button",size:"sm",variant:"default",disabled:s.busy || s.disabled || !!s.pending,
       onClick:()=>start(s),className:"rounded-full gap-1"},h(PlaySvg,{className:"size-3"}),mode==="submit"?"提交作业":"查询集群"));
 }
@@ -122,18 +136,24 @@ function SessionJobs(props) {
     s.error && h("p",{role:"alert",className:"sciauto-banner-error rounded-lg p-2"},s.error),
     s.notice && h("p",{role:"status",className:"sciauto-banner-ok rounded-lg p-2"},s.notice),
     h(SlurmQueryResult,{result:s.result,onInspect:id=>start(s,"status",id)}),
+    s.link && s.result?.schedulerVerified && s.result.sessionOwned && s.result.state==="COMPLETED" &&
+      action("查看作业结果",s.link.results,s.busy),
     s.pending ? h(Confirm,{s}) : canCancel(s.result) && action("取消作业",()=>start(s,"cancel",s.result.jobId),s.disabled,"destructive"));
 }
 
-export function HostScheduler({hosts,pid,chat,request,writable,auth,busy}) {
+export function HostScheduler({hosts,pid,chat,request,writable,auth,busy,link,unlink}) {
   const [alias,choose]=R.useState("");
-  const host=hosts.find(row=>row.alias===alias) || hosts[0];
+  const host=hosts.find(row=>row.alias===(link?.alias||alias)) || hosts[0];
+  const panel=R.useRef(null);
+  R.useEffect(()=>{if (link) panel.current?.scrollIntoView?.({block:"nearest"});},[link]);
   if (!host) return h("p",null,"请先添加远程 SSH 集群节点。");
   if (!pid || !chat) return h("p",null,"请选择工程和对话后再操作集群。");
   if (!writable) return h("p",null,"当前工程只读，无法操作集群。");
-  return h("div",{className:"space-y-2"},
+  return h("div",{className:"space-y-2",ref:panel},
+    link ? h("div",{className:"flex flex-wrap items-center gap-2"},
+      h("strong",null,link.alias+" · 副本 "+link.remoteId.slice(0,8)),action("返回常规作业",unlink,busy,"ghost")) :
     h(StudioSelect,{"aria-label":"Slurm 目标集群",value:host.alias,onChange:e=>choose(e.target.value),className:"text-xs"},
       hosts.map(row=>h("option",{key:row.alias,value:row.alias},row.alias))),
-    h(SessionJobs,{key:JSON.stringify([pid,chat,host.alias,host.version]),host,pid,chat,request,
+    h(SessionJobs,{key:JSON.stringify([pid,chat,host.alias,host.version,link?.snapshot,link?.script]),host,pid,chat,request,link,
       disabled:busy,password:auth[host.version]?.password}));
 }

@@ -26,6 +26,21 @@ class SlurmSubmission(unittest.TestCase):
         self.assertTrue({"--nodelist=node03","--partition=3080","--gres=gpu:1","--time=00:01:00","--nodes=1"}<=set(calls[-1]))
         self.assertEqual(first["jobId"],"123")
         self.assertFalse(self.fixed.exists())
+    def test_scontrol_handles_composite_field_names(self):
+        self.assertEqual(gpu.field("Partition=science AllocNode:Sid=login:133 ReqNodeList=n1","Partition"),"science")
+
+    def test_cpu_submission_requires_an_explicit_script_and_requests_no_gpu(self):
+        def cpu(*args):
+            return self.command(*args).replace("Gres=gpu:3080:4", "Gres=(null)")
+        with patch.object(gpu,"command",side_effect=cpu) as scheduler:
+            with self.assertRaises(ValueError):
+                gpu.submit(self.root,dict(self.req,gpus=0))
+            first=gpu.submit(self.root,dict(self.req,gpus=0,script="cd files && Rscript ./mean.R"))
+            self.assertEqual(first["resources"]["gpus"],0)
+            self.assertIn("--export=NIL",scheduler.call_args.args)
+            self.assertFalse(any(x.startswith("--gres") for x in scheduler.call_args.args))
+            self.assertEqual(first["idleCheck"]["gpuCapacity"],0)
+
     def test_busy_draining_or_queued_node_cannot_submit(self):
         for src,dst in (("State=IDLE","State=MIXED"),("State=IDLE","State=IDLE+DRAIN"),("CPUAlloc=0","CPUAlloc=2"),("AllocTRES=","AllocTRES=gres/gpu=1"),("Gres=gpu:3080:4","Gres=(null)"),("node03|3080|idle|up","node03|3080|idle|down")):
             def run(*args):return self.command(*args).replace(src,dst)

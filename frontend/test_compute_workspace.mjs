@@ -100,6 +100,53 @@ test("reopening an older copy reads its actual files without a new upload or job
   assert.deepEqual(ops,["copy-history","list-artifacts","list-artifacts"]);
 });
 
+test("history highlights the interrupted result and continues it without a second submission",async t=>{
+  const snapshot="a".repeat(32),remoteId="b".repeat(32),path="files/large.bin";
+  const ops=[];
+  const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":({op,target})=>{
+    ops.push(op);
+    if(op==="copy-history")return {items:[{snapshot,remoteId,downloads:[path]}]};
+    if(op==="list-artifacts")return {remoteId,artifacts:[{path:"files/small.csv"},{path,bytes:24000000}]};
+    assert.equal(target.snapshot,snapshot);
+    assert.equal(target.artifact,path);
+    return {path,remoteId,name:"large.bin",sha256:"0".repeat(64)};
+  }},Hosts,{initialSection:"ssh"});
+  await v.click("认证测试");await v.submit();await v.click("关闭");
+  await v.click("历史同步");await v.fill("选择历史副本",snapshot);
+  await v.click("继续取回到工程");
+  assert.match(v.box.textContent,/已校验并保存到当前工程/);
+  assert.deepEqual(ops,["copy-history","list-artifacts","fetch-result"]);
+});
+
+test("paused uploads resume the original snapshot, then submit an explicitly confirmed CPU job",async t=>{
+  let resolve;
+  const remoteId="c".repeat(32),files={"data set/mean.R":"f".repeat(64)};
+  const calls=[];
+  const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":({target,op})=>{
+    calls.push(target);
+    assert.equal(op,"migrate");
+    assert.ok(target.chunked);
+    if(calls.length===1)return new Promise(done=>{resolve=()=>done({remoteId,pending:true,totalBytes:10,doneBytes:4});});
+    return {source:"p",remoteId,files};
+  },"lab-resources":p=>({...results[p.args.slurmOp],remoteId})},Hosts,{initialSection:"ssh"});
+  await v.click("认证测试");await v.submit();await v.click("关闭");
+  await v.click("同步工程");await v.click("暂停传输");resolve();await settle();
+  assert.equal(calls.length,1);
+  await v.click("继续传输");
+  assert.equal(calls[1].snapshot,calls[0].snapshot);
+  await v.click("用 Slurm 运行");
+  await v.fill("Slurm 计算节点",proof.node);await v.fill("Slurm 分区",proof.partition);
+  await v.click("提交作业");
+  assert.equal(v.actions().length,0);
+  await v.click("确认提交作业");
+  const extra=v.actions().at(-1).extra;
+  assert.equal(extra.snapshot,calls[0].snapshot);
+  assert.equal(extra.gpus,0);
+  assert.match(extra.script,/Rscript '\.\/data set\/mean\.R'/);
+  await v.click("查询集群");
+  assert.equal(v.actions().at(-1).extra.snapshot,extra.snapshot);
+});
+
 async function screen(t,handlers={},View=Hosts,init={}) {
   const {root,box,find}=mount(t), calls=[];
   const api={

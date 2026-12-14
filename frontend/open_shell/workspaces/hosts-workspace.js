@@ -465,6 +465,7 @@ function HostSession({ project, session, writable = true, request, onNavigateSur
   const queue=useProjectDownloads(pid,request,downloads);
   const managing=initialSection==="ssh";
   const [terminal,setTerminal]=React.useState(null);
+  const [batch,bindBatch]=React.useState(null);
   const terminalPanel=React.useRef(null);
   React.useEffect(()=>{if (terminal) terminalPanel.current?.scrollIntoView?.({block:"nearest"});},[terminal]);
   const {columnPaths, dirMap, selectedItem, preview, closePreview, backTo, selectEntryInColumn,
@@ -833,10 +834,11 @@ function HostSession({ project, session, writable = true, request, onNavigateSur
       h(HostProfiles,{key:profileScope,scope:profileScope,view,request,writable,busy,hostState,reveal:managing}),
       !view.hostError && sshHosts.length>0 && h("section",{className:"sciauto-rail-card space-y-2.5"},
         h("strong",{className:"block text-foreground"},"Slurm 作业与队列"),
-        h(HostScheduler,{pid,chat:cid,request,writable,busy,hosts:sshHosts,auth:view.auth}))),
+        h(HostScheduler,{pid,chat:cid,request,writable,busy,hosts:sshHosts,auth:view.auth,
+          link:batch && view.auth[batch.version] && batch.chat===cid ? batch:null,unlink:()=>bindBatch(null)}))),
 
     writable && pid && !project.personal && !project.title?.startsWith(".personal-") &&
-      h(RemoteWorkflow,{key:profileScope,hosts:sshHosts,auth:view.auth,project,request,queue}),
+      h(RemoteWorkflow,{key:profileScope,hosts:sshHosts,auth:view.auth,project,request,queue,chat:cid,bindBatch}),
     // Reading the terminal inventory may start a local shell. SSH management alone doesn't need it.
     managing && !terminal ? h(Button,{size:"sm",variant:"outline",onClick:()=>view.openTerminal(sshHosts.find(sh=>view.auth[sh.version]))},"打开终端") : h(
       "section",

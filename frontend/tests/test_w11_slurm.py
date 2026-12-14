@@ -72,6 +72,21 @@ class SlurmFlow(TestCase):
         self.enterContext(patch.object(local_ssh_transport, "project_request", transport))
         self.copy = Path(self.lib.ssh_project("fixture", self.version, self.project["id"], "migrate", "")["directory"])
 
+    def test_cpu_job_and_queries_use_selected_snapshot_without_changing_legacy_target(self):
+        key="9"*32
+        snapshot=self.lib.ssh_project("fixture",self.version,self.project["id"],"migrate","",{"snapshot":key})
+        def call(op,job="",**extra):
+            return self.lib.slurm_action("fixture",self.version,self.project["id"],self.session,
+                op,self.scheduler.node,self.scheduler.partition,job,"",dict(extra,snapshot=key))
+        self.assertEqual(call("preflight",gpus=0)["remoteId"],snapshot["remoteId"])
+        for _ in range(2):
+            receipt=call("submit",script="cd files && Rscript ./mean.R",gpus=0)
+            self.assertEqual(receipt["remoteId"],snapshot["remoteId"])
+        self.assertEqual(self.scheduler.effects,[["submit",self.scheduler.node,snapshot["directory"]]])
+        self.assertTrue(call("status","721")["schedulerVerified"])
+        self.assertEqual(self.action("status",job="721")["remoteId"],snapshot["remoteId"])
+        self.assertEqual(self.action("status")["state"],"not-submitted")
+
     def action(self, op, chat=None, job=""):
         return self.lib.slurm_action("fixture", self.version, self.project["id"], chat or self.session,
                                      op, self.scheduler.node, self.scheduler.partition, job, "")

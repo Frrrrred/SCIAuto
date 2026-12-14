@@ -39,7 +39,7 @@ def command(*args):
 
 
 def field(row,name):
-    match=re.search(r"(?:^|\s)"+re.escape(name)+r"=(.*?)(?=\s+[A-Za-z][A-Za-z0-9_]*=|$)",row)
+    match=re.search(r"(?:^|\s)"+re.escape(name)+r"=(.*?)(?=\s+[A-Za-z][A-Za-z0-9_:/]*=|$)",row)
     if not match:raise ValueError("Slurm field unavailable: "+name)
     return match.group(1)
 
@@ -89,7 +89,7 @@ def idle(node, partition, *, allow_mixed=False, req_gpus=1, req_cpus=1, req_mem=
     if tot_gpu is None:
         matches=re.fullmatch(r"gpu:(?:[^:,()]+:)?([0-9]+)(?:\([^)]*\))?",field(row,"Gres"))
         tot_gpu=matches[1] if matches else None
-    gpu=_count(tot_gpu)
+    gpu=0 if not req_gpus and tot_gpu is None else _count(tot_gpu)
     cpu=_count(cfg.get("cpu",optional("CPUTot")))
     mem=_memory_kib(cfg.get("mem",optional("RealMemory")))
     cpu_used=max(_count(field(row,"CPUAlloc")),_count(alloc.get("cpu","0")))
@@ -145,8 +145,10 @@ def save(area,value,name="submission.json"):
 def _normalize_resources(req):
     gpus=_count(req.get("gpus",1))
     cpus=_count(req.get("cpus",1))
-    if not 1<=gpus<=64 or not 1<=cpus<=256:
+    if not 0<=gpus<=64 or not 1<=cpus<=256:
         raise ValueError("GPU 或 CPU 请求超出范围")
+    if not gpus and not req.get("script") and req.get("op")!="gpu-preflight":
+        raise ValueError("纯 CPU 作业需要指定脚本")
     mem = str(req.get("mem") or "512M").strip()
     if not re.fullmatch(r"[1-9][0-9]{0,5}[KMGTP]?", mem, re.I):
         raise ValueError("Slurm 内存规格格式无效")
@@ -270,7 +272,9 @@ def _dispatch(root,area,req,pending,node,partition,res_use):
     base_sbatch = ["sbatch","--parsable","--nodes=1","--ntasks=1",f"--cpus-per-task={res_use['cpus']}",f"--mem={res_use['mem']}"]
     if gres_arg:
         base_sbatch.append(gres_arg)
-    base_sbatch.extend([f"--time={res_use['walltime']}","--nodelist="+node,"--partition="+partition,"--job-name="+title,"--export=NONE",
+    # CPU scripts need no login environment. NONE implicitly tries to reconstruct one.
+    export="--export=NIL" if res_use["gpus"]==0 else "--export=NONE"
+    base_sbatch.extend([f"--time={res_use['walltime']}","--nodelist="+node,"--partition="+partition,"--job-name="+title,export,
                         "--chdir="+str(root),"--output="+str(area/"slurm-%j.log")])
     if req.get("script"):
         response = command(*base_sbatch, str(assets / "custom.sbatch"))
