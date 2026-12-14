@@ -278,6 +278,9 @@ def download_artifact(path: Path, rel_path: str) -> dict:
 
 
 def run_command_task(path: Path, req: dict) -> dict:
+    if req.get("batchScript"):
+        import remote_batch
+        return remote_batch.workstation(path,req)
     raw_cmd = req.get("command")
     if isinstance(raw_cmd, str):
         argv = shlex.split(raw_cmd.strip())
@@ -400,6 +403,26 @@ def workstation_task(path, req, key):
         return {"name": artifact.name, "sha256": digest(raw), "bytes": len(raw), "result": json.loads(raw)}
 
 
+def _log_tail(area, job, limit=16384):
+    """Display bounded output from the selected registered job only."""
+    if not re.fullmatch("[1-9][0-9]*",str(job)):
+        return {}
+    name="slurm-"+str(job)+".log"
+    try:
+        path=area/name
+        flags=os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0)|getattr(os,"O_BINARY",0)
+        before=path.lstat()
+        if before.st_nlink!=1 or not stat.S_ISREG(before.st_mode):
+            return {}
+        with os.fdopen(os.open(path,flags),"rb") as stream:
+            if not os.path.samestat(before,os.fstat(stream.fileno())):
+                return {}
+            stream.seek(max(0,before.st_size-limit))
+            return dict(logTail=stream.read(limit).decode("utf8","replace"),logTruncated=before.st_size>limit)
+    except OSError:
+        return {}
+
+
 def operate(path, req, key):
     checked_dir(path)
     if req["op"] in ("run", "run-command"):
@@ -417,6 +440,14 @@ def operate(path, req, key):
         if req["op"] == "list-artifacts":
             return dict(list_artifacts(path), generation=current[2], role=subject, credentialTag=key[:16])
         owner_only(subject)
+        if req["op"]=="batch-progress":
+            import remote_batch
+            require(req["expected"]==current[2],"stale generation")
+            return remote_batch.progress(path,req["batchScript"])
+        if req["op"] in ("storage-info","clear-cache"):
+            import remote_blocks
+            require(req["expected"]==current[2],"stale generation")
+            return remote_blocks.storage(path,req,json.loads((path/"project.json").read_bytes())["source"])
         if req["op"]=="block-get":
             import remote_blocks
             return dict(remote_blocks.download(path,req,member),generation=current[2],role=subject,credentialTag=key[:16])
@@ -431,6 +462,8 @@ def operate(path, req, key):
             else:
                 result=gpu_slurm.status(path,req) if req["op"]=="gpu-status" else gpu_slurm.submit(path,req,mark_replay=True)
             owned=bool(req.get("sessionScope") and result.get("sessionScope")==req["sessionScope"])
+            if owned and req["op"]=="gpu-status" and result.get("schedulerVerified") is True:
+                result.update(_log_tail(gpu_slurm.directory(path),result.get("jobId")))
             return dict({k:v for k,v in result.items() if k!="sessionScope"},sessionOwned=owned)
 
         require(req["op"] in ("grant", "revoke"), "unknown operation")
@@ -460,24 +493,38 @@ def dispatch(home, req):
     return operate(path, req, key)
 
 
-def main():
-    os.umask(0o077)
+def _answer(raw,transfer=False):
     req={}
     try:
-        raw = sys.stdin.buffer.read(2*LIMIT+1)
         require(len(raw) <= 2*LIMIT, "request too large")
         req = json.loads(raw.decode("utf8"))
+        if transfer:
+            require(req["op"] in ("block-plan","block-put","block-finish","block-get"),"not a transfer")
         reply = {"ok": dict(dispatch(Path.home(), req), intent=req["intent"])}
     except GrantDenied as exc:
         reply = {"error": "access-denied", "generation": exc.generation, "intent": req["intent"], "host": socket.gethostname(),
                  "credentialTag": digest(req["credential"].encode("ascii"))[:16]}
     except (ValueError, OSError, KeyError, sqlite3.Error, TypeError, subprocess.TimeoutExpired) as exc:
         reply = {"error": "invalid-project-or-task", "kind": type(exc).__name__}
+        if isinstance(exc,ValueError) and str(exc).startswith("远端缓存"):
+            reply["detail"]=str(exc)
         if isinstance(exc,ValueError) and str(exc).startswith("集群计算请使用"):
             reply["detail"]="这台主机使用集群调度。请选择「用 Slurm 运行」，填写计算节点和分区后提交。"
-        if isinstance(exc,ValueError) and isinstance(req,dict) and str(req.get("op","")).startswith("gpu-"):
+        if isinstance(exc,ValueError) and isinstance(req,dict) and (req.get("batchScript") or str(req.get("op","")).startswith("gpu-")):
             reply["detail"]=str(exc)[:400]
-    sys.stdout.buffer.write(encoded(reply))
+    return encoded(reply)
+
+
+def main():
+    os.umask(0o077)
+    if sys.argv[1:]!=["--transfer"]:
+        sys.stdout.buffer.write(_answer(sys.stdin.buffer.read(2*LIMIT+1)))
+        return
+    while raw:=sys.stdin.buffer.readline(2*LIMIT+2):
+        if not raw.endswith(b"\n"):
+            return
+        sys.stdout.buffer.write(_answer(raw[:-1],True)+b"\n")
+        sys.stdout.buffer.flush()
 
 
 if __name__ == "__main__":

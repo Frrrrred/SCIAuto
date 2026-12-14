@@ -17,6 +17,13 @@ from workbench.project import Busy
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS remote_transfer(
     intent TEXT NOT NULL, item TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(intent,item))"""
+PLAN = """CREATE TABLE IF NOT EXISTS remote_upload_plan(
+    intent TEXT NOT NULL, seq INTEGER NOT NULL, digest TEXT NOT NULL, path TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL, length INTEGER NOT NULL, PRIMARY KEY(intent,seq))"""
+PAGE_PARTS=32
+PAGES="""CREATE TABLE IF NOT EXISTS remote_download_pages(
+    intent TEXT NOT NULL, item TEXT NOT NULL, page INTEGER NOT NULL, receipt TEXT NOT NULL,
+    PRIMARY KEY(intent,item,page))"""
 
 
 def scan_file(fd):
@@ -111,15 +118,53 @@ class Transfer:
 
     def exchange(self,op,**extra):
         args=projects.request_for(op,self.record)
+        args["_streamScope"]=self.scope
         args.update(extra)
         return ssh.project_request(self.row,self.password,args)
 
-    def commit(self,old,state,publish=None):
+    def receipts(self,state):
+        """Expand the short cursor only at publication or invalidation."""
+        if not state.get("pages"):
+            return state
+        parts,proofs=[],{}
+        with self.checked() as (db,_):
+            rows=db.execute("""SELECT page,receipt FROM remote_download_pages
+                               WHERE intent=? AND item=? ORDER BY page""",(self.intent,self.item))
+            for expected,(number,raw) in enumerate(rows):
+                if number!=expected:
+                    raise Busy("取回记录有变化，请刷新进度")
+                receipt=json.loads(raw)
+                parts.extend(receipt["parts"])
+                proofs.update(receipt["proofs"])
+        return dict(state,parts=parts+state["parts"],proofs={**proofs,**state.get("proofs",{})})
+
+    def page(self,db,old,state):
+        if not self.item:
+            return state
+        pages=(old or {}).get("pages",0)
+        if state is None:
+            if pages:
+                db.execute("DELETE FROM remote_download_pages WHERE intent=? AND item=?",(self.intent,self.item))
+            return None
+        if len(state["parts"])>=PAGE_PARTS:
+            db.execute(PAGES)
+            raw=json.dumps(dict(parts=state["parts"],proofs=state["proofs"]),separators=(",",":"))
+            db.execute("INSERT INTO remote_download_pages VALUES(?,?,?,?)",(self.intent,self.item,pages,raw))
+            return dict(state,parts=[],proofs={},pages=pages+1)
+        return dict(state,pages=pages)
+
+    def commit(self,old,state,publish=None,plan=None):
         with self.checked() as (db,_):
             if load(db,self.intent,self.item)!=old:
                 raise Busy("同步进度已更新，请继续上一次传输")
             if publish:
                 publish()
+            state=self.page(db,old,state)
+            if not self.item and (plan is not None or state is None):
+                db.execute(PLAN)
+                db.execute("DELETE FROM remote_upload_plan WHERE intent=?",(self.intent,))
+                if plan is not None:
+                    db.executemany("INSERT INTO remote_upload_plan VALUES(?,?,?,?,?,?)",plan)
             if state is None:
                 db.execute("DELETE FROM remote_transfer WHERE intent=? AND item=?",(self.intent,self.item))
             else:
@@ -132,8 +177,9 @@ class Transfer:
         if state and state.get("scope")!=self.scope:
             if self.item:
                 from local_remote_result import _discard
+                expanded=self.receipts(state)
                 self.commit(state,None)
-                _discard(self,state)
+                _discard(self,expanded)
                 raise Busy("主机配置或工程授权已改变，请重新取回文件")
             raise Busy("主机配置或工程授权已改变，请新建同步")
         if not self.item and (not state or not state["missing"]):
@@ -163,20 +209,37 @@ class Transfer:
             raise ValueError("远程文件清单不完整")
         total=sum(item["size"] for item in files.values())
         reused=total-sum(positions[k][2] for k in missing)
-        state=dict(signature=stamp(current),files=files,missing=missing,total=total,reused=reused,sent=0)
+        state=dict(signature=stamp(current),cursor=0,missing=len(missing),total=total,reused=reused,sent=0)
         if previous:
             if not missing or previous.get("repair"):
                 raise Busy("远端缓存反复丢失，请检查服务器可用空间后新建同步")
             state.update(repair=True,priorSent=previous["sent"])
-        self.commit(previous,state)
+        plan=((self.intent,i,key,*positions[key]) for i,key in enumerate(missing))
+        self.commit(previous,state,plan=plan)
         return progress(state)
 
+    def batch(self,state):
+        if "files" in state:  # Finish transfers created by earlier versions.
+            return read_batch(self.source,index(state["files"]),state["missing"])
+        with self.checked() as (db,_):
+            rows=db.execute("""SELECT digest,path,byte_offset,length FROM remote_upload_plan
+                               WHERE intent=? AND seq>=? ORDER BY seq LIMIT 256""",
+                            (self.intent,state["cursor"]))
+            positions={key:(path,offset,size) for key,path,offset,size in rows}
+        if not positions:
+            raise Busy("缺少文件传输记录，请新建同步")
+        return read_batch(self.source,positions,positions)
+
     def send(self,state):
-        blocks,size=read_batch(self.source,index(state["files"]),state["missing"])
+        blocks,size=self.batch(state)
         ack=self.exchange("block-put",source=self.source.id,blocks=blocks)
         if ack.get("stored")!=list(blocks) or ack.get("bytes")!=size:
             raise ValueError("未确认同步进度，请继续传输")
-        next_state=dict(state,missing=state["missing"][len(blocks):],sent=state["sent"]+size)
+        next_state=dict(state,sent=state["sent"]+size)
+        if "files" in state:
+            next_state["missing"]=state["missing"][len(blocks):]
+        else:
+            next_state.update(missing=state["missing"]-len(blocks),cursor=state["cursor"]+len(blocks))
         self.commit(state,next_state)
         return progress(next_state)
 

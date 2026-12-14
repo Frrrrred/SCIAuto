@@ -8,6 +8,9 @@ import subprocess
 import json
 import hashlib
 import shlex
+import sys
+import local_block_channel
+from local_block_channel import close_block_channels
 
 from local_subagents import InvalidProfile
 import local_ssh_trust as trust
@@ -22,14 +25,11 @@ class RemoteProjectDenied(PermissionError):
 
 def _client_binary():
     if os.name == "nt":
-        system = Path(os.environ["SystemRoot"]) / "System32/OpenSSH/ssh.exe"
-        if system.is_file():
-            return system, True
-        git = shutil.which("git.exe")
-        fallback = Path(git).parent.parent / "usr/bin/ssh.exe" if git else None
-        if fallback and fallback.is_file():
-            return fallback, False
-        raise InvalidProfile("请在 Windows 设置的「可选功能」中添加 OpenSSH 客户端。")
+        from frontend import windows_ssh_client
+        binary, source = windows_ssh_client.selected()
+        if binary:
+            return binary, source != "git"
+        raise InvalidProfile(windows_ssh_client.GUIDE)
     binary = shutil.which("ssh")
     if not binary:
         raise InvalidProfile("本机没有找到 OpenSSH 客户端")
@@ -173,22 +173,32 @@ def portable_module(name):
 
 
 def project_request(row,password,request):
+    request=dict(request)
+    scope=request.pop("_streamScope",None)
     program=Path(__file__).with_name("remote_project_runtime.py").read_bytes()
-    if request["op"].startswith("block-"):
+    if request["op"].startswith("block-") or request["op"] in ("storage-info","clear-cache"):
         program=portable_module("remote_blocks")+program
     if request["op"].startswith("gpu-") or request["op"] in ("run","run-command"):
         shared=portable_module("slurm_policy")
         program=shared+(portable_module("gpu_slurm") if request["op"].startswith("gpu-") else b"")+program
-    if request["op"]=="gpu-submit" and not request.get("script"):
+    if request.get("batchScript") or request["op"]=="batch-progress":
+        import remote_batch
+        program=remote_batch.portable()+program
+        if request["op"] in ("gpu-submit","run-command"):
+            request=remote_batch.attach(request)
+    if request["op"]=="gpu-submit" and not request.get("script") and not request.get("batchScript"):
         from gpu_worker import KERNEL
         worker=shared.decode("ascii")+Path(__file__).with_name("gpu_worker.py").read_text(encoding="utf8")
         request=dict(request,worker=worker,kernelSha256=hashlib.sha256(KERNEL).hexdigest())
     loader="import sys; r=sys.stdin.buffer; exec(compile(r.read(int(r.readline())), '<SCIAuto>', 'exec'))"
-    frame=str(len(program)).encode("ascii")+b"\n"+program+json.dumps(request).encode("ascii")
-    timeout=600 if request["op"] in ("block-plan","block-finish","block-get") else 45
+    timeout=600 if request["op"] in ("block-plan","block-finish","block-get","storage-info","clear-cache") or request.get("batchScript") else 45
     if request["op"]=="run-command":
         timeout=max(45,min(3600,int(request.get("timeoutSec") or 120))+30)
-    raw=exchange(row,password,"python3 -I -c "+shlex.quote(loader),frame,timeout)
+    command="python3 -I -c "+shlex.quote(loader)
+    if scope and row.get("_trustedKey") and request["op"] in ("block-plan","block-put","block-finish","block-get"):
+        return local_block_channel.transfer(sys.modules[__name__],row,password,scope,request,program,command,timeout)
+    frame=str(len(program)).encode("ascii")+b"\n"+program+json.dumps(request).encode("ascii")
+    raw=exchange(row,password,command,frame,timeout)
     return project_reply(request,raw)
 
 

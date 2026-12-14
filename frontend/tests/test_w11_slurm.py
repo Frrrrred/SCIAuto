@@ -83,6 +83,15 @@ class SlurmFlow(TestCase):
             receipt=call("submit",script="cd files && Rscript ./mean.R",gpus=0)
             self.assertEqual(receipt["remoteId"],snapshot["remoteId"])
         self.assertEqual(self.scheduler.effects,[["submit",self.scheduler.node,snapshot["directory"]]])
+        output=Path(snapshot["directory"])/".sciauto-gpu"/"slurm-721.log"
+        output.write_bytes(b"old-data"+b"x"*18000+b"final line")
+        seen=call("status","721")
+        self.assertTrue(seen["logTail"].endswith("final line"))
+        self.assertNotIn("old-data",seen["logTail"])
+        self.assertTrue(seen["logTruncated"])
+        other=self.lib.slurm_action("fixture",self.version,self.project["id"],self.other,
+            "status","","","721","",dict(snapshot=key))
+        self.assertNotIn("logTail",other)
         self.assertTrue(call("status","721")["schedulerVerified"])
         self.assertEqual(self.action("status",job="721")["remoteId"],snapshot["remoteId"])
         self.assertEqual([str(job["jobId"]) for job in call("queue")["jobs"]],["721"])

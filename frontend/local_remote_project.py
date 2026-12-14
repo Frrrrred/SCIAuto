@@ -225,7 +225,7 @@ def scoped_request(profile,lease,row,source,source_lease,record,op,password,targ
     args = _request_args(source,source_lease,record,op,target,chat)
     # Queries and long-running commands must not monopolize either SQLite writer.
     # Recheck both leases, host version and project binding before publishing a result.
-    split = op in ("run", "run-command", "gpu-status", "gpu-preflight")
+    split = op in ("run", "run-command", "gpu-status", "gpu-preflight", "batch-progress", "storage-info")
     if split:
         with profile.transaction(write=True) as config, source.transaction() as db:
             check_scope(profile, lease, config, row, source, source_lease, db, record, op)
@@ -285,7 +285,8 @@ def _job_history(library, project, chat, alias, version, snapshot=None):
             return dict(jobs=jobs, source="session-history", schedulerVerified=False)
 
 
-_RESOURCES = {"script", "gpus", "cpus", "mem", "walltime", "allowMixed", "allowMultiple"}
+_RESOURCES = {"script", "gpus", "cpus", "mem", "walltime", "allowMixed", "allowMultiple",
+              "batchScript", "batchAttempt", "resumeJob"}
 
 
 def _job_target(op, job, node, partition, extra):
@@ -321,7 +322,7 @@ def slurm_action(library,alias,version,project,chat,op,node,partition,job,passwo
 def snapshot_target(project,op,target,chat=None):
     if not isinstance(target,dict) or "snapshot" not in target:
         return project,target
-    if op not in ("migrate","list-artifacts","run-command","download-artifact","fetch-result") and not (chat and op.startswith("gpu-")):
+    if op not in ("migrate","list-artifacts","run-command","download-artifact","fetch-result","storage-info","clear-cache","batch-progress") and not (chat and op.startswith("gpu-")):
         raise ValueError("该操作不支持工程快照")
     options=dict(target)
     snapshot=options.pop("snapshot")
@@ -331,23 +332,31 @@ def snapshot_target(project,op,target,chat=None):
 
 def remote_action(library,alias,version,project,op,password,target=None,chat=None):
     permitted=(
-        op in DOWNLOADS
+        op in DOWNLOADS or op in ("storage-info","clear-cache","batch-progress")
         or op in ("copy-history","migrate","run","run-command","list-artifacts","download-artifact","reader-download-artifact","grant","revoke","gpu-status","fetch-result")
     )
     if not (permitted or (op=="gpu-submit" and target) or (chat and op in ("gpu-preflight","gpu-cancel"))):
         raise ValueError("未知远端工程操作")
     token(project)
     source_key,target=snapshot_target(project,op,target,chat)
+    if op in ("storage-info","clear-cache","batch-progress") and source_key==project:
+        raise ValueError("请选择工程副本")
     if target is not None:
         allowed={
-            "migrate":{"chunked"},"fetch-result":{"artifact"},
-            "run-command":{"command","timeoutSec"}, "download-artifact":{"artifact","path"}, "reader-download-artifact":{"artifact","path"},
+            "migrate":{"chunked"},"fetch-result":{"artifact"},"clear-cache":{"confirmation"},"batch-progress":{"batchScript"},
+            "run-command":{"command","timeoutSec","batchScript","batchAttempt"}, "download-artifact":{"artifact","path"}, "reader-download-artifact":{"artifact","path"},
             "gpu-preflight":{"node","partition","gpus","cpus","mem","walltime","script","allowMixed","allowMultiple"},
-            "gpu-submit":{"node","partition","gpus","cpus","mem","walltime","script","allowMixed","allowMultiple"},
+            "gpu-submit":{"node","partition",*_RESOURCES},
             "gpu-status":{"jobId"}, "gpu-cancel":{"jobId"}}
         if not isinstance(target,dict) or not target.keys()<=allowed.get(op,set()):
             raise ValueError("远端工程操作参数无效")
         target=dict(target)
+        if op in ("run-command","gpu-submit") and target.keys() & {"batchScript","batchAttempt","resumeJob"}:
+            if source_key==project or not target.get("batchScript") or not target.get("batchAttempt"):
+                raise ValueError("请从已同步的副本选择批次脚本")
+            token(target["batchAttempt"])
+            if op=="gpu-submit" and (not chat or {"script","allowMultiple"} & target.keys()):
+                raise ValueError("请使用原会话中的批次作业入口")
         if "path" in target:
             target["artifact"]=target.pop("path")
         for key in ("allowMixed","allowMultiple"):
@@ -371,6 +380,8 @@ def remote_action(library,alias,version,project,op,password,target=None,chat=Non
                     token(linked[0].split(":",1)[1])
                     source_key=linked[0]
             record=binding(db,source_key,row,op)
+            if op=="clear-cache" and any(r["pending"] for r in copy_history(db,project,row)["items"]):
+                raise Busy("还有未完成的同步，请先继续同步后再清理")
         if op=="fetch-result" or (op=="migrate" and target and target.get("chunked") is True):
             from local_remote_blocks import Transfer
             if source_key==source.id:

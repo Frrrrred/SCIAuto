@@ -74,8 +74,51 @@ def exchange(home, req):
     return store(folder, req["blocks"])
 
 
+def _cache_entries(directory):
+    for name in sorted(os.listdir(directory)):
+        if not re.fullmatch("[0-9a-f]{64}",name):
+            continue
+        st=os.stat(name,dir_fd=directory,follow_symlinks=False)
+        if stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_size<=BLOCK:
+            yield name,st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
+
+
+def _tree_bytes(folder):
+    total=0
+    for base,_,files in os.walk(folder,followlinks=False):
+        for leaf in files:
+            st=(Path(base)/leaf).lstat()
+            if stat.S_ISREG(st.st_mode):
+                total+=st.st_size
+    return total
+
+
+def storage(path,req,source):
+    """Account only for managed blocks, never remove a snapshot or a job output."""
+    folder=cache(path.parent,source)
+    if os.name!="posix":
+        raise ValueError("远端缓存管理需要 Linux 或 macOS 主机")
+    fd=os.open(folder,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        entries=list(_cache_entries(fd))
+        token=sha(repr((source,req["intent"],entries)).encode("ascii"))
+        total=sum(row[3] for row in entries)
+        if req["op"]=="storage-info":
+            return dict(blocks=len(entries),cacheBytes=total,snapshotBytes=_tree_bytes(path/"files"),confirmation=token)
+        checked(req.get("confirmation")==token,"远端缓存已变化，请重新查看空间后确认")
+        for name,dev,ino,size,modified,changed in entries:
+            st=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            checked((st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)==
+                    (dev,ino,size,modified,changed),"远端缓存已变化，请重新查看空间")
+            os.unlink(name,dir_fd=fd)
+        return dict(removedBytes=total,blocks=len(entries))
+    finally:
+        os.close(fd)
+
+
 def assemble(root, req, member):
     folder = cache(root.parents[2], req["manifest"]["source"])
+    blank = bytes(BLOCK)
     root.mkdir()
     for name in req["manifest"]["directories"]:
         member(root, name).mkdir(parents=True,exist_ok=True)
@@ -85,13 +128,20 @@ def assemble(root, req, member):
         dest.parent.mkdir(parents=True,exist_ok=True)
         digest = hashlib.sha256()
         with dest.open("xb") as output:
+            previous = object()
             for key in item["blocks"]:
-                try:
-                    raw = read_block(folder,key)
-                except (ValueError, OSError) as error:
-                    raise MissingBlock(key) from error
-                output.write(raw)
+                if key != previous:
+                    try:
+                        raw = read_block(folder,key)
+                    except (ValueError, OSError) as error:
+                        raise MissingBlock(key) from error
+                    previous, zeros = key, raw == blank
+                if zeros:
+                    output.seek(len(raw),os.SEEK_CUR)
+                else:
+                    output.write(raw)
                 digest.update(raw)
+            output.truncate()
         checked(digest.hexdigest()==item["sha256"] and dest.stat().st_size==item["size"],"corrupt snapshot")
         hashes[name]=digest.hexdigest()
     return hashes

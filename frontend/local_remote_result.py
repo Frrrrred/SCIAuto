@@ -147,8 +147,9 @@ def receive(transfer,prior):
     except _Restart as exc:
         if prior:
             # A concurrent download may already have advanced past our receipt.
+            expanded=transfer.receipts(prior)
             transfer.commit(prior, None)
-            _discard(transfer, prior)
+            _discard(transfer, expanded)
         raise Busy(f"{exc}，本次下载已停止。请再次点击取回，从头下载。") from exc
 
 
@@ -177,6 +178,7 @@ def _receive(transfer, prior, name):
         if result["pending"]:
             transfer.commit(prior,updated)
             return result
+        updated=transfer.receipts(dict(updated,pages=state.get("pages",0)))
         transfer.commit(prior,None,lambda:publish(transfer,updated,name,result))
     except BaseException:
         _discard(transfer, current)
