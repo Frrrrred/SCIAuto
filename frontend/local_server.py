@@ -962,6 +962,28 @@ def _source_desktop_integrations(server, url, library, args):
             bridge.close()
 
 
+def _serve(server):
+    import signal
+    from threading import current_thread, main_thread
+
+    container = os.name == "posix" and os.environ.get("SCIAUTO_CONTAINER_MODE") == "1"
+    previous = None
+    if container and current_thread() is main_thread():
+        # Leave the blocking server loop before doing any file I/O.
+        previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        if container:
+            from workbench.program_recovery import revoke_container_resumes
+            revoke_container_resumes()
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
 def main():
     from workbench.models import ensure_agy_gateway
 
@@ -1003,10 +1025,7 @@ def main():
                 open_ego(url)
             print("正在使用 ego 打开 SCIAuto。按 Ctrl+C 退出。")
         sys.stdout.flush()
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
+        _serve(server)
     library.wait_for_exit()
 
 

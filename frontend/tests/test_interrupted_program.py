@@ -67,8 +67,10 @@ class InterruptedProgram(TestCase):
         self.root, self.pid = Path(info["workdir"]), info["id"]
         self.chat = self.lib.new_chat(self.pid)["id"]
         (self.root/"seed.txt").write_text("19")
-        self.is_r = self._testMethodName == "test_r_resumes_only_after_interpreter_exit"
+        self.is_r = self._testMethodName in (
+            "test_r_resumes_only_after_interpreter_exit", "test_container_sigterm_revokes_live_r_resume")
         if self.is_r:
+            self.enterContext(patch.dict(os.environ, SCIAUTO_CONTAINER_MODE="1"))
             enable_sandbox(self)
         node = dict(id="mc",tool="sciauto_run_r" if self.is_r else "sciauto_run_python",inputs=["seed.txt"],
                     args=dict(code=R_CODE if self.is_r else CODE,checkpoint_id="study"))
@@ -91,7 +93,7 @@ class InterruptedProgram(TestCase):
         self.assertEqual(node["retries"],0)
         self.assertIs(node["canRecoverInterrupted"],True)
 
-    def interrupt(self):
+    def interrupt(self, *, stop=False):
         if os.name != "nt" and not self.is_r:
             self.skipTest("Windows Job stops the interpreter together with the desktop")
         child = subprocess.Popen([sys.executable,"-B","-m","frontend.tests.test_interrupted_program",
@@ -106,9 +108,13 @@ class InterruptedProgram(TestCase):
             self.assertIsNone(child.poll())
             self.assertTrue(list(execution_policy.control_directory(self.root).glob("resume-*.json")))
             if self.is_r:
-                child.kill()
+                if stop:
+                    child.terminate()
+                else:
+                    child.kill()
                 child.wait(timeout=5)
-                self.assertEqual(self.reopen()["state"], "active")
+                if not stop:
+                    self.assertEqual(self.reopen()["state"], "active")
         finally:
             if self.is_r:
                 try:
@@ -129,6 +135,14 @@ class InterruptedProgram(TestCase):
         self.assertNotIn("step 2", result["stdout"])
         self.assertIn("step 3", result["stdout"])
         self.assertIn("result 15", result["stdout"])
+
+    def test_container_sigterm_revokes_live_r_resume(self):
+        if os.name != "posix" or not shutil.which("Rscript"):
+            self.skipTest("requires a POSIX scientific sandbox with R")
+        self.interrupt(stop=True)
+        self.assertEqual(self.reopen()["restored"], [])
+        self.assertTrue((self.home / "vault" / "program-stop").is_file())
+        self.assertNotIn("mc", dag.load_workflow_state(self.root, "series")["done"])
 
     def test_interrupted_desktop_reopens_only_the_approved_node_once(self):
         self.interrupt()
@@ -183,5 +197,17 @@ class InterruptedProgram(TestCase):
 if __name__=="__main__":
     owner = TestCase()
     if sys.argv[4] == "r":
+        from threading import Thread
+        from local_server import _serve
         enable_sandbox(owner)
-    dispatch(*sys.argv[1:4],True)
+
+        class OfflineServer:
+            def serve_forever(self):
+                # Exercise the real signal boundary without listening on any ports.
+                task = Thread(target=dispatch, args=(*sys.argv[1:4], True), daemon=True)
+                task.start()
+                task.join(timeout=30)
+
+        _serve(OfflineServer())
+    else:
+        dispatch(*sys.argv[1:4],True)

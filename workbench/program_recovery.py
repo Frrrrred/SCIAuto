@@ -10,7 +10,7 @@ import sys
 from threading import Event, Thread
 from uuid import uuid4
 
-from sciauto.fs_atomic import atomic_write_json
+from sciauto.fs_atomic import atomic_write_bytes, atomic_write_json
 from . import container_rpc, dag_receipts, execution_policy, hooks, identity, program_checkpoint as checkpoints
 from .provenance import workspace_vault_dir
 
@@ -73,14 +73,29 @@ def _settle_original_guard(program, receipt):
         _settle_guard(marker, data["backupDir"])
 
 
+_container_stopping = Event()
+
+
+def revoke_container_resumes():
+    """Persist an intentional shutdown before the science container is stopped."""
+    _container_stopping.set()
+    atomic_write_bytes(hooks.get_host_vault_root() / "program-stop", os.urandom(32))
+
+
 def _stop_generation():
-    url = os.environ.get("SCIAUTO_BROWSER_URL_FILE")
-    if not url:
+    if os.environ.get("SCIAUTO_CONTAINER_MODE") == "1":
+        marker = hooks.get_host_vault_root() / "program-stop"
+    elif url := os.environ.get("SCIAUTO_BROWSER_URL_FILE"):
+        marker = Path(url).with_name("program-stop")
+    else:
         return ""
     try:
-        return hashlib.sha256(Path(url).with_name("program-stop").read_bytes()).hexdigest()
+        generation = hashlib.sha256(marker.read_bytes()).hexdigest()
     except FileNotFoundError:
-        return ""
+        generation = ""
+    if _container_stopping.is_set():
+        raise ValueError("工作台正在停止，暂停自动续算。")
+    return generation
 
 
 def _scope(ctx, control):
