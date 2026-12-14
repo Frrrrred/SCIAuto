@@ -51,6 +51,7 @@ class TerminalLifetime(unittest.TestCase):
         raw = "数据".encode()
         child = terminal.Session.__new__(terminal.Session)
         child._append_chunk = Mock()
+        child._remote_pipe = False
         child._pty_master = 100
         with patch.object(os, "read", side_effect=[raw[:1], raw[1:4], raw[4:], b""]):
             child.collect()
