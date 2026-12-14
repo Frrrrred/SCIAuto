@@ -1,6 +1,7 @@
 """User-owned connection profiles consumed by Windows OpenSSH."""
 import re
 import local_ssh_transport
+import local_ssh_trust as trust
 from uuid import uuid4
 import local_subagents as profiles
 from workbench import turns
@@ -41,8 +42,10 @@ def save(project,lease,version,fields):
                                    ON CONFLICT(alias) DO NOTHING""", fields)
         else:
             profiles.token(version)
+            previous = selected(db, fields["alias"], version)
             changed=db.execute("""UPDATE ssh_hosts SET user=:user,hostName=:hostName,port=:port,note=:note,version=:version
                                   WHERE alias=:alias AND version=:previous""",fields|{"previous":version})
+            trust.forget_unused(db, previous)
         profiles.changed(changed)
         return fields
 
@@ -51,7 +54,12 @@ def selected(db,alias,version):
     profiles.token(version)
     if turns.exists(db,"ssh_hosts"):
         row=db.execute(f"SELECT {PROFILE_COLUMNS} FROM ssh_hosts WHERE alias=? AND version=?",(alias,version)).fetchone()
-        if row:return dict(row)
+        if row:
+            profile = dict(row)
+            pin = trust.stored(db, profile)
+            if pin:
+                profile["_trustedKey"] = pin
+            return profile
     raise Busy("服务器已修改或移除，请刷新")
 
 
@@ -66,13 +74,23 @@ def identify(row,password=""):
     return identity_reply(local_ssh_transport.hostname(row,password))
 
 
-def identity(project,lease,alias,version,password=""):
+def identity(project,lease,alias,version,password="",lib=None):
     def current():
         with project.transaction() as db:
             project.authorize(db,lease,"manage")
             return selected(db,alias,version)
     row=current()
-    host=identify(row,password)
+    try:
+        host=identify(row,password)
+    except trust.UnknownHost as error:
+        if "_trustedKey" in row or lib is None:
+            raise profiles.InvalidProfile("主机与已确认的指纹不匹配，连接已停止。请联系管理员核对。") from error
+        program = local_ssh_transport.client(password)[0]
+        key = trust.read_public_key(program, row, error.kind)
+        with lib.remote_terminals.lock:
+            if current() != row:
+                raise Busy("主机信息已变更，请重新测试连通。")
+            return trust.remember(lib.ssh_challenges, row, key)
     current()
     return {"alias":row["alias"],"version":row["version"],"host":host}
 
@@ -87,6 +105,7 @@ def export(project,lease,alias,version):
 def remove(project,lease,alias,version):
     with project.transaction(write=True) as db:
         project.authorize(db,lease,"manage")
-        selected(db,alias,version)
+        row = selected(db,alias,version)
         db.execute("DELETE FROM ssh_hosts WHERE alias=? AND version=?",(alias,version))
+        trust.forget_unused(db, row)
     return {"removed":True}

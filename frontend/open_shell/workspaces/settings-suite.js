@@ -419,6 +419,7 @@ async function removeHost(s,{alias,version}) {
 async function identify(s,{alias,version}) {
   s.update({active:null});
   const ack=await s.request("ssh-identity",{alias,version,password:""});
+  if (ack?.confirmation) throw Error("首次连接请前往「SSH 主机」，选择「认证测试」并核对指纹。");
   if (ack?.version!==version || ack.alias!==alias || !filled(ack.host))
     throw Error("连通回执不符，请刷新核对");
   return {active:version,banner:notice(alias+" 连通正常（"+ack.host+"）")};

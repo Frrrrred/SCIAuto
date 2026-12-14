@@ -40,20 +40,43 @@ function authenticated(profile,res) {
   return res?.version===profile.version && res.alias===profile.alias && typeof res.host==="string" && res.host;
 }
 
+function checkedOffer(host,result) {
+  const c=result.confirmation;
+  if (result.alias!==host.alias || result.version!==host.version ||
+      c.hostName!==host.hostName || c.port!==host.port || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(c.fingerprint) ||
+      !/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))$/.test(c.algorithm))
+    throw Error("主机指纹回执不符，请重新核对主机。");
+  return c;
+}
+
+async function confirmHost(request,{alias,version},fingerprint) {
+  const saved=await request("ssh-confirm-host",{alias,version,fingerprint});
+  if (saved?.alias!==alias || saved.version!==version || saved.fingerprint!==fingerprint)
+    throw Error("无法确认指纹已保存，请重新测试连通。");
+}
+
 function useVerification({hostItem,request,onVerified}) {
   const [secret,setSecret]=React.useState("");
   const [state,set]=React.useState({});
   const guard=React.useRef({live:false,busy:false}).current;
   React.useLayoutEffect(()=>{guard.live=true;return ()=>{guard.live=false;};},[]);
-  async function verifyAuth(e) {
+  async function verifyAuth(e,approved=false) {
     e.preventDefault();
-    if (!guard.live || guard.busy) return;
+    if (!guard.live || guard.busy || !!state.offer!==approved) return;
     guard.busy=true;
     set({busy:true});
     try {
       const {alias,version}=hostItem;
+      if (approved) {
+        await confirmHost(request,hostItem,state.offer.fingerprint);
+        if (!guard.live) return;
+      }
       const result=await request("ssh-identity",{alias,version,password:secret});
       if (!guard.live) return;
+      if (result?.confirmation && !approved) {
+        set({offer:checkedOffer(hostItem,result)});
+        return;
+      }
       if (!authenticated(hostItem,result)) throw Error("主机连通回执不符");
       set({result});
       onVerified(hostItem,secret,result);
@@ -64,23 +87,36 @@ function useVerification({hostItem,request,onVerified}) {
       guard.busy=false;
     }
   }
-  return {...state,secret,setSecret,verifyAuth};
+  return {...state,secret,setSecret,verifyAuth,accept:e=>verifyAuth(e,true)};
+}
+
+function FingerprintReview({offer,accept,onClose}) {
+  return h("div",{className:"space-y-3 text-xs","data-ssh-host-review":"true"},
+    h("p",null,"首次连接这台主机。请向管理员或通过服务器控制台核对下方指纹。"),
+    h("div",{className:"rounded-xl border p-3 space-y-1.5"},
+      h("strong",null,offer.hostName+":"+offer.port),
+      h("p",{className:"text-muted-foreground"},offer.algorithm),
+      h("code",{className:"block break-all font-mono",style:{userSelect:"all"}},offer.fingerprint)),
+    h("p",{className:"text-muted-foreground"},"确认后，工作台会记住此地址和端口的指纹。指纹变化时会停止连接。"),
+    h("div",{className:"flex justify-end gap-2"},
+      h(Button,{type:"button",size:"sm",variant:"ghost",onClick:onClose},"取消"),
+      h(Button,{type:"button",size:"sm",variant:"default",onClick:accept},"确认指纹并连接")));
 }
 
 function SshPasswordAuthModal(props) {
   const {hostItem,onClose}=props;
-  const {busy,err,result,secret,setSecret,verifyAuth}=useVerification(props);
+  const {busy,err,result,secret,setSecret,verifyAuth,offer,accept}=useVerification(props);
   return h(
     ModalDialog,
     {
       open: true,
-      title: `SSH 主机认证与连通测试 · ${hostItem.alias}`,
+      title: offer ? "确认主机指纹" : `SSH 主机认证与连通测试 · ${hostItem.alias}`,
       subtitle: `${hostItem.user}@${hostItem.hostName}:${hostItem.port || 22}`,
       maxWidth: "30rem",
       dataAttr: "data-ssh-auth-modal",
       onClose,
     },
-    h(
+    offer ? h(FingerprintReview,{offer,accept,onClose}) : h(
       "form",
       { onSubmit: verifyAuth, className: "space-y-3 text-xs" },
       err && h("p", { role: "alert", className: "rounded-lg px-2.5 py-1.5 sciauto-banner-error" }, err),
@@ -91,12 +127,13 @@ function SshPasswordAuthModal(props) {
           h("strong", { className: "block" }, `✓ ${hostItem.alias} 认证与连通正常`),
           h("span",{className:"font-mono text-[11px]"},"主机标识 "+result.host),
         ),
-      h(
+      !result && h(
         "label",
         { className: "sciauto-field" },
-        h("span", null, "SSH 登录密码或私钥口令（仅用于本次会话内存认证，不落盘；免密公钥可留空）"),
+        h("span", null, "登录密码仅用于当前会话。使用免密公钥时留空。"),
         h("input", {
           type: "password",
+          disabled:busy,
           "aria-label": "SSH 密码或私钥口令",
           value: secret,
           onChange: (e) => setSecret(e.target.value),
@@ -108,7 +145,7 @@ function SshPasswordAuthModal(props) {
         "div",
         { className: "flex justify-end gap-2" },
         h(Button, { type: "button", size: "sm", variant: "ghost", onClick: onClose }, "关闭"),
-        h(Button, { type: "submit", size: "sm", variant: "default", disabled: busy, className: "rounded-full" }, busy ? "连接中…" : "测试连通"),
+        !result && h(Button, { type: "submit", size: "sm", variant: "default", disabled: busy, className: "rounded-full" }, busy ? "连接中…" : "测试连通"),
       ),
     ),
   );

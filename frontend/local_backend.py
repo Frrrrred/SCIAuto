@@ -171,6 +171,7 @@ class Library(DesktopApi):
         self.notebooks = _mod("local_notebook").Pool()
         self.terminals = Terminals()
         self.remote_terminals = _mod("local_ssh_terminal").RemotePool()
+        self.ssh_challenges = {}
         self.gui_views = _mod("local_gui").Views()
         self.uncertain = {}
         self.copies = _mod("local_copy").CopyJobs()

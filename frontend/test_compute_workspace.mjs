@@ -150,6 +150,36 @@ test("changing conversations discards old responses and revoked controls cannot 
   assert.ok(!v.btn("移除 SSH 主机 lab") || v.btn("移除 SSH 主机 lab").attrs.disabled!==undefined);
 });
 
+const fingerprint="SHA256:"+"A".repeat(43);
+const firstHost={alias:host.alias,version:host.version,confirmation:{
+  hostName:host.hostName,port:host.port,algorithm:"ssh-ed25519",fingerprint}};
+
+test("first SSH use displays a fingerprint and waits for a separate explicit confirmation",async t=>{
+  const v=await screen(t,{"ssh-identity":()=>firstHost,
+    "ssh-confirm-host":args=>args});
+  await v.click("认证测试"); await v.fill("SSH 密码或私钥口令","session-only"); await v.submit();
+  assert.ok(v.box.textContent.includes(fingerprint));
+  assert.ok(!v.box.textContent.includes("session-only"));
+  assert.equal(v.calls.filter(([name])=>name==="ssh-confirm-host").length,0);
+  assert.ok(!v.field("SSH 密码或私钥口令"));
+  v.api["ssh-identity"]=()=>({alias:host.alias,version:host.version,host:"compute"});
+  await v.click("确认指纹并连接");
+  const trust=v.calls.filter(([name])=>name==="ssh-confirm-host");
+  assert.deepEqual(trust,[["ssh-confirm-host",{alias:host.alias,version:host.version,fingerprint}]]);
+  assert.equal(v.calls.filter(([name])=>name==="ssh-identity").length,2);
+  assert.match(v.box.textContent,/认证与连通正常/);
+});
+
+test("closing or receiving a different endpoint cannot approve the presented key",async t=>{
+  const v=await screen(t,{"ssh-identity":()=>firstHost});
+  await v.click("认证测试");await v.submit();await v.click("取消");
+  v.api["ssh-identity"]=()=>({...firstHost,confirmation:{...firstHost.confirmation,port:2222}});
+  await v.click("认证测试");await v.submit();
+  assert.ok(!v.btn("确认指纹并连接"));
+  assert.match(v.box.textContent,/指纹回执不符/);
+  assert.ok(!v.calls.some(([name])=>name==="ssh-confirm-host"));
+});
+
 test("invalid host proof never authenticates and reopening starts with an empty field",async t=>{
   const v=await screen(t,{"ssh-identity":()=>({...host,version:"other",host:"observed"})});
   await v.click("认证测试");

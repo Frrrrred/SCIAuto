@@ -202,6 +202,7 @@ class DesktopApi:
     ssh_hosts = _rpc(_studio("ssh_hosts"))
     put_ssh = _rpc(_studio("put_ssh"), "version", "fields")
     ssh_identity = _rpc(_studio("ssh_identity"), "alias", "version", "password")
+    ssh_confirm_host = _rpc(_studio("ssh_confirm_host"), "alias", "version", "fingerprint")
     drop_ssh = _rpc(_studio("drop_ssh"), "alias", "version")
     ssh_export = _rpc(_studio("ssh_export"), "alias", "version")
     connectors = _rpc(_studio("connectors"), "project")

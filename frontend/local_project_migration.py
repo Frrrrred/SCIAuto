@@ -222,7 +222,7 @@ def restore_history(source, db, fresh):
         db.execute("""UPDATE replay_tasks SET port=NULL,owner=NULL,state=CASE
             WHEN state IN ('complete','failed') THEN state ELSE 'detached' END""")
         db.execute("DELETE FROM replay_grants")
-    for table in ("mcp_connectors","ssh_hosts","desktop_preferences","endpoint","migration_receipt"):
+    for table in ("mcp_connectors","ssh_hosts","ssh_host_trust","desktop_preferences","endpoint","migration_receipt"):
         if exists(db,table):
             db.execute(f"DELETE FROM {table}")
 

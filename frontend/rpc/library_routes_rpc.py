@@ -219,7 +219,20 @@ def ssh_identity(lib, alias, version, password=""):
     import local_ssh
 
     with lib.profile_scope(None) as (project, lease):
-        return local_ssh.identity(project, lease, alias, version, password)
+        return local_ssh.identity(project, lease, alias, version, password, lib)
+
+
+def ssh_confirm_host(lib, alias, version, fingerprint):
+    import local_ssh
+    import local_ssh_trust
+
+    with lib.remote_terminals.lock, lib.profile_scope(None) as (project, lease):
+        with project.transaction(write=True) as db:
+            project.authorize(db, lease, "manage")
+            row = local_ssh.selected(db, alias, version)
+            result = local_ssh_trust.confirm(db, lib.ssh_challenges, row, fingerprint)
+        lib.ssh_challenges.pop(version, None)
+        return result
 
 
 def ssh_export(lib, alias, version):

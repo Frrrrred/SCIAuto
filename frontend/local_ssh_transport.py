@@ -10,6 +10,7 @@ import hashlib
 import shlex
 
 from local_subagents import InvalidProfile
+import local_ssh_trust as trust
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -50,7 +51,7 @@ def arguments(row,password):
     fwd_args = ["-o", "ForwardAgent=no"] if row.get("useSshConfig") else ["-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes"]
     args=[str(program),*cfg_args,"-T","-o","StrictHostKeyChecking=yes","-o","UpdateHostKeys=no",
           *fwd_args,"-o","ConnectionAttempts=1",
-          "-o","ConnectTimeout=15","-o","UserKnownHostsFile=~/.ssh/known_hosts",*auth]
+          "-o","ConnectTimeout=15",*trust.known_hosts(row),*auth]
     if row.get("proxyJump"):
         pj = str(row["proxyJump"]).strip()
         if not re.fullmatch(r"[A-Za-z0-9_.@-]+(?::[0-9]{1,5})?", pj):
@@ -58,6 +59,16 @@ def arguments(row,password):
         args.extend(["-J", pj])
     args.extend(["-p",str(row["port"]),"-l",row["user"],"--",row["hostName"]])
     return args,os.environ|extra
+
+
+def connection_error(stderr):
+    detail = bytes(stderr).lower()
+    if b"identification has changed" in detail or b"revoked host key" in detail:
+        return InvalidProfile("SSH 主机密钥已变化或已撤销，连接已停止。请先联系管理员核对指纹。")
+    unknown = re.search(rb"(?m)^no (ed25519|ecdsa|rsa) host key is known for .+ and you have requested strict checking\.", detail)
+    if unknown and b"host key verification failed" in detail:
+        return trust.UnknownHost(unknown[1].decode("ascii"))
+    return InvalidProfile(failure(stderr))
 
 
 def failure(stderr):
@@ -118,7 +129,7 @@ async def _bounded_exchange(argv, env, data, timeout, stdout_limit):
         if reply.overflow:
             raise InvalidProfile("SSH 响应超过字节上限，写入结果待核对")
         if transport.get_returncode():
-            raise InvalidProfile(failure(reply.stderr))
+            raise connection_error(reply.stderr)
         return bytes(reply.stdout)
     except TimeoutError as error:
         raise InvalidProfile("SSH 请求超时，写入结果待核对") from error
