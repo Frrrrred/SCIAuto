@@ -66,7 +66,7 @@ esac
             python.chmod(0o755)
             env = dict(os.environ, SCIAUTO_DESKTOP_STATE="isolated state", SCIAUTO_APP_ROOT=".")
             def run(arg):
-                return subprocess.run(["sh", "launch.sh", arg], cwd=root, env=env, text=True,
+                return subprocess.run(["sh", "launch.sh", "--quiet", arg], cwd=root, env=env, text=True,
                                       capture_output=True, timeout=10)
             first = run("--native-url")
             self.assertEqual(first.returncode, 0, first.stderr)

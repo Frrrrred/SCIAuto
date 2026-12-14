@@ -106,7 +106,7 @@ esac
 
     def test_host_pair_uses_verified_wheel_without_unpacking_frontend(self):
         with TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             runtime = root / "app"
             runtime.mkdir()
             wheel = runtime / "sciauto-1.0.0-py3-none-any.whl"
@@ -130,7 +130,7 @@ esac
 
     def test_host_pair_only_reuses_the_matching_runtime_after_upgrade(self):
         with TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             pair = root / "host-pair"
             pair.mkdir()
             (pair / "host.pem").touch()

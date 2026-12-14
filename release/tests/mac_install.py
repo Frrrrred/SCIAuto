@@ -59,7 +59,7 @@ def workbench(launcher, env, state):
                 parsed.port == int(env["SCIAUTO_WEB_PORT"]), "Invalid private workbench address")
         yield url
     finally:
-        run(launcher, "--stop", env=env, cwd=state.parent)
+        run(launcher, "--quiet", "--stop", env=env, cwd=state.parent)
         require(not (state / "browser-url").exists() and not (state / "local-server.json").exists(),
                 "Shutdown left an active service record")
 
