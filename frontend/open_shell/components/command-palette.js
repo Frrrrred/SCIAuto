@@ -1,4 +1,5 @@
 import { PROXY_KEYWORDS } from "../../ui/local-proxy.js";
+export const searchShortcut = globalThis.sciautoDesktop?.platform === "darwin" ? "⌘K" : "Ctrl+K";
 // Clean-room MIT Cross-Project Command Palette & Global Search Modal (Ctrl+K / Cmd+K).
 // Queries `/local/navigation` across all local research projects, pinned tasks, sessions, and surfaces.
 import { n as react } from "./sciauto-jsx-runtime.js";

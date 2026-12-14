@@ -8,7 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from release.tests.mac_install import require, run
+from release.tests.mac_install import require, rpc, run
 
 # Official source packages. The macOS installer hashes are also published in
 # Homebrew's r-app and basictex cask metadata. No installation runs during app startup.
@@ -44,7 +44,30 @@ def download(directory, name):
     raise RuntimeError(f"No verified package available for {name}")
 
 
-def test_tools(home, state, env, dist):
+def recheck(url, project):
+    doctor = rpc(url, "lab-resources", {"project": project, "op": "r16-doctor", "args": {"refresh": True}})
+    require(doctor["platform"] == "darwin" and not doctor["containerMode"], "Expected the local Mac")
+    return {row["id"]: row for row in doctor["checks"]}
+
+
+def install_typst(home, env, name):
+    js = ("import {macTypstCommand} from './frontend/ui/mac-typst.js';"
+          "process.stdout.write(macTypstCommand(process.argv[1]))")
+    command = run("node", "--input-type=module", "-e", js, name, capture_output=True, text=True).stdout
+    # Exercise the card's command in the default Mac shell. Ask pip for the
+    # download receipt so we can check the published ARM64 wheel before use.
+    require(command.count(" install ") == 1, "Unexpected Typst setup command")
+    audited = command.replace(" install ", " install --report typst-receipt.json ")
+    run("/bin/zsh", "-f", "-c", audited, cwd=home, env=env)
+    package, = json.loads((home / "typst-receipt.json").read_bytes())["install"]
+    info = package["download_info"]
+    digest, sources = PACKAGES["typst"]
+    require(info["url"] in sources and info["archive_info"]["hashes"]["sha256"] == digest,
+            "Unexpected Typst package source or checksum")
+    print(f"Checked settings command and Typst SHA-256 {digest}", flush=True)
+
+
+def test_tools(home, state, env, dist, url, project):
     require(os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("SCIAUTO_RUNNER") == "github-hosted" and
             sys.platform == "darwin" and platform.machine() == "arm64", "Disposable Mac runner required")
@@ -52,18 +75,24 @@ def test_tools(home, state, env, dist):
     require(home.is_relative_to(runner) and state.is_relative_to(home), "Invalid science test location")
     python = Path(json.loads((state / "setup-profile.json").read_bytes())["venvPython"])
     require(python.parent.parent.resolve().is_relative_to(state), "Expected private app venv")
+    before = recheck(url, project)
+    typst = next(row for row in before["tex_typst"]["components"] if row["id"] == "typst")
+    require(typst.get("macVenv") == python.parent.parent.name, "Incorrect or missing Mac Typst target")
     for name in ("R", "BasicTeX"):
         pkg = download(home, name)
         run("pkgutil", "--check-signature", pkg)
         run("sudo", "-n", "/usr/sbin/installer", "-pkg", pkg, "-target", "/")
-    wheel = download(home, "typst")
-    run(sys.executable, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
-        "--python", python, "install", "--no-deps", "--no-index", "--no-cache-dir", wheel)
+    install_typst(home, env, typst["macVenv"])
+    after = recheck(url, project)
+    require(all(after[key]["status"] == "ok" for key in ("python", "r", "tex_typst")),
+            "The running workbench did not detect the installed tools")
     # R rejects spaces in R_TempDir. Keep the app, venv and output paths
     # non-ASCII and space-containing, just like a real Application Support path.
     with TemporaryDirectory(prefix="sciauto-r-", dir=runner) as tmp:
         run(python, "-IB", Path(__file__).with_name("mac_samples.py"), cwd=home, env=dict(env, TMPDIR=tmp))
     receipt = json.loads((home / "result.json").read_bytes())
+    receipt["typstSettingsCommand"] = True
+    receipt["liveRefresh"] = {key: [before[key]["status"], after[key]["status"]] for key in ("r", "tex_typst")}
     receipt["dependencies"] = {name: data[0] for name, data in PACKAGES.items()}
     for name in ("typst.pdf", "xelatex.pdf"):
         pdf = (home / name).read_bytes()

@@ -27,6 +27,22 @@ class MacEnvironment(TestCase):
         path.chmod(0o755)
         return path
 
+    def test_only_a_local_desktop_venv_can_offer_a_typst_command(self):
+        app = self.home / "Library/Application Support/SCIAuto"
+        for root in (app / "venv", app / "venv-abcd0123456789ef", app / "venv-1234", self.home / "venv"):
+            with self.subTest(root=root), mock.patch.object(sys, "prefix", str(root)), \
+                    mock.patch.object(sys, "executable", str(root / "bin/python")), \
+                    mock.patch.object(process_monitor, "_probe_binary", return_value=(False, "missing")), \
+                    mock.patch("importlib.util.find_spec", side_effect=lambda name: True if name == "ensurepip" else None):
+                component = process_monitor._compiler_check(True, False)["components"][1]
+                valid = root.parent == app and root.name in {"venv", "venv-abcd0123456789ef"}
+                self.assertEqual(component.get("macVenv"), root.name if valid else None)
+                self.assertNotIn("macVenv", process_monitor._compiler_check(True, True)["components"][1])
+                with mock.patch.object(sys, "base_prefix", str(root)):
+                    self.assertNotIn("macVenv", process_monitor._compiler_check(True, False)["components"][1])
+                with mock.patch.object(sys, "executable", "/usr/bin/python3"):
+                    self.assertNotIn("macVenv", process_monitor._compiler_check(True, False)["components"][1])
+
     def test_finder_probe_and_execution_see_the_same_binaries_after_install(self):
         with mock.patch.object(runtime_paths, "_MACOS_ROOT", self.home), \
                 mock.patch.object(process_monitor, "_run_version", return_value=(True, "installed")) as run:

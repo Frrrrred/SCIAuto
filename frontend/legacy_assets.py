@@ -222,6 +222,7 @@ def product_files(home):
     generated["program-review.js"] = (HERE / "ui/program-review.js").read_text(encoding="utf8")
     generated["sciauto-process-monitor.js"] = (HERE / "ui/process-monitor.js").read_text(encoding="utf8")
     generated["environment-checks.js"] = (HERE / "ui/environment-checks.js").read_text(encoding="utf8")
+    generated["mac-typst.js"] = (HERE / "ui/mac-typst.js").read_text(encoding="utf8")
     generated["local-proxy.js"] = (HERE / "ui/local-proxy.js").read_text(encoding="utf8")
     generated["sciauto-terminal-drawer.js"] = (HERE / "ui/terminal-drawer.js").read_text(encoding="utf8")
     generated["sciauto-prose-craft.js"] = (HERE / "ui/prose-craft.js").read_text(encoding="utf8")

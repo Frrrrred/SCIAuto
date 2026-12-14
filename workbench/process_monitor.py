@@ -337,6 +337,16 @@ def _windows_venv_name():
         return root.name
 
 
+def _mac_venv_name():
+    if sys.platform != "darwin":
+        return None
+    root = Path(sys.prefix)
+    if root == Path(sys.base_prefix) or root.parent != Path.home() / "Library/Application Support/SCIAuto":
+        return None
+    if Path(sys.executable) == root / "bin/python" and re.fullmatch(r"venv(?:-[a-f0-9]{16})?", root.name):
+        return root.name
+
+
 def _compiler_check(refresh, container_mode):
     from importlib.util import find_spec
 
@@ -345,9 +355,10 @@ def _compiler_check(refresh, container_mode):
     typst_detail = "就绪" if typst_ok else "缺失"
     typst = {"id": "typst", "label": "Python Typst", "ok": typst_ok, "detail": typst_detail}
     if not typst_ok and not container_mode:
-        name = _windows_venv_name()
+        mac = sys.platform == "darwin"
+        name = _mac_venv_name() if mac else _windows_venv_name()
         if name and find_spec("ensurepip") is not None:
-            typst["windowsVenv"] = name
+            typst["macVenv" if mac else "windowsVenv"] = name
     return {
         "id": "tex_typst", "label": "LaTeX / Typst 编译器",
         "status": "ok" if tex_ok and typst_ok else "optional",

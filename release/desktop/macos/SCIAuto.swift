@@ -578,7 +578,8 @@ extension Desktop: WKNavigationDelegate {
             switch self {
             case .home:
                 return """
-                visible('main[data-empty-stage="true"] .sciauto-composer-dock [data-composer-send]')
+                visible('main[data-empty-stage="true"] .sciauto-composer-dock [data-composer-send]') &&
+                document.querySelector('[data-ctrlk-trigger] .sciauto-kbd')?.textContent === '⌘K'
                 """
             case .environment:
                 return """

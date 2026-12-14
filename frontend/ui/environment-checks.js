@@ -1,6 +1,7 @@
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import * as icons from "./sciauto-icons.js";
+import { desktopVenvName, macTypstCommand, typstVersion } from "./mac-typst.js";
 
 const React = react(), h = React.createElement;
 
@@ -92,7 +93,6 @@ const controls = {
   tex_typst: "配置排版沙箱",
   container_sidecars: "管理容器服务",
 };
-const typstVersion = "0.15.2";
 const downloads = {
   python: ["下载 Python", "https://www.python.org/downloads/"],
   r: ["下载 R", "https://cran.r-project.org/"],
@@ -474,15 +474,16 @@ function windowsHost(doctor) {
   return doctor.containerMode===false && doctor.platform==="win32";
 }
 
-function canManageDesktopTools(doctor,writable) {
-  return writable && doctor.safeMode===false && windowsHost(doctor) && globalThis.sciautoDesktop?.platform==="win32";
+function canManageDesktopTools(doctor,writable,platform="win32") {
+  return writable && doctor.safeMode===false && doctor.containerMode===false &&
+    doctor.platform===platform && globalThis.sciautoDesktop?.platform===platform;
 }
 
 function desktopTypstTarget(doctor,check,writable) {
-  if (!canManageDesktopTools(doctor,writable)) return;
   if (check.id!=="tex_typst" || check.status!=="optional") return;
-  const name=partsOf(check).find(part=>part.id==="typst" && !part.ok)?.windowsVenv;
-  if (typeof name==="string" && /^venv(?:-[a-f0-9]{16})?$/.test(name)) return name;
+  const part=partsOf(check).find(part=>part.id==="typst" && !part.ok);
+  if (canManageDesktopTools(doctor,writable)) return desktopVenvName(part?.windowsVenv);
+  if (canManageDesktopTools(doctor,writable,"darwin")) return desktopVenvName(part?.macVenv);
 }
 
 function nativeTools(doctor,check,writable,typstTarget,missing) {
@@ -522,16 +523,17 @@ function detectedTool(tool,result) {
   return receipt+(tool==="docker" ? "Docker 命令已就绪。请启动 Docker Desktop 后检查科学镜像。" : dependencies[tool]+" 已就绪。");
 }
 
-function TypstSetup({name,view}) {
+function TypstSetup({name,view,mac}) {
   const [feedback,setFeedback]=React.useState("");
+  const terminal=mac ? "「终端」" : "PowerShell";
   // The command uses a fixed desktop path and a validated directory name, never the diagnostic text.
-  const command='& { $py = "$env:LOCALAPPDATA\\SCIAuto\\'+name+'\\Scripts\\python.exe"; '+
+  const command=mac ? macTypstCommand(name) : '& { $py = "$env:LOCALAPPDATA\\SCIAuto\\'+name+'\\Scripts\\python.exe"; '+
     '& $py -I -m ensurepip; if ($?) { & $py -I -m pip --isolated --require-virtualenv install '+
     '--index-url https://pypi.org/simple --only-binary=:all: --no-deps typst=='+typstVersion+' } }';
   async function copy() {
     try {
       await navigator.clipboard.writeText(command);
-      setFeedback("已复制。请在 PowerShell 中粘贴并执行。");
+      setFeedback("已复制。请在 "+terminal+" 中粘贴并执行。");
       view.checkOnReturn("tex_typst");
     } catch {
       setFeedback("无法访问剪贴板，请手动复制上方命令。");
@@ -539,7 +541,7 @@ function TypstSetup({name,view}) {
   }
   return h("details",{className:"sciauto-disclosure"},
     h("summary",null,"在工作台环境中补充 Typst"),
-    h("p",null,"在本机 PowerShell 中运行以下命令，将为当前工作台虚拟环境准备 pip，并从 PyPI 下载 Typst。"),
+    h("p",null,"在本机 "+terminal+" 中运行以下命令，将为当前工作台虚拟环境准备 pip，并从 PyPI 下载 Typst。"),
     h("code",{className:"block my-2",style:{userSelect:"text"}},command),
     h(Button,{type:"button",size:"sm",variant:"outline",onClick:copy},"复制 Typst 安装命令"),
     feedback && h("p",{role:"status"},feedback));
@@ -787,7 +789,7 @@ function EnvironmentDetails({check, environment, onManageModels, writable}) {
     check.id==="docker" && !container ? h(DockerSteps,{check,image:environment.view.snapshot().image}) : h(Measurements,{check,container}),
     container && h(SandboxStatus, {check}),
     guidance(check,doctor,environment.view,nativePython,tools),
-    typstTarget && !tools.includes("typst") && h(TypstSetup,{key:typstTarget,name:typstTarget,view:environment.view}),
+    typstTarget && !tools.includes("typst") && h(TypstSetup,{key:doctor.platform+typstTarget,name:typstTarget,view:environment.view,mac:doctor.platform==="darwin"}),
     h(EnvironmentActions,{check,environment,container,onManageModels,writable,nativePython,tools,missing}));
 }
 

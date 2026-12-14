@@ -1,6 +1,7 @@
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { CloseXSvg, ChevronLeftSvg, ChevronRightSvg } from "./sciauto-icons.js";
+import { searchShortcut } from "./command-palette.js";
 
 const React = react(),
   h = React.createElement;
@@ -280,7 +281,7 @@ export function TutorialGuideModal({ open = false, stepIndex = 0, hasDraft = fal
         h("p", null, cur.summary),
       ),
       h("footer", { className: "flex flex-wrap items-center justify-between gap-2 border-t pt-3" },
-        h("p", { className: "text-xs text-muted-foreground" }, "Ctrl+K 搜索「指南」继续，Esc 关闭"),
+        h("p", { className: "text-xs text-muted-foreground" }, searchShortcut + " 搜索「指南」继续，Esc 关闭"),
         h(StepControls, { index: safeIdx, cur, onStepChange, onClose, onJumpAction }),
       ),
     ),

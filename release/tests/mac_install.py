@@ -65,13 +65,17 @@ def workbench(launcher, env, state):
                 "Shutdown left an active service record")
 
 
-def check_project(url, project):
+def rpc(url, action, payload):
     parsed = urlsplit(url)
     origin = f"http://127.0.0.1:{parsed.port}"
-    request = Request(origin + "/local/projects", b"{}", {"Origin": origin,
+    request = Request(origin + "/local/" + action, json.dumps(payload).encode(), {"Origin": origin,
                       "Authorization": "Bearer " + parsed.fragment, "Content-Type": "application/json"})
     with HTTP.open(request, timeout=30) as response:
-        projects = json.load(response)
+        return json.load(response)
+
+
+def check_project(url, project):
+    projects = rpc(url, "projects", {})
     require(any(row["id"] == project for row in projects), "Project not found after reinstall")
 
 
@@ -97,6 +101,15 @@ def verify_relocation(home, contents, env, project, state, commit):
         check_profile(state, resources, env, commit)
         check_project(url, project)
     run("codesign", "--verify", "--strict", other)
+
+
+def diagnostic_tail(state):
+    for name in ("startup.log", "workbench.log"):
+        path = state / name
+        if path.is_file():
+            for line in path.read_text(errors="replace").splitlines()[-22:]:
+                if not any(mark in line for mark in ("http", "Traceback", "{", "#")):
+                    print(line[:240], file=sys.stderr)
 
 
 def verify(dmg, home, commit):
@@ -136,17 +149,12 @@ def verify(dmg, home, commit):
         print("Project and conversation created, project recovered after reinstall", flush=True)
         if os.environ.get("SCIAUTO_TEST_MAC_TOOLS") == "true":
             from release.tests.mac_science import test_tools
-            test_tools(home, state, env, dmg.parent)
             with workbench(resources / "launch.sh", env, state) as url:
+                test_tools(home, state, env, dmg.parent, url, project)
                 check_project(url, project)
             run("codesign", "--verify", "--strict", contents.parent)
     except Exception:
-        for name in ("startup.log", "workbench.log"):
-            path = state / name
-            if path.is_file():
-                for line in path.read_text(errors="replace").splitlines()[-22:]:
-                    if "http" not in line and "Traceback" not in line and "{" not in line and "#" not in line:
-                        print(line[:240], file=sys.stderr)
+        diagnostic_tail(state)
         raise
     return dict(macOS=platform.mac_ver()[0], architecture=platform.machine(), commit=commit,
                 nativeWindow=True, embeddedPython=True, packageIndexDisabled=True, projectAfterReinstall=True,

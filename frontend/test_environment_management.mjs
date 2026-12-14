@@ -2,6 +2,7 @@ import test from "node:test";
 import { getEventListeners } from "node:events";
 import assert from "node:assert/strict";
 import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
+import { macTypstCommand } from "./ui/mac-typst.js";
 
 const [{ HostsAndComputeWorkspace: Hosts }, { CapabilitiesAndSettingsWorkspace: Settings },
   { ProcessMonitorModal: Monitor }, {OpenWorkbenchApp}] = await loadShell("workspaces/hosts-workspace.js",
@@ -287,18 +288,25 @@ test("installer rechecks follow the project, survive tabs and consume a manual r
   assert.deepEqual(v.calls.map(p=>p.args),[{}, {refresh:true}, {refresh:true}, {}]);
 });
 
-test("Windows Typst offers a preview and copy only for a verified missing desktop component", async t=>{
+test("Mac Typst command accepts only the app's own environment directory names",()=>{
+  assert.match(macTypstCommand("venv"),/\/SCIAuto\/venv\/bin\/python"/);
+  for (const invalid of [null,["venv"],"venv\n","venv-10","venv-a589beef1c42cc4A","venv/../other","venv$(pwd)"])
+    assert.equal(macTypstCommand(invalid),undefined);
+});
+
+for (const platform of ["win32","darwin"]) test(platform+" Typst offers a preview and copy only for a verified missing desktop component", async t=>{
+  const mac=platform==="darwin", target=mac ? "macVenv" : "windowsVenv";
   const focus=focusEvents(t);
   const old=globalThis.sciautoDesktop, writes=[];
-  globalThis.sciautoDesktop={platform:"win32"};
+  globalThis.sciautoDesktop={platform};
   t.after(()=>{if(old)globalThis.sciautoDesktop=old;else delete globalThis.sciautoDesktop;});
   const clipboard=Object.getOwnPropertyDescriptor(navigator,"clipboard");
   Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>writes.push(text)}});
   t.after(()=>{if(clipboard)Object.defineProperty(navigator,"clipboard",clipboard);else delete navigator.clipboard;});
   const sample=report(false), part=sample.checks[4].components[1];
-  sample.platform="win32";
+  sample.platform=platform;
   sample.safeMode=false;
-  Object.assign(part,{ok:false,windowsVenv:"venv-a589beef1c42cc40"});
+  Object.assign(part,{ok:false,[target]:"venv-a589beef1c42cc40"});
   const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
   await v.click(v.card("tex_typst"));
   const copy=()=>v.button("复制 Typst 安装命令");
@@ -306,22 +314,25 @@ test("Windows Typst offers a preview and copy only for a verified missing deskto
   assert.ok(!v.details().all().some(n=>n.attrs.role==="status"));
   assert.deepEqual(writes,[]);
   const command=v.details().all().find(n=>n.tagName==="CODE").textContent;
-  assert.match(command,/^\S.*"\$env:LOCALAPPDATA\\SCIAuto\\venv-a589beef1c42cc40\\Scripts\\python\.exe".*-I -m ensurepip.*if \(\$\?\).* -I -m pip --isolated --require-virtualenv install .*--only-binary=:all:.*typst==0\.15\.2/);
+  if (mac) {
+    assert.equal(command,'(py="$HOME/Library/Application Support/SCIAuto/venv-a589beef1c42cc40/bin/python" && "$py" -IB -m ensurepip && "$py" -IB -m pip --isolated --require-virtualenv install --index-url https://pypi.org/simple --only-binary=:all: --no-deps typst==0.15.2)');
+    assert.doesNotMatch(v.details().textContent,/PowerShell/);
+  } else assert.match(command,/^\S.*"\$env:LOCALAPPDATA\\SCIAuto\\venv-a589beef1c42cc40\\Scripts\\python\.exe".*-I -m ensurepip.*if \(\$\?\).* -I -m pip --isolated --require-virtualenv install .*--only-binary=:all:.*typst==0\.15\.2/);
   await v.click(copy());
   assert.deepEqual(writes,[command]);
-  assert.match(v.details().textContent,/已复制.*PowerShell/);
+  assert.match(v.details().textContent,mac ? /已复制.*终端/ : /已复制.*PowerShell/);
   part.ok=true;
   focus(); await tick();
   assert.deepEqual(v.calls.at(-1).args,{refresh:true});
   assert.ok(!copy());
-  assert.deepEqual(v.details().all().filter(n=>n.tagName==="A").map(n=>n.attrs.href),["https://miktex.org/download"]);
+  assert.deepEqual(v.details().all().filter(n=>n.tagName==="A").map(n=>n.attrs.href),[mac ? "https://tug.org/mactex/" : "https://miktex.org/download"]);
   part.ok=false;
   for (const name of ["venv-abcdef1234567890\n","venv; exit","venv-12","C:\\venv",["venv"],null]) {
-    part.windowsVenv=name;
+    part[target]=name;
     await v.click(v.button("重新检测"));
     assert.ok(!copy());
   }
-  part.windowsVenv="venv";
+  part[target]="venv";
   sample.checks[4].status="ok";
   await v.click(v.button("重新检测"));
   assert.ok(!copy());

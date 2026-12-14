@@ -50,7 +50,7 @@ import {
   RefreshSvg,
   MoreHorizontalSvg,
 } from "./sciauto-icons.js";
-import { WORKSPACE_INFO } from "./command-palette.js";
+import { WORKSPACE_INFO, searchShortcut } from "./command-palette.js";
 import { PRIMARY_WORKSPACES, PERMISSION_PRESETS, SLASH_COMMANDS, MENTION_SCOPES } from "../router/spa-router.js";
 import { RadialContextMeter } from "../components/visual-graphics.js";
 import { PROSE_FONTS, RESPONSE_STYLES, readProseCraft, writeProseCraft, syncProseCraftDom } from "../../ui/prose-craft.js";
@@ -720,7 +720,7 @@ export function LeftNavigationRail({
           {
             type: "button",
             "data-ctrlk-trigger": "true",
-            "aria-label": "跨课题快速跳转 (Ctrl+K)",
+            "aria-label": "跨课题快速跳转 (" + searchShortcut + ")",
             onClick: onOpenCommandPalette,
             className: "sciauto-nav-item justify-between",
           },
@@ -730,7 +730,7 @@ export function LeftNavigationRail({
             h(SearchLensSvg, { className: "size-4 shrink-0" }),
             h("span", { className: "truncate" }, "搜索"),
           ),
-          h("span", { className: "sciauto-kbd" }, "Ctrl+K"),
+          h("span", { className: "sciauto-kbd" }, searchShortcut),
         ),
     ),
     railErr && h("p", { role: "alert", className: "sciauto-banner-error rounded-lg px-2 py-1 text-[11px]" }, railErr),
