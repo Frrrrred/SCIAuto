@@ -24,6 +24,8 @@ class EnvironmentCards(TestCase):
         self.enterContext(patch.dict(process_monitor._PROBE_BINARY_CACHE, clear=True))
         self.enterContext(patch.object(telemetry, "quota_ledger_snapshot", return_value={}))
         self.health = self.enterContext(patch.object(container_rpc, "check_service_health"))
+        self.paper = self.enterContext(patch.object(container_rpc, "check_paper_tools",
+                                                   return_value={"ok": True, "toolCount": 12}))
         self.which = self.enterContext(patch("shutil.which", return_value=None))
         self.run = self.enterContext(patch("subprocess.run"))
         self.typst = self.enterContext(patch("importlib.util.find_spec", return_value=object()))
@@ -91,8 +93,8 @@ class EnvironmentCards(TestCase):
         self.assertEqual([c.args[0][0] for c in self.run.call_args_list], [latest, docker, tex])
         os.environ["SCIAUTO_CONTAINER_MODE"] = "1"
         self.run.reset_mock()
-        self.report(refresh=True)
-        self.assertEqual([c.args[0][0] for c in self.run.call_args_list], [docker])
+        self.assertEqual(self.card("docker", refresh=True)["label"], "Docker 工作台")
+        self.run.assert_not_called()
 
     def test_host_typesetter_alone_gets_private_tex_search_directory(self):
         from workbench import research_engine
@@ -197,7 +199,10 @@ class EnvironmentCards(TestCase):
         self.assertTrue(self.report()["containerMode"])
         os.environ["SCIAUTO_SCIENCE_RPC_URL"] = "http://secret-a.invalid"
         os.environ["SCIAUTO_PAPER_MCP_URL"] = "http://secret-b.invalid"
-        self.health.side_effect = [{"ok": True}, {"ok": False, "error": "secret detail"}]
+        science = {"ok": True, "role": "science"}
+        self.enterContext(patch.object(container_rpc, "check_sandbox_capabilities",
+                                       return_value={**science, "tools": {"python": True}}))
+        self.health.side_effect = [science, {"ok": False, "error": "secret detail"}]
         card = self.card("container_sidecars")
         self.assertEqual(card["status"], "warn")
         self.assertEqual(card["detail"], "science-runner:就绪 · paper-mcp:离线")
@@ -205,9 +210,10 @@ class EnvironmentCards(TestCase):
                          [("science-runner", True), ("paper-mcp", False)])
         self.assertNotIn("secret", json.dumps(self.report()))
         os.environ["SCIAUTO_PAPER_MCP_URL"] = "http://secret-c.invalid"
-        self.health.side_effect = [{"ok": True}, {"ok": True}]
+        self.health.side_effect = [science, {"ok": True, "service": "sciauto-research-mcp"}]
         self.assertEqual(self.card("container_sidecars")["status"], "ok")
         self.assertEqual(self.health.call_args.args[0], "http://secret-c.invalid")
+        self.paper.assert_called_once_with("http://secret-c.invalid")
 
     def test_invalid_refresh_is_rejected_before_probing(self):
         for flag in ("true", 1, None, [], {}):
@@ -215,10 +221,66 @@ class EnvironmentCards(TestCase):
                 self.report(refresh=flag)
         self.which.assert_not_called()
 
+    def test_container_checks_follow_executor_not_web_path_in_all_three_views(self):
+        import local_laboratory
+        from workbench import capability_matrix
+
+        os.environ.update(SCIAUTO_CONTAINER_MODE="1", SCIAUTO_SCIENCE_RPC_URL="science",
+                          SCIAUTO_TYPESETTER_RPC_URL="typesetter", USERPROFILE=str(Path(sys.executable).parent))
+        self.health.side_effect = lambda url, **kw: {"ok": True, "role": url}
+        self.typst.return_value = None
+        def reply(url, **kw):
+            tools = {"Rscript": True} if url == "science" else {"xelatex": True, "typst": True}
+            tools["python"] = True
+            return {"ok": True, "role": url, "tools": tools, "rVersion": "4.5.0", "pythonVersion": "3.12.9",
+                    "pythonModules": {"pandas": True, "pyreadstat": True, "private": True}}
+        with patch.object(container_rpc, "check_sandbox_capabilities", side_effect=reply):
+            cards = {c["id"]: c for c in self.report(refresh=True)["checks"]}
+            for key in ("r", "tex_typst", "docker", "container_sidecars"):
+                self.assertEqual(cards[key]["status"], "ok", key)
+            self.assertIn("4.5.0", cards["r"]["detail"])
+            self.assertNotIn("private", json.dumps(cards))
+            lab = local_laboratory._probe_runtime()
+            self.assertTrue(all(lab[k] for k in ("rReady","texTypstReady","dockerReady","spssReady")))
+            matrix = capability_matrix.inspect_capability_matrix()
+            for key in ("Rscript", "xelatex", "typst"):
+                self.assertTrue(matrix["binaries"][key]["available"], key)
+                self.assertFalse(matrix["binaries"][key]["located"])
+            self.assertTrue(matrix["pythonModules"]["pandas"])
+            self.assertFalse(matrix["binaries"]["docker"]["available"])
+
+    def test_healthy_service_does_not_imply_usable_tools_or_matching_identity(self):
+        os.environ.update(SCIAUTO_CONTAINER_MODE="1", SCIAUTO_SCIENCE_RPC_URL="science",
+                          SCIAUTO_TYPESETTER_RPC_URL="typesetter")
+        self.health.side_effect = lambda url, **kw: {"ok": True, "role": url}
+        with patch.object(container_rpc, "check_sandbox_capabilities") as probe:
+            for state, data in [
+                    ("legacy", {"ok": False, "state": "legacy"}),
+                    ("unauthorized", {"ok": False, "state": "unauthorized"}),
+                    ("wrong_role", {"ok": True, "role": "paper", "tools": {"Rscript": True}}),
+                    ("ready", {"ok": True, "role": "science", "tools": {"Rscript": "false", "python": True},
+                               "rVersion": "private", "pythonModules": {"numpy": "true"}})]:
+                probe.return_value = data
+                cards = {c["id"]: c for c in self.report(refresh=True)["checks"]}
+                self.assertNotEqual(cards["r"]["status"], "ok")
+                self.assertEqual(cards["container_sidecars"]["components"][0]["state"], state)
+                self.assertNotIn("private", json.dumps(cards))
+                self.assertEqual([p["ok"] for p in cards["tex_typst"]["components"]], [False, True])
+
+    def test_offline_sidecars_never_run_credentialed_probe(self):
+        os.environ.update(SCIAUTO_CONTAINER_MODE="1", SCIAUTO_SCIENCE_RPC_URL="bad")
+        self.health.return_value = {"ok": True, "role": "typesetter"}
+        with patch.object(container_rpc, "check_sandbox_capabilities") as probe:
+            self.assertEqual(self.card("container_sidecars")["components"][0]["state"], "wrong_role")
+            self.health.return_value = {"ok": False}
+            self.assertEqual(self.card("container_sidecars", refresh=True)["components"][0]["state"], "offline")
+            probe.assert_not_called()
+
     def test_bad_sandbox_data_does_not_hide_other_services_or_disclose_errors(self):
         os.environ.update(SCIAUTO_SCIENCE_RPC_URL="bad", SCIAUTO_TYPESETTER_RPC_URL="a",
                           SCIAUTO_PAPER_MCP_URL="b")
-        self.health.side_effect = [ValueError("private URL"), {"ok": "false"}, {"ok": True}]
+        self.health.side_effect = [ValueError("private URL"), {"ok": "false"},
+                                   {"ok": True, "service": "sciauto-research-mcp"}]
         parts = self.card("container_sidecars")["components"]
         self.assertEqual([(p["label"], p["ok"]) for p in parts],
                          [("science-runner", False), ("typesetter", False), ("paper-mcp", True)])

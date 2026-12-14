@@ -104,6 +104,10 @@ services:
 
   sciauto-science-runner:
     <<: *sandbox
+    volumes:
+      - sciauto_projects:/workspace
+      - sciauto_ipc:/run/sciauto-ipc:ro
+      - sciauto_packages:/var/lib/sciauto-packages
     image: ${SCIAUTO_SCIENCE_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-science-runner:${SCIAUTO_TAG:-latest}}
     build:
       context: .
@@ -202,6 +206,7 @@ networks:
     internal: true
 
 volumes:
+  sciauto_packages: {}
   sciauto_projects:
     name: ${SCIAUTO_PROJECTS_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_projects}
   sciauto_vault:

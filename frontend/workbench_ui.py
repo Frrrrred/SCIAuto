@@ -2,7 +2,7 @@
 
 SHARED_OPEN_UI = tuple("""
     icons.js event-stream.js chat-state.mjs dag-workflow.js program-progress.js program-review.js context-rail-ext.js dynamic-mcp.js
-    side-chat.js process-monitor.js environment-checks.js mac-typst.js local-proxy.js terminal-drawer.js prose-craft.js model-picker.js
+    side-chat.js process-monitor.js environment-checks.js mac-typst.js science-packages.js local-proxy.js terminal-drawer.js prose-craft.js model-picker.js
     ecosystem-manager.js release-center.js studio-primitives.js mission-and-automations.js live-execution-hud.js
     generative-artifacts.js inline-selection-edit.js split-diff-reviewer.js review-comments.js member-picker.js
     harness-board.js sav-dictionary.js python-analysis.js tex-labels.js save-build.js

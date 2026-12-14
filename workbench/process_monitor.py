@@ -304,17 +304,8 @@ def diagnostic_runtime():
     return os.environ.get("SCIAUTO_CONTAINER_MODE", "").strip() == "1", configured
 
 
-def _sidecar_check(services):
-    from . import container_rpc
-
-    parts = []
-    for name, url in services:
-        try:
-            ok = container_rpc.check_service_health(url, timeout=2.0).get("ok") is True
-        except (ValueError, OSError):
-            ok = False
-        # Raw health bodies and exceptions can contain private endpoints.
-        parts.append({"id": name, "label": name, "ok": ok, "detail": "就绪" if ok else "离线"})
+def _sidecar_check(reports):
+    parts = list(reports.values())
     return {
         "id": "container_sidecars", "label": "容器沙箱服务",
         "status": "ok" if all(p["ok"] for p in parts) else "warn",
@@ -347,13 +338,21 @@ def _mac_venv_name():
         return root.name
 
 
-def _compiler_check(refresh, container_mode):
+def _compiler_check(refresh, container_mode, typesetter=None):
     from importlib.util import find_spec
 
     tex_ok, tex_detail = _probe_binary(("xelatex",), refresh=refresh, container_mode=container_mode)
     typst_ok = find_spec("typst") is not None
-    typst_detail = "就绪" if typst_ok else "缺失"
-    typst = {"id": "typst", "label": "Python Typst", "ok": typst_ok, "detail": typst_detail}
+    tools = (typesetter or {}).get("capabilities", {})
+    if tools.get("xelatex"):
+        tex_ok, tex_detail = True, "排版沙箱 · XeLaTeX 就绪"
+    elif typesetter and not tex_ok:
+        tex_detail = "排版沙箱 · " + ("缺少 XeLaTeX" if typesetter["ok"] else typesetter["detail"])
+    if tools.get("typst"):
+        typst_ok, typst_detail, label = True, "排版沙箱就绪", "Typst"
+    else:
+        typst_detail, label = ("就绪" if typst_ok else "缺失"), "Python Typst"
+    typst = {"id": "typst", "label": label, "ok": typst_ok, "detail": typst_detail}
     if not typst_ok and not container_mode:
         mac = sys.platform == "darwin"
         name = _mac_venv_name() if mac else _windows_venv_name()
@@ -362,7 +361,7 @@ def _compiler_check(refresh, container_mode):
     return {
         "id": "tex_typst", "label": "LaTeX / Typst 编译器",
         "status": "ok" if tex_ok and typst_ok else "optional",
-        "detail": f"{tex_detail} · Python Typst {typst_detail}",
+        "detail": f"{tex_detail} · {label} {typst_detail}",
         "components": [
             {"id": "xelatex", "label": "XeLaTeX", "ok": tex_ok, "detail": tex_detail},
             typst,
@@ -395,16 +394,37 @@ def gateway_observations() -> int:
     return int(telemetry.quota_ledger_snapshot().get("a6apiCount") or 0)
 
 
+def _science_check(science, refresh, container_mode):
+    py_detail = f"Python {sys.version.split()[0]} ({sys.executable})"
+    if not science:
+        return py_detail, *_probe_binary(("Rscript", "R"), refresh=refresh, container_mode=container_mode)
+    capabilities = science.get("capabilities", {})
+    if capabilities.get("python"):
+        py_detail = f"计算沙箱 · Python {science.get('pythonVersion', '')}".rstrip()
+    else:
+        py_detail = f"工作台 · {py_detail} · 计算沙箱未就绪"
+    if capabilities.get("Rscript"):
+        version = science.get("rVersion")
+        return py_detail, True, f"计算沙箱 · R {version} 就绪" if version else "计算沙箱 · R 就绪"
+    return py_detail, False, "计算沙箱 · " + ("缺少 Rscript" if science["ok"] else science["detail"])
+
+
 def doctor_check(library=None, *, refresh=False, runtime=None) -> dict:
+    from .capability_matrix import inspect_services
+
     a6_count = gateway_observations()
     catalog_status, admitted_count = _catalog_summary(library)
 
     container_mode, services = runtime if runtime is not None else diagnostic_runtime()
     if refresh and not container_mode:
         runtime_paths.invalidate_image_cache()
-    py_detail = f"Python {sys.version.split()[0]} ({sys.executable})"
-    r_ok, r_detail = _probe_binary(("Rscript", "R"), refresh=refresh, container_mode=container_mode)
-    docker_ok, docker_detail = _probe_binary(("docker",), refresh=refresh, container_mode=container_mode)
+    reports = inspect_services(services)
+    science = reports.get("science-runner") if container_mode else None
+    py_detail, r_ok, r_detail = _science_check(science, refresh, container_mode)
+    if container_mode:
+        docker_ok, docker_detail = True, "工作台已在容器内运行，Docker 引擎由宿主机管理"
+    else:
+        docker_ok, docker_detail = _probe_binary(("docker",), refresh=refresh, container_mode=False)
 
     checks = [
         {
@@ -427,14 +447,14 @@ def doctor_check(library=None, *, refresh=False, runtime=None) -> dict:
         },
         {
             "id": "docker",
-            "label": "Docker 命令",
+            "label": "Docker 工作台" if container_mode else "Docker 命令",
             "status": "ok" if docker_ok else "optional",
             "detail": docker_detail,
         },
-        _compiler_check(refresh, container_mode),
+        _compiler_check(refresh, container_mode, reports.get("typesetter") if container_mode else None),
     ]
     if services:
-        checks.append(_sidecar_check(services))
+        checks.append(_sidecar_check(reports))
     return {
         "ok": a6_count == 0 and admitted_count > 0 and catalog_status == "online",
         "safeMode": is_safe_mode(library),

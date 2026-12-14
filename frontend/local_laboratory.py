@@ -212,8 +212,25 @@ def _image_matches_cached(ref: str | None, tags: set[str], ids: set[str], digest
 
 
 def _probe_runtime():
-    from workbench import runtime_paths
-    from workbench.science_precision import _locate_drawio_exe
+    from workbench import capability_matrix, process_monitor, runtime_paths
+
+    container, services = process_monitor.diagnostic_runtime()
+    if container:
+        reports = capability_matrix.inspect_services(services)
+        science = reports.get("science-runner")
+        tools = reports.get("typesetter", {}).get("capabilities", {})
+        sci_py = runtime_paths.locate_science_python()
+        web_modules = _probe_science_python_modules(sci_py)
+        if science:
+            r_ready = science.get("capabilities", {}).get("Rscript", False)
+            spss_ready = science.get("pythonModules", {}).get("pyreadstat", False)
+        else:
+            r_ready = bool(runtime_paths.find_tool("Rscript"))
+            spss_ready = web_modules["pyreadstat"]
+        return _runtime_summary(
+            sci_py, True, r_ready, tools.get("xelatex") or bool(runtime_paths.find_tool("xelatex")),
+            tools.get("typst") or web_modules["typst"], spss_ready, bool(shutil.which("tesseract")),
+        )
 
     cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     cli_info = runtime_paths.resolve_container_cli()
@@ -275,6 +292,13 @@ def _probe_runtime():
         or any("r-irkernel" in t for t in tags)
         or (fallback and r_role is not None and bool(runtime_paths.find_tool("Rscript")))
     )
+    return _runtime_summary(sci_py, ready, r_ready, tex_ready, typst_ready, spss_ready, ocr_asr_ready)
+
+
+def _runtime_summary(sci_py, ready, r_ready, tex_ready, typst_ready, spss_ready, ocr_asr_ready):
+    from workbench import runtime_paths
+    from workbench.science_precision import _locate_drawio_exe
+
     return {
         "pythonReady": bool(sci_py and Path(sci_py).is_file()),
         "condaResearchSciReady": runtime_paths.is_science_conda_ready(),
@@ -292,6 +316,7 @@ def _probe_runtime():
 
 def _cached_probe_runtime():
     import time
+    from workbench import process_monitor
     from workbench.science_precision import _locate_drawio_exe
 
     if getattr(subprocess.run, "__module__", "") != "subprocess" or getattr(shutil.which, "__module__", "") != "shutil":
@@ -299,6 +324,7 @@ def _cached_probe_runtime():
     cache = _STATUS_CACHE
     drawio_hit = _locate_drawio_exe()
     ckey = (
+        process_monitor.diagnostic_runtime(),
         os.environ.get("PATH", ""),
         os.environ.get("SCIAUTO_PYTHON", ""),
         os.environ.get("SCIAUTO_CONTAINER_CLI", ""),

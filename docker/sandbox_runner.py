@@ -33,6 +33,11 @@ import tempfile
 import time
 from uuid import uuid4
 
+if __package__:
+    from . import project_packages
+else:
+    import project_packages
+
 _FORBIDDEN_SEGMENTS = frozenset(
     {
         ".",
@@ -497,6 +502,16 @@ def execute_sandbox_payload(workspace_root: Path, payload: dict, default_role: s
     except (PermissionError, FileNotFoundError, ValueError) as exc:
         return {"ok": False, "exitCode": 126, "stdout": "", "stderr": str(exc), "error": str(exc), "role": default_role}
 
+    if kind == "project_packages":
+        if default_role != "science":
+            return {"ok":False,"error":"请使用计算沙箱管理依赖"}
+        try:
+            return project_packages.manage(proj_dir, payload.get("document"))
+        except subprocess.TimeoutExpired:
+            return {"ok":False,"error":"依赖安装超时，未切换项目环境。"}
+        except (OSError, ValueError, RuntimeError) as exc:
+            return {"ok":False,"error":str(exc)}
+
     if kind == "benchmark_case":
         if default_role != "science":
             return {"ok":False,"error":"需要科研角色"}
@@ -539,6 +554,21 @@ def execute_sandbox_payload(workspace_root: Path, payload: dict, default_role: s
 
 def _execute_sandbox_inner(proj_dir: Path, kind: str, payload: dict, timeout_sec: int, default_role: str) -> dict:
     env = _scrubbed_env()
+    argv = payload.get("argv")
+    cmd = str(argv[0]).lower() if kind == "command" and isinstance(argv, list) and argv else kind
+    if default_role == "science" and cmd in ("r", "rscript", "python", "python3"):
+        language = "r" if cmd in ("r", "rscript") else "python"
+        with project_packages.runtime(proj_dir, language) as runtime:
+            python = sys.executable
+            if runtime and language == "r":
+                env["R_LIBS_USER"] = str(runtime)
+            elif runtime:
+                python = str(runtime / "bin/python")
+            return _execute_program(proj_dir, kind, payload, timeout_sec, default_role, env, python)
+    return _execute_program(proj_dir, kind, payload, timeout_sec, default_role, env, sys.executable)
+
+
+def _execute_program(proj_dir, kind, payload, timeout_sec, default_role, env, python):
     try:
         if kind == "python":
             code = str(payload.get("code") or "")
@@ -546,7 +576,7 @@ def _execute_sandbox_inner(proj_dir: Path, kind: str, payload: dict, timeout_sec
                 return {"ok": False, "exitCode": 2, "stdout": "", "stderr": "Invalid Python code payload", "role": default_role}
             with _batch_lease(proj_dir, payload.get("document")) as options:
                 cp = _run_child_subprocess(
-                    [sys.executable, "-I", "-B", "-"], input_bytes=code.encode("utf-8"),
+                    [python, "-I", "-B", "-"], input_bytes=code.encode("utf-8"),
                     cwd=proj_dir, env=env, timeout_sec=timeout_sec, **options)
             return {
                 "ok": cp.returncode == 0,
@@ -590,7 +620,7 @@ def _execute_sandbox_inner(proj_dir: Path, kind: str, payload: dict, timeout_sec
             if prog not in _ALLOWED_SANDBOX_COMMANDS:
                 return {"ok": False, "exitCode": 126, "stdout": "", "stderr": f"Command `{raw_cmd}` not allowlisted in sandbox", "role": default_role}
             if prog in ("python", "python3"):
-                exe = sys.executable
+                exe = python
             elif prog == "rscript":
                 exe = shutil.which("Rscript") or shutil.which("rscript")
             else:
@@ -618,6 +648,49 @@ def _execute_sandbox_inner(proj_dir: Path, kind: str, payload: dict, timeout_sec
         return {"ok": False, "exitCode": 126, "stdout": "", "stderr": str(exc), "error": str(exc), "role": default_role}
 
 
+def _probe_output(argv: list[str]) -> str:
+    """Use the worker identity and environment, without opening any project."""
+    try:
+        cp = _run_child_subprocess(argv, cwd=Path(tempfile.gettempdir()),
+                                   env=_scrubbed_env(), timeout_sec=2)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    return cp.stdout.decode("utf8", "replace").strip() if cp.returncode == 0 else ""
+
+
+def _sandbox_capabilities(role: str) -> dict:
+    # Caller input never becomes probe code or an executable name.
+    source = (
+        "import importlib.util,json; "
+        "names='numpy scipy pandas matplotlib sklearn sympy pypdf pyreadstat typst onnxruntime'.split(); "
+        "print(json.dumps({m:importlib.util.find_spec(m) is not None for m in names}))"
+    )
+    raw = _probe_output([sys.executable, "-I", "-B", "-c", source])
+    try:
+        modules = json.loads(raw)
+    except ValueError:
+        modules = {}
+    if not isinstance(modules, dict):
+        modules = {}
+    tools = {"python": bool(modules)}
+    result = {"ok": True, "role": role, "tools": tools, "pythonModules": modules,
+              "pythonVersion": sys.version.split()[0]}
+    if role == "science":
+        exe = shutil.which("Rscript")
+        version = _probe_output([exe, "--vanilla", "-e", "cat(as.character(getRversion()))"]) if exe else ""
+        tools["Rscript"] = bool(re.fullmatch(r"\d+\.\d+\.\d+", version))
+        if tools["Rscript"]:
+            result["rVersion"] = version
+    elif role == "typesetter":
+        for key in ("xelatex", "tectonic", "typst"):
+            exe = shutil.which(key)
+            tools[key] = bool(exe and _probe_output([exe, "--version"]))
+        if not shutil.which("typst") and modules.get("typst"):
+            tools["typst"] = bool(_probe_output([sys.executable, "-I", "-B", "-c",
+                                                 "from typst import compile; print('ok')"]))
+    return result
+
+
 def create_sandbox_server(
     host: str,
     port: int,
@@ -638,7 +711,7 @@ def create_sandbox_server(
 
     class SandboxHandler(RpcHandler):
         secret = expected_secret
-        limits = {"/exec": _MAX_BODY_BYTES, "/exec/snapshot": 32 * 1024 * 1024}
+        limits = {"/exec": _MAX_BODY_BYTES, "/exec/snapshot": 32 * 1024 * 1024, "/capabilities": 32}
 
         def health(self):
             ident = _resolve_sandbox_exec_identity()
@@ -653,6 +726,10 @@ def create_sandbox_server(
         def dispatch(self, payload):
             if not isinstance(payload, dict):
                 return self.reject(400, "expected_object")
+            if self.path == "/capabilities":
+                if payload:
+                    return self.reject(400, "expected_empty_object")
+                return self._send_json(200, _sandbox_capabilities(role))
             if self.path == "/exec/snapshot" and payload.get("kind") not in ("benchmark_case", "bound_typst"):
                 return self.reject(400, "invalid_snapshot_operation")
             result = execute_sandbox_payload(ws_path, payload, default_role=role)

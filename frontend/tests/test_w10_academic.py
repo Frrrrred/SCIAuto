@@ -261,6 +261,8 @@ class AcademicPaths(unittest.TestCase):
     def test_lab_runtime_follows_current_executable_and_engine(self):
         import local_laboratory
         from types import SimpleNamespace
+        # A locally provisioned R outside PATH must not mask the simulated image changes.
+        self.enterContext(patch("workbench.runtime_paths._installed_desktop_tool", return_value=None))
         path=self.root/'configured-drawio.exe'
         ok=SimpleNamespace(returncode=0,stdout="r-irkernel:v1")
         off=SimpleNamespace(returncode=1,stdout="")

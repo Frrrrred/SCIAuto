@@ -321,6 +321,8 @@ def _r16_academic(project, lease, chat_id, args):
 
 
 def handle_r16_resource(lib, key, op, args) -> dict:
+    if op == "r16-science-packages":
+        return _science_packages(lib, key, args)
     if op == "r16-process-monitor":
         return _r16_monitor(lib, key, args)
     if op == "r16-doctor":
@@ -339,3 +341,26 @@ def handle_r16_resource(lib, key, op, args) -> dict:
         with lib.selected(lib._home_target_key(key)) as (project, lease, _):
             return _r16_academic(project, lease, _text_arg(args, "chat"), args)
     raise ValueError(f"未知的 R16 资源操作: {op}")
+
+
+def _science_packages(lib, key, args):
+    from workbench import process_monitor, container_rpc
+
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("请先选择项目")
+    change = args.get("action") != "list"
+    if change and args.get("confirmed") is not True:
+        raise PermissionError("请确认更改当前项目的依赖")
+    if change and process_monitor.is_safe_mode(lib):
+        raise PermissionError("安全模式下不能更改项目依赖")
+    with lib.selected(key) as (project, lease, _):
+        project.check(lease, "write" if change else "read")
+        response = container_rpc.try_project_sandbox_exec(
+            project.path, kind="project_packages", document=args,
+            timeout_sec=120 if args.get("action") == "install" else 12)
+    if not response:
+        return {"ok": False, "error": "当前项目未接入计算沙箱，请检查运行方式和项目目录。"}
+    if not response.get("ok"):
+        message = response.get("error") or response.get("stderr") or "请重新检测计算沙箱。"
+        return {"ok": False, "error": str(message)[:1200]}
+    return response

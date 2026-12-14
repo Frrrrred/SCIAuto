@@ -4531,6 +4531,26 @@ form.bg-chat-input .sciauto-studio-model-trigger {
 .sciauto-env-detail li strong { margin-right: .45rem; font-weight: 500; }
 .sciauto-env-detail li code { display: block; }
 .sciauto-env-detail p { margin: 0; }
+.sciauto-env-packages {
+  display: grid;
+  min-width: 0;
+  gap: .45rem;
+  padding-block: .65rem;
+  border-block: 1px solid var(--border);
+}
+.sciauto-env-packages-list ul {
+  max-height: 9rem;
+  overflow-y: auto;
+  font-variant-numeric: tabular-nums;
+}
+.sciauto-env-packages ol { margin: 0; padding: 0; list-style: none; }
+.sciauto-env-packages ol li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  min-height: 2rem;
+}
 .sciauto-env-actions { margin-top: .3rem; }
 .sciauto-env-actions a { display: inline-flex; gap:.25rem; align-items:center; color:var(--foreground); text-underline-offset: .2rem; }
 .sciauto-env-actions > p { order: 2; flex-basis: 100%; }

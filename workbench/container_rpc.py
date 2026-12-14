@@ -6,11 +6,13 @@ without ever mounting `/var/run/docker.sock` inside the workbench container.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 import urllib.request
+from urllib.parse import urlsplit
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DEFAULT_SECRET_FILE = "/run/sciauto-ipc/rpc.secret"
@@ -34,10 +36,52 @@ def check_service_health(base_url: str, timeout: float = 3.0) -> dict:
         with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return data if isinstance(data, dict) else {"ok": False, "error": "invalid_health_payload"}
-    except (URLError, TimeoutError, OSError, ValueError) as exc:
+    except (http.client.HTTPException, URLError, TimeoutError, OSError, ValueError, RecursionError) as exc:
         if isinstance(exc, HTTPError):
             exc.close()
         return {"ok": False, "error": str(exc)}
+
+
+def _probe_endpoint(base_url: str, route: str, body: bytes, timeout: float) -> dict:
+    """Read only the configured endpoint, without proxying or following redirects with IPC credentials."""
+    conn = None
+    try:
+        target = urlsplit(base_url)
+        kind = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(target.scheme)
+        if not kind or not target.hostname or target.username is not None or target.query or target.fragment:
+            return {"ok": False}
+        secret = resolve_shared_secret()
+        if not secret:
+            return {"ok": False, "state": "unauthorized"}
+        conn = kind(target.hostname, target.port, timeout=timeout)
+        conn.request("POST", target.path.rstrip("/") + route, body, {
+            "Content-Type": "application/json", "X-SCIAuto-Internal-Secret": secret,
+        })
+        with conn.getresponse() as response:
+            if response.status != 200:
+                state = {401: "unauthorized", 403: "unauthorized", 404: "legacy"}.get(response.status, "offline")
+                return {"ok": False, "state": state}
+            payload = json.loads(response.read(256 * 1024))
+            return payload if isinstance(payload, dict) else {"ok": False}
+    except (http.client.HTTPException, OSError, ValueError, RecursionError):
+        return {"ok": False}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def check_sandbox_capabilities(base_url: str, timeout: float = 4.0) -> dict:
+    return _probe_endpoint(base_url, "/capabilities", b"{}", timeout)
+
+
+def check_paper_tools(base_url: str, timeout: float = 2.0) -> dict:
+    reply = _probe_endpoint(base_url, "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}', timeout)
+    result = reply.get("result")
+    tools = result.get("tools") if isinstance(result, dict) else None
+    if reply.get("id") == 1 and isinstance(tools, list) and any(
+            isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"] for t in tools):
+        return {"ok": True, "toolCount": len(tools)}
+    return {"ok": False, "state": reply.get("state")}
 
 
 def invoke_sandbox_exec(

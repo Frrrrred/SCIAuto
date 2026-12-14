@@ -382,6 +382,7 @@ internal static partial class Desktop {
             service["cap_add"] = new[] { "SETUID", "SETGID", "CHOWN", "FOWNER", "DAC_OVERRIDE" };
             env["SCIAUTO_ROLE_IMAGE"] = image;
             volumes.Insert(0, "sciauto_projects:/workspace");
+            if (role == "science") volumes.Add("sciauto_packages:/var/lib/sciauto-packages");
         }
         return service;
     }
@@ -472,6 +473,7 @@ internal static partial class Desktop {
                 { "sciauto_sandbox", new Dictionary<string, object> { { "driver", "bridge" }, { "internal", true } } }
             } },
             { "volumes", new Dictionary<string, object> {
+                { "sciauto_packages", new Dictionary<string, object>() },
                 { "sciauto_projects", new Dictionary<string, object> { { "name", "${SCIAUTO_PROJECTS_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_projects}" } } },
                 { "sciauto_vault", new Dictionary<string, object> { { "name", "${SCIAUTO_VAULT_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_vault}" } } },
                 { "sciauto_credentials", new Dictionary<string, object> { { "name", "${SCIAUTO_CREDENTIALS_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_credentials}" } } },

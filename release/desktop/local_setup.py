@@ -145,6 +145,8 @@ def _role_service(role: str, version: str, port: str) -> dict:
         )
         service["environment"]["SCIAUTO_ROLE_IMAGE"] = image
         service["volumes"].insert(0, "sciauto_projects:/workspace")
+        if role == "science":
+            service["volumes"].append("sciauto_packages:/var/lib/sciauto-packages")
     return service
 
 
@@ -280,6 +282,7 @@ def generate_local_compose(
             "sciauto_sandbox": {"driver": "bridge", "internal": True},
         },
         "volumes": {
+            "sciauto_packages": {},
             "sciauto_projects": {"name": "${SCIAUTO_PROJECTS_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_projects}"},
             "sciauto_vault": {"name": "${SCIAUTO_VAULT_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_vault}"},
             "sciauto_credentials": {"name": "${SCIAUTO_CREDENTIALS_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_credentials}"},

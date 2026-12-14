@@ -2,6 +2,7 @@ import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import * as icons from "./sciauto-icons.js";
 import { desktopVenvName, macTypstCommand, typstVersion } from "./mac-typst.js";
+import { createPackageShelf, SciencePackages } from "./science-packages.js";
 
 const React = react(), h = React.createElement;
 
@@ -23,7 +24,7 @@ function containerChecks(checks) {
     id:"container_sidecars",label:"容器沙箱服务",status:"optional",detail:"未检测到已配置的服务",
   }];
   return checks.map(row=>{
-    const service=partsOf(reported).find(part=>services[part.id]?.short && services[part.id].target===row.id);
+    const service=partsOf(reported).find(part=>services[part.id]?.short && services[part.id].target===(row.id==="python"?"r":row.id));
     return service ? {...row,service} : row;
   });
 }
@@ -145,7 +146,7 @@ const hostGuidance = {
 const containerGuidance = {
   ...hostGuidance,
   python: "当前解释器位于工作台容器。切换到本机 Python 前，请等任务结束后从托盘停止服务。",
-  docker: "此项只检查工作台容器内的 Docker 命令。请在宿主机管理引擎，容器内通常无需补装 Docker。",
+  docker: "工作台运行在 Docker 中。请在宿主机管理引擎和容器服务。",
   r: "要在计算沙箱运行 R，请在 Docker 配置中勾选「离线计算沙箱」并构建。沙箱在线仅表示服务可连接。",
   tex_typst: "XeLaTeX 可由排版沙箱提供。在 Docker 配置中勾选「排版沙箱」并构建，Python Typst 单独检测。",
 };
@@ -178,11 +179,27 @@ function macDescription(check) {
   return hostDescription(check);
 }
 
+const serviceStates={legacy:"需要更新",unauthorized:"认证失败",wrong_role:"角色不匹配",offline:"离线"};
+const serviceHelp={
+  legacy:"请在桌面端更新对应容器，再重新检测工具和版本。",
+  unauthorized:"容器认证失败，请在桌面端重新配置服务后再检测。",
+  wrong_role:"连接的服务与所选容器角色不匹配，请核对容器配置。",
+  offline:"请在宿主机检查对应容器是否正在运行，恢复后点击「重新检测」。",
+};
+
+function serviceDescription(check) {
+  const service=check.service;
+  if (serviceHelp[service.state]) return serviceHelp[service.state];
+  if (!service.ok) return serviceHelp.offline;
+  if (service.state!=="ready") return "服务在线，尚未确认沙箱内的工具。请更新计算或排版容器并重新检测。";
+  if (check.id==="python") return "工作台和计算沙箱使用独立的 Python 环境。";
+  if (check.id==="r") return service.capabilities?.Rscript ? "R 脚本在离线计算沙箱运行。" : "计算沙箱未检测到 Rscript，请检查计算容器。";
+  return "排版工具按实际执行环境分别检测。";
+}
+
 function describe(check, doctor) {
   if (check.id==="personal_storage") return check.guidance || "核对个人设置的格式和读写权限。";
-  if (check.service) return check.service.ok
-    ? "服务在线仅表示可以连接。上方工具检测结果来自工作台容器。"
-    : "请在宿主机检查对应容器是否正在运行，恢复后点击「重新检测」。";
+  if (check.service) return serviceDescription(check);
   if (!doctor.containerMode) return doctor.platform==="darwin" ? macDescription(check) : hostDescription(check);
   if (check.id==="python" && globalThis.sciautoDesktop?.platform==="darwin")
     return "当前解释器位于工作台容器。请等待任务结束后再切换到本机 Python。";
@@ -199,7 +216,7 @@ function displayDetail({id,detail}) {
 function summary(check, container) {
   if (container && check.status !== "ok") {
     if (check.id === "docker") return "由宿主机管理";
-    if (check.id === "r") return "工作台容器内未就绪";
+    if (check.id === "r" && check.service?.state!=="ready") return check.service ? "R 待确认" : "未配置计算沙箱";
   }
   const parts = partsOf(check);
   if (parts.length) return parts.filter(p => p.ok).length + " / " + parts.length + " 就绪";
@@ -215,7 +232,7 @@ function cardLed(check,image) {
 function cardSummary(check,progress,image,container) {
   const status=image?.startup ? "正在连接引擎…" : image?.summary;
   return h("span", {className:"sciauto-env-summary", title:progress || displayDetail(check)},
-    check.service && services[check.service.id].short+(check.service.ok?"在线":"离线")+" · ",
+    check.service && check.service.state!=="ready" && services[check.service.id].short+(serviceStates[check.service.state] || (check.service.ok?"在线":"离线"))+" · ",
     progress || status || summary(check,container));
 }
 
@@ -224,7 +241,7 @@ function EnvironmentCard({check, selected, container, select, image, action}) {
   return h("button", {type:"button", className:"sciauto-env-card", "data-environment-check":check.id,
     "aria-expanded":selected, "aria-busy":!!(progress || image?.startup), onClick:()=>select(selected ? null : check.id)},
     h("span", {className:"sciauto-led " + cardLed(check,image), "aria-hidden":true}),
-    h("strong", null, check.id==="docker" ? "Docker 命令" : check.label),
+    h("strong", null, check.id==="docker" && !container ? "Docker 命令" : check.label),
     cardSummary(check,progress,image,container),
     icons.ChevronRightSvg && h(icons.ChevronRightSvg, {className:"size-3.5", "aria-hidden":true}));
 }
@@ -372,6 +389,7 @@ export function createEnvironmentView() {
     listeners.forEach(notify=>notify());
   }
   return {
+    packages:createPackageShelf(),
     snapshot:()=>state,
     select:selected=>publish({selected}),
     subscribe(notify) {
@@ -449,16 +467,20 @@ function Measurements({check, container}) {
   if (!parts.length) return h("code", null, displayDetail(check) || summary(check,container));
   const offline = check.id === "container_sidecars" ? "离线" : "未就绪";
   return h("ul", null, parts.map(part =>
-    h("li", {key:part.id}, h("strong", null, services[part.id]?.label && services[part.id].label+" · ",part.label), part.ok ? "就绪" : offline,
+    h("li", {key:part.id}, h("strong", null, services[part.id]?.label && services[part.id].label+" · ",part.label), serviceStates[part.state] || (part.ok ? "就绪" : offline),
       part.id === "xelatex" && part.detail && h("code", null, displayDetail(part)))));
 }
 
 function SandboxStatus({check}) {
-  const service = Object.keys(services).find(id=>services[id].short && services[id].target===check.id);
+  const service = check.service?.id || Object.keys(services).find(id=>services[id].short && services[id].target===check.id);
   if (!service) return null;
   const sidecar = check.service;
+  const version=check.id==="r" ? sidecar?.rVersion : check.id==="python" ? sidecar?.pythonVersion : "";
+  if (sidecar?.state==="ready" && (!version || check.detail?.includes(version))) return null;
+  const state=serviceStates[sidecar?.state] || (sidecar?.ok ? "在线" : "离线");
   return h("p", null, services[service].label, " · ", service, " · ",
-    sidecar ? (sidecar.ok ? "服务在线" : "服务离线") : "未收到服务检测结果");
+    sidecar ? "服务"+state : "未收到服务检测结果",
+    sidecar?.state==="ready" && version && " · "+(check.id==="r" ? "R " : "Python ")+version);
 }
 
 function configureTarget(check) {
@@ -813,12 +835,13 @@ function EnvironmentDetails({check, environment, onManageModels, writable}) {
     check.id==="docker" && !container ? h(DockerSteps,{check,image:environment.view.snapshot().image}) : h(Measurements,{check,container}),
     container && h(SandboxStatus, {check}),
     guidance(check,doctor,environment.view,nativePython,tools),
+    container && ["python","r"].includes(check.id) && h(SciencePackages,{language:check.id,environment,writable}),
     typstTarget && h(TypstFallback,{name:typstTarget,platform:doctor.platform,view:environment.view,tools}),
     h(EnvironmentActions,{check,environment,container,onManageModels,writable,nativePython,tools,missing}));
 }
 
 function EnvironmentHeader({doctor, pending, refresh, taskReturn}) {
-  const scope = doctor?.containerMode ? "工作台容器" : "工作台运行环境";
+  const scope = doctor?.containerMode ? "工作台容器与配套服务" : "工作台运行环境";
   return h("header",{className:"flex flex-wrap items-center justify-between gap-2"},
     h("strong",{className:"font-medium text-foreground"}, doctor ? scope : "运行环境"),
     h("div",{className:"flex flex-wrap items-center gap-2"},

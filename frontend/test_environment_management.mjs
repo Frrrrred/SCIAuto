@@ -110,7 +110,7 @@ test("环境管理 · one keyboard-accessible control per check, no changes on i
     assert.match(v.card("tex_typst").textContent,/1 \/ 2 就绪/);
     assert.match(v.card("container_sidecars").textContent,/2 \/ 3 就绪/);
     assert.match(v.card("gateway").textContent,/可用模型 9 项/);
-    assert.match(v.card("r").textContent,/工作台容器内未就绪/);
+    assert.match(v.card("r").textContent,/R 待确认/);
     assert.match(v.card("docker").textContent,/由宿主机管理/);
     assert.match(v.card("python").textContent,/3\.12\.16/);
     for (const {id,label} of report().checks) {
@@ -902,7 +902,7 @@ test("a container separates tools from their sidecars and rechecks the specific 
   globalThis.sciautoDesktop={configureEnvironment:async id=>{invoked.push(id);return "cancelled";}};
   t.after(()=>{if(old)globalThis.sciautoDesktop=old;else delete globalThis.sciautoDesktop;});
   const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
-  assert.match(v.card("r").textContent,/计算沙箱在线.*工作台容器内未就绪/);
+  assert.match(v.card("r").textContent,/计算沙箱在线.*R 待确认/);
   assert.match(v.card("tex_typst").textContent,/排版沙箱在线.*1 \/ 2 就绪/);
   await v.click(v.card("r"));
   assert.match(v.details().textContent,/服务在线/);
