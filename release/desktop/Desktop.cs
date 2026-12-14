@@ -137,6 +137,65 @@ internal static partial class Desktop {
             return false;
         }
     }
+
+    static string SessionDigest(string key) {
+        using (var hash = SHA256.Create())
+            return BitConverter.ToString(hash.ComputeHash(Encoding.ASCII.GetBytes(key))).Replace("-", "").ToLowerInvariant();
+    }
+
+    // A listening port can belong to a restarted service. Do not send a token on this probe.
+    static string ProbeInstance(int port) {
+        var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/local/instance");
+        request.Proxy = null;
+        request.AllowAutoRedirect = request.KeepAlive = false;
+        request.Timeout = request.ReadWriteTimeout = 1600;
+        using (var response = (HttpWebResponse)request.GetResponse()) {
+            if (response.StatusCode != HttpStatusCode.OK || response.ContentLength <= 0 || response.ContentLength > 256 ||
+                !String.Equals((response.ContentType ?? "").Split(';')[0].Trim(), "application/json", StringComparison.OrdinalIgnoreCase))
+                return null;
+            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8)) {
+                string body = reader.ReadToEnd();
+                var match = Regex.Match(body, "\\A\\{\\s*\"instance\"\\s*:\\s*\"([a-f0-9]{64})\"\\s*\\}\\z");
+                return match.Success ? match.Groups[1].Value : null;
+            }
+        }
+    }
+
+    static Uri RunningSession(Uri previous, Func<string> readLauncher) {
+        try {
+            string digest = ProbeInstance(previous.Port);
+            if (digest == null) return null;
+            if (previous.Fragment.Length > 1 && SessionDigest(previous.Fragment.Substring(1)) == digest) return previous;
+            string raw = readLauncher();
+            string prefix = "http://127.0.0.1:" + previous.Port + "/#";
+            if (raw == null || !raw.StartsWith(prefix, StringComparison.Ordinal)) return null;
+            string key = raw.Substring(prefix.Length);
+            if (!Regex.IsMatch(key, @"\A[A-Za-z0-9_-]{43}\z") || SessionDigest(key) != digest) return null;
+            return new Uri(raw);
+        } catch (WebException ex) {
+            if (ex.Response != null) ex.Response.Close();
+        } catch (IOException) { }
+          catch (UnauthorizedAccessException) { }
+          catch (System.ComponentModel.Win32Exception) { }
+        return null;
+    }
+
+    // Read only an existing local launcher's entry. Polls must never configure, start or rebuild a service.
+    static string ExistingLauncherEntry(int port) {
+        var profile = ReadJson(Path.Combine(stateDir, "setup-profile.json"));
+        string mode = Convert.ToString(profile["mode"]);
+        if (mode == "local-python") return File.ReadAllText(Path.Combine(stateDir, "browser-url")).Trim();
+        if (mode != "local-docker") return null;
+        string docker = FindDocker(true);
+        return RunDocker(docker, VerifyLocalDockerEngine(docker), null, port.ToString(), true, null,
+            "compose", "--env-file", Path.Combine(root, "desktop.env"), "-f", Path.Combine(stateDir, "compose.active.json"),
+            "-p", project, "exec", "-T", "sciauto-web", "cat", "/home/sciauto/.sciauto-runtime/browser-url");
+    }
+
+    static Task<Uri> CheckRunningSession(Uri previous) {
+        return Task.Run(() => RunningSession(previous, () => ExistingLauncherEntry(previous.Port)));
+    }
+
     static readonly string[] CanonicalRoles = new[] { "workbench", "paper", "science", "typesetter" };
     static readonly Dictionary<string, string> RoleSuffix = new Dictionary<string, string> {
         { "workbench", "workbench" },
@@ -1621,6 +1680,8 @@ internal static partial class Desktop {
         ContextMenuStrip editContextMenu;
         internal Func<string, SetupResult> ConfigureEnvironment { get; set; }
         internal Func<string, SetupResult> InstallDependency { get; set; }
+        internal Action<Uri, Uri> SessionChanged { get; set; }
+        Task<Uri> sessionCheck;
         bool environmentPending;
         int documentGeneration;
         Task initTask;
@@ -1655,6 +1716,14 @@ internal static partial class Desktop {
             Icon = sharedIcon != null ? (Icon)sharedIcon.Clone() : LoadAppIcon();
             boundsFilePath = Path.Combine(stateDir, "window-bounds.json");
             activeWebViewDataDir = ResolveWebViewDataDir(isSelfTest);
+            var heartbeat = new System.Windows.Forms.Timer { Interval = 8000 };
+            heartbeat.Tick += async (s,e) => {
+                if (Visible && WindowState != FormWindowState.Minimized && !environmentPending &&
+                    currentBaseUrl != null && currentBaseUrl.Fragment.Length > 1 && CoreWebView2Initialized)
+                    await RefreshSessionAsync();
+            };
+            Disposed += (s,e) => heartbeat.Dispose();
+            heartbeat.Start();
 
             ConfigureInitialBounds();
 
@@ -1947,6 +2016,7 @@ internal static partial class Desktop {
   const bridge = Object.freeze({
     isDesktopApp: true,
     platform: 'win32',
+    refreshSession: function() { return callHost('refresh-session', {}); },
     pickDirectory: function(initialPath) { return callHost('pick-directory', { initialPath: initialPath || '' }); },
     revealPath: function(targetPath) { return callHost('reveal-path', { path: targetPath || '' }); },
     openLogs: function() { return callHost('open-logs', {}); },
@@ -2166,7 +2236,42 @@ internal static partial class Desktop {
             environmentPending = true;
         }
 
-        void OnCoreWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e) {
+        internal Task<Uri> RefreshSessionAsync() {
+            if (sessionCheck == null || sessionCheck.IsCompleted)
+                sessionCheck = RefreshCurrentSessionAsync(currentBaseUrl, documentGeneration);
+            return sessionCheck;
+        }
+
+        bool CurrentDocument(Uri previous, int page) {
+            return !IsDisposed && !Disposing && page == documentGeneration &&
+                Object.ReferenceEquals(currentBaseUrl, previous) && CoreWebView2Initialized &&
+                webView.Source != null && IsTrustedLoopbackSource(webView.Source.AbsoluteUri);
+        }
+
+        async Task<Uri> RefreshCurrentSessionAsync(Uri previous, int page) {
+            try {
+                if (previous == null || !CurrentDocument(previous, page)) return null;
+                var fresh = await CheckRunningSession(previous);
+                if (fresh == null || !CurrentDocument(previous, page)) return null;
+                if (Object.ReferenceEquals(previous, fresh)) return previous;
+                // Replace the bootstrap identity in this document only, leaving its route and unsaved inputs intact.
+                var json = new JavaScriptSerializer();
+                string script = "(() => {if (location.origin !== " + json.Serialize(previous.GetLeftPart(UriPartial.Authority)) +
+                    " || sessionStorage.getItem('sciauto.window') !== " + json.Serialize(previous.Fragment.Substring(1)) +
+                    ") return false; sessionStorage.setItem('sciauto.window'," + json.Serialize(fresh.Fragment.Substring(1)) +
+                    "); return true;})()";
+                if (await webView.CoreWebView2.ExecuteScriptAsync(script) != "true" || !CurrentDocument(previous,page)) return null;
+                currentBaseUrl = fresh;
+                LogStartup("Workbench session refreshed in place.");
+                if (SessionChanged != null) SessionChanged(previous,fresh);
+                return fresh;
+            } catch (Exception ex) {
+                LogStartup("Session refresh deferred: " + ex.GetType().Name);
+                return null;
+            }
+        }
+
+        async void OnCoreWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e) {
             try {
                 if (!IsTrustedLoopbackSource(e.Source)) {
                     LogStartup("Blocked untrusted WebMessage from source: " + e.Source);
@@ -2180,7 +2285,11 @@ internal static partial class Desktop {
                 string type = Convert.ToString(msg["type"]);
                 string reqId = msg.ContainsKey("reqId") ? Convert.ToString(msg["reqId"]) : "";
 
-                if (type == "configure-environment" || type == "install-dependency" || type == "open-docker-desktop") {
+                if (type == "refresh-session" && msg.Count == 2 && !String.IsNullOrEmpty(reqId)) {
+                    int page = documentGeneration;
+                    Uri session = await RefreshSessionAsync();
+                    if (page == documentGeneration) ResolveBridgePromise(reqId, session != null);
+                } else if (type == "configure-environment" || type == "install-dependency" || type == "open-docker-desktop") {
                     QueueEnvironmentSetup(msg, reqId, type);
                 } else if (type == "docker-first-run") {
                     bool allowed = msg.Count == 2 && currentBaseUrl != null && InstallDependency != null;
@@ -2371,7 +2480,8 @@ internal static partial class Desktop {
             try { SetForegroundWindow(Handle); } catch { }
 
             if (baseUrl == null) return;
-            bool sameOrigin = currentBaseUrl != null
+            bool sameSession = currentBaseUrl != null
+                && currentBaseUrl.Fragment == baseUrl.Fragment
                 && currentBaseUrl.Scheme == baseUrl.Scheme
                 && String.Equals(currentBaseUrl.Host, baseUrl.Host, StringComparison.OrdinalIgnoreCase)
                 && currentBaseUrl.Port == baseUrl.Port;
@@ -2379,7 +2489,7 @@ internal static partial class Desktop {
             currentRoute = routePath;
 
             bool isRootRoute = String.IsNullOrEmpty(routePath) || routePath == "/";
-            if (preserveIfSameOriginRoot && isRootRoute && sameOrigin && CoreWebView2Initialized && webView.Source != null) {
+            if (preserveIfSameOriginRoot && isRootRoute && sameSession && CoreWebView2Initialized && webView.Source != null) {
                 statusOverlay.Visible = false;
                 webView.BringToFront();
                 return;
@@ -2479,6 +2589,9 @@ internal static partial class Desktop {
         void EnsureWindowInstance() {
             if (!useExternalBrowser && (mainWindow == null || mainWindow.IsDisposed)) {
                 mainWindow = new StudioDesktopWindow(appIcon, false, false, devToolsEnabled);
+                mainWindow.SessionChanged = (previous, fresh) => {
+                    if (Object.ReferenceEquals(cachedUrl, previous)) cachedUrl = fresh;
+                };
                 mainWindow.ConfigureEnvironment = Reconfigure;
                 mainWindow.InstallDependency = id => {
                     if (closing) return SetupResult.Unavailable;
@@ -2519,10 +2632,17 @@ internal static partial class Desktop {
         async void SafeNavigate(string route, bool preserveIfSameOriginRoot) {
             if (closing || configuring) return;
             try {
-                if (cachedUrl != null && IsLoopbackPortListening(cachedUrl.Port)) {
-                    trayIcon.Text = FormatTrayTooltip();
-                    PresentRoute(route, preserveIfSameOriginRoot);
-                    return;
+                if (cachedUrl != null) {
+                    var previous = cachedUrl;
+                    var fresh = useExternalBrowser || mainWindow == null || mainWindow.IsDisposed
+                        ? await CheckRunningSession(previous) : await mainWindow.RefreshSessionAsync();
+                    if (closing || configuring || (!Object.ReferenceEquals(cachedUrl, previous) && !Object.ReferenceEquals(cachedUrl,fresh))) return;
+                    if (fresh != null) {
+                        cachedUrl = fresh;
+                        trayIcon.Text = FormatTrayTooltip();
+                        PresentRoute(route, preserveIfSameOriginRoot);
+                        return;
+                    }
                 }
                 string profilePath = Path.Combine(stateDir, "setup-profile.json");
                 if (!File.Exists(profilePath)) {

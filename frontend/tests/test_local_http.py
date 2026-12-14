@@ -42,6 +42,37 @@ class DesktopHTTPTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_instance_probe_is_public_uncached_and_cannot_authorize_requests(self):
+        import hashlib
+
+        connection = http.client.HTTPConnection(*self.server.server_address)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/local/instance")
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+        token = self.headers["Authorization"].removeprefix("Bearer ")
+        digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+        self.assertEqual(json.loads(response.read()), {"instance": digest})
+        status, payload = self.request("POST", "/local/projects", {}, Authorization="Bearer " + digest)
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["code"], "window_session_expired")
+        status, payload = self.request("POST", "/local/projects", {}, Origin="http://other.invalid")
+        self.assertEqual(status, 403)
+        self.assertNotIn("code", payload)
+        self.assertEqual(self.request("GET", "/local/instance", Host="other.invalid")[0], 403)
+
+    def test_startup_storage_result_is_authenticated_and_can_be_refreshed(self):
+        url = "/local/storage-preflight"
+        self.assertEqual(403, self.request("POST", url, {}, Authorization="")[0])
+        status, sample = self.request("POST", url, {})
+        self.assertEqual(status, 200)
+        self.assertEqual(sample["id"], "personal_storage")
+        self.assertEqual(sample["code"], "fresh")
+        self.assertFalse(self.server.library.personal_path.exists())
+        self.server.library.storage_preflight = dict(sample, code="compatible")
+        self.assertEqual(self.request("POST", url, {})[1]["code"], "compatible")
+
     def test_reload_open_shell_sections_serves_only_known_pages(self):
         sections = ("models", "environment", "rules", "connectors", "imports", "discover",
                     "runtime", "tickets", "about", "providers", "instructions", "general", "skills", "agents")

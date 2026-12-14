@@ -384,6 +384,9 @@ class WorkbenchHandler(LocalRenderer):
         if not self._host_allowed(allow_localhost_read=True):
             self.reply(403, {"error": "拒绝非本机白名单 Host 请求"})
             return
+        if self.path == "/local/instance":
+            self.reply(200, {"instance": self.server.instance})
+            return
         parsed_url = urlsplit(self.path)
         path = parsed_url.path
         if path == "/safe-mode":
@@ -476,13 +479,13 @@ class WorkbenchHandler(LocalRenderer):
         req_host = (self.headers.get("Host") or "").strip()
         return bool(req_host) and req_host in allowed
 
-    def authorized(self):
+    def _same_origin(self):
         req_host = (self.headers.get("Host") or "").strip()
-        return (
-            self._host_allowed()
-            and self.headers.get("Origin") == "http://" + req_host
-            and hmac.compare_digest(self.headers.get("Authorization", "").encode(), self.server.authorization)
-        )
+        return self._host_allowed() and self.headers.get("Origin") == "http://" + req_host
+
+    def authorized(self):
+        return self._same_origin() and hmac.compare_digest(
+            self.headers.get("Authorization", "").encode(), self.server.authorization)
 
     def _drain_ready_post_bytes(self):
         # Closing a socket with unread bytes can reset the response on Windows.
@@ -539,7 +542,10 @@ class WorkbenchHandler(LocalRenderer):
             self._handle_post_safe_mode()
             return
         if not self.authorized():
-            self.reply(403, {"error": "请从本机 SCIAuto 启动窗口打开"})
+            payload = {"error": "请从本机 SCIAuto 启动窗口打开"}
+            if self._same_origin():
+                payload["code"] = "window_session_expired"
+            self.reply(403, payload)
             return
         route = self.server.routes.get(self.path)
         if route is None:
@@ -805,6 +811,9 @@ def server_for(root, library, port=0):
 
 
 def _configure_server(server, library):
+    from local_storage_check import preflight
+
+    library.storage_preflight = preflight(library)
     key = issue_bootstrap()
     server.library = library
     server.closing = library.live.closing
@@ -814,7 +823,9 @@ def _configure_server(server, library):
     server.gui_views = library.gui_views
     server.document_devices = library.document_devices
     server.authorization = ("Bearer " + key).encode()
+    server.instance = hashlib.sha256(key.encode("ascii")).hexdigest()
     server.routes = {
+        "/local/storage-preflight": (lambda: library.storage_preflight, ()),
         "/local/projects": (library.projects, ()), "/local/create": (library.create, ("name",)),
         "/local/ensure-project": (library.ensure_default_project, ()),
         "/local/stage-attachment": (library.stage_attachment, ("project", "name", "encoded")),

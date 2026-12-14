@@ -114,11 +114,58 @@ export function triggerBlobDownload(name, blobOrBase64, explicitMime = "") {
 }
 
 const STREAM_DOWNLOAD_ACTIONS = new Set(["host-download", "host-office-pdf", "figure-package", "source-pdf"]);
+// All workbench RPCs use POST. Never infer whether a request can be replayed from its method.
+const RECONNECT_READS = new Set(["projects", "ssh-hosts", "appearance", "doctor", "connectors", "storage-preflight"]);
+let sessionCheck;
+
+function windowToken() {
+  return typeof sessionStorage !== "undefined" ? sessionStorage.getItem("sciauto.window") || "" : "";
+}
+
+async function reconnect(token) {
+  if (windowToken() !== token) return !!windowToken();
+  if (!sessionCheck) {
+    sessionCheck = Promise.resolve().then(() => window.sciautoDesktop.refreshSession())
+      .catch(() => false).finally(() => { sessionCheck = null; });
+  }
+  const ok = await sessionCheck;
+  return ok && !!windowToken() && windowToken() !== token;
+}
+
+function canReconnect(error, signal) {
+  return !signal?.aborted && error?.name !== "AbortError" && typeof window !== "undefined" &&
+    typeof window.sciautoDesktop?.refreshSession === "function";
+}
+
+function expiredSession(error) {
+  return error.status === 403 && (error.code === "window_session_expired" ||
+    error.message === "请从本机 SCIAuto 启动窗口打开");
+}
 
 export async function rpcRequest(action, data = {}, signal) {
-  const token = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("sciauto.window") || "" : "";
+  const token = windowToken();
+  try {
+    return await sendRpc(action, data, signal, token);
+  } catch (error) {
+    if (!canReconnect(error, signal)) throw error;
+    const expired = expiredSession(error);
+    if (!expired && !error.transportFailure) throw error;
+    const connected = await reconnect(token);
+    if (signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
+    const read = RECONNECT_READS.has(action);
+    if (connected && read) return sendRpc(action, data, signal, windowToken());
+    if (expired) {
+      if (!connected) throw error;
+      throw Object.assign(Error("工作台已重新连接，此次操作未执行，请重新提交。"), {status:403});
+    }
+    const status = connected ? "工作台已重新连接。" : "工作台连接中断，正在自动重连。";
+    throw Error(status + (read ? "请稍后重试。" : "请先确认操作结果，避免重复提交。"));
+  }
+}
+
+async function sendRpc(action, data, signal, token) {
   const binary = action === "save-download";
-  const response = await fetch("/local/" + action, {
+  const options = {
     method: "POST",
     cache: "no-store",
     signal,
@@ -128,7 +175,18 @@ export async function rpcRequest(action, data = {}, signal) {
       Authorization: "Bearer " + token,
     },
     body: binary ? data.blob : JSON.stringify(data),
-  });
+  };
+  let response;
+  try {
+    response = await fetch("/local/" + action, options);
+  } catch (error) {
+    if (!canReconnect(error, signal)) throw error;
+    throw Object.assign(Error("工作台连接中断，请稍后重试。"), {transportFailure:true});
+  }
+  return decodeRpc(response, action, data);
+}
+
+async function decodeRpc(response, action, data) {
   const ct = String(response.headers?.get?.("Content-Type") || "").toLowerCase();
   if (response.ok && (STREAM_DOWNLOAD_ACTIONS.has(action) || (ct && !ct.includes("application/json")))) {
     const rawDisp = response.headers?.get?.("Content-Disposition") || "";

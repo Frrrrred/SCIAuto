@@ -51,17 +51,19 @@ internal static partial class Desktop {
         }
     }
 
-    static void CheckWebProbe(string response, bool ready, string html = "", bool requireBuiltIn = true) {
+    static void CheckWebProbe(string response, bool ready, string html = "", bool requireBuiltIn = true, Func<int,bool> instanceProbe = null) {
         var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
         listener.Start();
         try {
             int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
-            var probe = System.Threading.Tasks.Task.Run(() => DockerWebReady(port, requireBuiltIn));
+            var probe = System.Threading.Tasks.Task.Run(() => instanceProbe == null ? DockerWebReady(port, requireBuiltIn) : instanceProbe(port));
             if (!listener.AcceptTcpClientAsync().ContinueWith(t => {
                 using (var client = t.Result)
                 using (var stream = client.GetStream()) {
                     stream.ReadTimeout = 2000;
                     var reader = new StreamReader(stream);
+                    if (instanceProbe != null && reader.ReadLine() != "GET /local/instance HTTP/1.1")
+                        throw new Exception("Unexpected session probe target");
                     string line;
                     while (!String.IsNullOrEmpty(line=reader.ReadLine()))
                         if (line.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase))
@@ -75,6 +77,7 @@ internal static partial class Desktop {
     }
 
     internal static void VerifyMenuLayout() {
+        VerifySessionRotation();
         CheckWebProbe("503 Unavailable\r\nContent-Type: text/html",false);
         CheckWebProbe("200 OK\r\nContent-Type: application/json",false);
         const string htmlOK = "200 OK\r\nContent-Type: text/html; charset=utf-8";
@@ -140,6 +143,32 @@ internal static partial class Desktop {
         VerifyPythonCommands();
         VerifyConfigurationCommit();
         VerifyRendererSelection();
+    }
+
+    static void VerifySessionRotation() {
+        string old = new string('a',43), fresh = new string('b',43);
+        string response = "200 OK\r\nContent-Type: application/json; charset=utf-8";
+        string body = "{\"instance\":\"" + SessionDigest(fresh) + "\"}";
+        CheckWebProbe(response, true, body, true, port => {
+            string path = "http://127.0.0.1:" + port + "/#";
+            var current = new Uri(path + fresh);
+            return RunningSession(current, () => { throw new Exception("unnecessary launcher read"); }) == current;
+        });
+        CheckWebProbe(response, true, body, true, port => {
+            string path = "http://127.0.0.1:" + port + "/#";
+            Uri result = RunningSession(new Uri(path + old), () => path + fresh);
+            return result != null && result.Fragment == "#" + fresh;
+        });
+        foreach (string reply in new[]{"http://127.0.0.1:1/#" + fresh,"http://localhost/#" + fresh,"bad entry"}) {
+            CheckWebProbe(response, false, body, true, port =>
+                RunningSession(new Uri("http://127.0.0.1:" + port + "/#" + old), () => reply) != null);
+        }
+        CheckWebProbe(response, false, body, true, port => {
+            var current = new Uri("http://127.0.0.1:" + port + "/#" + old);
+            return RunningSession(current, () => current.AbsoluteUri) != null;
+        });
+        CheckWebProbe("302 Found\r\nLocation: /", false, "", true, port =>
+            RunningSession(new Uri("http://127.0.0.1:" + port + "/#" + old), () => "") != null);
     }
 
     static void VerifyRendererSelection() {
