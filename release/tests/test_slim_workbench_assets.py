@@ -1,0 +1,75 @@
+"""Exercise the shipping UI without the checkout or the legacy renderer."""
+import csv
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import tomllib
+import unittest
+from zipfile import ZipFile
+
+from frontend.workbench_ui import WORKBENCH_UI_FILES
+from release.desktop import build_slim_runtime as slim
+
+
+class SlimWorkbenchAssets(unittest.TestCase):
+    def test_renderer_adapter_names_only_apply_to_top_level_frontend_files(self):
+        self.assertTrue(slim._should_strip_wheel_member("frontend/local_panels.py"))
+        self.assertFalse(slim._should_strip_wheel_member("frontend/plugins/local_panels.py"))
+        self.assertFalse(slim._should_strip_wheel_member("workbench/local_panels.py"))
+
+    def test_packaged_workbench_builds_without_legacy_inputs(self):
+        root = slim.ROOT
+        frontend = root / "frontend"
+        config = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))
+        patterns = config["tool"]["setuptools"]["package-data"]["frontend"]
+        sources = {p for pattern in ("*.py", *patterns) for p in frontend.glob(pattern)}
+        sources.add(root / "release/SCIAutoTray.ico")
+        record = f"sciauto-{config['project']['version']}.dist-info/RECORD"
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            raw, wheel = work / "raw.whl", work / "slim.whl"
+            with ZipFile(raw, "w") as archive:
+                for path in sorted(sources):
+                    if path.is_file():
+                        archive.write(path, path.relative_to(root).as_posix())
+                archive.writestr(record, b"")
+            slim.sanitize_runtime_wheel(raw, wheel)
+            with ZipFile(wheel) as archive:
+                names = set(archive.namelist())
+                ui = {n.removeprefix("frontend/ui/") for n in names if n.startswith("frontend/ui/")}
+                self.assertEqual(ui, WORKBENCH_UI_FILES)
+                rows = csv.reader(archive.read(record).decode().splitlines())
+                self.assertEqual({row[0] for row in rows}, names)
+                for name in ("legacy_assets.py", "local_panels.py", "local_editor.py",
+                             "modules.mjs", "readable.mjs"):
+                    self.assertNotIn("frontend/" + name, names)
+                for name in ("renderer.py", "local_editor_drafts.py", "local_laboratory.py",
+                             "research-browser.mjs", "terminal-helper.cjs", "ssh-password.sh"):
+                    self.assertIn("frontend/" + name, names)
+                archive.extractall(work / "installed")
+            # Neither an installed package nor the checkout can fill omissions.
+            subprocess.run([sys.executable, "-I", "-B", "-S", "-c", """
+import os, sys
+from pathlib import Path
+root = Path.cwd() / "installed"
+sys.path[:0] = [str(root), str(root / "frontend")]
+for key in ("SCIAUTO_DIST_DIR", "SCIAUTO_RENDERER_DIR", "SCIAUTO_UI_MODE", "CLAWSGO_ASAR"):
+    os.environ.pop(key, None)
+os.environ["SCIAUTO_BUILD_CACHE"] = str(Path.cwd() / "cache")
+import local_assets
+from local_laboratory import operate
+assert callable(operate)
+site = local_assets.build()
+assert 'sciauto-open-app.js' in (site / 'index.html').read_text('utf-8')
+stale = Path.cwd() / "previous-renderer"
+os.environ["SCIAUTO_RENDERER_DIR"] = str(stale)
+assert local_assets.build() == site
+stale.mkdir()
+(stale / "module-index.json").write_text("{}", "utf-8")
+assert local_assets.build() == site
+assert not any(name.split(".")[-1] == "legacy_assets" for name in sys.modules)
+for asset in ('sciauto-open-app.js', 'sciauto-open-shell.css', 'sciauto-model-picker.js',
+              'sciauto-local-proxy.js', 'sciauto-chat-state.js', 'geist-latin.woff2'):
+    assert (site / 'assets' / asset).stat().st_size > 0, asset
+"""], cwd=work, check=True, timeout=30)

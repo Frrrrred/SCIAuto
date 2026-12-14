@@ -1,0 +1,136 @@
+"""Per-source observations shared by the research MCP, review and public desk."""
+import re
+import xml.etree.ElementTree as ET
+from .schemas_and_sources import _call_fetcher, _norm_doi, _norm_title_key
+
+
+def _nested(obj, path):
+    for part in path.split("."):
+        if not isinstance(obj,dict):
+            return None
+        obj=obj.get(part)
+    return obj
+
+
+_WINDOW_FIELDS = {
+    "openalex": ("results", "meta.count"), "base": ("results", "meta.count"),
+    **dict.fromkeys(("crossref", "acm", "biorxiv", "medrxiv"), ("message.items", "message.total-results")),
+    "semantic_scholar": ("data", "total"),
+    **dict.fromkeys(("pubmed", "pmc"), ("esearchresult.idlist", "esearchresult.count")),
+    "europepmc": ("resultList.result", "hitCount"), "openreview": ("notes", "count"),
+    "dblp": ("result.hits.hit", "result.hits.@total"), "zenodo": ("hits.hits", "hits.total"),
+    "hal": ("response.docs", "response.numFound"), "iacr": ("results", "total"),
+    "chemrxiv": ("itemHits", "totalCount"),
+}
+_ALTERNATE_ROWS = {"hal": "results", "iacr": "papers", "chemrxiv": "results"}
+
+
+def _json_window(source, raw):
+    path, total = _WINDOW_FIELDS.get(source, ("results", "totalHits"))
+    rows = _nested(raw, path)
+    if source in _ALTERNATE_ROWS and (rows is None or rows == []):
+        alternate = _nested(raw, _ALTERNATE_ROWS[source])
+        if isinstance(alternate, list) or rows is None:
+            rows = alternate
+    return rows, _nested(raw, total), path
+
+
+def response_window(source,url,raw):
+    if source=="arxiv":
+        xml=raw.get("xml") if isinstance(raw,dict) else raw
+        feed=ET.fromstring(xml)
+        if feed.tag!="{http://www.w3.org/2005/Atom}feed":
+            raise ValueError("unexpected arXiv response")
+        entries=feed.findall("{*}entry")
+        if any(e.findtext("{*}title","").lower()=="error" for e in entries):
+            raise ValueError("arXiv returned an error")
+        return len(entries),feed.findtext("{*}totalResults")
+    if not isinstance(raw,dict) or raw.get("error") or raw.get("status") in ("error","failed"):
+        raise ValueError("invalid provider response")
+    if source in ("pubmed","pmc") and "esummary" in url:
+        if not isinstance(raw.get("result"),dict):
+            raise ValueError("missing publication summaries")
+        return None,None
+    rows,amount,path=_json_window(source,raw)
+    if rows is None and str(amount)=="0":
+        rows=[]
+    if not isinstance(rows,list):
+        raise ValueError("missing provider result collection: "+path)
+    if isinstance(amount,dict):
+        amount=amount.get("value")
+    return len(rows),amount
+
+
+def observe_source(adapter,source,query,limit,year,fetcher):
+    calls=[]
+    def fetch(url,*,raw=False):
+        request={"url":url,"rawCount":None,"reportedTotal":None}
+        calls.append(request)
+        response=_call_fetcher(fetcher,url,raw=raw)
+        n,total=response_window(source,url,response)
+        request.update(rawCount=n,reportedTotal=total)
+        return response
+    try:
+        items=adapter(source,query,limit,year,fetch)
+    except (OSError,ValueError,TypeError,KeyError,RuntimeError,ET.ParseError) as exc:
+        headers=getattr(exc,"headers",None) or {}
+        return [],"failed",str(exc)[:200] or type(exc).__name__,headers.get("Retry-After"),calls
+    if year:
+        bounds=re.fullmatch(r"(\d{4})(?:-(\d{4}))?",year)
+        if not bounds or int(bounds[1])>int(bounds[2] or bounds[1]):
+            raise ValueError("年份范围无效")
+        items=[item for item in items if str(item.get("year","")).isdigit() and int(bounds[1])<=int(item["year"])<=int(bounds[2] or bounds[1])]
+    n=next((q["rawCount"] for q in calls if q["rawCount"] is not None),len(items))
+    total=next((q["reportedTotal"] for q in calls if str(q["reportedTotal"]).isdigit()),None)
+    incomplete=n!=len(items) or (int(total)>n if total is not None else n>=limit)
+    return items,"partial" if incomplete else "complete",None,None,calls
+
+
+def coverage_status(states):
+    states = list(states)
+    if not states or all(s == "unknown" for s in states):
+        return "unknown"
+    if all(s == "complete" for s in states):
+        return "complete"
+    if all(s in {"failed", "unsupported"} for s in states):
+        return "failed"
+    return "partial"
+
+
+def _identity(row, provider, position):
+    doi = _norm_doi(row.get("doi"))
+    if doi:
+        return ("doi", doi)
+    identifier = row.get("id")
+    if identifier:
+        return ("record", provider, identifier)
+    # A title alone cannot distinguish editions or unrelated same-name records.
+    title = _norm_title_key(row.get("title"))
+    if title and row.get("year") and row.get("authors"):
+        return ("metadata", title, row["year"], tuple(row["authors"]))
+    return ("unidentified", position)
+
+
+def search_result(query, sources, limit, year, responses, search_id, started):
+    attempts, works, errors = [], {}, {}
+    for source in sources:
+        provider = "crossref" if source in {"acm", "medrxiv", "biorxiv"} else ("openalex" if source=="base" else source)
+        rows, state, error, retry, requests = responses[source]
+        if error:
+            errors[source] = error
+        attempts.append(dict(id=f"{search_id}/{source}", source=source, provider=provider,
+                             state=state, requests=requests, rawCount=next((r["rawCount"] for r in requests if r["rawCount"] is not None),len(rows)), normalizedCount=len(rows), limit=limit, error=error, retryAfter=retry))
+        for row in rows:
+            key = _identity(row, provider, len(works))
+            work = works.setdefault(key, dict(row, origins=[]))
+            origin = dict(source=source, provider=provider, attemptId=f"{search_id}/{source}")
+            if origin not in work["origins"]:
+                work["origins"].append(origin)
+    items = list(works.values())
+    bound = limit * min(len(sources), 3)
+    state = coverage_status(a["state"] for a in attempts)
+    coverage = dict(searchId=search_id, startedNs=started, status="partial" if len(items)>bound else state,
+                    attempts=attempts, query=query, year=year, maxResults=limit,
+                    truncated=len(items)>bound or any(a["state"]=="partial" for a in attempts))
+    return dict(ok=state not in {"failed","unknown"}, query=query, sourcesQueried=sources,
+                count=len(items), items=items[:bound], sourceErrors=errors, cached=False, coverage=coverage)

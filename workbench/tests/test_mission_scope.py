@@ -1,0 +1,288 @@
+"""Mission cards and decisions at the desktop boundary, against disposable projects."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from workbench import dag_executor as dag, memory_fabric, mission_control as mc, session_plan, tool_permissions
+from frontend.tests import FRONTEND_DIR  # Registers the desktop modules.
+from local_backend import Library
+import local_file_changes
+
+
+def example_snapshot():
+    library = Mock()
+    tasks = [dict(id="shared", project=pid) for pid in ("A", "B")]
+    tasks.extend(dict(id=str(i), project="A") for i in range(21))
+    tasks[-1]["active"] = tasks[-2]["unread"] = True
+    library.navigation.return_value = dict(projects=[dict(id="A", title="Alpha"), dict(id="B")], tasks=tasks)
+
+    def conversation(pid, cid):
+        if cid == "20":
+            return dict(id=cid, active=True, preview=dict(stepIndex=4, stepTotal=3, tool="sciauto_list_files"))
+        if cid == "19":
+            return dict(id=cid, messages=[dict(content="First line\nSecond line")])
+        if (pid, cid) == ("A", "shared"):
+            decision = dict(kind="answer", callId="call", revision=7, sourceJob="job", digest="hash",
+                            questions=[dict(id="q", question="Which?", options=["A", "B"])])
+            return dict(id=cid, turnDecision=decision, contextSample=dict(utilizationPct=97),
+                        toolPermissions=dict(pending=[dict(id="req", tool="sciauto_write_file", revision=2)]))
+        return dict(id=cid)
+
+    library.conversation.side_effect = conversation
+    with patch.object(mc.automations, "list_unresolved_alerts", return_value=[]), \
+            patch.object(mc.automations, "handle_automations", return_value=dict(enabledCount=2)):
+        snap = mc.handle_mission_control(library, "B", "snapshot", {})
+    del snap["generatedAt"]
+    return snap
+
+
+class MissionScope(TestCase):
+    def test_recent_limit_priorities_and_same_chat_in_different_projects(self):
+        snap = example_snapshot()
+        self.assertEqual(snap["summary"], dict(activeCount=1, gatedCount=1, missionCount=20,
+                                              inboxCount=3, automationsEnabledCount=2))
+        self.assertEqual([i["kind"] for i in snap["inbox"]], ["ask_question", "tool_permission", "context_handoff"])
+        active, unread, first, second = snap["missions"][:4]
+        self.assertEqual(active["stepProgress"], dict(done=3, total=3, label="3 / 3"))
+        self.assertEqual(active["focus"], "浏览工程目录")
+        self.assertEqual(unread["focus"], "First line")
+        self.assertEqual(first["pendingInboxId"], snap["inbox"][0]["id"])
+        self.assertEqual(second["pendingInboxId"], "")
+
+    def test_permission_item_resolves_to_one_chat_without_overriding_zero(self):
+        library = Mock()
+        args = dict(itemId="inbox:perm:A:chat:req", requestId="req", revision=0, decision="approve")
+        mc.resolve_inbox_item(library, "", args)
+        library.answer_tool.assert_called_once_with("A", "chat", "req", "allow", 0)
+        library.reset_mock()
+        for override in (dict(revision=-1), dict(revision="0"), dict(decision=""), dict(decision="maybe")):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                mc.resolve_inbox_item(library, "A", {**args, **override})
+        library.answer_tool.assert_not_called()
+
+    def test_direct_approvals_cannot_implicitly_pick_the_first_project(self):
+        library = Mock()
+        for field in ("memoryId", "requestId", "skillId", "workflowId", "proposalId"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                mc.resolve_inbox_item(library, "", {field: "key", "decision": "approve"})
+        self.assertEqual(library.mock_calls, [])
+
+    def test_disagreeing_identifiers_are_rejected_before_writes(self):
+        for request in [
+            dict(itemId="inbox:perm:A:chat:req", chatId="other", requestId="req", revision=0),
+            dict(itemId="inbox:perm:A:chat:req", chatId="chat", requestId="other", revision=0),
+            dict(itemId="inbox:handoff:A:chat", chatId="chat", projectId="B"),
+            dict(itemId="inbox:mem_entry:A:one", memoryId="two"),
+            dict(itemId="inbox:plan:A:chat", chatId="chat", requestId="req", revision=0),
+            dict(itemId="inbox:dag:A:w", workflowId="w", skillId="other"),
+            dict(requestId="req", revision=True, chatId="chat"),
+        ]:
+            library = Mock()
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                mc.resolve_inbox_item(library, "A", dict(decision="approve", **request))
+            self.assertEqual(library.mock_calls, [])
+
+
+class MissionDesktop(TestCase):
+    def setUp(self):
+        self.library = Library(Path(self.enterContext(TemporaryDirectory())) / "lib", [])
+        project = self.library.create("Inbox")
+        self.pid, self.ws = project["id"], Path(project["workdir"])
+        self.chat = self.library.new_chat(self.pid)["id"]
+
+    def snapshot(self):
+        return mc.snapshot_mission_control(self.library, self.pid)
+
+    def resolve(self, item, decision, **extra):
+        args = dict(item, itemId=item["id"], decision=decision)
+        return mc.resolve_inbox_item(self.library, self.pid, {**args, **extra})
+
+    def test_progress_uses_live_tasks_and_the_next_unfinished_plan_step(self):
+        current = self.library.conversation(self.pid, self.chat)
+        def snapshot(**fields):
+            with patch.object(self.library, "conversation", return_value=current | fields):
+                return self.snapshot()["missions"][0]
+
+        goal = dict(tasks={"a": dict(title="Read"), "b": dict(title="Check")},
+                    done=["retired", "a", "a"], nodeStates={"removed": "running", "b": "running"},
+                    objective="Reproduce")
+        card = snapshot(goals=[goal])
+        self.assertEqual(card["focus"], "Check")
+        self.assertEqual(card["stepProgress"]["label"], "1 / 2")
+        self.assertEqual(snapshot(goals=[goal | dict(nodeStates={})])["focus"], "Reproduce")
+        steps = [dict(status="completed", title="Read"), dict(status="pending_review", title="Audit")]
+        self.assertEqual(snapshot(sessionPlan=dict(steps=steps))["focus"], "Audit")
+        self.assertEqual(snapshot(messages=[dict(tools=[dict(name="sciauto_list_files")])])["focus"], "浏览工程目录")
+
+    def test_broken_memory_record_does_not_hide_other_reviews(self):
+        with patch.object(memory_fabric.MemoryFabric, "list_entries", return_value=[{"id": "bad"}]), \
+                patch.object(memory_fabric.MemoryFabric, "list_hypothesis_proposals",
+                             return_value=[dict(id=""), dict(proposalId="p", memoryTitle="Hypothesis")]), \
+                patch.object(mc.experience_evolver.RepoMicroSkillStore, "snapshot",
+                             return_value={"candidates": [dict(skillId=None), dict(skillId="skill", title="Audit")]}):
+            items = self.snapshot()["inbox"]
+        self.assertEqual([i["id"] for i in items], [f"inbox:hyp_prop:{self.pid}:p", f"inbox:micro:{self.pid}:skill"])
+
+    def test_approving_one_request_leaves_the_next_pending_and_deny_works(self):
+        with self.library.selected(self.pid) as (project, lease, _), project.transaction(write=True) as db:
+            who = tool_permissions.scope(self.chat, lease)
+            tool_permissions.schema(db)
+            tool_permissions.set_policy(db, who, "sciauto_write_file", "ask", 0)
+            for action in ("one", "two"):
+                tool_permissions.request(db, who, "job", action, "sciauto_write_file", dict(path=action))
+        first, second = self.snapshot()["inbox"]
+        self.assertEqual(first["revision"], 0)
+        for invalid in ("", None, "unknown", True):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.resolve(first, invalid)
+        self.assertTrue(self.resolve(first, "approve")["ok"])
+        self.assertEqual(self.snapshot()["inbox"], [second])
+        self.assertTrue(self.resolve(second, "reject")["ok"])
+        permissions = self.library.conversation(self.pid, self.chat)["toolPermissions"]
+        self.assertEqual(permissions["policies"]["sciauto_write_file"]["mode"], "ask")
+        self.assertEqual([row["status"] for row in permissions["calls"]], ["allowed", "denied"])
+
+    def test_memory_review_preserves_classification_and_requires_a_choice_for_unknowns(self):
+        (self.ws / "notes.txt").write_text("Plan", encoding="utf8")
+        fabric = memory_fabric.MemoryFabric(self.ws)
+        for original in ("working_hypothesis", None):
+            entry = fabric.propose_memory(title=f"Plan {original}", body="To be tested", claim_type=original,
+                                          provenance=dict(file_line="notes.txt:L1"))
+            item, = self.snapshot()["inbox"]
+            if original is None:
+                with self.assertRaises(ValueError):
+                    self.resolve(item, "approve")
+                self.assertEqual(fabric.get_entry(entry["id"])["review_state"], "proposed")
+                self.assertEqual(set(item["claimTypes"]), memory_fabric.ALLOWED_CLAIM_TYPES)
+                self.assertTrue(self.resolve(item, "approve", claimType="working_hypothesis")["ok"])
+            else:
+                self.assertTrue(self.resolve(item, "approve")["ok"])
+            current = fabric.get_entry(entry["id"])
+            self.assertEqual(current["claim_type"], "working_hypothesis")
+            with self.assertRaises(ValueError):
+                self.resolve(item, "approve", claimType="verified_observation")
+            self.assertEqual(fabric.get_entry(entry["id"]), current)
+
+    def test_hypotheses_use_actual_proposal_id_and_support_the_legacy_rail(self):
+        (self.ws / "notes.txt").write_text("Evidence", encoding="utf8")
+        fabric = memory_fabric.MemoryFabric(self.ws)
+        source = dict(file_line="notes.txt:L1")
+        mem = fabric.propose_memory(title="Hypothesis", body="Testable", claim_type="working_hypothesis",
+                                    provenance=source)
+        fabric.decide_proposal(mem["id"], action="approve", reviewer="user")
+        prop = fabric.propose_hypothesis_evolution(mem["id"], proposed_outcome="tested", evidence_note="Trial",
+                                                   provenance=source)
+        item, = self.snapshot()["inbox"]
+        self.assertEqual(item["proposalId"], prop["proposalId"])
+        self.assertIn("Hypothesis", item["title"])
+        legacy = dict(item, id=f"inbox:mem_entry:{self.pid}:{prop['proposalId']}")
+        self.assertTrue(self.resolve(legacy, "reject")["ok"])
+        self.assertEqual(fabric.list_hypothesis_proposals(), [])
+        self.assertEqual(fabric.get_entry(mem["id"])["review_state"], "approved")
+
+    def test_step_and_diff_only_count_the_visible_generation(self):
+        with self.library.selected(self.pid) as (project, lease, _), project.transaction(write=True) as db:
+            db.execute(session_plan.PLAN_SCHEMA)
+            db.execute(local_file_changes.DDL)
+            for pos, label in enumerate(("Visible", "Previous")):
+                generation = lease.generation - pos
+                steps = '[{"id":"s","title":"%s","status":"in_progress"}]' % label
+                db.execute("INSERT INTO session_plans VALUES (?,?,?,?,?,?,?,?)",
+                           (self.chat, lease.sid, generation, 1, "Plan", steps, "", pos))
+                db.execute("INSERT INTO session_file_changes VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                           (label, self.chat, lease.sid, generation, label, label, b"", b"one\n", "a", "b", "applied"))
+        card, = self.snapshot()["missions"]
+        self.assertEqual(card["focus"], "Visible")
+        self.assertEqual(card["diffStats"], dict(filesChanged=1, additions=1, deletions=0))
+
+    def test_mixed_inline_diff_and_malformed_preview_do_not_drop_other_sessions(self):
+        second = self.library.new_chat(self.pid)["id"]
+        rows = {self.chat: dict(id=self.chat, active=True, preview=dict(stepTotal="bad"),
+                                fileChanges=[dict(addedLines=1), dict(diff="--- before\n+++ after\n-x\n+y")]),
+                second: dict(id=second, messages=[dict(content="Healthy")])}
+        with patch.object(self.library, "conversation", side_effect=lambda _, cid: rows[cid]):
+            cards = {card["chatId"]: card for card in self.snapshot()["missions"]}
+        self.assertEqual(cards[second]["focus"], "Healthy")
+        self.assertEqual(cards[self.chat]["diffStats"], dict(filesChanged=2, additions=2, deletions=1))
+
+    def workflow(self, **fields):
+        state = dict(id="wf_review", chatId=self.chat, status="awaiting_human_gate",
+                     tasks={k: dict(tool="sciauto_list_files") for k in ("one", "two")},
+                     nodeStates={"one": "awaiting_human_gate", "two": "awaiting_human_gate"})
+        return dag.save_workflow_state(self.ws, {**state, **fields})
+
+    def test_workflow_progress_is_read_only_and_never_promises_an_unverified_retry(self):
+        for status, node, expected in (
+            ("ready", "ready", "可恢复"),
+            ("running", "running", "进度待核对"),
+            ("blocked", "effect_unknown", "待核对"),
+            ("blocked", "conflict", "待核对"),
+            ("blocked", "accepted", "等待结果"),
+            ("blocked", "failed", "需处理"),
+            ("paused", "paused", "已暂停"),
+            ("complete", "done", "已完成"),
+        ):
+            with self.subTest(status=status, node=node):
+                done = ["one", "two"] if node == "done" else ["one"]
+                path = self.workflow(status=status, done=done, nodeStates={"one": "done", "two": node},
+                                     pending=[] if node == "done" else [{"id": "two"}])
+                before = path.read_bytes()
+                snapshot = self.snapshot()
+                card, = [m for m in snapshot["missions"] if m["kind"] == "dag"]
+                self.assertEqual(card["workflowLabel"], expected)
+                self.assertEqual(card["stepProgress"]["label"], f"已完成 {len(done)}/2")
+                self.assertNotIn("并行波次执行中", card["focus"])
+                self.assertEqual((card["projectId"], card["chatId"], card["workflowId"]),
+                                 (self.pid, self.chat, "wf_review"))
+                self.assertEqual(snapshot["inbox"], [])
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_dag_snapshot_and_writes_honor_owner_and_conversation(self):
+        path = self.workflow(actor="somebody-else")
+        self.assertFalse(self.snapshot()["inbox"])
+        with self.assertRaises(PermissionError):
+            mc.resolve_inbox_item(self.library, self.pid, dict(workflowId="wf_review", decision="pause"))
+        self.workflow()
+        snapshot = self.snapshot()
+        item, = snapshot["inbox"]
+        self.assertEqual(item["chatId"], self.chat)
+        self.assertEqual(snapshot["missions"][-1]["pendingInboxId"], item["id"])
+        before = path.read_bytes()
+        other = self.library.new_chat(self.pid)["id"]
+        with self.assertRaises(PermissionError):
+            self.resolve(item, "reject", chatId=other)
+        with self.assertRaises(ValueError):
+            self.resolve(item, "approve", gatedNodes=["one"])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.resolve(item, "reject", executeNow=True)["workflowStatus"], "paused")
+
+    def test_same_gate_name_but_changed_arguments_require_a_fresh_review(self):
+        path = self.workflow()
+        item, = self.snapshot()["inbox"]
+        state = dag.load_workflow_state(self.ws, "wf_review")
+        state["tasks"]["one"]["args"] = {"path": "changed"}
+        dag.save_workflow_state(self.ws, state)
+        changed = path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.resolve(item, "approve")
+        refreshed, = self.snapshot()["inbox"]
+        self.assertNotEqual(item["id"], refreshed["id"])
+        for fields in (dict(workflowRevision=item["workflowRevision"]),
+                       dict(itemId=f"inbox:dag:{self.pid}:wf_review"), dict(itemId="", workflowRevision=None)):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.resolve(refreshed, "approve", **fields)
+        self.assertEqual(path.read_bytes(), changed)
+        self.assertEqual(self.resolve(refreshed, "approve")["workflowStatus"], "ready")
+
+    def test_second_gate_failure_never_partially_approves_the_first(self):
+        path = self.workflow(pilotGates={"two": {}})
+        item, = self.snapshot()["inbox"]
+        original = path.read_bytes()
+        with patch("workbench.dag_pilot.assess", return_value={"decision": "stop", "status": "failed"}):
+            with self.assertRaisesRegex(ValueError, "failed"):
+                self.resolve(item, "approve")
+        self.assertEqual(path.read_bytes(), original)
+        with patch("workbench.dag_pilot.assess", return_value={"decision": "continue", "version": "v1"}):
+            self.assertEqual(self.resolve(item, "approve")["workflowStatus"], "ready")
+        self.assertEqual(set(dag.load_workflow_state(self.ws, "wf_review")["approvedGates"]), {"one", "two"})

@@ -1,0 +1,14 @@
+[run]
+branch = True
+source =
+    frontend
+    workbench
+    sciauto
+    docker
+    release
+omit =
+    */tests/*
+    */test_*.py
+
+[report]
+include_namespace_packages = True

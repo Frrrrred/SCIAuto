@@ -1,0 +1,1355 @@
+"""Cloud-independent local environment & Docker role setup engine for SCIAuto desktop."""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+import zipfile
+
+CANONICAL_ROLES = ("workbench", "paper", "science", "typesetter")
+ROLE_IMAGE_SUFFIX = {
+    "workbench": "workbench",
+    "paper": "paper-mcp",
+    "science": "science-runner",
+    "typesetter": "typesetter",
+}
+ROLE_DOCKERFILE = {
+    "workbench": "docker-recipe/Dockerfile.workbench",
+    "paper": "docker-recipe/Dockerfile.paper",
+    "science": "docker-recipe/Dockerfile.science",
+    "typesetter": "docker-recipe/Dockerfile.typesetter",
+}
+MIRROR_PROFILES = {
+    "official": {
+        "label": "官方默认源 (deb.debian.org + pypi.org)",
+        "APT_MIRROR": "https://deb.debian.org",
+        "PYPI_MIRROR": "https://pypi.org/simple",
+    },
+    "tuna": {
+        "label": "清华大学 TUNA 开源镜像站",
+        "APT_MIRROR": "https://mirrors.tuna.tsinghua.edu.cn",
+        "PYPI_MIRROR": "https://pypi.tuna.tsinghua.edu.cn/simple",
+    },
+    "ustc": {
+        "label": "中国科学技术大学 USTC 开源镜像站",
+        "APT_MIRROR": "https://mirrors.ustc.edu.cn",
+        "PYPI_MIRROR": "https://pypi.mirrors.ustc.edu.cn/simple",
+    },
+}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def resolve_mirror_args(mirror: str) -> dict[str, str]:
+    key = (mirror or "official").strip().lower()
+    if key not in MIRROR_PROFILES:
+        raise ValueError(f"Unsupported mirror profile: {mirror!r}. Choose from {sorted(MIRROR_PROFILES)}")
+    entry = MIRROR_PROFILES[key]
+    return {"APT_MIRROR": entry["APT_MIRROR"], "PYPI_MIRROR": entry["PYPI_MIRROR"]}
+
+
+def normalize_roles(roles: list[str] | tuple[str, ...] | str | None) -> list[str]:
+    if roles is None:
+        raw = ["workbench", "paper", "science"]
+    elif isinstance(roles, str):
+        raw = [part.strip().lower() for part in roles.split(",") if part.strip()]
+    else:
+        raw = [str(part).strip().lower() for part in roles if str(part).strip()]
+    unknown = [r for r in raw if r not in CANONICAL_ROLES]
+    if unknown:
+        raise ValueError(f"Unknown SCIAuto role(s): {unknown}. Valid roles: {list(CANONICAL_ROLES)}")
+    requested = set(raw) | {"workbench"}
+    return [role for role in CANONICAL_ROLES if role in requested]
+
+
+def local_image_tag(role: str, version: str = "1.0.0") -> str:
+    if role not in ROLE_IMAGE_SUFFIX:
+        raise ValueError(f"Unknown role: {role!r}")
+    return f"local/sciauto-{ROLE_IMAGE_SUFFIX[role]}:{version}"
+
+
+def ensure_local_renderer_dist() -> Path | None:
+    """Only an explicit, prebuilt site can override the bundled desktop UI."""
+    if os.environ.get("SCIAUTO_UI_MODE", "").strip().lower() == "open":
+        return None
+    explicit = os.environ.get("SCIAUTO_DIST_DIR", "").strip()
+    if not explicit:
+        return None
+    path = Path(explicit).resolve()
+    return path if (path / "index.html").is_file() else None
+
+
+# Keep the check self-contained so local images need only the Python standard library.
+_ROLE_ENDPOINTS = {
+    "science": ("SCIAUTO_SCIENCE_RPC_URL", "8765"),
+    "paper": ("SCIAUTO_PAPER_MCP_URL", "8766"),
+    "typesetter": ("SCIAUTO_TYPESETTER_RPC_URL", "8767"),
+}
+_HEALTH_PROBE = (
+    "import http.client,json,sys; "
+    "c=http.client.HTTPConnection('127.0.0.1',int(sys.argv[1]),timeout=3); "
+    "c.request('GET','/healthz'); r=c.getresponse(); h=json.load(r); "
+    "sys.exit(0 if r.status==200 and h.get('ok') is True and h.get(sys.argv[2])==sys.argv[3] else 1)"
+)
+
+
+def _role_service(role: str, version: str, port: str) -> dict:
+    image = local_image_tag(role, version)
+    paper = role == "paper"
+    identity = ["service", "sciauto-research-mcp"] if paper else ["role", role]
+    service = {
+        "image": image,
+        "healthcheck": {
+            "test": ["CMD", "python3", "-I", "-c", _HEALTH_PROBE, port, *identity],
+            "interval": "20s", "timeout": "5s", "start_period": "15s", "retries": 3,
+        },
+        "environment": {"SCIAUTO_INTERNAL_RPC_SECRET_FILE": "/run/sciauto-ipc/rpc.secret"},
+        "volumes": ["sciauto_ipc:/run/sciauto-ipc:ro"],
+        "depends_on": {"sciauto-ipc-init": {"condition": "service_completed_successfully"}},
+        "read_only": True,
+        "tmpfs": ["/tmp:rw,nosuid,nodev,size=" + ("128m" if paper else "256m")],
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"],
+        "restart": "unless-stopped",
+    }
+    if paper:
+        service.update(
+            command=["python3", "-B", "-m", "workbench.research_mcp_server", "--bind", "0.0.0.0", "--http-port", port],
+            networks=["sciauto_egress", "sciauto_mcp_net"],
+            extra_hosts=["host.docker.internal:host-gateway"],
+        )
+    else:
+        service.update(
+            working_dir="/workspace",
+            command=["python3", "-B", "/app/docker/sandbox_runner.py", "--role", role, "--port", port, "--workspace", "/workspace"],
+            networks=["sciauto_sandbox"],
+            cap_add=["SETUID", "SETGID", "CHOWN", "FOWNER", "DAC_OVERRIDE"],
+        )
+        service["environment"]["SCIAUTO_ROLE_IMAGE"] = image
+        service["volumes"].insert(0, "sciauto_projects:/workspace")
+    return service
+
+
+_RENDERER_MOUNT = "/opt/sciauto-dist"
+
+
+def _renderer_volume(dist: Path) -> str:
+    return f"{dist.resolve().as_posix()}:{_RENDERER_MOUNT}:ro"
+
+
+def _compose_renderer_matches(path: Path, dist: Path | None) -> bool:
+    """Detect interrupted migrations where the profile and web container disagree."""
+    try:
+        web = json.loads(path.read_bytes())["services"]["sciauto-web"]
+        env, volumes = web["environment"], web["volumes"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(env, dict) or not isinstance(volumes, list):
+        return False
+    mounts = [v for v in volumes if isinstance(v, str) and f":{_RENDERER_MOUNT}" in v]
+    if dist is None:
+        return "SCIAUTO_DIST_DIR" not in env and not mounts
+    return env.get("SCIAUTO_DIST_DIR") == _RENDERER_MOUNT and mounts == [_renderer_volume(dist)]
+
+
+def generate_local_compose(
+    selected_roles: list[str] | tuple[str, ...] | str | None,
+    *,
+    version: str = "1.0.0",
+    port: int = 56543,
+    dist_dir: Path | str | None = None,
+    host_pair_dir: Path | str | None = None,
+) -> dict:
+    """Generate a cloud-free Compose v2 configuration wired strictly to the user-selected local roles."""
+    roles = normalize_roles(selected_roles)
+    if not (1024 <= int(port) <= 65535):
+        raise ValueError(f"Invalid workbench port: {port}")
+    port_str = str(int(port))
+    wb_image = local_image_tag("workbench", version)
+
+    depends: dict[str, dict[str, str]] = {
+        "sciauto-ipc-init": {"condition": "service_completed_successfully"}
+    }
+
+    services: dict[str, dict] = {
+        "sciauto-ipc-init": {
+            "image": wb_image,
+            "command": [
+                "python3",
+                "-B",
+                "-c",
+                (
+                    "import os, pathlib, secrets; p = pathlib.Path('/run/sciauto-ipc/rpc.secret'); "
+                    "p.parent.mkdir(parents=True, exist_ok=True); os.chmod(p.parent, 0o700); "
+                    "p.write_text(secrets.token_hex(32) + '\\n', encoding='utf-8') "
+                    "if not p.is_file() or len(p.read_text(encoding='utf-8').strip()) < 32 else None; "
+                    "os.chmod(p, 0o600)"
+                ),
+            ],
+            "volumes": ["sciauto_ipc:/run/sciauto-ipc"],
+            "networks": ["sciauto_sandbox"],
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+            "restart": "no",
+        },
+        "sciauto-web": {
+            "image": wb_image,
+            "command": [
+                "sciauto-workbench",
+                "--no-browser",
+                "--port",
+                f"${{SCIAUTO_WEB_PORT:-{port_str}}}",
+                "--library",
+                "/data/projects",
+            ],
+            "healthcheck": {
+                "test": [
+                    "CMD",
+                    "python3",
+                    "-c",
+                    f"import socket; socket.create_connection(('127.0.0.1', ${{SCIAUTO_WEB_PORT:-{port_str}}}), 3).close()",
+                ],
+                # Use the engine's faster startup probes before settling into
+                # the same steady-state cadence as the other services.
+                "start_period": "20s", "interval": "20s", "timeout": "5s", "retries": 3,
+            },
+            "ports": [f"127.0.0.1:${{SCIAUTO_WEB_PORT:-{port_str}}}:${{SCIAUTO_WEB_PORT:-{port_str}}}"],
+            "environment": {
+                "SCIAUTO_CONTAINER_MODE": "1",
+                "SCIAUTO_BIND_HOST": "0.0.0.0",
+                "SCIAUTO_PROJECTS_ROOT": "/data/projects",
+                "SCIAUTO_GATEWAY_URL": "${SCIAUTO_GATEWAY_URL:-}",
+                "SCIAUTO_INTERNAL_RPC_SECRET_FILE": "/run/sciauto-ipc/rpc.secret",
+            },
+            "volumes": [
+                "sciauto_projects:/data/projects",
+                "sciauto_vault:/home/sciauto/.sciauto_blind_vault",
+                "sciauto_credentials:/home/sciauto/.config/sciauto/credentials",
+                "sciauto_ipc:/run/sciauto-ipc",
+            ],
+            "networks": ["sciauto_egress", "sciauto_sandbox", "sciauto_mcp_net"],
+            "extra_hosts": ["host.docker.internal:host-gateway"],
+            "depends_on": depends,
+            "security_opt": ["no-new-privileges:true"],
+            "restart": "unless-stopped",
+        },
+    }
+
+    if dist_dir is not None:
+        resolved_dist = Path(dist_dir).resolve()
+        if (resolved_dist / "index.html").is_file():
+            services["sciauto-web"]["environment"]["SCIAUTO_DIST_DIR"] = _RENDERER_MOUNT
+            services["sciauto-web"]["volumes"].append(_renderer_volume(resolved_dist))
+
+    if host_pair_dir is not None:
+        resolved_pair = Path(host_pair_dir).resolve()
+        if (resolved_pair / "pair.json").is_file() and (resolved_pair / "host.pem").is_file():
+            services["sciauto-web"]["environment"]["SCIAUTO_HOST_PAIR"] = "/run/sciauto-host-pair"
+            services["sciauto-web"]["volumes"].append(f"{resolved_pair.as_posix()}:/run/sciauto-host-pair:ro")
+
+    for role, (key, rpc_port) in _ROLE_ENDPOINTS.items():
+        name = "sciauto-" + ROLE_IMAGE_SUFFIX[role]
+        services["sciauto-web"]["environment"][key] = f"http://{name}:{rpc_port}" if role in roles else ""
+        if role in roles:
+            depends[name] = {"condition": "service_healthy"}
+            services[name] = _role_service(role, version, rpc_port)
+
+    return {
+        "services": services,
+        "networks": {
+            "sciauto_egress": {"driver": "bridge"},
+            "sciauto_mcp_net": {"driver": "bridge", "internal": True},
+            "sciauto_sandbox": {"driver": "bridge", "internal": True},
+        },
+        "volumes": {
+            "sciauto_projects": {"name": "${SCIAUTO_PROJECTS_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_projects}"},
+            "sciauto_vault": {"name": "${SCIAUTO_VAULT_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_vault}"},
+            "sciauto_credentials": {"name": "${SCIAUTO_CREDENTIALS_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_credentials}"},
+            "sciauto_ipc": {"name": "${SCIAUTO_IPC_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_ipc}"},
+        },
+    }
+
+
+def default_state_dir() -> Path:
+    override = os.environ.get("SCIAUTO_DESKTOP_STATE")
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+        return base / "SCIAuto" / "state"
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/SCIAuto"
+    xdg = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+    return xdg / "sciauto-desktop"
+
+
+def _desktop_data_dir(*, xdg_name: str) -> Path:
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "SCIAuto"
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/SCIAuto"
+    # Preserve both historical spellings on case-sensitive filesystems.
+    return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")) / xdg_name
+
+
+def default_venv_dir(state_dir: Path | None = None) -> Path:
+    root = state_dir.parent if state_dir is not None else _desktop_data_dir(xdg_name="sciauto")
+    return root / "venv"
+
+
+def default_projects_dir(state_dir: Path | None = None) -> Path:
+    return _desktop_data_dir(xdg_name="SCIAuto") / "projects"
+
+
+def discover_python_interpreters() -> list[dict[str, str]]:
+    """Locate valid local Python >= 3.11 interpreters on the user's host."""
+    candidates: list[Path] = []
+    env_py = os.environ.get("SCIAUTO_PYTHON")
+    if env_py:
+        candidates.append(Path(env_py))
+    candidates.append(Path(sys.executable))
+    for cmd_name in ("python3", "python"):
+        found = shutil.which(cmd_name)
+        if found:
+            candidates.append(Path(found))
+    if os.name == "nt":
+        local_py = Path(os.environ.get("LOCALAPPDATA") or "") / "Programs/Python"
+        if local_py.is_dir():
+            for sub in sorted(local_py.glob("Python31*/python.exe"), reverse=True):
+                candidates.append(sub)
+        for drive_envs in (Path.home() / "miniconda3", Path.home() / "anaconda3", Path("E:/envs")):
+            if drive_envs.is_dir():
+                for sub in sorted(drive_envs.glob("*/python.exe")):
+                    candidates.append(sub)
+                if (drive_envs / "python.exe").is_file():
+                    candidates.append(drive_envs / "python.exe")
+
+    seen: set[str] = set()
+    valid: list[dict[str, str]] = []
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    for cand in candidates:
+        try:
+            resolved = str(cand.resolve())
+        except OSError:
+            continue
+        norm = resolved.lower() if os.name == "nt" else resolved
+        if norm in seen or not Path(resolved).is_file():
+            continue
+        seen.add(norm)
+        try:
+            proc = subprocess.run(
+                [resolved, "-Ic", "import sys; assert sys.version_info >= (3, 11); print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')"],
+                capture_output=True,
+                encoding="utf-8",
+                timeout=6,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0:
+                valid.append({"path": resolved, "version": proc.stdout.strip()})
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return valid
+
+
+def _venv_python_path(venv_dir: Path) -> Path:
+    return venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def _current_interpreter(python: Path) -> bool:
+    # Two venv launchers can resolve to the same binary with different prefixes.
+    return bool(sys.flags.isolated and Path(sys.executable) == python.absolute())
+
+
+def _python_info(python: Path) -> dict:
+    """Ask the interpreter itself, including when the selected executable is a venv launcher."""
+    if _current_interpreter(python) and sys.version_info >= (3, 11):
+        import sysconfig
+        base = getattr(sys, "_base_executable", sys.executable)
+        identity = [sys.implementation.name, list(sys.version_info[:3])]
+        identity.extend(os.path.normcase(os.path.realpath(p)) for p in (base, sys.base_prefix))
+        return dict(identity=identity, prefix=sys.prefix, purelib=sysconfig.get_path("purelib"),
+                    scripts=sysconfig.get_path("scripts"))
+    code = """
+import json, os, sys, sysconfig
+def canonical(path):
+    return os.path.normcase(os.path.realpath(path))
+print(json.dumps({
+    "identity": [sys.implementation.name, sys.version_info[:3],
+                 canonical(getattr(sys, "_base_executable", sys.executable)), canonical(sys.base_prefix)],
+    "prefix": sys.prefix, "purelib": sysconfig.get_path("purelib"), "scripts": sysconfig.get_path("scripts"),
+}))
+"""
+    raw = subprocess.check_output([str(python), "-IBc", code], timeout=10, encoding="utf-8",
+                                  stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    info = json.loads(raw)
+    if info["identity"][1][:2] < [3, 11]:
+        raise ValueError("请选择 Python 3.11 或更高版本的解释器。")
+    return info
+
+
+def _matching_venv(root: Path, identity: list) -> tuple[Path, Path] | None:
+    python = _venv_python_path(root)
+    if not (root / "pyvenv.cfg").is_file() or not python.is_file():
+        return None
+    try:
+        info = _python_info(python)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if info["identity"] != identity or Path(info["prefix"]).resolve() != root or Path(identity[3]) == root:
+        return None
+    purelib, scripts = Path(info["purelib"]).resolve(), Path(info["scripts"]).resolve()
+    if root not in purelib.parents or root not in scripts.parents:
+        return None
+    return purelib, scripts
+
+
+def _empty_venv_target(candidates: list[Path]) -> Path:
+    for root in candidates:
+        if not root.exists() or (root.is_dir() and not any(root.iterdir())):
+            return root
+    raise ValueError(f"现有目录与所选 Python 不匹配，已保留原文件。请指定空目录。目录为 {candidates[0]}")
+
+
+def _prepare_venv(chosen: Path, state_dir: Path, venv_dir: Path | None) -> tuple[Path, Path, Path]:
+    identity = _python_info(chosen)["identity"]
+    # Keep the original default for first installs and compatible existing profiles.
+    target = venv_dir or default_venv_dir(state_dir)
+    candidates = [target.resolve()]
+    if venv_dir is None:
+        key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+        candidates.append(target.with_name(f"venv-{key}").resolve())
+    for root in candidates:
+        paths = _matching_venv(root, identity)
+        if paths:
+            return root, *paths
+    root = _empty_venv_target(candidates)
+    if os.name == "nt" and _current_interpreter(chosen):
+        import venv
+        venv.EnvBuilder(with_pip=False).create(str(root))
+    else:
+        subprocess.run([str(chosen), "-IB", "-m", "venv", "--without-pip", str(root)],
+                       check=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    paths = _matching_venv(root, identity)
+    if not paths:
+        raise RuntimeError(f"新建虚拟环境与所选 Python 不匹配或无法验证，未安装组件。目录为 {root}")
+    return root, *paths
+
+
+def _wheel_files(wheel_path: Path) -> dict[Path, bytes]:
+    # Read each member once, including its CRC, before touching the installed packages.
+    contents = {}
+    with zipfile.ZipFile(wheel_path) as wheel:
+        for entry in wheel.infolist():
+            if entry.is_dir():
+                continue
+            rel = Path(entry.filename)
+            if rel.anchor or ".." in rel.parts or rel in contents or not rel.parts:
+                raise ValueError(f"Unsafe or duplicate path in wheel: {entry.filename}")
+            contents[rel] = wheel.read(entry)
+    if not contents:
+        raise ValueError("Empty runtime wheel")
+    return contents
+
+
+def _local_entry(path: Path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"安装目录包含重定向路径，未覆盖原文件。请检查 {path}")
+    return info
+
+
+def _sync_package_files(purelib: Path, files: dict[Path, bytes]) -> None:
+    # Previous releases replaced these packages wholesale. Retire stale modules
+    # and bytecode, but leave unrelated packages and unchanged files in place.
+    roots = [purelib / name for name in ("sciauto", "workbench", "frontend", "docker", "release")]
+    roots.extend(purelib.glob("sciauto-*.dist-info"))
+    existing = set()
+    folders = []
+    for root in roots:
+        if not _local_entry(root):
+            continue
+        for parent, dirs, names in os.walk(root):
+            folder = Path(parent)
+            for name in dirs:
+                _local_entry(folder / name)
+            folders.append(folder)
+            existing.update((folder / name).relative_to(purelib) for name in names)
+    _update_package_files(purelib, files)
+    for rel in existing.difference(files):
+        (purelib / rel).unlink(missing_ok=True)
+    for folder in reversed(folders):
+        if not any(folder.iterdir()):
+            folder.rmdir()
+
+
+def _write_if_changed(target: Path, content: bytes) -> None:
+    info = _local_entry(target)
+    if info is None:
+        with target.open("xb") as output:
+            output.write(content)
+        return
+    if info.st_size == len(content) and target.read_bytes() == content:
+        return
+    stream = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+    try:
+        with stream:
+            stream.write(content)
+        os.replace(stream.name, target)
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
+
+
+def _update_package_files(purelib, files):
+    directories = {parent for rel in files for parent in rel.parents if parent.parts}
+    for parent in sorted(directories, key=lambda p: len(p.parts)):
+        folder = purelib / parent
+        if not _local_entry(folder):
+            folder.mkdir()
+    for rel, content in files.items():
+        _write_if_changed(purelib / rel, content)
+
+
+def _install_verified_pure_wheel_into_venv(venv_py: Path, wheel_path: Path, purelib: Path, scripts_dir: Path) -> None:
+    """Offline install a SHA-256-verified pure-Python wheel into a verified, isolated venv."""
+    purelib.mkdir(parents=True, exist_ok=True)
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+
+    _sync_package_files(purelib, _wheel_files(wheel_path))
+
+    entry_points = {
+        "sciauto-workbench": ("frontend.local_server", "main"),
+        "sciauto-cli": ("workbench.bound_cli", "main"),
+        "sciauto-research-mcp": ("workbench.research_mcp_server", "main"),
+    }
+    for cmd_name, (mod_name, fn_name) in entry_points.items():
+        if os.name == "nt":
+            wrapper = scripts_dir / f"{cmd_name}.cmd"
+            wrapper.write_text(
+                f'@echo off\r\n"{venv_py}" -B -c "from {mod_name} import {fn_name}; raise SystemExit({fn_name}())" %*\r\n',
+                encoding="utf-8",
+            )
+        else:
+            wrapper = scripts_dir / cmd_name
+            wrapper.write_text(
+                f'#!/bin/sh\nexec "{venv_py}" -B -c "from {mod_name} import {fn_name}; raise SystemExit({fn_name}())" "$@"\n',
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+
+
+def provision_local_python_env(
+    *,
+    runtime_dir: Path,
+    state_dir: Path,
+    venv_dir: Path | None = None,
+    base_python: Path | None = None,
+    port: int = 56543,
+    projects_dir: Path | None = None,
+) -> dict:
+    """Create/update an offline local Python venv from the bundled runtime wheel and save setup-profile.json."""
+    if _live_record(state_dir / "local-server.json"):
+        raise RuntimeError(_STOP_BEFORE_CHANGE)
+    manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
+    wheel_name = manifest["wheel"]
+    wheel_path = runtime_dir / wheel_name
+    if not wheel_path.is_file():
+        raise FileNotFoundError(f"Bundled runtime wheel missing: {wheel_path}")
+    actual_sha = sha256_file(wheel_path)
+    if actual_sha != manifest["wheelSHA256"]:
+        raise ValueError(f"Bundled wheel SHA-256 mismatch for {wheel_name}")
+
+    if base_python is None:
+        discovered = discover_python_interpreters()
+        if not discovered:
+            raise RuntimeError("未检测到 Python 3.11 或更高版本解释器，请先安装 Python >= 3.11 或选择本地 Docker 模式。")
+        chosen_py = Path(discovered[0]["path"])
+    else:
+        chosen_py = Path(base_python).absolute()
+        if not chosen_py.is_file():
+            raise FileNotFoundError(f"Specified Python interpreter not found: {chosen_py}")
+
+    target_venv, purelib, scripts_dir = _prepare_venv(chosen_py, state_dir, venv_dir)
+    target_projects = (projects_dir or default_projects_dir(state_dir)).resolve()
+    target_projects.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    venv_py = _venv_python_path(target_venv)
+    _install_verified_pure_wheel_into_venv(venv_py, wheel_path, purelib, scripts_dir)
+
+    profile = {
+        "schemaVersion": 1,
+        "mode": "local-python",
+        "version": manifest["version"],
+        "applicationCommit": manifest["applicationCommit"],
+        "basePython": str(chosen_py),
+        "managedVenv": venv_dir is None,
+        "venvDir": str(target_venv),
+        "venvPython": str(venv_py),
+        "wheelSHA256": actual_sha,
+        "port": int(port),
+        "projectsDir": str(target_projects),
+        "configuredAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    (state_dir / "setup-profile.json").write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    return profile
+
+
+def provision_local_docker_env(
+    *,
+    runtime_dir: Path,
+    state_dir: Path,
+    roles: list[str] | tuple[str, ...] | str | None = None,
+    mirror: str = "official",
+    port: int = 56543,
+    projects_dir: Path | None = None,
+    build_now: bool = True,
+    docker_bin: str = "docker",
+    docker_host: str | None = None,
+    dist_dir: Path | None = None,
+) -> dict:
+    """Generate active local Compose config and optionally build selected local Docker role images on the user's host."""
+    manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
+    wheel_path = runtime_dir / manifest["wheel"]
+    if not wheel_path.is_file() or sha256_file(wheel_path) != manifest["wheelSHA256"]:
+        raise ValueError("Bundled wheel verification failed before local Docker build")
+
+    norm_roles = normalize_roles(roles)
+    mirror_args = resolve_mirror_args(mirror)
+    version = manifest["version"]
+    commit = manifest["applicationCommit"]
+
+    resolved_dist = dist_dir
+    if resolved_dist is None and build_now:
+        resolved_dist = ensure_local_renderer_dist()
+
+    host_pair_dir: Path | None = None
+    if build_now:
+        host_pair_dir = ensure_host_pair_daemon(runtime_dir=runtime_dir, state_dir=state_dir)
+
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    compose_obj = generate_local_compose(
+        norm_roles,
+        version=version,
+        port=int(port),
+        dist_dir=resolved_dist,
+        host_pair_dir=host_pair_dir,
+    )
+    compose_path = state_dir / "compose.active.json"
+    compose_path.write_text(json.dumps(compose_obj, ensure_ascii=False, indent=2) + "\n", "utf-8")
+
+    built_images: dict[str, str] = {}
+    if build_now:
+        base_cmd = [docker_bin]
+        if docker_host:
+            base_cmd.extend(["--host", docker_host])
+        for role in norm_roles:
+            tag = local_image_tag(role, version)
+            dockerfile = runtime_dir / ROLE_DOCKERFILE[role]
+            cmd = [
+                *base_cmd,
+                "build",
+                "--pull=false",
+                "--build-arg",
+                f"APT_MIRROR={mirror_args['APT_MIRROR']}",
+                "--build-arg",
+                f"PYPI_MIRROR={mirror_args['PYPI_MIRROR']}",
+                "--build-arg",
+                f"SOURCE_COMMIT={commit}",
+                "--build-arg",
+                f"VERSION={version}",
+                "-f",
+                str(dockerfile),
+                "-t",
+                tag,
+                str(runtime_dir),
+            ]
+            proc = subprocess.run(cmd, cwd=str(runtime_dir))
+            if proc.returncode != 0:
+                # Retry allowing base image pull from public Docker Hub if python:3.12-slim is not cached locally yet
+                cmd_pull = [c for c in cmd if c != "--pull=false"]
+                subprocess.run(cmd_pull, cwd=str(runtime_dir), check=True)
+            built_images[role] = tag
+
+    profile = {
+        "schemaVersion": 1,
+        "mode": "local-docker",
+        "version": version,
+        "applicationCommit": commit,
+        "wheelSHA256": manifest["wheelSHA256"],
+        "roles": norm_roles,
+        "mirror": (mirror or "official").strip().lower(),
+        "port": int(port),
+        "composeFile": str(compose_path),
+        "projectsDir": str((projects_dir or default_projects_dir(state_dir)).resolve()),
+        "imagesBuilt": bool(build_now),
+        "imageTags": {role: local_image_tag(role, version) for role in norm_roles},
+        "localDistDir": str(resolved_dist) if resolved_dist is not None else "",
+        "hostPairDir": str(host_pair_dir) if host_pair_dir is not None else "",
+        "configuredAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    (state_dir / "setup-profile.json").write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    return profile
+
+
+def docker_profile_needs_rebuild(
+    profile: dict | None,
+    manifest: dict,
+    image_revisions: dict[str, str] | None = None,
+) -> bool:
+    """Pure drift check: true when local-docker profile or local OCI image revision lags behind bundled components.json."""
+    if not profile or not manifest:
+        return True
+    if not bool(profile.get("imagesBuilt")):
+        return True
+    exp_commit = str(manifest.get("applicationCommit") or "")
+    exp_wheel = str(manifest.get("wheelSHA256") or "")
+    if exp_commit and str(profile.get("applicationCommit") or "") != exp_commit:
+        return True
+    if exp_wheel and str(profile.get("wheelSHA256") or "") != exp_wheel:
+        return True
+    if image_revisions is not None:
+        for role in normalize_roles(profile.get("roles")):
+            obs_rev = str(image_revisions.get(role) or "").strip()
+            if not obs_rev or (exp_commit and obs_rev != exp_commit):
+                return True
+    return False
+
+
+def ensure_local_docker_ready(
+    *,
+    runtime_dir: Path,
+    state_dir: Path,
+    docker_bin: str = "docker",
+    docker_host: str | None = None,
+) -> dict:
+    """Inspect local-docker profile and OCI revision labels, rebuilding role images automatically when upgraded."""
+    manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
+    profile_path = state_dir / "setup-profile.json"
+    profile = json.loads(profile_path.read_text("utf-8")) if profile_path.is_file() else {}
+    roles = normalize_roles(profile.get("roles"))
+    version = str(manifest.get("version") or "1.0.0")
+
+    base_cmd = [docker_bin]
+    if docker_host:
+        base_cmd.extend(["--host", docker_host])
+
+    image_revisions: dict[str, str] = {}
+    for role in roles:
+        tag = local_image_tag(role, version)
+        proc = subprocess.run(
+            [*base_cmd, "image", "inspect", "--format", '{{index .Config.Labels "org.opencontainers.image.revision"}}', tag],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode == 0:
+            image_revisions[role] = proc.stdout.strip()
+
+    compose_path = state_dir / "compose.active.json"
+    latest_dist = ensure_local_renderer_dist()
+    latest_pair = ensure_host_pair_daemon(runtime_dir=runtime_dir, state_dir=state_dir)
+    needs_rebuild = (not compose_path.is_file()) or docker_profile_needs_rebuild(profile, manifest, image_revisions)
+    if needs_rebuild:
+        updated = provision_local_docker_env(
+            runtime_dir=runtime_dir,
+            state_dir=state_dir,
+            roles=roles,
+            mirror=str(profile.get("mirror") or "official"),
+            port=int(profile.get("port") or 56543),
+            projects_dir=Path(profile["projectsDir"]) if profile.get("projectsDir") else None,
+            build_now=True,
+            docker_bin=docker_bin,
+            docker_host=docker_host,
+            dist_dir=latest_dist,
+        )
+        return {"rebuilt": True, "profile": updated}
+    desired_dist_str = str(latest_dist) if latest_dist is not None else ""
+    desired_pair_str = str(latest_pair) if latest_pair is not None else ""
+    if (str(profile.get("localDistDir") or "") != desired_dist_str
+            or str(profile.get("hostPairDir") or "") != desired_pair_str
+            or not _compose_renderer_matches(compose_path, latest_dist)):
+        compose_obj = generate_local_compose(
+            roles,
+            version=version,
+            port=int(profile.get("port") or 56543),
+            dist_dir=latest_dist,
+            host_pair_dir=latest_pair,
+        )
+        compose_path.write_text(json.dumps(compose_obj, ensure_ascii=False, indent=2) + "\n", "utf-8")
+        profile = {**profile, "localDistDir": desired_dist_str, "hostPairDir": desired_pair_str}
+        profile_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", "utf-8")
+        return {"rebuilt": False, "composeUpdated": True, "profile": profile}
+    return {"rebuilt": False, "profile": profile}
+
+
+_STOP_BEFORE_CHANGE = "本机工作台仍在运行。请等待任务完成，在托盘选择「停止服务并退出」，再打开新版本或更改配置。"
+_UNKNOWN_PROCESS = "无法确认服务进程身份，未结束任何进程。请先退出旧版服务，必要时重启电脑后再试。"
+
+
+@contextmanager
+def _process_instance(pid: int):
+    """Pin the Windows PID while inspecting/stopping it. A missing process has no timestamp."""
+    if os.name != "nt":
+        yield _unix_start(pid)
+        return
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    api = ct.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.restype = wt.HANDLE
+    api.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    handle = api.OpenProcess(0x00101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+    if not handle:
+        if ct.get_last_error() != 87:  # ERROR_INVALID_PARAMETER: PID no longer exists
+            raise RuntimeError(_UNKNOWN_PROCESS)
+        yield None
+        return
+    handle = wt.HANDLE(handle)
+    try:
+        if api.WaitForSingleObject(handle, 0) == 0:
+            yield None
+            return
+        times = [ct.c_ulonglong() for _ in range(4)]
+        if not api.GetProcessTimes(handle, *(ct.byref(t) for t in times)):
+            raise RuntimeError(_UNKNOWN_PROCESS)
+        yield str(times[0].value)
+    finally:
+        api.CloseHandle(handle)
+
+
+def _unix_start(pid: int) -> str | None:
+    if sys.platform.startswith("linux"):
+        try:
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return None if fields[0] == "Z" else boot + ":" + fields[19]
+        except FileNotFoundError:
+            return None
+    result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                            text=True, env={**os.environ, "LC_ALL": "C"}, timeout=3)
+    if result.returncode not in (0, 1):
+        raise RuntimeError(_UNKNOWN_PROCESS)
+    return result.stdout.strip() or None
+
+
+def _record_process(path: Path, pid: int, **fields) -> None:
+    with _process_instance(pid) as started:
+        if not started:
+            raise RuntimeError("服务进程已退出，请查看工作台日志。")
+        path.write_text(json.dumps(dict(pid=pid, started=started, **fields), indent=2) + "\n", "utf8")
+
+
+def _live_record(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        info = json.loads(path.read_text("utf8"))
+        pid = info["pid"]
+        if type(pid) is not int or not 0 < pid <= 0x7fffffff:
+            raise ValueError
+    except (KeyError, ValueError, TypeError) as error:
+        raise RuntimeError(_UNKNOWN_PROCESS) from error
+    with _process_instance(pid) as started:
+        if started is None:
+            return None
+        if info.get("started") != started:
+            raise RuntimeError(_UNKNOWN_PROCESS)
+        return info
+
+
+def _local_settings(profile: dict, port: int) -> dict:
+    return dict(port=port, venvPython=profile["venvPython"], projectsDir=profile["projectsDir"],
+                wheelSHA256=profile["wheelSHA256"])
+
+
+def _running_url(info: dict, profile: dict, url_file: Path) -> str:
+    port = int(os.environ.get("SCIAUTO_WEB_PORT") or profile.get("port") or 56543)
+    if any(info.get(key) != value for key, value in _local_settings(profile, port).items()):
+        raise RuntimeError(_STOP_BEFORE_CHANGE)
+    if url_file.is_file():
+        url = url_file.read_text("utf8").strip()
+        parsed = urlsplit(url)
+        if parsed.netloc == f"127.0.0.1:{port}" and parsed.scheme == "http" and parsed.fragment and _is_port_reachable(port):
+            return url
+    raise RuntimeError("本机工作台尚未就绪。请稍后再试，或在托盘选择「重启服务」。")
+
+
+def _is_port_reachable(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=1.5):
+            return True
+    except OSError:
+        return False
+
+
+def _refresh_desktop_revision(runtime_dir, profile_path, profile, manifest):
+    # Desktop-only releases share the verified Python wheel. Preserve the
+    # environment and the original configuration date, including custom fields.
+    update = {k: manifest[k] for k in ("applicationCommit", "version")
+              if manifest.get(k) and manifest[k] != profile.get(k)}
+    if not update:
+        return
+    if sha256_file(runtime_dir / manifest["wheel"]) != profile["wheelSHA256"]:
+        raise ValueError("内置组件校验失败，已保留原配置。请重新运行安装包。")
+    current = json.loads(profile_path.read_text("utf-8"))
+    if current != profile:
+        raise RuntimeError("启动期间配置已更改，请重新打开工作台。")
+    updated = dict(profile, **update)
+    _write_if_changed(profile_path, (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode())
+    profile.update(update)
+
+
+def start_local_python_workbench(runtime_dir: Path, state_dir: Path, timeout_sec: int = 35) -> str:
+    """Ensure local-python venv matches current runtime wheel, start background server if needed, and return bootstrap URL."""
+    profile_path = state_dir / "setup-profile.json"
+    url_file = state_dir / "browser-url"
+    pid_file = state_dir / "local-server.json"
+    running = _live_record(pid_file)
+    if not profile_path.is_file():
+        if running:
+            raise RuntimeError(_STOP_BEFORE_CHANGE)
+        profile = provision_local_python_env(runtime_dir=runtime_dir, state_dir=state_dir)
+    else:
+        profile = json.loads(profile_path.read_text("utf-8"))
+        manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
+        if (
+            profile.get("wheelSHA256") != manifest.get("wheelSHA256")
+            or not Path(profile.get("venvPython", "")).is_file()
+        ):
+            if running:
+                raise RuntimeError(_STOP_BEFORE_CHANGE)
+            saved_dir = Path(profile["venvDir"]) if profile.get("venvDir") else None
+            managed = profile.get("managedVenv", saved_dir == default_venv_dir(state_dir).resolve())
+            profile = provision_local_python_env(
+                runtime_dir=runtime_dir,
+                state_dir=state_dir,
+                venv_dir=None if managed else saved_dir,
+                base_python=Path(profile["basePython"]) if profile.get("basePython") and Path(profile["basePython"]).is_file() else None,
+                port=int(profile.get("port", 56543)),
+                projects_dir=Path(profile["projectsDir"]) if profile.get("projectsDir") else None,
+            )
+        else:
+            _refresh_desktop_revision(runtime_dir, profile_path, profile, manifest)
+
+    if running:
+        return _running_url(running, profile, url_file)
+    port = int(os.environ.get("SCIAUTO_WEB_PORT") or profile.get("port") or 56543)
+    stop_local_python_workbench(state_dir, only_if_inactive=True)
+    venv_py = Path(profile["venvPython"])
+    projects_dir = Path(profile["projectsDir"])
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    log_path = state_dir / "workbench.log"
+
+    env = dict(os.environ)
+    env["SCIAUTO_BROWSER_URL_FILE"] = str(url_file)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    local_dist = ensure_local_renderer_dist()
+    if local_dist is None:
+        env["SCIAUTO_UI_MODE"] = "open"
+        env.pop("SCIAUTO_DIST_DIR", None)
+    else:
+        env["SCIAUTO_DIST_DIR"] = str(local_dist)
+
+    popen_kwargs: dict = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    log_handle = log_path.open("ab")
+    proc = subprocess.Popen(
+        [
+            str(venv_py),
+            "-B",
+            "-m",
+            "frontend.local_server",
+            "--no-browser",
+            "--port",
+            str(port),
+            "--library",
+            str(projects_dir),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=log_handle,
+        stderr=subprocess.STDOUT,
+        env=env,
+        **popen_kwargs,
+    )
+    log_handle.close()
+    _record_process(pid_file, proc.pid, **_local_settings(profile, port))
+
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"本地工作台进程意外退出 (code={proc.returncode})，请查看日志: {log_path}")
+        if url_file.is_file():
+            candidate = url_file.read_text("utf-8").strip()
+            parsed = urlsplit(candidate)
+            if parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port == port and parsed.fragment:
+                return candidate
+        time.sleep(0.05)
+    raise TimeoutError(f"本地工作台未在预期端口 {port} 就绪，请查看日志: {log_path}")
+
+
+def _host_pair_runtime(runtime_dir: Path | None) -> tuple[Path, str | None] | None:
+    """Return the import path and the identity of the installed bridge, if any."""
+    repo_root = Path(__file__).resolve().parents[2]
+    if (repo_root / "workbench" / "host_pair.py").is_file() and (repo_root / "sciauto" / "route_policy.py").is_file():
+        return repo_root, None
+    # The pure-Python host bridge can import directly from a verified wheel.
+    # No renderer files need to be extracted or retained between upgrades.
+    if runtime_dir is None:
+        return None
+    try:
+        manifest = json.loads((runtime_dir / "components.json").read_bytes())
+        name = manifest["wheel"]
+        if not isinstance(name, str) or Path(name).name != name or not name.endswith(".whl"):
+            return None
+        wheel = runtime_dir / name
+        digest = sha256_file(wheel)
+        if digest != manifest["wheelSHA256"]:
+            return None
+        with zipfile.ZipFile(wheel) as package:
+            required = {"workbench/__init__.py", "workbench/host_pair.py",
+                        "sciauto/__init__.py", "sciauto/route_policy.py"}
+            if not required.issubset(package.namelist()):
+                return None
+        return wheel.resolve(), digest
+    except (OSError, ValueError, TypeError, KeyError, zipfile.BadZipFile):
+        return None
+
+
+def renew_host_pair_lease_and_cert(
+    srv,
+    pair_dir: Path,
+    *,
+    lease_sec: int = 7 * 24 * 3600,
+    now_ts: float | None = None,
+) -> dict:
+    """Extend HostPair lease and hot-rotate X.509 certificate when < CERT_RENEW_BEFORE_SEC remains."""
+    from workbench import host_pair
+
+    now = float(time.time() if now_ts is None else now_ts)
+    cert_exp = float(getattr(srv, "cert_expires_at", 0) or 0)
+    renew_threshold = int(getattr(host_pair, "CERT_RENEW_BEFORE_SEC", 7 * 86400))
+    if cert_exp <= 0 or (cert_exp - now) < renew_threshold:
+        rotated = host_pair.rotate_pair_certificate(srv, pair_dir, lease_seconds=lease_sec)
+        return {"rotatedCert": True, **rotated}
+
+    new_exp = int(now) + int(lease_sec)
+    srv.expires = new_exp
+    pfile = Path(pair_dir) / "pair.json"
+    if pfile.is_file():
+        doc = json.loads(pfile.read_text("utf-8"))
+        doc["expires"] = new_exp
+        tmp_p = Path(pair_dir) / ".pair.json.renew"
+        tmp_p.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        tmp_p.replace(pfile)
+    return {"rotatedCert": False, "expires": new_exp, "certExpiresAt": int(cert_exp)}
+
+
+def run_host_pair_daemon_loop(pair_dir: Path) -> int:
+    """Foreground daemon entrypoint serving TLS HostPair for local Docker desktop stacks."""
+    import threading
+
+    from workbench import host_pair, models, provider_hub
+
+    ep = models.ensure_agy_gateway()
+    hub = provider_hub.default_hub()
+    lease_sec = 7 * 24 * 3600
+    with host_pair.managed_pair_server(ep, pair_dir, provider_hub=hub, lease_seconds=lease_sec) as srv:
+        stop_ev = threading.Event()
+
+        def _renew_loop():
+            while not stop_ev.wait(1800):
+                try:
+                    renew_host_pair_lease_and_cert(srv, pair_dir, lease_sec=lease_sec)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+
+        t = threading.Thread(target=_renew_loop, name="sciauto-host-pair-renew", daemon=True)
+        t.start()
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop_ev.set()
+    return 0
+
+
+def ensure_host_pair_daemon(
+    *,
+    runtime_dir: Path | None = None,
+    state_dir: Path | None = None,
+    timeout_sec: float = 15.0,
+) -> Path | None:
+    """Ensure a loopback TLS HostPair daemon is running on the host and return the mountable pair_dir."""
+    resolved_state = (state_dir or default_state_dir()).resolve()
+    resolved_state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    pair_dir = resolved_state / "host-pair"
+    pid_file = resolved_state / "host-pair-daemon.json"
+    pair_json = pair_dir / "pair.json"
+    host_pem = pair_dir / "host.pem"
+
+    runtime = _host_pair_runtime(runtime_dir)
+    if runtime is None:
+        return None
+    pkg_root, digest = runtime
+    live = _live_record(pid_file)
+    if live and live.get("wheelSHA256") == digest and pair_json.is_file() and host_pem.is_file():
+        try:
+            pair_cfg = json.loads(pair_json.read_text("utf-8"))
+            p_port = int(pair_cfg.get("port") or 0)
+            p_exp = int(pair_cfg.get("expires") or 0)
+            if p_port > 0 and p_exp > time.time() + 600 and _is_port_reachable(p_port):
+                return pair_dir
+        except (OSError, ValueError, KeyError):
+            pass
+
+    py_list = discover_python_interpreters()
+    if not py_list:
+        return None
+    py_exe = py_list[0]["path"]
+    stop_host_pair_daemon(resolved_state)
+    pair_json.unlink(missing_ok=True)
+
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "").strip()
+    env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else str(pkg_root)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("SCIAUTO_CONTAINER_MODE", None)
+
+    popen_kwargs: dict = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    log_path = resolved_state / "host-pair.log"
+    log_handle = log_path.open("ab")
+    try:
+        proc = subprocess.Popen(
+            [py_exe, "-B", str(Path(__file__).resolve()), "run-host-pair-daemon", "--pair-dir", str(pair_dir)],
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            env=env,
+            **popen_kwargs,
+        )
+    except OSError:
+        log_handle.close()
+        return None
+    log_handle.close()
+    _record_process(pid_file, proc.pid, pairDir=str(pair_dir), wheelSHA256=digest)
+
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return None
+        if pair_json.is_file() and host_pem.is_file():
+            try:
+                cfg = json.loads(pair_json.read_text("utf-8"))
+                p_port = int(cfg.get("port") or 0)
+                if p_port > 0 and _is_port_reachable(p_port):
+                    return pair_dir
+            except (OSError, ValueError):
+                pass
+        time.sleep(0.2)
+    stop_host_pair_daemon(resolved_state)
+    return None
+
+
+def _stop_recorded_process(path: Path, *, only_if_inactive=False) -> None:
+    info = _live_record(path)
+    if info:
+        if only_if_inactive:
+            raise RuntimeError(_STOP_BEFORE_CHANGE)
+        pid = info["pid"]
+        with _process_instance(pid) as started:
+            if started != info["started"]:
+                raise RuntimeError(_UNKNOWN_PROCESS)
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        for _ in range(20):
+            if not _live_record(path):
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("服务仍在运行，请稍后重试。")
+    path.unlink(missing_ok=True)
+
+
+def stop_host_pair_daemon(state_dir: Path | None = None) -> None:
+    _stop_recorded_process((state_dir or default_state_dir()).resolve() / "host-pair-daemon.json")
+
+
+def stop_local_python_workbench(state_dir: Path, *, only_if_inactive=False) -> None:
+    _stop_recorded_process(state_dir / "local-server.json", only_if_inactive=only_if_inactive)
+    (state_dir / "browser-url").unlink(missing_ok=True)
+
+
+def _cli() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_disc = sub.add_parser("discover-python")
+    p_disc.set_defaults(func=lambda _a: print(json.dumps(discover_python_interpreters(), ensure_ascii=False)))
+
+    p_cfg = sub.add_parser("configure")
+    p_cfg.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, required=True)
+    p_cfg.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
+    p_cfg.add_argument("--mode", choices=("local-python", "local-docker"), required=True)
+    p_cfg.add_argument("--roles", default="workbench,paper,science")
+    p_cfg.add_argument("--mirror", default="official")
+    p_cfg.add_argument("--port", type=int, default=56543)
+    p_cfg.add_argument("--projects-dir", type=Path, default=None)
+    p_cfg.add_argument("--python", type=Path, default=None)
+    p_cfg.add_argument("--venv-dir", type=Path, default=None)
+    p_cfg.add_argument("--defer-build", action="store_true")
+    p_cfg.add_argument("--docker-bin", default="docker")
+    p_cfg.add_argument("--docker-host", default=None)
+
+    p_start = sub.add_parser("start-python")
+    p_start.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, required=True)
+    p_start.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
+
+    p_stop = sub.add_parser("stop-python")
+    p_stop.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
+
+    p_ens_dk = sub.add_parser("ensure-docker")
+    p_ens_dk.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, required=True)
+    p_ens_dk.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
+    p_ens_dk.add_argument("--docker-bin", default="docker")
+    p_ens_dk.add_argument("--docker-host", default=None)
+
+    p_ens_rd = sub.add_parser("ensure-renderer")
+    p_ens_rd.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, default=None)
+    p_ens_rd.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
+
+    p_ens_hp = sub.add_parser("ensure-host-pair")
+    p_ens_hp.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, default=None)
+    p_ens_hp.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
+
+    p_stop_hp = sub.add_parser("stop-host-pair")
+    p_stop_hp.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
+
+    p_run_hp = sub.add_parser("run-host-pair-daemon")
+    p_run_hp.add_argument("--pair-dir", type=Path, required=True)
+
+    args = parser.parse_args()
+    if args.cmd == "discover-python":
+        args.func(args)
+        return 0
+    if args.cmd == "run-host-pair-daemon":
+        return run_host_pair_daemon_loop(args.pair_dir.resolve())
+    state_dir = (args.state or default_state_dir()).resolve()
+    if args.cmd == "ensure-host-pair":
+        pair_p = ensure_host_pair_daemon(
+            runtime_dir=args.runtime.resolve() if args.runtime else None,
+            state_dir=state_dir,
+        )
+        print(
+            json.dumps(
+                {
+                    "available": pair_p is not None,
+                    "pairDir": str(pair_p) if pair_p is not None else "",
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if args.cmd == "stop-host-pair":
+        stop_host_pair_daemon(state_dir)
+        return 0
+    if args.cmd == "ensure-renderer":
+        dist_p = ensure_local_renderer_dist()
+        print(
+            json.dumps(
+                {
+                    "available": dist_p is not None,
+                    "mode": "product_files" if dist_p is not None else "open_shell",
+                    "distDir": str(dist_p) if dist_p is not None else "",
+                    "rendererDir": "",
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if args.cmd == "ensure-docker":
+        res = ensure_local_docker_ready(
+            runtime_dir=args.runtime.resolve(),
+            state_dir=state_dir,
+            docker_bin=args.docker_bin,
+            docker_host=args.docker_host,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if args.cmd == "configure":
+        if args.mode == "local-python":
+            res = provision_local_python_env(
+                runtime_dir=args.runtime.resolve(),
+                state_dir=state_dir,
+                venv_dir=args.venv_dir,
+                base_python=args.python,
+                port=args.port,
+                projects_dir=args.projects_dir,
+            )
+        else:
+            res = provision_local_docker_env(
+                runtime_dir=args.runtime.resolve(),
+                state_dir=state_dir,
+                roles=args.roles,
+                mirror=args.mirror,
+                port=args.port,
+                projects_dir=args.projects_dir,
+                build_now=not args.defer_build,
+                docker_bin=args.docker_bin,
+                docker_host=args.docker_host,
+            )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if args.cmd == "start-python":
+        url = start_local_python_workbench(args.runtime.resolve(), state_dir)
+        print(url)
+        return 0
+    if args.cmd == "stop-python":
+        stop_local_python_workbench(state_dir)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())

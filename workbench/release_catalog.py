@@ -1,0 +1,932 @@
+"""Single-Source Bilingual Release Catalog, 7-Section GitHub Release Renderer,
+Controlled 14-File Distribution Whitelist Gate, and Zero-Telemetry Release Info Builder
+(`workbench/release_catalog.py`).
+
+Pure L1 MIT module: zero imports from `frontend`, `release`, or `tools`, and zero outbound network I/O.
+"""
+from __future__ import annotations
+
+import copy
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+
+PRODUCT_VERSION = "1.0.0"
+RELEASE_CHANNEL = "desktop-stable"
+BILINGUAL_SPLIT_MARKER = "<!-- lang:zh -->"
+
+CONTROLLED_DISTRIBUTION_WHITELIST: tuple[str, ...] = (
+    "LICENSE",
+    "README.md",
+    "README_EN.md",
+    "CHANGELOG.md",
+    "THIRD_PARTY_NOTICES.md",
+    "THIRD_PARTY_SOURCES.json",
+    "third_party/hacl/CPython-LICENSE",
+    "docs/product/icon-128.png",
+    "docs/product/architecture-dark.svg",
+    "docs/product/architecture-light.svg",
+    "docs/product/workbench-dark.png",
+    "docs/product/workbench.png",
+    "docs/product/ecosystem-and-review-dark.png",
+    "docs/product/ecosystem-and-review-light.png",
+)
+
+_FORBIDDEN_SOURCE_SUFFIXES: tuple[str, ...] = (
+    ".py",
+    ".pyc",
+    ".whl",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".cs",
+    ".sh",
+    ".ps1",
+    ".bat",
+    ".env",
+    ".sqlite",
+    ".db",
+    ".pem",
+    ".key",
+)
+
+
+def validate_distribution_whitelist(candidate_paths: list[str] | tuple[str, ...] | set[str]) -> list[str]:
+    """Fail-closed gate ensuring remote distribution trees match the exact 14 non-source files."""
+    items = [str(p or "").strip().replace("\\", "/").lstrip("/") for p in candidate_paths]
+    if any(not p or ".." in p.split("/") for p in items):
+        raise ValueError("Invalid empty or parent-traversal path in distribution candidate set.")
+    for p in items:
+        low = p.lower()
+        if low.endswith(_FORBIDDEN_SOURCE_SUFFIXES) or low.startswith("."):
+            raise ValueError(f"Source, script, or dotfile forbidden in distribution tree: {p}")
+    if len(items) != len(set(items)):
+        raise ValueError("Duplicate paths detected in distribution candidate set.")
+    expected = set(CONTROLLED_DISTRIBUTION_WHITELIST)
+    actual = set(items)
+    if actual != expected:
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        raise ValueError(f"Distribution tree drifted from 14-file whitelist (missing={missing}, extra={extra}).")
+    return sorted(actual)
+
+
+_RELEASE_LEDGER: tuple[dict[str, Any], ...] = (
+    {
+        "version": "1.0.0",
+        "date": "2026-12-09",
+        "channel": "stable",
+        "zh": {
+            "title": "SCIAuto v1.0.0 — 自包含多协议模型预算网关、跨端生态扩展中心与原生科研桌面工作台",
+            "tagline": "把文献核验、Python/R 可复现实验、LaTeX/Typst 实时排版与逐行审阅收进同一张本地桌面 —— 零外部代理工具依赖，手稿、盲法数据与 API 密钥 100% 留在你的电脑里。",
+            "highlights": [
+                "内置原生四协议模型直连网关（Anthropic 兼容、OpenAI 兼容、Google Gemini、本地 Ollama）与 0600 私密 SQLite 日/月美元预算账本，纯净机器 100% 开箱即用（同时静默兼容本机可选回环聚合网关）。",
+                "原生跨端「技能 · 复合插件 · MCP」扩展中心：支持只读自动发现并一键导入 Claude、Codex、Antigravity 与通用库资产（外部密钥自动剥离进 0600 凭据库），支持 .zip/.tar.gz/Git 整包安装、mcpServers JSON 批量导入、可视化新建 SKILL.md 与全协议 MCP 以及零密钥 .zip 导出。",
+                "Docker 容器模式通过受 256-bit Bearer 与 TLS 证书指纹钉扎保护的 HostPair 守护进程安全桥接宿主机模型与跨端生态，无需挂载宿主机私密用户主目录。",
+                "新增桌面端双轨共享离线「版本与更新中心」（零开机外网请求、零后台遥测），全站下拉框与悬浮提示 100% 统一为 StudioSelect 与带 <kbd> 键帽的 StudioTooltip（0 原生 select、0 原生 title）。",
+            ],
+            "breakthroughs": [
+                {
+                    "title": "自包含四协议模型网关与日/月流量预算熔断账本",
+                    "pain": "科研长实验与多智能体并发巡检极易导致 API 账单失控，而依赖第三方本地代理工具又会增加团队分发门槛与断连风险。",
+                    "mechanism": "在工作台内核原生集成 Anthropic/OpenAI/Gemini/Ollama 四协议直连路由、优先级自动故障转移与 0600 权限 SQLite 30 天消费账本，支持按渠道设定日上限（limitDailyUsd）、月上限（limitMonthlyUsd）与成本倍率。",
+                    "result": "纯净新机器无需安装任何外部辅助软件即可直接配额治理；输入框下方单点秒切模型并实时查看预算进度条，主对话、/btw、Ctrl+I 与定时巡检共享同一预算护栏。",
+                    "route": "settings",
+                    "routeTab": "providers",
+                    "routeLabel": "配置模型网关与预算",
+                },
+                {
+                    "title": "Claude / Codex / Antigravity 跨端生态只读迁移与在线创建导出",
+                    "pain": "研究者在多个 AI 编程工具中积累了数百项科研技能、规则与 MCP 服务，迁移重配耗时且直接复制配置文件极易泄露明文 API 密钥。",
+                    "mechanism": "只读扫描本机四端生态目录（外部目录 0 字节写回），导入时自动将敏感环境变量与请求头剥离进 0600 凭据库并改写为 ${SCIAUTO_MCP_*} 占位符；内置可视化 SKILL.md 与 stdio/http/sse MCP 创建器及零密钥打包器。",
+                    "result": "一键勾选迁移既有技能与 MCP，新建技能保存后立即出现在对话 @ 引用菜单中，导出的 .zip 插件包可直接安全分享给课题组成员。",
+                    "route": "skills",
+                    "routeTab": "ecosystem",
+                    "routeLabel": "打开跨端扩展中心",
+                },
+                {
+                    "title": "实验数值与引文键不变量护栏（Ctrl+I）及双栏逐块审阅",
+                    "pain": "用大模型润色论文段落时，最怕模型悄无声息篡改了实验测得的 p 值、均值标准差或删改了 \\cite{} 参考文献键。",
+                    "mechanism": "在 LaTeX/Typst/Markdown 与代码编辑器内置 Ctrl+I 选区重构引擎与确定性不变量校验门禁，叠加 Split 双栏 / Unified 单栏词级差异高亮与逐 Hunk 勾选采纳/回退。",
+                    "result": "任何触碰实验数值或增删引文键的改写均会立即触发高亮告警拦截，每一处入稿改动均可精确到行号审阅。",
+                    "route": "manuscript",
+                    "routeTab": "editor",
+                    "routeLabel": "体验文稿与引文工作区",
+                },
+                {
+                    "title": "多课题总控台、SSE 待办收件箱与四层透明引文巡检",
+                    "pain": "多课题并行推进时难以追踪哪个实验卡在审批或上游数据变更，且传统引文检查常把未联网核实的本地条目混充为真实文献。",
+                    "mechanism": "通过 Mission Control 总控墙、SSE 实时 Attention Inbox（内联审批与失效 DAG 节点一键重验）和单规则互斥的定时巡检引擎，将引文严格划分为权威外核通过（OpenAlex/Crossref）、仅本地匹配待外核、元数据冲突与缺失引文键四层。",
+                    "result": "投稿前即可在本地彻底排查幻觉引文与元数据偏差，后台长任务关闭窗口收起至托盘后依然稳健运行。",
+                    "route": "automations",
+                    "routeTab": "rules",
+                    "routeLabel": "查看定时科研巡检",
+                },
+            ],
+            "benchmarks": [
+                {
+                    "scenario": "纯净新机器模型网关与扩展中心启动前置条件",
+                    "before": "需额外部署外部回环代理或手动拼写各工具 JSON/TOML 配置",
+                    "after": "100% 内置四协议网关、SQLite 预算账本与可视化技能/MCP 创建器",
+                    "change": "0 外部工具依赖",
+                },
+                {
+                    "scenario": "桌面客户端安装包分发体积",
+                    "before": "传统捆绑 Chromium/Electron 桌面包通常 150–300+ MiB",
+                    "after": "Windows 原生 WebView2 安装包约 2.85 MiB，Ubuntu .deb 约 2.32 MiB",
+                    "change": "体积缩减 >98%",
+                },
+                {
+                    "scenario": "桌面端与四角色本地 Docker 栈热态启动自检（SCIAuto.exe --check）",
+                    "before": "每次启动重复校验构建镜像约 45–90 秒",
+                    "after": "OCI 镜像提交指纹精准比对免重建热启动约 3.3 秒",
+                    "change": "提速 >13 倍",
+                },
+                {
+                    "scenario": "全栈自动化测试与发行包隐私/品牌纯净度门禁",
+                    "before": "分散手工抽检",
+                    "after": "1,800+ Python 测试 + 218+ Node ESM 测试 + 611+ 轮子成员逐字节隐私扫描",
+                    "change": "0 失败 · 0 密钥/品牌泄露",
+                },
+            ],
+            "securityAndDataSafety": [
+                "凭据 0600 物理隔离与零明文回显：所有模型 API Key 与外部导入 MCP 的敏感凭据均以 0600 私密权限落盘，前端接口、日志与导出的可分发插件压缩包保持 0 明文密钥字节。",
+                "回环服务纵深防御与气隙画布：内置 GET 状态变更拒绝（HTTP 405）、256-bit 会话令牌校验（HTTP 401）、DNS 重绑定 Host 白名单拦截（HTTP 403）、重定向目标重校验防 SSRF，以及生成式交互画布严格网络气隙 CSP（default-src 'none'; connect-src 'none'）。",
+                "既有科研工程与 35 个 Docker 命名数据卷 100% 无损升级：覆盖安装新版桌面程序或热更新 :57043 / :56442 容器栈时，自动保留用户课题库与全部既有 Docker 命名数据卷，绝不执行破坏性清卷。",
+                "发行载荷溯源与纯净度审计：Python 轮子、Windows .exe、Debian .deb 与全部公开发布文档均通过 report_privacy 逐字节凭证及闭源特征扫描。",
+            ],
+            "limitations": [
+                "容器模式宿主 stdio MCP 显式授权边界：为保障容器隔离安全，HostPair 默认仅只读同步脱敏后的宿主跨端生态目录；宿主机侧本地 stdio MCP 工具的跨桥执行仅对用户在扩展中心显式勾选导入的服务放行。",
+                "复合插件归档体积保护上限：本地上传或远端 Git 拉取的复合插件归档包强制执行 16 MiB 解压前体积上限与符号链接/路径穿越拦截。",
+                "离线零遥测更新策略：应用内「版本与更新中心」完全离线运行，不会在后台静默联网轮询或自动替换二进制文件；版本升级始终由用户通过经 SHA-256 校验的安装包可控执行。",
+            ],
+        },
+        "en": {
+            "title": "SCIAuto v1.0.0 — Self-Contained Multi-Protocol Budget Gateway, Cross-IDE Ecosystem Hub & Native Research Desktop",
+            "tagline": "Unify literature verification, reproducible Python/R experiments, live LaTeX/Typst typesetting, and line-by-line diff review on one local-first desktop — zero external proxy dependencies, keeping manuscripts, blinded data, and API keys 100% on your machine.",
+            "highlights": [
+                "Built-in 4-protocol direct model gateway (Anthropic-compatible, OpenAI-compatible, Google Gemini, local Ollama) with a 0600-permission SQLite daily/monthly USD budget ledger and priority failover — 100% ready out of the box on a clean machine (while silently compatible with optional local loopback aggregators).",
+                "Native Cross-IDE Skills, Composite Plugins & MCP Hub: read-only auto-discovery and 1-click import across Claude, Codex, Antigravity, and universal .agents directories (auto-vaulting secrets to 0600 storage), .zip/.tar.gz/Git composite plugin installer, mcpServers JSON batch importer, visual SKILL.md and stdio/http/sse MCP creators, plus secret-free .zip plugin export.",
+                "TLS certificate-pinned + 256-bit Bearer HostPair daemon safely bridges host models and cross-IDE extensions into sandboxed Docker stacks without mounting sensitive user home directories.",
+                "New zero-telemetry offline in-app Release & What's New Center shared across both UI tracks, with 100% StudioSelect and <kbd>-enhanced StudioTooltip primitives (0 native <select>, 0 raw title attributes).",
+            ],
+            "breakthroughs": [
+                {
+                    "title": "Self-Contained 4-Protocol Model Gateway & Daily/Monthly USD Budget Ledger",
+                    "pain": "Long autonomous research runs and multi-agent sweeps can unexpectedly burn through API budgets, while requiring third-party local proxy apps adds friction when distributing to lab members.",
+                    "mechanism": "Integrates direct Anthropic, OpenAI, Gemini, and Ollama routing, automatic priority failover, and a 0600 SQLite 30-day spend ledger directly into SCIAuto with per-channel daily/monthly USD caps and cost multipliers.",
+                    "result": "Works immediately on a clean OS with zero external proxy dependencies; switch models in 1 click below the composer while monitoring live spend bars across chat, /btw, Ctrl+I, and scheduled automations.",
+                    "route": "settings",
+                    "routeTab": "providers",
+                    "routeLabel": "Open Model Gateway & Quotas",
+                },
+                {
+                    "title": "Read-Only Claude / Codex / Antigravity Ecosystem Sync & Visual Authoring",
+                    "pain": "Researchers accumulate hundreds of skills, rules, and MCP servers across coding agents; re-configuring them manually wastes hours and copying raw configs risks leaking plaintext API tokens.",
+                    "mechanism": "Scans existing Claude, Codex, Antigravity, and universal skill directories strictly read-only (0 bytes written externally), strips MCP secret env/headers into SCIAuto's 0600 vault as ${SCIAUTO_MCP_*} placeholders, and ships visual SKILL.md + full-protocol MCP editors.",
+                    "result": "Migrate existing skills and MCP connectors in one click, invoke newly created skills immediately via @ mentions in chat, and export 0-secret .zip plugin packs for lab sharing.",
+                    "route": "skills",
+                    "routeTab": "ecosystem",
+                    "routeLabel": "Open Cross-IDE Ecosystem Hub",
+                },
+                {
+                    "title": "Numerical & Citation-Key Invariant Ctrl+I Guard + Per-Hunk Split Diff Review",
+                    "pain": "Polishing academic prose with an LLM risks silently mutating measured p-values, confidence intervals, or \\cite{} bibliography keys.",
+                    "mechanism": "Combines inline Ctrl+I selection transforms with a deterministic numerical and citation-key invariant gate, paired with word-level Split/Unified diff review and per-hunk accept/revert controls.",
+                    "result": "Any edit that alters experimental numbers or drops citation keys triggers an immediate visual warning before touching your manuscript.",
+                    "route": "manuscript",
+                    "routeTab": "editor",
+                    "routeLabel": "Open Manuscript Workbench",
+                },
+                {
+                    "title": "Mission Control, SSE Attention Inbox & Four-Tier Transparent Citation Audit",
+                    "pain": "Tracking parallel research threads and catching hallucinated citations is error-prone when local BibTeX matches are conflated with externally verified metadata.",
+                    "mechanism": "Pairs Mission Control cards, real-time SSE Attention Inbox approvals, and mutex-guarded scheduled automations with a 4-tier citation auditor distinguishing OpenAlex/Crossref verified, local-BibTeX-only, metadata conflict, and missing keys.",
+                    "result": "Catch citation mismatches before submission while background experiments continue safely when the window minimizes to the system tray.",
+                    "route": "automations",
+                    "routeTab": "rules",
+                    "routeLabel": "Open Research Automations",
+                },
+            ],
+            "benchmarks": [
+                {
+                    "scenario": "Clean-machine model routing & extension management prerequisites",
+                    "before": "Required external loopback proxy or manual JSON/TOML file editing",
+                    "after": "100% built-in 4-protocol gateway, SQLite budget ledger & visual skill/MCP creators",
+                    "change": "0 external tool dependencies",
+                },
+                {
+                    "scenario": "Native desktop installer download size",
+                    "before": "150–300+ MiB for typical bundled Chromium/Electron apps",
+                    "after": "~2.85 MiB Windows WebView2 .exe / ~2.32 MiB Ubuntu .deb",
+                    "change": ">98% smaller package",
+                },
+                {
+                    "scenario": "Warm desktop & 4-role Docker stack self-check (SCIAuto.exe --check)",
+                    "before": "45–90 s redundant image rebuild check",
+                    "after": "~3.3 s via OCI image revision fingerprint matching",
+                    "change": ">13x faster warm check",
+                },
+                {
+                    "scenario": "Automated test & release privacy/brand gate coverage",
+                    "before": "Ad-hoc manual verification",
+                    "after": "1,800+ Python tests + 218+ Node ESM tests + byte-level wheel/asset privacy scan",
+                    "change": "0 failures · 0 secret leaks",
+                },
+            ],
+            "securityAndDataSafety": [
+                "0600 Credential Isolation & Zero Plaintext Echo: All model API keys and imported MCP secrets are stored under 0600 owner-only permissions; frontend responses, logs, and exported plugin .zip archives contain 0 plaintext secret bytes.",
+                "Loopback Defense-in-Depth & Air-Gapped Canvas: Enforces HTTP 405 on GET state mutations, HTTP 401 256-bit session authentication, HTTP 403 DNS-rebinding Host validation, redirect target re-verification against SSRF, and strict default-src 'none'; connect-src 'none' CSP inside Generative UI sandboxes.",
+                "100% Lossless Project & Docker Volume Upgrades: Upgrading the desktop installer or recreating :57043 / :56442 container stacks preserves all existing research projects and all 35 named Docker volumes in place.",
+                "Release Artifact Provenance & Privacy Gate: Every wheel member, installer binary, and whitelisted document passes report_privacy byte-stream scanning.",
+            ],
+            "limitations": [
+                "Explicit Authorization for Container-to-Host stdio MCP Calls: In Docker mode, HostPair exposes only sanitized read-only ecosystem metadata by default; host-side stdio MCP execution is permitted strictly for connectors explicitly imported by the user.",
+                "16 MiB Composite Plugin Archive Safety Cap: Uploaded or Git-fetched plugin archives enforce a 16 MiB size cap and strict symlink/path-traversal rejection.",
+                "Offline Zero-Telemetry Update Center: The in-app Release Center makes zero background network requests; upgrades remain user-controlled via SHA-256-verified installers.",
+            ],
+        },
+    },
+    {
+        "version": "0.9.5",
+        "date": "2026-12-08",
+        "channel": "milestone",
+        "zh": {
+            "title": "SCIAuto v0.9.5 — 十域全套加固、输入框一级模型秒切与全站 Studio 原语统一",
+            "tagline": "消除全站原生粗糙下拉框与系统悬浮提示，在双轨输入框正下方实现单点秒切模型与推理强度自动协商。",
+            "highlights": [
+                "双轨输入框正下方统一配备 StudioModelPicker 一级选模胶囊，支持搜索过滤、内联接入新渠道及单点切换自动收敛 effort 推理强度（零 409 冲突）。",
+                "全量替换双轨业务视图全部原生 HTML select 为视口自适应翻转的 StudioSelect，全局挂载带 <kbd> 快捷键胶囊的 StudioTooltip（140ms 唤醒、相邻控件 0ms 热切）。",
+                "完成科学计算容器 SPSS/R 回退解析、批注篮实时同步事件及 87 项 Monaco 动态语言模式按需闭包加固。",
+            ],
+            "breakthroughs": [
+                {
+                    "title": "输入框一级单点选模与推理强度自动对齐",
+                    "pain": "在长文审阅或实验调试中途切换不同能力层级的模型时，旧推理档位不兼容常触发 409 参数报错或迫使离开当前草稿去设置页修改。",
+                    "mechanism": "在输入框工具栏内联挂载模型选择与渠道接入浮层，切换模型时自动协商匹配目标模型的合法 effort 档位。",
+                    "result": "不丢失一个字草稿即可完成新模型接入与单点无报错秒切。",
+                    "route": "chat",
+                    "routeTab": "composer",
+                    "routeLabel": "返回对话工作台",
+                },
+                {
+                    "title": "全站 StudioSelect 与 StudioTooltip 视觉交互统一",
+                    "pain": "不同操作系统与浏览器下的原生下拉菜单和原生 title 提示框样式割裂、不支持快捷键键帽渲染且在暗色主题下对比度失衡。",
+                    "mechanism": "构建视口 Portal 自适应翻转、完整支持 WAI-ARIA 键盘导航的 StudioSelect 与全局事件委托 StudioTooltip 引擎。",
+                    "result": "运行态 DOM 原生 select 节点与悬停残留 title 属性全面清零，深浅双主题体验高度一致。",
+                    "route": "settings",
+                    "routeTab": "general",
+                    "routeLabel": "查看界面与主题设置",
+                },
+            ],
+            "benchmarks": [
+                {
+                    "scenario": "双轨业务视图运行态原生 <select> 与残留裸 title 数量",
+                    "before": "多处系统默认原生下拉框与朴素白色系统悬浮框",
+                    "after": "100% 迁移至 StudioSelect 与含 <kbd> 键帽的 StudioTooltip",
+                    "change": "0 原生 select · 0 裸 title",
+                },
+                {
+                    "scenario": "Monaco 代码编辑器科研与工程语言高亮包完整性",
+                    "before": "部分冷门科研脚本按需加载存在缺块风险",
+                    "after": "87 项动态语言模式模块离线完整闭包打包",
+                    "change": "100% 离线高亮可用",
+                },
+            ],
+            "securityAndDataSafety": [
+                "前端渠道卡片与探测弹窗对 API Key 实施严格掩码脱敏，网络面板与 DOM 零明文密钥回显。",
+                "4xx 非阻塞请求体排空加固，防止异常大体量错误请求造成本地回环连接挂起。",
+            ],
+            "limitations": [
+                "浏览器安全沙箱内系统剪贴板写入需在用户显式点击事件上下文中触发。",
+            ],
+        },
+        "en": {
+            "title": "SCIAuto v0.9.5 — Ten-Domain Hardening, 1-Click Composer Model Switcher & Studio UI Primitives",
+            "tagline": "Replaced every native OS dropdown and raw tooltip with keyboard-accessible StudioSelect and <kbd>-aware StudioTooltip primitives, plus 1-click composer model switching.",
+            "highlights": [
+                "Unified 1-click StudioModelPicker directly beneath the composer on both UI tracks with inline provider onboarding and automatic effort-level reconciliation (zero HTTP 409 mismatches).",
+                "100% migration from native HTML <select> and raw title attributes to portal-positioned StudioSelect menus and 140ms-wake / 0ms-warm-handoff StudioTooltip cards.",
+                "Hardened offline SPSS/R scientific file fallback parsing, live review-basket sync events, and 87 on-demand Monaco language mode chunks.",
+            ],
+            "breakthroughs": [
+                {
+                    "title": "Inline Composer Model Picker with Automatic Effort Reconciliation",
+                    "pain": "Switching between reasoning and non-reasoning models mid-conversation previously required leaving the draft or risked 409 effort-parameter conflicts.",
+                    "mechanism": "Embeds searchable model selection and inline endpoint setup directly in the composer toolbar with automatic effort capability negotiation.",
+                    "result": "Connect or switch models in a single click without losing draft text or hitting parameter errors.",
+                    "route": "chat",
+                    "routeTab": "composer",
+                    "routeLabel": "Go to Chat Composer",
+                },
+                {
+                    "title": "Full-App StudioSelect & <kbd> StudioTooltip Unification",
+                    "pain": "Native OS <select> menus and raw browser title tooltips broke dark-theme contrast and could not render structured shortcut keycaps.",
+                    "mechanism": "Ships WAI-ARIA compliant viewport-flipping StudioSelect portals and a global delegated StudioTooltip engine.",
+                    "result": "Zero native <select> nodes and zero raw title attributes across all 11 workspaces in Dark and Light themes.",
+                    "route": "settings",
+                    "routeTab": "general",
+                    "routeLabel": "Open Appearance Settings",
+                },
+            ],
+            "benchmarks": [
+                {
+                    "scenario": "Native <select> elements and raw title attributes in live DOM",
+                    "before": "Mixed OS-default menus and unstyled system tooltips",
+                    "after": "100% unified StudioSelect & <kbd> StudioTooltip primitives",
+                    "change": "0 native <select> · 0 raw title",
+                },
+                {
+                    "scenario": "Offline Monaco syntax highlighting closure",
+                    "before": "Dynamic language chunks could miss offline assets",
+                    "after": "All 87 dynamic language mode modules bundled offline",
+                    "change": "100% offline coverage",
+                },
+            ],
+            "securityAndDataSafety": [
+                "Strict API key masking across all provider forms with zero plaintext echo to the DOM.",
+                "Bounded non-blocking request-body draining on 4xx responses to prevent loopback socket stalls.",
+            ],
+            "limitations": [
+                "Clipboard copy helpers require an explicit user click gesture under standard WebView/browser permissions.",
+            ],
+        },
+    },
+    {
+        "version": "0.9.0",
+        "date": "2026-12-08",
+        "channel": "milestone",
+        "zh": {
+            "title": "SCIAuto v0.9.0 — 总控台、SSE 待办收件箱、定时科研巡检、气隙交互画布与逐块差异审阅",
+            "tagline": "融合多智能体任务总控、实时执行领航 HUD、离线多图型 Mermaid / 生成式 UI 画布与论文级衬线阅读体验。",
+            "highlights": [
+                "新增跨会话 Mission Control 总控墙、SSE 实时推送的 Attention Inbox 待办收件箱与单规则互斥的 Automations 定时科研自动化引擎。",
+                "对话流内置 Steps (k/N) + Focus 脉冲领航 HUD、纯离线 Mermaid 矢量渲染（支持真菱形、嵌套子图与类图）、Carousel 对比轮播与严格气隙隔离的 Generative UI 多版本画布。",
+                "单行紧凑对话工具栏支持学术衬线（Editorial Serif）/ 无衬线切换、四档回复风格预设以及携带 Process.md 一键净窗接力。",
+            ],
+            "breakthroughs": [
+                {
+                    "title": "气隙沙箱 Generative UI 与 v1..vN 多版本产物画布",
+                    "pain": "科研参数敏感性推演需要可交互控件，但允许生成式 HTML/JS 联网会带来严重的数据外泄隐患。",
+                    "mechanism": "在 iframe 沙箱强制注入 default-src 'none'; connect-src 'none' 网络气隙 CSP，并建立跨轮次版本滑块与源码差异比对。",
+                    "result": "零外部 CDN 依赖、零外泄通道，在对话右侧直接拖动参数滑块验证模型规律。",
+                    "route": "chat",
+                    "routeTab": "canvas",
+                    "routeLabel": "打开对话与交互画布",
+                },
+                {
+                    "title": "SSE 实时待办收件箱与失效实验节点选择性重验",
+                    "pain": "上游清洗脚本或数据更新后，很难精准识别哪些下游统计与图表节点已过期需要重跑。",
+                    "mechanism": "在 Attention Inbox 实时追踪审批请求、待答问题与上游变更导致的 DAG 失效节点，支持一键选择性重验。",
+                    "result": "无需全量重跑整条流水线，精准修复受影响的下游证据节点。",
+                    "route": "mission-control",
+                    "routeTab": "inbox",
+                    "routeLabel": "打开总控台与收件箱",
+                },
+            ],
+            "benchmarks": [
+                {
+                    "scenario": "生成式交互小组件与 Mermaid 科研图表外网依赖",
+                    "before": "依赖在线 CDN 脚本渲染",
+                    "after": "100% 本机纯离线矢量布局 + connect-src 'none' 气隙沙箱",
+                    "change": "0 外网请求 · 100% 离线可用",
+                },
+                {
+                    "scenario": "高并发定时巡检与多标签写入稳定性",
+                    "before": "并发触发易出现重复执行或文件竞争",
+                    "after": "单规则执行互斥锁 + SQLite WAL 模式",
+                    "change": "0 锁库 · 0 重复触发",
+                },
+            ],
+            "securityAndDataSafety": [
+                "全面加固回环 HTTP 接口：拦截 GET 状态修改请求（405）、校验 Host 头阻断 DNS 重绑定（403）并在 HTTP 重定向时重验目标地址阻断 SSRF。",
+                "回复风格预设通过后端独立系统上下文槽位注入，保持用户原始提问消息历史 100% 纯净零污染。",
+            ],
+            "limitations": [
+                "气隙 Generative UI 画布出于安全策略主动禁止加载任何外部网络图片、字体或第三方远程 API。",
+            ],
+        },
+        "en": {
+            "title": "SCIAuto v0.9.0 — Mission Control, SSE Attention Inbox, Automations, Air-Gapped Canvas & Hunk Review",
+            "tagline": "Brought multi-session Mission Control, live Steps/Focus execution HUD, offline Mermaid & air-gapped Generative UI artifacts, and editorial serif reading mode to the workbench.",
+            "highlights": [
+                "Added Mission Control session wall, real-time SSE Attention Inbox (inline plan approvals & selective stale-DAG re-verification), and mutex-protected scheduled Automations.",
+                "Built-in live Steps (k/N) + Focus HUD, 100% offline Mermaid vector diagrams (diamonds, nested subgraphs, classDiagrams), Carousels, and v1..vN versioned Generative UI artifacts.",
+                "Single-row composer toolbar with Editorial Serif / Sans toggle, 4 response-style presets injected cleanly via backend system slots, and 1-click Process.md clean-window handoff.",
+            ],
+            "breakthroughs": [
+                {
+                    "title": "Air-Gapped Generative UI & Multi-Version Artifact Canvas",
+                    "pain": "Interactive parameter simulations accelerate research insight, but allowing LLM-generated HTML/JS network access risks exfiltrating local manuscript data.",
+                    "mechanism": "Sandboxes every interactive widget under strict default-src 'none'; connect-src 'none' CSP with v1..vN version history and source diffing.",
+                    "result": "Explore interactive simulations side-by-side with zero CDN dependencies and zero outbound network channels.",
+                    "route": "chat",
+                    "routeTab": "canvas",
+                    "routeLabel": "Open Chat & Artifact Canvas",
+                },
+                {
+                    "title": "Real-Time SSE Attention Inbox & Selective Stale-Node Re-Verification",
+                    "pain": "When upstream data or preprocessing changes, identifying and re-running only invalidated downstream figures and tables is tedious.",
+                    "mechanism": "Streams plan approvals, questions, and upstream-invalidated DAG nodes over /local/events SSE with 1-click selective re-verification.",
+                    "result": "Keep multi-stage scientific evidence chains consistent without re-running unaffected stages.",
+                    "route": "mission-control",
+                    "routeTab": "inbox",
+                    "routeLabel": "Open Mission Control",
+                },
+            ],
+            "benchmarks": [
+                {
+                    "scenario": "External CDN / network calls for Mermaid & Generative UI",
+                    "before": "Typical web shells fetch remote rendering scripts",
+                    "after": "100% offline vector layout + connect-src 'none' air-gapped CSP",
+                    "change": "0 external requests",
+                },
+                {
+                    "scenario": "Concurrent scheduled automations & multi-tab state writes",
+                    "before": "Risk of overlapping runs or SQLite lock contention",
+                    "after": "Per-rule execution mutex + SQLite WAL concurrency",
+                    "change": "0 lock errors",
+                },
+            ],
+            "securityAndDataSafety": [
+                "Hardened loopback endpoints with HTTP 405 GET-mutation rejection, HTTP 403 DNS-rebinding Host checks, and redirect target SSRF re-validation.",
+                "Response style presets inject via dedicated backend system context slots without polluting user chat transcripts.",
+            ],
+            "limitations": [
+                "Air-gapped Generative UI widgets intentionally block all external web URLs, remote fonts, and third-party APIs.",
+            ],
+        },
+    },
+    {
+        "version": "0.8.0",
+        "date": "2026-12-07",
+        "channel": "milestone",
+        "zh": {
+            "title": "SCIAuto v0.8.0 — 原生 WebView2 桌面壳层、15 项实时状态托盘与四角色本地沙箱引擎",
+            "tagline": "告别笨重浏览器捆绑包与云端镜像依赖，以 ~2.8 MiB 轻量原生桌面窗口串联论文排版、持久 Jupyter 内核与 30+ 科学数据查看器。",
+            "highlights": [
+                "发布独立 Windows WebView2 原生桌面窗口（Win11 沉浸式暗色标题栏、#171717 一体化环境向导、全局快捷键与 15 项实时在线探测托盘菜单）及 Debian/Ubuntu .deb 桌面包。",
+                "支持「免 Docker 本机 Python 虚拟环境」与「本地四角色隔离 Docker 沙箱（workbench / paper-mcp / science-runner / typesetter，支持官方/清华 TUNA/中科大 USTC 镜像）」双运行引擎任选。",
+                "左右无遮罩并排分屏集成 LaTeX/Typst 真实编译与 PDF 定位、SVG 鼠标框选局部重绘、持久 Python .ipynb 内核双向保存及 .mrc / .pdb 等 30+ 科学格式查看器。",
+            ],
+            "breakthroughs": [
+                {
+                    "title": "无遮罩实时科研分屏（论文 PDF + 图表框选重绘 + 持久 .ipynb 内核）",
+                    "pain": "对话、代码笔记本与 LaTeX 编译分布在不同软件窗口，改一行绘图代码或公式需要反复导出切换查看。",
+                    "mechanism": "在同一原生窗口内提供可拖拽多标签与左右无遮罩实时分屏，直连本地 Tectonic/XeLaTeX 排版与工程磁盘持久 Jupyter 内核。",
+                    "result": "左侧推演讨论，右侧秒级查看编译后的 PDF 排版、复算 .ipynb 单元格或框选修订 SVG 坐标轴与图例。",
+                    "route": "workflow",
+                    "routeTab": "dag",
+                    "routeLabel": "查看科研工作流编排",
+                },
+                {
+                    "title": "超轻量原生桌面壳层与后台托盘驻留",
+                    "pain": "重型跨平台壳层动辄数百 MB，且不小心点击右上角关闭窗口就中断了正在运行的长时间科学计算任务。",
+                    "mechanism": "复用系统原生 WebView2 构建 ~2.8 MiB 独立桌面程序，屏蔽网页干扰快捷键，关闭主窗口时先平稳退出全屏再平滑收起至系统托盘。",
+                    "result": "安装秒级完成，后台实验零中断，单击托盘即刻恢复工作现场。",
+                    "route": "hosts",
+                    "routeTab": "overview",
+                    "routeLabel": "查看主机与运行环境",
+                },
+            ],
+            "benchmarks": [
+                {
+                    "scenario": "内置离线排版与代码字体完整性",
+                    "before": "依赖系统预装或在线拉取 Google Fonts",
+                    "after": "安装包内置 Geist 与 JetBrains Mono 离线字体资源",
+                    "change": "100% 离线高清排版",
+                },
+                {
+                    "scenario": "窗口关闭时的后台长任务存活率",
+                    "before": "关闭浏览器标签页易丢失运行态观察",
+                    "after": "关闭平滑收起至 15 项系统托盘，随时直达各工作区",
+                    "change": "后台实验 0 中断",
+                },
+            ],
+            "securityAndDataSafety": [
+                "桌面端 WebView2 用户数据目录按实例独立隔离，仅在 127.0.0.1 回环源注入桌面桥接对象，跨源导航物理阻断桥接暴露。",
+                "科学计算与排版沙箱默认 drop ALL Linux capabilities 并启用 no-new-privileges 与只读根文件系统。",
+            ],
+            "limitations": [
+                "Windows 原生桌面窗口依赖系统自带 Microsoft Edge WebView2 Runtime（Windows 10/11 默认已内置）。",
+            ],
+        },
+        "en": {
+            "title": "SCIAuto v0.8.0 — Native WebView2 Desktop Shell, 15-Action System Tray & Four-Role Local Sandboxes",
+            "tagline": "Shipped a ~2.8 MiB native desktop shell uniting live LaTeX/Typst PDF compilation, persistent Jupyter notebooks, SVG region redraw, and 30+ scientific file viewers without heavy browser bundling.",
+            "highlights": [
+                "Native Windows WebView2 desktop window (immersive dark title bar, #171717 integrated environment wizard, desktop shortcuts, and 15-action live health-probing system tray) plus Debian/Ubuntu .deb package.",
+                "Dual local execution engines: Docker-free local Python 3.11+/Conda virtual environments or 4-role isolated local Docker containers (workbench, paper-mcp, science-runner, typesetter).",
+                "Unobstructed side-by-side split pane uniting live LaTeX/Typst PDF typesetting, SVG bounding-box redraw, persistent disk-backed .ipynb kernels, and 30+ scientific format inspectors (.mrc, .pdb, etc.).",
+            ],
+            "breakthroughs": [
+                {
+                    "title": "Unobstructed Side-by-Side Split Workbench (PDF + SVG Redraw + Live .ipynb)",
+                    "pain": "Juggling separate chat tabs, Overleaf, Jupyter, and figure editors breaks scientific context on every iteration.",
+                    "mechanism": "Integrates draggable multi-tab chat on the left with live LaTeX/Typst PDF rendering, persistent Python notebook kernels, and region-selectable SVG figure editing on the right.",
+                    "result": "Verify typeset equations, re-run notebook cells, and refine figure panels side-by-side in real time.",
+                    "route": "workflow",
+                    "routeTab": "dag",
+                    "routeLabel": "Open Workflow DAG",
+                },
+                {
+                    "title": "Ultra-Light Native Shell with Background Tray Continuity",
+                    "pain": "Closing a browser window accidentally can interrupt monitoring of long-running local experiments.",
+                    "mechanism": "Uses native OS WebView2 (~2.8 MiB installer), suppresses browser clutter shortcuts, and smoothly collapses to a 15-item system tray on window close.",
+                    "result": "Instant installation and uninterrupted background runs with 1-click tray restoration.",
+                    "route": "hosts",
+                    "routeTab": "overview",
+                    "routeLabel": "Open Hosts & Terminals",
+                },
+            ],
+            "benchmarks": [
+                {
+                    "scenario": "UI & code typography availability in offline labs",
+                    "before": "Relied on remote font CDNs or inconsistent OS defaults",
+                    "after": "Bundled offline Geist and JetBrains Mono WOFF2 fonts",
+                    "change": "100% offline crisp rendering",
+                },
+                {
+                    "scenario": "Background experiment continuity on window close",
+                    "before": "Closing browser tab lost active workspace frame",
+                    "after": "Collapses cleanly to 15-action live system tray",
+                    "change": "0 background interruption",
+                },
+            ],
+            "securityAndDataSafety": [
+                "Isolated WebView2 user-data profile; desktop bridge objects inject exclusively on 127.0.0.1 loopback origins and block off-loopback exposure.",
+                "Sandboxed compute and typesetting containers drop ALL Linux capabilities with read-only root filesystems and no-new-privileges.",
+            ],
+            "limitations": [
+                "Windows native desktop window uses the built-in Microsoft Edge WebView2 Runtime included with Windows 10/11.",
+            ],
+        },
+    },
+)
+
+
+def list_releases() -> list[dict[str, Any]]:
+    """Return a deep copy of all structured bilingual release records (newest first)."""
+    return copy.deepcopy(list(_RELEASE_LEDGER))
+
+
+def get_release(version: str = PRODUCT_VERSION) -> dict[str, Any]:
+    target = str(version or PRODUCT_VERSION).strip().lstrip("vV")
+    for item in _RELEASE_LEDGER:
+        if item["version"] == target:
+            return copy.deepcopy(item)
+    raise KeyError(f"Unknown SCIAuto release version: {version}")
+
+
+_INLINE_CODE_TOKENS_RE = re.compile(
+    r"(?<!`)"
+    r"("
+    r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^>`]*)?>"
+    r"|\$\{[A-Za-z0-9_*:-]+\}"
+    r"|\\[A-Za-z]+\{[^}`]*\}"
+    r"|SCIAuto\.exe\s+--check"
+    r"|\b(?:StudioSelect|StudioTooltip|StudioModelPicker|HostPair|SKILL\.md|Process\.md|report_privacy|mcpServers|limitDailyUsd|limitMonthlyUsd)\b"
+    r"|Ctrl\+I"
+    r"|(?<=\s)/btw(?=\s|[，。、,;；)）])"
+    r")"
+    r"(?!`)"
+)
+
+
+def _md_escape_inline(text: str, *, in_table: bool = False) -> str:
+    """Safely format plain-text ledger strings into GFM without leaking raw HTML tags or MathJax `$`."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    # Split by existing inline code spans so we never double-wrap backticks
+    parts = re.split(r"(`[^`\n]+`)", raw)
+    out: list[str] = []
+    for idx, seg in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(seg)
+        else:
+            escaped = _INLINE_CODE_TOKENS_RE.sub(r"`\1`", seg)
+            if in_table:
+                escaped = escaped.replace("|", "\\|")
+            out.append(escaped)
+    return "".join(out)
+
+
+def _format_asset_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / 1048576:.2f} MiB"
+    return f"{num_bytes:,} B"
+
+
+def _render_single_lang_release(
+    entry: dict[str, Any],
+    *,
+    lang: str,
+    deliverables: dict[str, dict[str, Any]] | None,
+    application_commit: str,
+    distribution_commit: str,
+) -> str:
+    ver = entry["version"]
+    loc = entry[lang]
+    is_zh = lang == "zh"
+
+    lines: list[str] = [
+        f"> **{_md_escape_inline(loc['title'])}**",
+        ">",
+        f"> {_md_escape_inline(loc['tagline'])}",
+        "",
+        f"## {'核心亮点' if is_zh else 'Highlights'}",
+        "",
+    ]
+    for item in loc["highlights"]:
+        lines.append(f"- {_md_escape_inline(item)}")
+    lines.append("")
+
+    lines.append(
+        f"## {'关键能力演进（痛点 → 机制 → 可核对收益）' if is_zh else 'Key Capability Evolution (Bottleneck → Mechanism → Verifiable Gain)'}"
+    )
+    lines.append("")
+    for idx, b in enumerate(loc["breakthroughs"], 1):
+        lines.append(f"### {idx}. {_md_escape_inline(b['title'])}")
+        if is_zh:
+            lines.append(f"- **科研痛点**：{_md_escape_inline(b['pain'])}")
+            lines.append(f"- **核心机制**：{_md_escape_inline(b['mechanism'])}")
+            lines.append(f"- **可核对结果**：{_md_escape_inline(b['result'])}")
+        else:
+            lines.append(f"- **Bottleneck**: {_md_escape_inline(b['pain'])}")
+            lines.append(f"- **Mechanism**: {_md_escape_inline(b['mechanism'])}")
+            lines.append(f"- **Verifiable Gain**: {_md_escape_inline(b['result'])}")
+        lines.append("")
+
+    lines.append(f"## {'质量、性能与体积实测基线' if is_zh else 'Measured Quality & Performance Baseline'}")
+    lines.append("")
+    if is_zh:
+        lines.append("| 实测场景 | 优化前 / 传统方案 | 当前实测表现 | 关键变化 |")
+    else:
+        lines.append("| Scenario | Baseline / Conventional | Measured in SCIAuto | Change |")
+    lines.append("| :--- | :--- | :--- | :--- |")
+    for row in loc["benchmarks"]:
+        sc = _md_escape_inline(row["scenario"], in_table=True)
+        bf = _md_escape_inline(row["before"], in_table=True)
+        af = _md_escape_inline(row["after"], in_table=True)
+        ch = _md_escape_inline(row["change"], in_table=True)
+        lines.append(f"| {sc} | {bf} | {af} | **{ch}** |")
+    lines.append("")
+
+    lines.append(f"## {'安全加固、数据保护与溯源保证' if is_zh else 'Security, Data Protection & Provenance'}")
+    lines.append("")
+    for s in loc["securityAndDataSafety"]:
+        lines.append(f"- {_md_escape_inline(s)}")
+    if application_commit:
+        label = "构建源码提交指纹（OCI Image Revision）" if is_zh else "Application Build Commit (OCI Image Revision)"
+        lines.append(f"- **{label}**: `{application_commit}`")
+    if distribution_commit:
+        label = "受控白名单发布树提交指纹" if is_zh else "Controlled Whitelist Distribution Commit"
+        lines.append(f"- **{label}**: `{distribution_commit}`")
+    lines.append("")
+
+    lines.append(f"## {'适用边界与已知限制' if is_zh else 'Scope & Limitations'}")
+    lines.append("")
+    for lim in loc["limitations"]:
+        lines.append(f"- {_md_escape_inline(lim)}")
+    lines.append("")
+
+    lines.append(f"## {'下载安装、无损升级与 SHA-256 校验单' if is_zh else 'Download, Lossless Upgrade & SHA-256 Verification'}")
+    lines.append("")
+    if is_zh:
+        lines.append(
+            "直接运行新版安装程序即可在保留全部既有课题文件与 35 个本地 Docker 命名数据卷的前提下完成无损覆盖热升级。安装前可执行以下命令核验附件 SHA-256："
+        )
+    else:
+        lines.append(
+            "Run the installer directly for an in-place upgrade that preserves 100% of existing projects and all local named Docker volumes. Verify download integrity before installing:"
+        )
+    lines.append("")
+    lines.append("```powershell")
+    lines.append("# Windows PowerShell")
+    lines.append(f"Get-FileHash .\\SCIAuto-{ver}-windows-x64.exe -Algorithm SHA256")
+    lines.append("```")
+    lines.append("")
+    lines.append("```bash")
+    lines.append("# Linux / macOS")
+    lines.append("sha256sum -c SHA256SUMS")
+    lines.append("```")
+    lines.append("")
+
+    if deliverables:
+        asset_order = (
+            (
+                f"SCIAuto-{ver}-windows-x64.exe",
+                "Windows x64 原生 WebView2 桌面与托盘安装程序" if is_zh else "Windows x64 Native WebView2 Desktop & Tray Installer",
+            ),
+            (
+                f"sciauto_{ver}_amd64.deb",
+                "Debian / Ubuntu x86-64 桌面软件包" if is_zh else "Debian / Ubuntu x86-64 Desktop Package",
+            ),
+            (
+                "components.json",
+                "本地自配置运行载荷、图标与四角色容器清单" if is_zh else "Self-provisioning runtime payload, icon & 4-role container manifest",
+            ),
+            (
+                "THIRD_PARTY_SOURCES.json",
+                "上游开源组件许可证与源码溯源索引" if is_zh else "Upstream open-source license & provenance index",
+            ),
+            (
+                "SHA256SUMS",
+                "发行附件逐字节 SHA-256 校验清单" if is_zh else "Release asset SHA-256 checksum manifest",
+            ),
+        )
+        if is_zh:
+            lines.append("| 发行附件 | 大小 | 平台与用途 |")
+        else:
+            lines.append("| Asset | Size | Platform / Purpose |")
+        lines.append("| :--- | ---: | :--- |")
+        checksum_lines: list[str] = []
+        for fname, desc in asset_order:
+            meta = deliverables.get(fname)
+            if meta:
+                lines.append(f"| `{fname}` | `{_format_asset_size(int(meta['bytes']))}` | {desc} |")
+                checksum_lines.append(f"{meta['sha256']}  {fname}")
+        lines.append("")
+        if checksum_lines:
+            lines.append("**SHA-256 校验清单 (`SHA256SUMS`)**：" if is_zh else "**SHA-256 Checksum Manifest (`SHA256SUMS`)**:")
+            lines.append("")
+            lines.append("```text")
+            lines.extend(checksum_lines)
+            lines.append("```")
+            lines.append("")
+
+    return "\n".join(lines).strip()
+
+
+def render_github_release_markdown(
+    version: str = PRODUCT_VERSION,
+    *,
+    deliverables: dict[str, dict[str, Any]] | None = None,
+    application_commit: str = "",
+    distribution_commit: str = "",
+) -> str:
+    """Render deterministic 7-section bilingual (`zh` primary + `<!-- lang:zh -->` + collapsible `en` mirror) GitHub Release notes."""
+    entry = get_release(version)
+    zh_block = _render_single_lang_release(
+        entry,
+        lang="zh",
+        deliverables=deliverables,
+        application_commit=application_commit,
+        distribution_commit=distribution_commit,
+    )
+    en_block = _render_single_lang_release(
+        entry,
+        lang="en",
+        deliverables=deliverables,
+        application_commit=application_commit,
+        distribution_commit=distribution_commit,
+    )
+    en_summary = f"🌐 English Release Notes — {entry['en']['title']} (Click to expand)"
+    return (
+        f"{zh_block}\n\n"
+        f"---\n\n"
+        f"{BILINGUAL_SPLIT_MARKER}\n\n"
+        f"<details>\n"
+        f"<summary><strong>{en_summary}</strong></summary>\n\n"
+        f"{en_block}\n\n"
+        f"</details>\n"
+    )
+
+
+def _unwrap_details_block(segment: str) -> str:
+    s = segment.strip()
+    if s.startswith("---"):
+        s = s[3:].strip()
+    s = re.sub(r"^<details>\s*<summary>[\s\S]*?</summary>\s*", "", s, count=1)
+    s = re.sub(r"\s*</details>\s*$", "", s, count=1)
+    if s.endswith("---"):
+        s = s[:-3].strip()
+    return s.strip()
+
+
+def parse_bilingual_release_markdown(markdown_text: str) -> dict[str, str]:
+    """Split a `<!-- lang:zh -->` GitHub Release body into `{'en': ..., 'zh': ...}`."""
+    raw = str(markdown_text or "")
+    if BILINGUAL_SPLIT_MARKER not in raw:
+        stripped = raw.strip()
+        return {"en": stripped, "zh": stripped}
+    first_part, second_part = raw.split(BILINGUAL_SPLIT_MARKER, 1)
+    a = _unwrap_details_block(first_part)
+    b = _unwrap_details_block(second_part)
+    # Detect whether Chinese is placed first (primary visual layout) or second
+    if "## 核心亮点" in a or ("## Highlights" in b and "## 核心亮点" not in b):
+        return {"zh": a, "en": b}
+    return {"en": a, "zh": b}
+
+
+def render_readme_whats_new_markdown(*, lang: str = "zh", limit: int = 3) -> str:
+    """Render the rolling '最新动态 / What's New' strip for README.md and README_EN.md."""
+    use_lang = "en" if str(lang).lower().startswith("en") else "zh"
+    items = list_releases()[: max(1, int(limit))]
+    out: list[str] = []
+    for entry in items:
+        loc = entry[use_lang]
+        hl = _md_escape_inline(loc["highlights"][0])
+        title_tail = _md_escape_inline(loc["title"].split("—", 1)[-1].strip())
+        out.append(f"- **`v{entry['version']}`（{entry['date']}）** — **{title_tail}**：{hl}")
+    return "\n".join(out)
+
+
+def render_changelog_markdown() -> str:
+    """Render the canonical bilingual-indexed CHANGELOG.md directly from the single-source release ledger."""
+    lines: list[str] = [
+        "# CHANGELOG · 版本更新与演进档案",
+        "",
+        "本档案由 SCIAuto 单一版本真源确定性生成，同步驱动 GitHub Releases 页面与桌面端内置离线「版本与更新中心（What's New）」。",
+        "",
+        "> 语言导航：[简体中文主页](README.md) · [English README](README_EN.md) · [许可证 (MIT)](LICENSE) · [开源组件声明](THIRD_PARTY_NOTICES.md)",
+        "",
+        "---",
+        "",
+    ]
+    for entry in list_releases():
+        ver = entry["version"]
+        dt = entry["date"]
+        zh = entry["zh"]
+        en = entry["en"]
+        lines.append(f"## [{ver}] - {dt}")
+        lines.append("")
+        lines.append(f"### {_md_escape_inline(zh['title'])}")
+        lines.append(f"*{_md_escape_inline(en['title'])}*")
+        lines.append("")
+        lines.append(f"> {_md_escape_inline(zh['tagline'])}")
+        lines.append("")
+        lines.append("#### 核心亮点 (Highlights)")
+        lines.append("")
+        for h in zh["highlights"]:
+            lines.append(f"- {_md_escape_inline(h)}")
+        lines.append("")
+        lines.append("#### 关键能力演进（痛点 → 机制 → 可核对收益）")
+        lines.append("")
+        for idx, b in enumerate(zh["breakthroughs"], 1):
+            lines.append(f"{idx}. **{_md_escape_inline(b['title'])}**")
+            lines.append(f"   - **科研痛点**：{_md_escape_inline(b['pain'])}")
+            lines.append(f"   - **核心机制**：{_md_escape_inline(b['mechanism'])}")
+            lines.append(f"   - **可核对结果**：{_md_escape_inline(b['result'])}")
+        lines.append("")
+        lines.append("#### 实测基线 (Measured Baseline)")
+        lines.append("")
+        lines.append("| 实测场景 | 优化前 / 传统方案 | 当前实测表现 | 关键变化 |")
+        lines.append("| :--- | :--- | :--- | :--- |")
+        for row in zh["benchmarks"]:
+            sc = _md_escape_inline(row["scenario"], in_table=True)
+            bf = _md_escape_inline(row["before"], in_table=True)
+            af = _md_escape_inline(row["after"], in_table=True)
+            ch = _md_escape_inline(row["change"], in_table=True)
+            lines.append(f"| {sc} | {bf} | {af} | **{ch}** |")
+        lines.append("")
+        lines.append("#### 安全加固、数据保护与溯源保证 (Security, Data Protection & Provenance)")
+        lines.append("")
+        for s in zh["securityAndDataSafety"]:
+            lines.append(f"- {_md_escape_inline(s)}")
+        lines.append("")
+        lines.append("#### 适用边界与已知限制 (Scope & Limitations)")
+        lines.append("")
+        for lim in zh["limitations"]:
+            lines.append(f"- {_md_escape_inline(lim)}")
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def build_release_center_payload(*, runtime_meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build 100% offline zero-telemetry payload for `/local/release-info` and in-app Release Center."""
+    meta = dict(runtime_meta or {})
+    in_container = bool(meta.get("containerMode")) or (
+        os.environ.get("SCIAUTO_CONTAINER_MODE", "").strip() == "1" or Path("/.dockerenv").exists()
+    )
+    mode_label = str(meta.get("engineMode") or ("local-docker" if in_container else "local-python"))
+    ver = PRODUCT_VERSION
+    return {
+        "ok": True,
+        "productVersion": ver,
+        "channel": RELEASE_CHANNEL,
+        "controlledWhitelistCount": len(CONTROLLED_DISTRIBUTION_WHITELIST),
+        "runtime": {
+            "engineMode": mode_label,
+            "containerMode": in_container,
+            "hostPairBridged": bool(meta.get("hostPairBridged")),
+            "applicationCommit": str(meta.get("applicationCommit") or ""),
+            "wheelSha256": str(meta.get("wheelSha256") or ""),
+            "offlineZeroTelemetry": True,
+            "volumesProtected": True,
+            "zeroExternalProxyDependency": True,
+        },
+        "verificationCommands": {
+            "desktopSelfCheck": "SCIAuto.exe --check",
+            "powershellVerify": f"Get-FileHash .\\SCIAuto-{ver}-windows-x64.exe -Algorithm SHA256",
+            "posixVerify": "sha256sum -c SHA256SUMS",
+        },
+        "releases": list_releases(),
+    }

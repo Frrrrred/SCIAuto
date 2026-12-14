@@ -1,0 +1,9 @@
+services:
+  sciauto-web:
+    environment:
+      SCIAUTO_HOST_PAIR: /run/sciauto-host-pair
+    volumes:
+      - type: bind
+        source: ${SCIAUTO_HOST_PAIR_DIR:?请设置宿主的短期配对目录}
+        target: /run/sciauto-host-pair
+        read_only: true

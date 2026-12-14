@@ -1,0 +1,1 @@
+"""Infrastructure Adapters (`workbench/infra/`)."""

@@ -1,0 +1,313 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { dispatchWorkbenchPrompt as submit, requiresModelCatalog, readOnlyPrompt } from "./open_shell/api/turn-submit.js";
+import { createDraftStore } from "./open_shell/store/draft-store.js";
+import { createWorkbenchStore } from "./open_shell/store/workbench-store.js";
+import {readFileSync} from "node:fs";
+import {runInNewContext} from "node:vm";
+const source=readFileSync(new URL("./ui/home.js",import.meta.url),"utf8");
+
+function composer(cid = "c") {
+  const draftStore = createDraftStore(), store = createWorkbenchStore();
+  const files = [{ name: "file.csv", ref: { stagedReceipt: "abc" } }];
+  const data = {
+    overrideText: null, curPid: "p", curCid: cid, session: cid ? {id:cid, model:"a"} : null,
+    catalog: { version: "v", recommended: "a", items: [{id:"a"},{id:"b"}] },
+    store, draftStore, stagedFiles: files, agentMode: "dual", stagedFolder: null,
+    setStagedFiles(update) { data.stagedFiles = update(data.stagedFiles); },
+    setDraft(text) { draftStore.setDraft("p", cid, text); },
+    followProject() {}, loadSession() {},
+  };
+  data.setDraft("my prompt");
+  const draft = () => draftStore.getDraft("p", cid);
+  return { data, draft, send: req => submit({ ...data, rawText: draft(), req }) };
+}
+
+test("an answer or approval continues the same turn without sending the pending draft, its files or a new goal", async () => {
+  for (const kind of ["answer","proceed"]) {
+    const {data, draft, send} = composer();
+    data.agentMode = "multi";
+    data.session.options = {mode:"plan", effort:"high"};
+    data.decisionPayload = {kind, sourceJob:"pending", revision:3, callId:"q", digest:"current"};
+    data.overrideText = "reviewed";
+    const calls = [];
+    await send(async (action, body) => { calls.push([action,body]); return {status:"done"}; });
+    assert.deepEqual(calls.map(([name])=>name), ["send-turn"]);
+    assert.deepEqual(calls[0][1].decision, data.decisionPayload);
+    assert.equal(calls[0][1].options.mode, "plan");
+    assert.deepEqual(calls[0][1].files, []);
+    assert.equal(draft(), "my prompt");
+    assert.equal(data.stagedFiles.length, 1);
+  }
+});
+
+test("a transport acknowledgement is insufficient to discard a draft or its attachments", async () => {
+  for (const cid of ["c", ""]) {
+    for (const result of [{status:"failed",notice:"offline"}, {status:"unknown"}, {status:"stopped"},
+                          {status:"queued"}, {}, null, ...(!cid ? [{status:"done",project:"wrong",id:"x"}] : [])]) {
+      const { data, draft, send } = composer(cid);
+      await send(async () => result);
+      assert.equal(draft(), "my prompt");
+      assert.equal(data.stagedFiles.length, 1);
+      assert.ok(data.store.getSnapshot().errorBanner);
+      assert.deepEqual(data.store.getSnapshot().sendingKeys, []);
+    }
+  }
+});
+
+test("retry matches the same intent only for the same unresolved request", async () => {
+  for (const cid of ["c",""]) {
+    const { data, draft, send } = composer(cid);
+    const calls = [];
+    const req = async (name, body) => {
+      calls.push(body);
+      if (calls.length === 1) throw new Error("connection lost");
+      if (calls.length === 2) return { status:"unknown", project:"p", id:"c" };
+      if (calls.length === 3) return { status:"failed", project:"p", id:"c" };
+      return {status:"done", id:"c", project:"p"};
+    };
+    await send(req);
+    await send(req);
+    assert.equal(calls[1].intent, calls[0].intent);
+    data.setDraft("revised");
+    await send(req);
+    assert.notEqual(calls[2].intent, calls[1].intent);
+    await send(req);
+    assert.notEqual(calls[3].intent, calls[2].intent);
+    assert.deepEqual(calls[3].reviewer, {mode:"model",model:"b"});
+    assert.equal(draft(), "");
+    assert.equal(data.stagedFiles.length, 0);
+  }
+});
+
+test("edits typed during a first turn follow the confirmed conversation without overwriting an existing draft", async () => {
+  for (const existing of ["", "already editing"]) {
+    const {data, send, draft} = composer("");
+    const opened = [];
+    data.followProject = (pid,cid) => opened.push(data.draftStore.getDraft(pid,cid));
+    await send(async () => {
+      data.setDraft("follow-up");
+      data.draftStore.setDraft("p","new",existing);
+      return {status:"done",project:"p",id:"new"};
+    });
+    assert.deepEqual(opened, [existing || "follow-up"]);
+    assert.equal(draft(), existing ? "follow-up" : "");
+  }
+});
+
+test("a completed request leaves subsequent edits and new attachments intact", async () => {
+  const { data, send, draft } = composer();
+  const next = {name:"new.csv",ref:{stagedReceipt:"def"}};
+  await send(async () => {
+    data.setDraft("next prompt");
+    data.stagedFiles = [...data.stagedFiles, next];
+    return {status:"done"};
+  });
+  assert.equal(draft(), "next prompt");
+  assert.deepEqual(data.stagedFiles, [next]);
+});
+
+test("remote commands keep unconfirmed drafts and ignore results from a previous selection", async () => {
+  for (const [cmd, receipt] of [
+    ["/clear", {project:"p", id:"next"}],
+    ["/compact", {beforeBytes:140, afterBytes:100}],
+    ["/vibe-init", {ok:true, created:["a"], updated:["b"], unchanged:[]}],
+  ]) {
+    const { data, send, draft } = composer();
+    data.stagedFiles = [];
+    data.setDraft(cmd);
+    await send(async () => { throw Error("offline"); });
+    assert.equal(draft(), cmd);
+    assert.equal(data.store.getSnapshot().errorBanner,"offline");
+    await send(async () => ({}));
+    assert.equal(draft(), cmd);
+    assert.ok(data.store.getSnapshot().errorBanner);
+    let active = true;
+    data.ownsSelection = () => active;
+    const updates = [];
+    data.loadSession = data.followProject = () => updates.push(cmd);
+    await send(async () => {
+      active = false;
+      data.store.patch({rightCollapsed:true,noticeBanner:null,errorBanner:"other project"});
+      data.setDraft("new text");
+      return receipt;
+    });
+    const state = data.store.getSnapshot();
+    assert.equal(draft(), "new text");
+    assert.deepEqual(updates, []);
+    assert.equal(state.rightCollapsed, true);
+    assert.equal(state.noticeBanner, null);
+    assert.equal(state.errorBanner, "other project");
+  }
+});
+
+test("remote commands use verified receipts and never clear newer input", async () => {
+  const {data, send, draft} = composer();
+  data.stagedFiles = [];
+  data.setDraft("/vibe-init");
+  await send(async () => ({ok:true, created:["one"], updated:[], unchanged:["a","b"]}));
+  assert.equal(draft(), "");
+  assert.match(data.store.getSnapshot().noticeBanner.text, /新建 1.*更新 0.*未改动 2/);
+  data.setDraft("/compact");
+  await send(async () => ({beforeBytes:100,afterBytes:110}));
+  assert.equal(draft(), "/compact");
+  await send(async () => {
+    data.setDraft("keep");
+    return {beforeBytes:100,afterBytes:73};
+  });
+  assert.equal(draft(), "keep");
+  assert.match(data.store.getSnapshot().noticeBanner.text, /27/);
+  data.setDraft("/clear");
+  const targets = [];
+  data.followProject = (...target) => targets.push(target);
+  await send(async () => ({project:"other", id:"unsafe"}));
+  assert.deepEqual(targets, []);
+  assert.equal(draft(), "/clear");
+  await send(async () => ({project:"p", id:"next"}));
+  assert.deepEqual(targets, [["p","next"]]);
+  assert.equal(draft(), "");
+});
+
+test("a research topic and source use the local scaffold API without sending either to a model", async () => {
+  const {data, send, draft} = composer();
+  const cmd = "/vibe-init  研究课题 A\n比较两组样本";
+  const source = {name:"paper.tex", stagedReceipt:"receipt", sha256:"digest", stagedPath:"ref/paper.tex"};
+  const selected = {name:source.name,ref:source};
+  data.setDraft(cmd);
+  data.stagedFiles = [selected];
+  assert.equal(requiresModelCatalog(cmd, data.session), false);
+  assert.equal(readOnlyPrompt(cmd), false);
+  const calls = [], extra = {name:"another"};
+  await send(async (op,body) => {
+    calls.push([op,body]);
+    data.stagedFiles = [selected,extra];
+    return {ok:true, created:["ref-papers/paper/paper.tex"], updated:[], unchanged:[], extractedRefFiles:["paper.tex"]};
+  });
+  assert.deepEqual(calls, [["lab-resources",{project:"p",op:"r16-handoff",
+    args:{action:"vibe-scaffold",topic:"研究课题 A\n比较两组样本",sourceAttachment:source}}]]);
+  assert.deepEqual(data.stagedFiles,[extra]);
+  assert.equal(draft(),"");
+  assert.match(data.store.getSnapshot().noticeBanner.text,/来源文件 1/);
+});
+
+test("invalid scaffold selections or incomplete receipts keep both the draft and files", async () => {
+  const {data, send, draft} = composer();
+  const [file] = data.stagedFiles;
+  data.setDraft("/vibe-init");
+  let calls = 0;
+  for (const files of [[file,file], [{ref:{path:"paper.tex"}}]]) {
+    data.stagedFiles = files;
+    await send(async () => { calls++; });
+    assert.equal(calls,0);
+    assert.equal(draft(),"/vibe-init");
+    assert.deepEqual(data.stagedFiles,files);
+  }
+  data.stagedFiles = [file];
+  for (const report of [{ok:true,created:["a"], updated:[], extractedRefFiles:["a"]},
+    {ok:true,created:["a"], recoveryPaths:[null], extractedRefFiles:["a"]},
+    {ok:true,created:["a"]}, {ok:true,created:["a"],extractedRefFiles:[]}]) {
+    await send(async () => report);
+    assert.equal(draft(),"/vibe-init");
+    assert.deepEqual(data.stagedFiles,[file]);
+    assert.match(data.store.getSnapshot().errorBanner,/工程初始化回执|未确认导入来源文件/);
+  }
+});
+
+test("permission changes require an explicit preset and a confirmed revision", async () => {
+  const { data, send, draft } = composer();
+  data.session.toolPermissions = {preset:"ask",policyVersion:"v1"};
+  data.store.patch({session:data.session,permPreset:"ask"});
+  let calls = 0;
+  const reject = async () => { calls++; throw Error("stale revision"); };
+  for (const input of ["/permissions","/permissions typo"]) {
+    data.setDraft(input);
+    await send(reject);
+    assert.equal(calls, 0);
+    assert.equal(draft(), input);
+  }
+  data.setDraft("/permissions sandbox_auto");
+  await send(reject);
+  assert.equal(calls, 1);
+  assert.equal(data.store.getSnapshot().permPreset,"ask");
+  assert.equal(draft(), "/permissions sandbox_auto");
+  await send(async (_, {args}) => {
+    assert.equal(args.expected,"v1");
+    return {preset:args.preset, policyVersion:"v2"};
+  });
+  assert.equal(draft(),"");
+  assert.equal(data.store.getSnapshot().permPreset,"sandbox_auto");
+  assert.equal(data.store.getSnapshot().session.toolPermissions.policyVersion,"v2");
+});
+
+test("goals from home retry one reservation and active supplements never drop files", async () => {
+  const { data, send, draft } = composer("");
+  const operations = [];
+  data.setDraft("/goal test");
+  await send(async (op, body) => {
+    operations.push([op, body.prompt]);
+    return {project:"p", id:"c", status:"running"};
+  });
+  assert.deepEqual(operations, [["start-home-turn","/goal test"]]);
+  assert.equal(draft(), "");
+  const note = composer();
+  note.data.session = {active:"sent",stopId:"job"};
+  let calls = 0;
+  await note.send(async () => { calls++; });
+  assert.equal(calls, 0);
+  assert.equal(note.draft(), "my prompt");
+  assert.match(note.data.store.getSnapshot().errorBanner, /附件/);
+});
+const fragment=source.slice(source.indexOf("function sameDraft("),source.indexOf("function submitDraft("));
+const pending=source.slice(source.indexOf("function usePendingHome("),source.indexOf("function canSend("));
+function functions(bindings){return runInNewContext(fragment+pending+";({followStart,usePendingHome,settle})",bindings);}
+
+test("a failed status read leaves the original submission authoritative",async()=>{
+  const opened=[];let finish;
+  const receipt={id:"chat",status:"done"};
+  const send=new Promise(resolve=>{finish=resolve;});
+  const api=async action=>{if(action==="start-home-turn")return send;finish(receipt);throw Error("temporary read outage");};
+  const {followStart}=functions({delay:()=>Promise.resolve()});
+  assert.equal(await followStart(api,{}, {id:"intent"},()=>true,x=>opened.push(x)),receipt);
+  assert.deepEqual(opened,[receipt]);
+});
+test("a status read observing stopped never opens the cancelled task",async()=>{
+  const opened=[],receipt={id:"chat",status:"stopped"};let finish;
+  const start=new Promise(resolve=>{finish=resolve;});
+  const api=async action=>{if(action==="start-home-turn")return start;setTimeout(()=>finish(receipt),1);return receipt;};
+  const {followStart}=functions({delay:()=>new Promise(r=>setTimeout(r,1))});
+  assert.equal(await followStart(api,{}, {id:"intent"},()=>true,x=>opened.push(x)),receipt);
+  assert.deepEqual(opened,[]);
+});
+test("refresh before reservation polls the same intent and restores the committed chat",async()=>{
+  const values=new Map([["sciauto.draft.home","sample"]]),entry={id:"intent",project:"a",setup:null,text:"sample"};
+  const receipts=[{}, {project:"a",id:"chat",status:"done"}],opened=[],cleanup=[],cleared=[];
+  let next,queries=0;
+  const {usePendingHome}=functions({R:{useEffect:f=>cleanup.push(f())},setTimeout:f=>{next=f;},clearTimeout(){},
+    saved:()=>entry,sessionStorage:{getItem:k=>values.get(k)??null,removeItem:k=>values.delete(k)},
+    window:{dispatchEvent:e=>cleared.push(e.detail)},CustomEvent:class{constructor(name,options){this.detail=options.detail;}}});
+  usePendingHome("home",{request:async(_,body)=>{assert.equal(body.intent,entry.id);queries++;return receipts.shift();},
+    onDraft:value=>values.set("sciauto.draft.home",value),openChat:row=>opened.push(row.id)},assert.fail);
+  await new Promise(resolve=>setImmediate(resolve));assert.equal(typeof next,"function");
+  await next();assert.equal(queries,2);assert.deepEqual(opened,["chat"]);assert.deepEqual(cleared,["home"]);cleanup[0]();
+});
+
+
+test("home research mode, unbound defaults and saved chat options survive dispatch", async () => {
+  const { dispatchWorkbenchPrompt } = await import("./open_shell/api/turn-submit.js");
+  const defaults = { mode: "quick", effort: "max" };
+  const custom = { mode: "solo", effort: "low" };
+  const catalog = { version: "v", recommended: "m", items: [{ id: "m" }], capabilities: { m: { supportsEffort: true, defaults } } };
+  for (const [cid, session, action, expected] of [
+    ["", null, "start-home-turn", { mode: "research", effort: "high" }],
+    ["c", { options: { mode: "quick", effort: "default" } }, "send-turn", defaults],
+    ["c", { model: "m", options: custom }, "send-turn", custom],
+  ]) {
+    const calls = [];
+    await dispatchWorkbenchPrompt({
+      rawText: "fixture", curPid: "p", curCid: cid, session, catalog, stagedFiles: [],
+      req: async (name, args) => { calls.push([name, args.model, args.options]); return { id: "c" }; },
+      store: { patch() {} }, setStagedFiles() {}, followProject() {},
+    });
+    assert.deepEqual(calls, [[action, "m", expected]]);
+  }
+});

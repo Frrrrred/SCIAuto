@@ -1,0 +1,6 @@
+/* The restored inspector is visible from the original lg breakpoint. */
+@media (min-width: 64rem) {
+  section:has([role="listbox"]) > .lg\:hidden {
+    display: none;
+  }
+}

@@ -1,0 +1,9 @@
+services:
+  documentserver:
+    volumes:
+      - type: bind
+        source: ./ds-sciauto-loopback.conf
+        target: /etc/nginx/includes/ds-sciauto-loopback.conf
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,0 +1,18 @@
+{
+  "name": "sciauto-renderer-project",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local project tooling for the Windows 1.1.5 renderer baseline",
+  "scripts": {
+    "restore": "python -B renderer.py restore",
+    "readable": "node readable.mjs",
+    "modules": "node --experimental-vm-modules modules.mjs",
+    "build": "python -B local_assets.py",
+    "dev": "python -B local_server.py",
+    "dev:baseline": "python -B preview.py --reference",
+    "build:recovered": "python -B renderer.py build",
+    "verify": "python -B renderer.py verify",
+    "test": "python -B -m unittest discover -s . && node --test test_chat_state.mjs test_chat_controls.mjs test_instruction_editor.mjs"
+  }
+}

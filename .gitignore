@@ -1,0 +1,70 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments & build artifacts
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Local runtime & vault state
+.desktop-state/
+.sciauto_blind_vault/
+*.dpapi
+*.lock
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+frontend/MagicMock/
+
+# Machine-local audit material and recovery history
+/artifacts/
+/evidence/
+/harness/
+/reports/
+
+# Recovered renderer and its machine-specific inventory
+/frontend/src/
+/frontend/views/
+/frontend/offline-media/
+/frontend/module-index.json
+/frontend/verification.json
+/frontend/image-thumbnails.json
+/frontend/preview-login.png
+/frontend/SCIAuto.code-workspace
+/release/renderer-inventory.json
+/site/
+/offline-media/
+
+# Rebuildable or separately provisioned dependencies and helpers
+/image-deps/
+/workbench/memory_weights/model_quantized.onnx
+/workbench/memory_weights/tokenizer.json
+/release/SCIAutoNotify.exe
+/release/SCIAutoTray.exe
+node_modules/
+
+# Per-user configuration, credentials, journals and task output
+.env
+.env.*
+!.env.example
+.sciauto/
+.ssh/
+*.key
+*.pfx
+*.p12
+*.pem
+*.sqlite
+*.sqlite3
+*.db
+*-wal
+*-shm
+*-journal
+*.log

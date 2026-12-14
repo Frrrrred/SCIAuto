@@ -1,0 +1,493 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { dispatchWorkbenchPrompt, checkPendingHome, checkPendingTurn } from "./open_shell/api/turn-submit.js";
+import { createWorkbenchLoader } from "./open_shell/api/workbench-loader.js";
+import { createScopedRpcClient } from "./open_shell/api/rpc-client.js";
+import { createDraftStore } from "./open_shell/store/draft-store.js";
+import { createWorkbenchStore } from "./open_shell/store/workbench-store.js";
+
+function editor(text = "question", chat = "") {
+  const store = createWorkbenchStore(), draftStore = createDraftStore();
+  const opened = [], calls = [];
+  const input = {
+    curPid: "p", curCid: chat, session: chat ? { id: chat, model: "m" } : null,
+    catalog: { version: "v", recommended: "m", items: [{ id: "m" }] },
+    store, draftStore, overrideText: null,
+    stagedFiles: [{ ref: { stagedReceipt: "file" } }],
+    setStagedFiles(update) { input.stagedFiles = update(input.stagedFiles); },
+    followProject(...args) { opened.push(args); },
+    loadSession(...args) { opened.push(args); },
+  };
+  draftStore.setDraft("p", chat, text);
+  const draft = () => draftStore.getDraft("p", chat);
+  const send = respond => dispatchWorkbenchPrompt({
+    ...input, rawText: draft(),
+    req(action, body) { calls.push([action, body]); return respond(action, body); },
+  });
+  return { input, draft, opened, calls, send };
+}
+
+const lost = () => { throw Error("reply lost"); };
+const receipt = { project: "p", id: "new", status: "done" };
+
+function conversation() {
+  const fixture = editor("second question", "new");
+  const {input} = fixture;
+  input.session = {...input.session, project:"p", pendingTurn:null};
+  input.activeProject = {id:"p",pendingHome:[]};
+  input.store.patch({session:input.session, activeProject:input.activeProject});
+  return fixture;
+}
+
+test("a follow-up with a lost reply checks the original chat and never sends the prompt twice", async () => {
+  for (const error of [null, new TypeError("offline"), new SyntaxError("truncated"), Object.assign(Error(),{status:502})]) {
+    const {send, calls, opened, draft, input} = conversation();
+    await send((op, body) => {
+      if (op === "send-turn" && error) throw error;
+      if (op === "ack-turn") return {acknowledged:true};
+      return {...receipt,intent:body.intent};
+    });
+    const {intent,trackReceipt} = calls[0][1];
+    assert.equal(trackReceipt,true);
+    assert.deepEqual(calls.map(([op])=>op), error ? ["send-turn","turn-status","ack-turn"] : ["send-turn","ack-turn"]);
+    for (const [,body] of calls.slice(1)) assert.deepEqual(body,{project:"p",chat:"new",intent});
+    assert.equal(draft(),"");
+    assert.equal(input.stagedFiles.length,0);
+    assert.deepEqual(opened,[["p","new"]]);
+  }
+});
+
+test("a tracked follow-up never accepts a missing or contradictory identity", async () => {
+  for (const partial of [{status:"done"}, {id:"wrong"}, {intent:"wrong"}, {project:"other"}, {chat:"other"}]) {
+    const {send, calls, draft, input} = conversation();
+    await send((op,body) => partial.status ? partial : {...receipt,intent:body.intent,...partial});
+    assert.deepEqual(calls.map(([op])=>op),["send-turn"]);
+    assert.equal(draft(),"second question");
+    assert.equal(input.stagedFiles.length,1);
+    assert.ok(input.store.getSnapshot().errorBanner);
+  }
+});
+
+test("an absent response or goal state cannot stand in for a follow-up",async()=>{
+  for(const status of [null,"running","complete","paused","resume"]) {
+    const {send,draft,input,calls}=conversation();
+    await send((op,body)=>status ? {...receipt,intent:body.intent,status} : null);
+    assert.match(input.store.getSnapshot().errorBanner,/无法核实/);
+    assert.equal(draft(),"second question");
+    assert.equal(calls.length,1);
+  }
+});
+
+test("half-loaded or mismatched sessions cannot fall back to an untracked send",async()=>{
+  for(const session of [null,{id:"elsewhere",project:"p"},{id:"new",project:"other"},{id:"",project:"p"},{id:"new",project:""}]){
+    const {input,send,calls,draft}=conversation();
+    input.session=session;
+    await send(lost);
+    assert.deepEqual(calls,[]);
+    assert.match(input.store.getSnapshot().errorBanner,/会话/);
+    assert.equal(draft(),"second question");
+  }
+});
+
+test("a stale project cannot submit a decision or turn through an old chat",async()=>{
+  for(const decisionPayload of [null,{kind:"proceed"}]){
+    const {input,send,calls,draft}=conversation();
+    input.activeProject={id:"another"};
+    input.decisionPayload=decisionPayload;
+    await send(lost);
+    assert.deepEqual(calls,[]);
+    assert.match(input.store.getSnapshot().errorBanner,/会话/);
+    assert.equal(draft(),"second question");
+  }
+});
+
+test("a late automatic acknowledgement never clears a newer receipt or subsequent edits",async()=>{
+  const {input,send,calls,draft}=conversation();
+  const {store,session,draftStore}=input;
+  const next={id:"new",intent:"b".repeat(32)};
+  await send((op,body)=>{
+    if(op==="send-turn")return {...receipt,intent:body.intent};
+    store.patch({session:{...session,pendingTurn:next}});
+    draftStore.setDraft("p","new","next draft");
+    return {acknowledged:true};
+  });
+  assert.deepEqual(calls.map(([op])=>op),["send-turn","ack-turn"]);
+  assert.equal(store.getSnapshot().session.pendingTurn,next);
+  assert.equal(draft(),"next draft");
+});
+
+test("an acknowledged intent is released even when navigation or a refresh removes the marker first",async()=>{
+  for(const detached of [true,false]){
+    const {input,send,calls}=conversation();
+    const {store,draftStore,session}=input;
+    await send(lost);
+    const item={id:"new",intent:calls[0][1].intent};
+    store.patch({session:{...session,pendingTurn:item}});
+    await checkPendingTurn(store,async op=>{
+      if(op==="turn-status")return {...receipt,intent:item.intent};
+      store.patch({session:detached?null:session});
+      return {acknowledged:true};
+    },item,draftStore);
+    assert.equal(store.getSnapshot().session,detached?null:session);
+    store.patch({session});
+    await send(lost);
+    assert.equal(calls[1][0],"send-turn");
+    assert.notEqual(calls[1][1].intent,item.intent);
+  }
+});
+
+test("follow-up retries require proof of non-reservation and retain the original identifier", async () => {
+  const {send, draft, calls} = conversation();
+  await send(lost);
+  for (const value of [null, [], {status:"done"}]) {
+    await send(()=>value);
+    assert.equal(calls.at(-1)[0],"turn-status");
+    assert.equal(draft(),"second question");
+  }
+  await send((op,body)=>op==="turn-status" ? {} : op==="send-turn" ? {...receipt,intent:body.intent} : {acknowledged:true});
+  assert.deepEqual(calls.slice(-3).map(([op])=>op),["turn-status","send-turn","ack-turn"]);
+  assert.ok(calls.every(([,body])=>body.intent===calls[0][1].intent));
+  assert.equal(draft(),"");
+});
+
+test("after reopening, checking a pending turn preserves the draft and releases only the confirmed intent", async () => {
+  const {input,send,calls,draft} = conversation();
+  const {store,draftStore} = input;
+  await send(lost);
+  const item={id:"new",intent:calls[0][1].intent};
+  input.session = {...input.session,pendingTurn:item};
+  store.patch({session:input.session});
+  await send(lost);
+  assert.equal(calls.length,1);
+  assert.match(store.getSnapshot().errorBanner,/核对/);
+  const reads=[];
+  await checkPendingTurn(store,async (op,body)=>{
+    reads.push([op,body]);
+    return op==="turn-status" ? {...receipt,intent:item.intent} : {acknowledged:true};
+  },item,draftStore);
+  assert.deepEqual(reads.map(([op])=>op),["turn-status","ack-turn"]);
+  for (const [,body] of reads) assert.deepEqual(body,{project:"p",chat:"new",intent:item.intent});
+  assert.equal(store.getSnapshot().session.pendingTurn,null);
+  assert.match(store.getSnapshot().noticeBanner.text,/消息已完成/);
+  assert.equal(draft(),"second question");
+  assert.equal(input.stagedFiles.length,1);
+  input.session=store.getSnapshot().session;
+  await send(lost);
+  assert.equal(calls[1][0],"send-turn");
+  assert.notEqual(calls[1][1].intent,item.intent);
+});
+
+test("late checks cannot restore stale status or accept a contradictory chat alias",async()=>{
+  const {input:{store,draftStore,session}}=conversation();
+  const item={id:"new",intent:"a".repeat(32)};
+  store.patch({session:{...session,pendingTurn:item}});
+  const response={...receipt,intent:item.intent};
+  await checkPendingTurn(store,async op=>op==="turn-status"?{...response,chat:"other"}:{acknowledged:true},item,draftStore);
+  assert.equal(store.getSnapshot().session.pendingTurn,item);
+  const slow=Promise.withResolvers();
+  const pending=checkPendingTurn(store,()=>slow.promise,item,draftStore);
+  await checkPendingTurn(store,async op=>op==="turn-status"?response:{acknowledged:true},item,draftStore);
+  slow.resolve({...response,status:"queued"});
+  await pending;
+  assert.match(store.getSnapshot().noticeBanner.text,/消息已完成/);
+  assert.equal(store.getSnapshot().session.pendingTurn,null);
+});
+
+test("a session read started before confirmation cannot resurrect a cleared receipt",async()=>{
+  const {input:{store,draftStore,session}}=conversation();
+  const item={id:"new",intent:"b".repeat(32)};
+  const stale=Promise.withResolvers();
+  let reads=0;
+  const loader=createWorkbenchLoader(createScopedRpcClient(async op=>{
+    if(op==="open")return {id:"p",chats:[{id:"new"}]};
+    if(op==="conversation") {
+      reads++;
+      if(reads===2)return stale.promise;
+      return {...session,pendingTurn:reads===1?item:null};
+    }
+    if(op==="models")return {version:"v",items:[]};
+    return {};
+  }),store,draftStore);
+  await loader.open("p","new");
+  const previous=loader.loadSession("p","new");
+  await checkPendingTurn(store,async op=>op==="turn-status"?{...receipt,intent:item.intent}:{acknowledged:true},
+    item,draftStore,loader.loadSession);
+  stale.resolve({...session,pendingTurn:item});
+  await previous;
+  assert.equal(store.getSnapshot().session.pendingTurn,null);
+  assert.equal(store.getSnapshot().catalog.version,"v");
+  loader.dispose();
+});
+
+test("pending input cannot turn into an automatic supplement or a new goal",async()=>{
+  for(const text of ["second question","/goal follow"]) {
+    const {input,send,calls,draft}=conversation();
+    input.session={...input.session,active:"sent",stopId:"job",pendingTurn:{id:"new",intent:"a".repeat(32)}};
+    input.stagedFiles=[];
+    input.draftStore.setDraft("p","new",text);
+    await send(lost);
+    assert.deepEqual(calls,[]);
+    assert.equal(draft(),text);
+    assert.match(input.store.getSnapshot().errorBanner,/核对/);
+  }
+});
+
+test("uncertain, stale or mismatched follow-up receipts cannot remove a newer notification",async()=>{
+  for (const mode of ["queued","sent","armed","unknown","running","wrong","switched","bad-ack","newer","failed","stopped"]) {
+    const {input}=conversation();
+    const {store,draftStore}=input, item={id:"new",intent:"a".repeat(32)};
+    const session={...input.session,pendingTurn:item};
+    store.patch({session});
+    const actions=[];
+    await checkPendingTurn(store,async op=>{
+      actions.push(op);
+      if(op==="ack-turn"){
+        if(mode==="newer") store.patch({session:{...session,pendingTurn:{...item,intent:"b".repeat(32)}},errorBanner:"keep"});
+        return {acknowledged:mode!=="bad-ack"};
+      }
+      if(mode==="switched") store.patch({session:{...session,id:"other"},errorBanner:"keep"});
+      return {...receipt,intent:mode==="wrong"?"bad":item.intent,
+        status:["wrong","switched","bad-ack","newer"].includes(mode)?"done":mode};
+    },item,draftStore);
+    const acknowledged=["failed","stopped"].includes(mode);
+    assert.deepEqual(actions,acknowledged||["newer","bad-ack"].includes(mode)?["turn-status","ack-turn"]:["turn-status"]);
+    const state=store.getSnapshot();
+    assert.equal(state.session.pendingTurn?.intent,acknowledged?undefined:mode==="newer"?"b".repeat(32):item.intent);
+    if(["switched","newer"].includes(mode)) assert.equal(state.errorBanner,"keep");
+    if(["wrong","bad-ack","running"].includes(mode)) assert.ok(state.errorBanner);
+  }
+});
+
+test("tracked home submission acknowledges the original receipt, never retries a successful write on ack loss", async () => {
+  for (const fail of [true,false]) {
+    const {send, calls, draft, opened} = editor();
+    await send((op, body) => {
+      if (op === "start-home-turn") return {...receipt, intent:body.intent};
+      if (fail) throw Error("lost ack");
+      return {acknowledged:true};
+    });
+    assert.equal(calls[0][1].trackReceipt, true);
+    assert.deepEqual(calls[1], ["ack-home-turn", {project:"p", chat:"new", intent:calls[0][1].intent}]);
+    assert.equal(draft(), "");
+    assert.deepEqual(opened, [["p","new"]]);
+  }
+});
+
+test("a new workbench can confirm its open chat without replaying the original turn or claiming another draft", async () => {
+  const intent = "a".repeat(32), item = {id:"new", intent};
+  for (const status of ["done","running","complete","failed","stopped","queued","unknown","sent","blocked","ready","resume"]) {
+    const project = {id:"p", chats:[{id:"new"}], pendingHome:[item,{id:"other",intent:"b".repeat(32)}]};
+    const store = createWorkbenchStore({activeProject:project,session:{id:"new",project:"p"}});
+    const calls = [];
+    await checkPendingHome(store, async (op, body) => {
+      calls.push([op,body]);
+      if (op === "home-status") return {...receipt,intent,status};
+      return {acknowledged:true};
+    }, item);
+    assert.deepEqual(calls[0], ["home-status",{project:"p",intent,chat:"new"}]);
+    const verified = ["done","running","complete","failed","stopped","ready","resume","blocked"].includes(status);
+    assert.deepEqual(calls.slice(1), verified ? [["ack-home-turn",{project:"p",chat:"new",intent}]] : []);
+    assert.deepEqual(store.getSnapshot().activeProject.pendingHome, verified ? project.pendingHome.slice(1) : project.pendingHome);
+    assert.match(store.getSnapshot().noticeBanner.text, /首发/);
+  }
+});
+
+test("reopening the original chat cannot silently turn a first-turn retry into a follow-up", async () => {
+  for (const text of ["question", "/goal study"]) {
+    const { input, draft, calls, send } = editor(text, "new");
+    input.activeProject = {id:"p", pendingHome:[{id:"new",intent:"a".repeat(32)}]};
+    await send(() => receipt);
+    assert.deepEqual(calls, []);
+    assert.match(input.store.getSnapshot().errorBanner,/核对/);
+    assert.equal(draft(),text);
+    assert.equal(input.stagedFiles.length,1);
+  }
+});
+
+test("older projects without tracked home receipts can continue an existing chat", async () => {
+  const {input,calls,send,draft} = editor("continue", "new");
+  input.activeProject = {id:"p",chats:[{id:"new"}]};
+  await send(() => receipt);
+  assert.deepEqual(calls.map(([op]) => op), ["send-turn"]);
+  assert.equal(draft(), "");
+});
+
+test("a late, malformed or mismatched receipt never acknowledges or hides someone else's task", async () => {
+  const intent = "a".repeat(32), item = {id:"new",intent};
+  for (const result of [null,{},receipt,{...receipt,intent:"wrong"},{...receipt,intent,project:"other"},
+      {...receipt,intent,id:"wrong"}, {...receipt,intent,status:"bogus"}, "switched","offline","bad-ack"]) {
+    const project = {id:"p",chats:[{id:"new"}],pendingHome:[item]};
+    const store = createWorkbenchStore({activeProject:project,session:{id:"new",project:"p"}});
+    const calls = [];
+    await checkPendingHome(store, async op => {
+      calls.push(op);
+      if (op === "ack-home-turn") return {};
+      if (result === "offline") throw Error("offline");
+      if (result === "switched") store.patch({activeProject:{id:"other"},errorBanner:"keep"});
+      return typeof result === "string" ? {...receipt,intent} : result;
+    }, item);
+    assert.deepEqual(calls, result === "bad-ack" ? ["home-status","ack-home-turn"] : ["home-status"]);
+    if (result === "switched") assert.equal(store.getSnapshot().errorBanner,"keep");
+    else {
+      assert.equal(store.getSnapshot().activeProject.pendingHome.length,1);
+      assert.ok(store.getSnapshot().errorBanner);
+      if (result === null) assert.match(store.getSnapshot().errorBanner, /无法核实原任务/);
+    }
+  }
+});
+
+test("fetch and JSON failures after a first write recover once without waiting for another click", async () => {
+  for (const error of [new TypeError("fetch failed"), new SyntaxError("truncated JSON"), Object.assign(Error("gateway"), { status: 502 })]) {
+    const { calls, draft, opened, send } = editor();
+    await send(action => {
+      if (action === "start-home-turn") throw error;
+      return receipt;
+    });
+    assert.deepEqual(calls.map(([action]) => action), ["start-home-turn", "home-status"]);
+    assert.deepEqual(calls[1][1], { project: "p", intent: calls[0][1].intent });
+    assert.equal(draft(), "");
+    assert.deepEqual(opened, [["p", "new"]]);
+  }
+});
+
+test("automatic recovery neither replays an absent reservation nor masks a rejection", async () => {
+  for (const status of [403, 503]) {
+    const { calls, draft, input, opened, send } = editor();
+    await send(action => {
+      if (action === "start-home-turn") throw Object.assign(Error("original error"), { status });
+      return {};
+    });
+    assert.deepEqual(calls.map(([action]) => action), status === 403 ? ["start-home-turn"] : ["start-home-turn", "home-status"]);
+    assert.equal(input.store.getSnapshot().errorBanner, "original error");
+    assert.equal(draft(), "question");
+    assert.equal(input.stagedFiles.length, 1);
+    assert.deepEqual(opened, []);
+  }
+});
+
+test("a retry reads the first receipt by project and original intent without dispatching again", async () => {
+  for (const [text, status] of [["hi", "done"], ["/goal study", "running"], ["/GOAL\nstudy", "complete"]]) {
+    const { input, draft, opened, calls, send } = editor(text);
+    await send(lost);
+    input.catalog.version = "refreshed";
+    await send(() => ({ ...receipt, status }));
+    assert.deepEqual(calls.map(([action]) => action), ["start-home-turn", "home-status"]);
+    assert.deepEqual(calls[1][1], { project: "p", intent: calls[0][1].intent });
+    assert.equal(draft(), "");
+    assert.deepEqual(input.stagedFiles, []);
+    assert.deepEqual(opened, [["p", "new"]]);
+  }
+});
+
+test("only an explicit empty lookup allows retrying an unreserved first turn with its original intent", async () => {
+  const { input, draft, opened, calls, send } = editor();
+  await send(lost);
+  for (const result of [null, [], { id: "missing" }, { ...receipt, project: "other" }, { ...receipt, status: "queued" }]) {
+    await send(() => result);
+    assert.equal(draft(), "question");
+    assert.equal(input.stagedFiles.length, 1);
+    assert.ok(input.store.getSnapshot().errorBanner);
+  }
+  await send(lost);
+  assert.equal(calls.slice(1).every(([action]) => action === "home-status"), true);
+  await send(action => action === "home-status" ? {} : receipt);
+  assert.deepEqual(calls.slice(-2).map(([action]) => action), ["home-status", "start-home-turn"]);
+  assert.equal(new Set(calls.map(([, body]) => body.intent)).size, 1);
+  assert.deepEqual(opened, [["p", "new"]]);
+});
+
+test("a selection change while checking a receipt cannot trigger a new write or take later home edits", async () => {
+  for (const result of [{}, receipt]) {
+    const { input, draft, opened, calls, send } = editor();
+    let current = true;
+    input.ownsSelection = () => current;
+    await send(lost);
+    await send(() => {
+      current = false;
+      input.draftStore.setDraft("p", "", "another question");
+      input.stagedFiles = [...input.stagedFiles, { ref: { stagedReceipt: "added" } }];
+      input.store.patch({ errorBanner: "other project" });
+      return result;
+    });
+    assert.deepEqual(calls.map(([action]) => action), ["start-home-turn", "home-status"]);
+    assert.equal(draft(), "another question");
+    assert.equal(input.draftStore.getDraft("p", "new"), "");
+    assert.equal(input.stagedFiles.length, result.id ? 1 : 2);
+    assert.equal(input.stagedFiles.at(-1).ref.stagedReceipt, "added");
+    assert.deepEqual(opened, []);
+    assert.equal(input.store.getSnapshot().errorBanner, "other project");
+    assert.deepEqual(input.store.getSnapshot().sendingKeys, []);
+  }
+});
+
+test("new conversations and goals require a nonblank string ID before clearing local inputs", async () => {
+  for (const [text, chat, status] of [["ask", "", "done"], ["/goal study", "chat", "accepted"], ["/clear", "chat", "done"]]) {
+    for (const id of [undefined, "  ", {}, 2]) {
+      const { input, draft, opened, send } = editor(text, chat);
+      await send(() => ({ project: "p", status, id }));
+      assert.equal(draft(), text);
+      assert.equal(input.stagedFiles.length, 1);
+      assert.deepEqual(opened, []);
+      assert.ok(input.store.getSnapshot().errorBanner);
+    }
+  }
+});
+
+test("late chat receipts never navigate back or clear the next draft and attachments", async () => {
+  for (const text of ["ask", "/goal study"]) {
+    const { input, draft, opened, send } = editor(text, "chat");
+    let current = true;
+    input.ownsSelection = () => current;
+    await send(action => {
+      current = false;
+      input.draftStore.setDraft("p", "chat", "follow-up");
+      input.stagedFiles = [...input.stagedFiles, { ref: { stagedReceipt: "second" } }];
+      return action === "start-goal" ? { id: "goal", status: "accepted" } : { status: "done" };
+    });
+    assert.equal(draft(), "follow-up");
+    assert.deepEqual(input.stagedFiles, [{ ref: { stagedReceipt: "second" } }]);
+    assert.deepEqual(opened, []);
+  }
+});
+
+test("a contradictory receipt cannot consume the pending intent, draft, or files", async () => {
+  for (const [text, chat, result] of [["ask", "", receipt], ["ask", "c", { status: "done" }],
+      ["/goal study", "c", { id: "goal", status: "accepted" }]]) {
+    for (const mismatch of [{ intent: "another" }, { project: "elsewhere" }, { chat: "other" }]) {
+      const { input, draft, opened, calls, send } = editor(text, chat);
+      await send(() => ({ ...result, ...mismatch }));
+      assert.equal(draft(), text);
+      assert.equal(input.stagedFiles.length, 1);
+      assert.deepEqual(opened, []);
+      assert.ok(input.store.getSnapshot().errorBanner);
+      await send(() => result);
+      assert.equal(calls[0][1].intent, calls[1][1].intent);
+      assert.equal(draft(), "");
+    }
+  }
+});
+
+test("stale handoff and permission commands cannot clear a replacement draft", async () => {
+  for (const rawText of ["/handoff", "/permissions ask"]) {
+    const { input, draft } = editor("replacement", "c");
+    input.session.toolPermissions = { preset: "sandbox_auto", policyVersion: "v1" };
+    await dispatchWorkbenchPrompt({ ...input, rawText, req: async () => ({ preset: "ask", policyVersion: "v2" }) });
+    assert.equal(draft(), "replacement");
+  }
+});
+
+test("supplement receipts must include this active job's exact intent and content", async () => {
+  const { input, draft, opened, calls, send } = editor("more", "c");
+  input.session = { active: "sent", stopId: "job" };
+  input.stagedFiles = [];
+  const list = (body, change) => ({ supplements: [{ job: body.job, intent: body.intent, text: body.text, state: "waiting", ...change }] });
+  for (const change of [null, { job: "old" }, { intent: "other" }, { text: "wrong" }, { state: "withdrawn" }, { state: "unused" }]) {
+    await send((_, body) => change ? list(body, change) : { supplements: [] });
+    assert.equal(draft(), "more");
+    assert.deepEqual(opened, []);
+  }
+  await send((_, body) => list(body, { state: "bound" }));
+  assert.equal(new Set(calls.map(([, body]) => body.intent)).size, 1);
+  assert.equal(draft(), "");
+  assert.deepEqual(opened, [["p", "c"]]);
+});

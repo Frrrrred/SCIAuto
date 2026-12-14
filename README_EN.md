@@ -1,0 +1,142 @@
+<div align="center">
+
+<img src="docs/product/icon-128.png" width="76" alt="SCIAuto">
+
+# SCIAuto
+
+**A local-first AI workbench for research**
+
+Check sources, run Python or R, and write your paper in LaTeX or Typst in one project.
+
+Keep the original data and scripts alongside each figure so you can redraw it during peer review.
+
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Release v1.0.0" src="https://img.shields.io/badge/release-v1.0.0-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Windows x64 and Linux amd64" src="https://img.shields.io/badge/Windows%20%7C%20Linux-475569"></a>
+<a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
+
+**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Downloads](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2) · [中文](README.md)
+
+[Quick start](#quick-start) · [Workflow](#research-workflow) · [Models](#models-and-tools) · [Install](#installation)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/product/workbench-dark.png">
+  <img src="docs/product/workbench.png" width="49%" alt="A literature review project with the conversation menu open. Choose whether to review a plan before execution.">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/product/ecosystem-and-review-dark.png">
+  <img src="docs/product/ecosystem-and-review-light.png" width="49%" alt="Browse research skills and import tools from Claude, Codex or Antigravity.">
+</picture>
+
+<sub>View full size &nbsp; <a href="docs/product/workbench.png">Plan review</a> · <a href="docs/product/ecosystem-and-review-light.png">Research skills</a></sub>
+
+</div>
+
+## Quick start
+
+1. **Open the workbench.** On Windows, download the [offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline.exe), choose **Local Python** and run the one-click setup.
+2. **Connect a model.** Add a provider in **Settings → Model services**, use a local Ollama model or [connect CC Switch](#models-and-tools).
+3. **Try an analysis.** In your project chat, open **Conversation options**, choose **Single agent** and send the example below.
+
+> **A reviewer asks,** “Group A looks slower. How much of the difference remains if you set aside the slowest run?”
+
+```text
+Run times in seconds
+A: 8, 9, 10, 9, 14
+B: 6, 8, 7, 9, 10
+
+Use Python's standard
+library to plot all runs
+and mark both means.
+Compare the means with
+and without the 14 s run.
+Save the script, results
+table and SVG plot.
+```
+
+In this example, group A takes **2 seconds** longer on average. Set aside the 14-second run and the gap drops to **1 second**.
+
+## Research workflow
+
+- **Check the source.** Find a paper by title or DOI and compare the figure caption with the methods.
+- **Review the plan.** Use `/plan` to draft an analysis, leave comments and approve the revision.
+- **Track the run.** Follow Python or R progress and [resume interrupted batch jobs](https://github.com/Frrrrred/SCIAuto/blob/v1.0.0-r2/docs/program-checkpoints.md) from saved checkpoints.
+- **Revise the paper.** Rerun the plotting script, preview the SVG and compile with LaTeX or Typst.
+
+## Models and tools
+
+Switch models in chat and track usage and budgets in Settings. Import research skills or connect your own tools via MCP.
+
+<details>
+<summary><strong>Connect CC Switch</strong></summary>
+
+Start the local proxy in [CC Switch](https://github.com/farion1231/cc-switch/releases/latest). In **Settings → Model services → CC Switch**, choose **Detect and sync**. Pick a model and select **Use in chat**.
+
+SCIAuto combines the models your active proxies publish, regardless of provider.
+
+For a custom port, enter it in **Connection settings** and choose **Save and check**. SCIAuto does not install CC Switch automatically.
+
+</details>
+
+## Installation
+
+| [v1.0.0 downloads](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2) | When to use it |
+| --- | --- |
+| **[Windows x64 offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline.exe)** | Recommended for first use. Includes Python. |
+| [Windows x64 lightweight installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64.exe) | Use Python 3.11+ or download it during setup. |
+| [Windows x64 portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | Extract the ZIP and run `SCIAuto.exe`. |
+| [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | Requires Python 3.11+ and venv. |
+
+Windows requires WebView2. The offline installer sets up the local workbench without internet access. Cloud models and online searches still need a connection. [Verify your download](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SHA256SUMS)
+
+**Already using v1.0.0?** Save your work, stop the service and exit from the system tray, then run the updated installer. For the portable edition, extract the ZIP into a new folder.
+
+<details>
+<summary><strong>Install and start on Linux</strong></summary>
+
+Run these commands in the download directory.
+
+```bash
+sudo apt install \
+  python3 python3-venv \
+  ./sciauto_1.0.0_amd64.deb
+sciauto --configure \
+  --mode=local-python
+sciauto
+```
+
+</details>
+
+<details>
+<summary><strong>Add R, typesetting tools or Docker</strong></summary>
+
+In Local Python mode on Windows, open **Settings → Environment**. Select R, Typst or XeLaTeX to install it and check that it works.
+
+For isolated runs, choose **Install Docker Desktop** and follow the license and WSL 2 prompts. Once the engine is ready, select **Docker containers** in **Configure SCIAuto Environment**. The first build needs internet access.
+
+</details>
+
+<details>
+<summary><strong>Run from source</strong></summary>
+
+In the repository root, run `python -m frontend.local_server` with Python 3.11+ or start the containers with `docker compose up --build -d`.
+
+This diagram shows an early version of the architecture.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/product/architecture-dark.svg">
+  <img src="docs/product/architecture-light.svg" width="100%" alt="Early design diagram of the desktop app, model connections and execution environments.">
+</picture>
+
+</details>
+
+**Data and upgrades** · Projects live in a local folder or Docker volume. External models and tools may receive project content. Back up projects and settings before upgrading or switching environments.
+
+---
+
+<div align="center">
+
+[Changelog](CHANGELOG.md) · [Report an issue](https://github.com/Frrrrred/SCIAuto/issues) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [MIT license](LICENSE)
+
+<sub>SCIAuto · Vibe Research</sub>
+
+</div>

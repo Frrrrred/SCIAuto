@@ -1,0 +1,163 @@
+name: CI & GHCR Multi-Container Release
+
+on:
+  push:
+    branches: [main, master, r18-open-dynamic]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install test dependencies
+        run: python -m pip install numpy openpyxl pypdf==5.9.0 "tzdata==2026.6; sys_platform == 'win32'"
+
+      - name: Run executable architectural & OSS license linter
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python tools/lint_sciauto_arch.py --strict
+          python tools/audit_plan_coverage.py
+
+      - name: Run clean-room MIT Open Shell & R18-R22 Python test suites
+        # Stop on the first failing native command on both Windows and Linux.
+        shell: bash
+        env:
+          NO_PROXY: "127.0.0.1,localhost"
+          PYTHONUTF8: "1"
+        run: |
+          python -B -m unittest -v frontend/tests/test_r18_open_shell.py
+          python -B -m unittest -v workbench/test_r21_s1_clean_arch_and_sandbox.py workbench/test_r21_s2_registries_and_subpackages.py workbench/test_r21_s3_live_turn_orchestrator.py
+          python -B release/tests/ci_science.py portable
+          python -B -m unittest -v release.tests.test_promotion
+          python -B -m unittest -v workbench.tests.test_study_revisions frontend.tests.test_capability_versions workbench.tests.test_evidence_workflow
+          python -B -m unittest -v workbench/tests/test_r18_dag_and_multiagent.py workbench/tests/test_r18_watermark_handoff.py workbench/tests/test_r18_academic_and_mcp.py workbench/tests/test_r18_docker_compose_and_oss.py workbench/tests/test_r16_p5_posix_docker_and_release.py workbench/tests/test_r20_s1_mcp_and_skills.py workbench/tests/test_r20_s2_dynamic_core.py workbench/tests/test_r20_s3_dag_sandbox_handoff.py
+          python -B -m unittest -v workbench/tests/test_r22_s2_deep_research.py workbench/tests/test_r22_e2e_live_loop.py workbench/tests/test_r22_s4_mechanisms.py workbench/tests/test_r22_s4b_remaining.py workbench/tests/test_r22_s5_engineering_metrics.py workbench/tests/test_jobs.py workbench/tests/test_agent_exchange.py
+
+      - name: Run frontend ESM UI suites
+        env:
+          NO_PROXY: "127.0.0.1,localhost"
+          PYTHONUTF8: "1"
+        run: |
+          node --test frontend/test_p1_evidence_ui.mjs frontend/test_r12_ui_modules.mjs frontend/test_r14_context_rail_plan_persona.mjs frontend/test_r14_memory_and_agents_rail.mjs frontend/test_r15_dynamic_ui_and_sse.mjs frontend/test_r16_ux_dag_and_controls.mjs frontend/test_r19_frontend_upgrade.mjs frontend/test_r20_ux_and_critical_nodes.mjs frontend/test_r21_s5_modular_frontend_and_vdom.mjs frontend/test_r22_s4_gates_and_timeline.mjs
+
+      - name: Validate multi-container Docker Compose configuration
+        if: runner.os == 'Linux'
+        run: docker compose -f docker-compose.yml config -q
+
+  candidate:
+    if: github.event_name != 'push'
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: docker/setup-docker-action@v4
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - run: python -m pip install build setuptools wheel
+      - name: Load the published predecessor for rollback
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREVIOUS_REPO: ${{ vars.SCIAUTO_PREVIOUS_REPOSITORY || github.repository }}
+          PREVIOUS_TAG: ${{ vars.SCIAUTO_PREVIOUS_TAG }}
+          PREVIOUS_MANIFEST: ${{ vars.SCIAUTO_PREVIOUS_MANIFEST_SHA256 }}
+        run: |
+          set -euo pipefail
+          tag="${PREVIOUS_TAG:-$(gh release view -R "$PREVIOUS_REPO" --json tagName --jq '.tagName')}"
+          ref=$(gh api "repos/$PREVIOUS_REPO/git/ref/tags/$tag" --jq '.object | [.type,.sha] | @tsv')
+          read -r kind sha <<<"$ref"
+          while [[ "$kind" == tag ]]; do
+            ref=$(gh api "repos/$PREVIOUS_REPO/git/tags/$sha" --jq '.object | [.type,.sha] | @tsv')
+            read -r kind sha <<<"$ref"
+          done
+          test "$kind" = commit
+          release_id=$(gh release view "$tag" -R "$PREVIOUS_REPO" --json databaseId --jq '.databaseId')
+          manifest="${PREVIOUS_MANIFEST:-$(gh api --paginate "repos/$PREVIOUS_REPO/releases/$release_id/assets" --jq '.[] | select(.name=="release.json") | .digest')}"
+          previous="$RUNNER_TEMP/previous"
+          gh release download "$tag" -R "$PREVIOUS_REPO" -D "$previous"
+          python -m release.promotion install "$previous" --commit "$sha" --manifest-sha256 "${manifest#sha256:}" --offline --env-file previous.env
+      - name: Prepare role runtimes
+        run: |
+          docker build -t local/runtime/sciauto-workbench:build .
+          docker build -t local/runtime/sciauto-science-runner:build -f Dockerfile.science --target science-runner .
+          docker build -t local/runtime/sciauto-typesetter:build -f Dockerfile.science --target typesetter-runner .
+          docker build -t local/runtime/sciauto-paper-mcp:build -f Dockerfile.paper-mcp .
+      - name: Build the release archives once
+        run: |
+          python release/candidate.py build --out dist-set --prefix "ghcr.io/${GITHUB_REPOSITORY,,}" --runtime-prefix local/runtime --runtime-tag build
+          python release/candidate.py load dist-set --env-file candidate.env
+      - name: Run scientific integration tests with the installed Linux candidate
+        run: |
+          source candidate.env
+          export SCIAUTO_IMAGE_SCIENCE_NOTEBOOK="$SCIAUTO_SCIENCE_IMAGE"
+          export SCIAUTO_IMAGE_MANUSCRIPT_COMPILER="$SCIAUTO_TYPESETTER_IMAGE"
+          python -m pip install numpy openpyxl
+          python -B release/tests/ci_science.py docker
+      - name: Show the accepted manifest identity
+        run: sha256sum dist-set/release.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Ensure the PDF read-back tool is available
+        run: command -v pdftotext || (sudo apt-get update && sudo apt-get install -y poppler-utils)
+      - name: Exercise two installations and the rollback target
+        run: python release/check_instances.py dist-set candidate.env --previous-environment previous.env
+      - name: Recover interrupted research and verify the first continuation
+        run: python release/check_workflow.py dist-set/docker-compose.yml candidate.env
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: dist-set/
+          compression-level: 0
+
+  installed:
+    needs: candidate
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: dist-set
+      - name: Install the same wheel in a clean environment and exercise its public commands
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/installed"
+          bin="$RUNNER_TEMP/installed/bin/python"
+          if [[ "$RUNNER_OS" == Windows ]]; then bin="$RUNNER_TEMP/installed/Scripts/python.exe"; fi
+          "$bin" -m pip install --no-index --no-deps dist-set/*.whl
+          cp release/smoke_installed.py "$RUNNER_TEMP/smoke.py"
+          cd "$RUNNER_TEMP" && "$bin" -I smoke.py

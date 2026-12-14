@@ -1,0 +1,287 @@
+#!/bin/sh
+set -eu
+# Cloud-independent local launcher for SCIAuto (Linux & macOS).
+# Supports both local-python (.venv) and local-docker (self-built local/sciauto-* images).
+
+root=${SCIAUTO_APP_ROOT:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}
+state=${XDG_STATE_HOME:-"$HOME/.local/state"}/sciauto-desktop
+if [ "$(uname -s)" = Darwin ]; then state="$HOME/Library/Application Support/SCIAuto"; fi
+state=${SCIAUTO_DESKTOP_STATE:-"$state"}
+umask 077
+mkdir -p "$state"
+log="$state/startup.log"
+profile="$state/setup-profile.json"
+
+PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin"
+export PATH
+
+action=""
+quiet=0
+open_browser=0
+cfg_mode=""
+cfg_roles="workbench,paper,science"
+cfg_mirror="official"
+cfg_port="${SCIAUTO_WEB_PORT:-$((56543 + $(id -u) % 1000))}"
+cfg_library=""
+cfg_python=""
+defer_build=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --check) action="check" ;;
+    --stop) action="stop" ;;
+    --configure|--setup) action="configure" ;;
+    --quiet) quiet=1 ;;
+    --open-browser) open_browser=1 ;;
+    --defer-build) defer_build=1 ;;
+    --mode=*) cfg_mode="${arg#--mode=}"; [ -n "$action" ] || action="configure" ;;
+    --roles=*) cfg_roles="${arg#--roles=}" ;;
+    --mirror=*) cfg_mirror="${arg#--mirror=}" ;;
+    --port=*) cfg_port="${arg#--port=}" ;;
+    --library=*) cfg_library="${arg#--library=}" ;;
+    --python=*) cfg_python="${arg#--python=}" ;;
+    *) printf '支持的参数: --configure [--mode=local-python|local-docker] [--roles=...] [--mirror=official|tuna|ustc] [--port=...] [--library=...] [--defer-build] | --check | --stop | --open-browser\n' >&2; exit 1 ;;
+  esac
+done
+
+fail() {
+  printf '%s\n' "$*" >&2
+  printf '%s\n' "$*" >> "$log"
+  [ "$action" != "check" ] && [ "$quiet" -eq 0 ] || exit 1
+  case "$(uname -s)" in
+    Darwin) /usr/bin/osascript - "$*" <<'APPLESCRIPT' || :
+on run argv
+ display alert "SCIAuto" message (item 1 of argv)
+end run
+APPLESCRIPT
+    ;;
+    *) if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+         if command -v zenity >/dev/null 2>&1; then zenity --error --title=SCIAuto --text="$*" || :
+         else xdg-open "$log" >/dev/null 2>&1 || :; fi
+       fi ;;
+  esac
+  exit 1
+}
+
+find_python311() {
+  if [ -n "$cfg_python" ] && [ -x "$cfg_python" ]; then printf '%s\n' "$cfg_python"; return 0; fi
+  for cand in "${SCIAUTO_PYTHON:-}" python3 python3.13 python3.12 python3.11; do
+    [ -n "$cand" ] || continue
+    bin=$(command -v "$cand" 2>/dev/null || :)
+    [ -n "$bin" ] || continue
+    if "$bin" -Ic 'import sys; raise SystemExit(0 if sys.version_info >= (3,11) else 1)' >/dev/null 2>&1; then
+      printf '%s\n' "$bin"
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_docker_endpoint() {
+  command -v docker >/dev/null 2>&1 || fail '未检测到本机 Docker，请先启动 Docker 或运行 sciauto --configure --mode=local-python 切换至本机 Python 模式。'
+  docker_bin=$(command -v docker)
+  if [ -n "${DOCKER_CONTEXT:-}" ]; then
+    endpoint=$("$docker_bin" context inspect --format '{{.Endpoints.docker.Host}}' -- "$DOCKER_CONTEXT") || fail '无法读取 Docker 上下文。'
+  elif [ -n "${DOCKER_HOST:-}" ]; then
+    endpoint=$DOCKER_HOST
+  else
+    endpoint=$("$docker_bin" context inspect --format '{{.Endpoints.docker.Host}}') || fail '无法读取 Docker 上下文。'
+  fi
+  case "$endpoint" in unix:///*) ;; *) fail 'SCIAuto 需要本机 Docker 引擎 (Unix Socket)。' ;; esac
+  unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+  engine=$("$docker_bin" --host "$endpoint" info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null) || fail '无法连接本机 Docker 引擎，请确认引擎已启动。'
+  case "$engine" in linux/x86_64|linux/amd64) arch=amd64 ;; linux/aarch64|linux/arm64) arch=arm64 ;; *) fail "不支持的 Docker 平台 $engine" ;; esac
+  [ "$(cat "$root/architecture")" = "$arch" ] || fail '安装包与本机 Docker 引擎架构不一致。'
+  "$docker_bin" --host "$endpoint" compose version >/dev/null 2>&1 || fail '请启用 Docker Compose v2。'
+}
+
+interactive_wizard() {
+  if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+    choice=$(zenity --list --radiolist --title="SCIAuto 本地环境与部署配置" \
+      --text="选择 SCIAuto 本机部署方式（所有组件均在本机自行配置，零云端镜像库依赖）：" \
+      --column="选择" --column="模式" --column="说明" \
+      TRUE "local-python" "本机原生 Python 虚拟环境（免 Docker · 离线秒级安装）" \
+      FALSE "local-docker" "本地 Docker 容器隔离自构建（按需勾选角色）" --width=680 --height=280 || :)
+    [ -n "$choice" ] || exit 1
+    cfg_mode="$choice"
+    if [ "$cfg_mode" = "local-docker" ]; then
+      roles_sel=$(zenity --list --checklist --title="选择要在本机构建的 Docker 隔离角色" \
+        --text="核心工作台 (workbench) 默认必选；其余边车按需勾选：" \
+        --column="启用" --column="角色" --column="说明" \
+        TRUE "paper" "文献检索与引文审计边车" \
+        TRUE "science" "断网科学计算沙箱 (NumPy/SciPy/R)" \
+        FALSE "typesetter" "重型学术排版沙箱 (XeLaTeX/LuaLaTeX/Tectonic)" --separator="," --width=680 --height=300 || :)
+      cfg_roles="workbench${roles_sel:+,$roles_sel}"
+      mir_sel=$(zenity --list --radiolist --title="选择本地构建软件源" \
+        --column="选择" --column="源" --column="说明" \
+        TRUE "official" "官方默认源 (deb.debian.org / pypi.org)" \
+        FALSE "tuna" "清华大学 TUNA 开源镜像站" \
+        FALSE "ustc" "中国科大 USTC 开源镜像站" --width=560 --height=260 || :)
+      [ -z "$mir_sel" ] || cfg_mirror="$mir_sel"
+    fi
+  elif [ -t 0 ]; then
+    printf '\n=== SCIAuto 本地环境与部署配置向导（零云端镜像依赖）===\n'
+    printf '  1) local-python : 本机原生 Python 3.11+ 虚拟环境模式（免 Docker，离线秒级配置）\n'
+    printf '  2) local-docker : 本地 Docker 容器隔离自构建模式（按需选择角色在本机构建）\n'
+    printf '请选择模式 [1/2，默认 1]: '
+    read -r ans || ans="1"
+    case "${ans:-1}" in
+      2|local-docker)
+        cfg_mode="local-docker"
+        printf '请输入要启用的本地容器角色（逗号分隔，workbench 必选）[默认 workbench,paper,science；如需 LaTeX 请加 typesetter]: '
+        read -r r_ans || r_ans=""
+        [ -z "$r_ans" ] || cfg_roles="$r_ans"
+        printf '请选择本地构建基础源 [official/tuna/ustc，默认 official]: '
+        read -r m_ans || m_ans=""
+        [ -z "$m_ans" ] || cfg_mirror="$m_ans"
+        ;;
+      *) cfg_mode="local-python" ;;
+    esac
+  else
+    if find_python311 >/dev/null 2>&1; then cfg_mode="local-python"; else cfg_mode="local-docker"; fi
+  fi
+}
+
+run_configure() {
+  py_bin=$(find_python311) || fail '配置向导需要本机安装 Python >= 3.11。'
+  if [ -z "$cfg_mode" ]; then
+    if [ "$quiet" -eq 1 ]; then cfg_mode="local-python"; else interactive_wizard; fi
+  fi
+  set -- -B "$root/local_setup.py" configure --runtime "$root" --state "$state" --mode "$cfg_mode" --roles "$cfg_roles" --mirror "$cfg_mirror" --port "$cfg_port"
+  [ -z "$cfg_library" ] || set -- "$@" --projects-dir "$cfg_library"
+  [ -z "$cfg_python" ] || set -- "$@" --python "$cfg_python"
+  [ "$defer_build" -eq 0 ] || set -- "$@" --defer-build
+  if [ "$cfg_mode" = "local-docker" ] && [ "$defer_build" -eq 0 ]; then
+    resolve_docker_endpoint
+    set -- "$@" --docker-bin "$docker_bin" --docker-host "$endpoint"
+  fi
+  "$py_bin" "$@" >> "$log" 2>&1 || fail "本地环境配置失败，详见 $log"
+}
+
+if [ "$action" = "configure" ]; then
+  run_configure
+  exit 0
+fi
+
+project="sciauto-desktop-$(id -u)"
+
+if [ "$action" = "stop" ]; then
+  if [ -f "$profile" ]; then
+    py_bin=$(find_python311 || :)
+    if [ -n "$py_bin" ] && grep -q '"local-python"' "$profile" 2>/dev/null; then
+      "$py_bin" -B "$root/local_setup.py" stop-python --state "$state" >> "$log" 2>&1 || :
+      exit 0
+    fi
+  fi
+  if [ -f "$state/compose.active.json" ]; then
+    resolve_docker_endpoint
+    "$docker_bin" --host "$endpoint" compose --env-file /dev/null -f "$state/compose.active.json" -p "$project" down >> "$log" 2>&1 || fail "停止容器失败，详见 $log"
+  fi
+  exit 0
+fi
+
+if [ ! -f "$profile" ]; then
+  [ "$action" != "check" ] || fail '尚未完成本地环境配置，请先运行 sciauto --configure。'
+  run_configure
+fi
+
+open_desktop_window() {
+  target_url="$1"
+  if [ "$open_browser" -eq 0 ]; then
+    if [ "$(uname -s)" = Darwin ]; then
+      for mac_bin in \
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+        "/Applications/Chromium.app/Contents/MacOS/Chromium"; do
+        if [ -x "$mac_bin" ]; then
+          "$mac_bin" --app="$target_url" --user-data-dir="$state/app-window" >/dev/null 2>&1 &
+          return 0
+        fi
+      done
+    elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+      for app_bin in chromium chromium-browser microsoft-edge microsoft-edge-stable google-chrome google-chrome-stable brave-browser; do
+        if command -v "$app_bin" >/dev/null 2>&1; then
+          "$app_bin" --app="$target_url" --user-data-dir="$state/app-window" --class=SCIAuto >/dev/null 2>&1 &
+          return 0
+        fi
+      done
+    fi
+  fi
+  if [ "$(uname -s)" = Darwin ]; then open "$target_url"; else xdg-open "$target_url"; fi
+}
+
+if grep -q '"local-python"' "$profile" 2>/dev/null; then
+  py_bin=$(find_python311) || fail '未找到本机 Python >= 3.11 解释器。'
+  url=$("$py_bin" -B "$root/local_setup.py" start-python --runtime "$root" --state "$state" 2>>"$log") || fail "本机工作台启动失败，详见 $log"
+  [ "$action" != "check" ] || exit 0
+  open_desktop_window "$url"
+  exit 0
+fi
+
+# local-docker launch path (builds/upgrades locally on commit or wheel drift, zero ghcr.io pulls)
+resolve_docker_endpoint
+dock() { "$docker_bin" --host "$endpoint" "$@"; }
+recreate_flag=""
+ui_override=""
+if py_bin=$(find_python311 2>/dev/null); then
+  ens_out=$("$py_bin" -B "$root/local_setup.py" ensure-docker --runtime "$root" --state "$state" --docker-bin "$docker_bin" --docker-host "$endpoint" 2>>"$log") || fail "本地容器镜像构建或升级失败，详见 $log"
+  case "$ens_out" in *'"rebuilt": true'*) recreate_flag="--force-recreate" ;; esac
+elif [ ! -f "$state/compose.active.json" ] || grep -q '"imagesBuilt": false' "$profile" 2>/dev/null; then
+  fail '首次生成本地容器镜像需要 Python >= 3.11 执行配置脚本。'
+elif grep -Eq 'SCIAUTO_DIST_DIR|/opt/sciauto-dist' "$state/compose.active.json"; then
+  # Without Python we cannot regenerate Compose. Ignore a legacy mount for this
+  # launch without rewriting the user's saved configuration or touching volumes.
+  if [ -z "${SCIAUTO_DIST_DIR:-}" ] ||
+     printf '%s\n' "${SCIAUTO_UI_MODE:-}" | grep -iq '^[[:space:]]*open[[:space:]]*$'; then
+    ui_override='{"services":{"sciauto-web":{"environment":{"SCIAUTO_UI_MODE":"open","SCIAUTO_DIST_DIR":""}}}}'
+  fi
+fi
+
+unset SCIAUTO_PROJECTS_VOLUME SCIAUTO_VAULT_VOLUME SCIAUTO_CREDENTIALS_VOLUME SCIAUTO_IPC_VOLUME COMPOSE_PROFILES
+binding="$state/restored.env"
+if [ -f "$binding" ]; then
+  group=''; count=0; matched=0; seen=' '
+  while IFS='=' read -r key value || [ -n "$key" ]; do
+    case "$key" in
+      COMPOSE_PROJECT_NAME) [ "$value" = "$project" ] || fail '恢复记录与本用户实例不匹配。'; matched=1; continue;;
+      SCIAUTO_PROJECTS_VOLUME) role=projects;; SCIAUTO_VAULT_VOLUME) role=vault;;
+      SCIAUTO_CREDENTIALS_VOLUME) role=credentials;; SCIAUTO_IPC_VOLUME) role=ipc;;
+      *) fail '恢复记录字段无效。';;
+    esac
+    case "$seen" in *" $role "*) fail '恢复卷角色重复。';; esac
+    seen="$seen$role "; token=${value#"${project}_restore_"}; token=${token%"_${role}"}
+    case "$token" in *[!a-f0-9]*) fail '恢复卷名称无效。';; esac
+    [ "${#token}" -eq 32 ] && [ "$value" = "${project}_restore_${token}_${role}" ] && [ "${group:-$token}" = "$token" ] || fail '恢复卷必须属于同一组。'
+    group=$token
+    label=$(dock volume inspect --format '{{index .Labels "com.docker.compose.project"}}/{{index .Labels "com.docker.compose.volume"}}' "$value") || fail '找不到恢复卷。'
+    [ "$label" = "$project/sciauto_$role" ] || fail '恢复卷角色或实例不匹配。'
+    export "$key=$value"; count=$((count+1))
+  done < "$binding"
+  [ "$count" -eq 4 ] && [ "$matched" -eq 1 ] || fail '恢复记录不完整。'
+fi
+
+port=${SCIAUTO_WEB_PORT:-"$cfg_port"}
+export SCIAUTO_WEB_PORT="$port"
+compose() {
+  if [ -n "$ui_override" ]; then
+    printf '%s\n' "$ui_override" | dock compose --env-file /dev/null -f "$state/compose.active.json" -f - -p "$project" "$@"
+  else
+    dock compose --env-file /dev/null -f "$state/compose.active.json" -p "$project" "$@"
+  fi
+}
+if [ -n "$recreate_flag" ]; then
+  compose up -d --force-recreate --no-build --pull never >> "$log" 2>&1 || fail "工作台容器热更新启动失败，详见 $log"
+else
+  compose up -d --no-build --pull never >> "$log" 2>&1 || fail "工作台容器启动失败，详见 $log"
+fi
+
+n=0
+url=''
+while [ "$n" -lt 90 ]; do
+  cand=$(compose exec -T sciauto-web cat /home/sciauto/.sciauto-runtime/browser-url 2>/dev/null || :)
+  case "$cand" in "http://127.0.0.1:$port/"*"#"*) url="$cand"; break ;; esac
+  n=$((n+1)); sleep 1
+done
+[ -n "$url" ] || fail "工作台未在预期端口 $port 就绪，详见 $log"
+[ "$action" != "check" ] || exit 0
+open_desktop_window "$url"

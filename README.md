@@ -1,0 +1,140 @@
+<div align="center">
+
+<img src="docs/product/icon-128.png" width="76" alt="SCIAuto">
+
+# SCIAuto
+
+**本地优先的 AI 科研工作台**
+
+在同一个项目里查文献、用 Python 或 R 跑分析、用 LaTeX 或 Typst 写论文。
+
+把图和生成它的数据、脚本放在一起，返修时随时可以重画。
+
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Release v1.0.0" src="https://img.shields.io/badge/release-v1.0.0-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Windows x64 and Linux amd64" src="https://img.shields.io/badge/Windows%20%7C%20Linux-475569"></a>
+<a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
+
+**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [全部下载](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2) · [English](README_EN.md)
+
+[快速开始](#快速开始) · [工作流](#科研工作流) · [模型与扩展](#模型与扩展) · [安装指南](#安装与配置)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/product/workbench-dark.png">
+  <img src="docs/product/workbench.png" width="49%" alt="文献整理项目中的会话选项，可选择先审方案，再确认执行">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/product/ecosystem-and-review-dark.png">
+  <img src="docs/product/ecosystem-and-review-light.png" width="49%" alt="方法学技能库与扩展中心，可浏览科研技能或导入已有工具">
+</picture>
+
+<sub>查看大图　<a href="docs/product/workbench.png">会话选项</a> · <a href="docs/product/ecosystem-and-review-light.png">科研技能库</a></sub>
+
+</div>
+
+## 快速开始
+
+1. **打开工作台。** 运行 [Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline.exe)，选择「本机 Python」，点击「一键配置」。
+2. **连接模型。** 在「设置 → 模型服务 · 套餐」中添加服务，或使用本机 Ollama、[CC Switch](#模型与扩展)。
+3. **试跑一次分析。** 在项目对话的「会话选项」里选择「单智能体 · 直接执行」，用下面的虚构数据试一试。
+
+> **审稿人问**　“A 组看起来更慢。如果不算最慢的那一次，两组还差多少？”
+
+```text
+两组耗时，单位为秒
+A 组：8, 9, 10, 9, 14
+B 组：6, 8, 7, 9, 10
+
+用 Python 标准库画散点图，
+标出两组均值，保留所有数据。
+比较计入和不计入 14 秒时
+两组均值的差距。
+保存脚本、结果表和 SVG 图。
+```
+
+**核对结果**　A 组平均慢 **2 秒**。暂不计入 14 秒这次观测后，差距缩小到 **1 秒**。
+
+## 科研工作流
+
+- **查原文**　用题名或 DOI 找到论文，对照图注和方法段，列出待确认的参数。
+- **审方案**　用 `/plan` 拟定分析方案，批注修改后再批准执行。
+- **跑分析**　查看 Python 或 R 的运行进度。分批任务中断后，可[从已保存的断点继续](https://github.com/Frrrrred/SCIAuto/blob/v1.0.0-r2/docs/program-checkpoints.md)。
+- **改论文**　调整脚本重新出图，预览 SVG，再用 LaTeX 或 Typst 编译论文。
+
+## 模型与扩展
+
+在对话中切换模型，在设置中查看用量和预算。你也可以导入科研技能，或通过 MCP 连接自己的工具。
+
+<details>
+<summary><strong>连接已有的 CC Switch</strong></summary>
+
+开启 [CC Switch](https://github.com/farion1231/cc-switch/releases/latest) 的本地代理，在「设置 → 模型服务 · 套餐 → CC Switch」点击「检测并同步」。选中模型后点击「在对话中使用」。
+
+SCIAuto 会汇总已启用的代理提供的模型，不限厂商。
+
+使用自定义端口时，在「连接设置」中填写端口并点击「保存并检测」。SCIAuto 不会自动安装 CC Switch。
+
+</details>
+
+## 安装与配置
+
+| [v1.0.0 下载](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2) | 适用场景 |
+| --- | --- |
+| **[Windows x64 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline.exe)** | 首次安装推荐，内含 Python。 |
+| [Windows x64 轻量版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64.exe) | 使用已有的 Python 3.11+，或在安装时联网下载。 |
+| [Windows x64 免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | 解压后运行 `SCIAuto.exe`。 |
+| [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | 需要 Python 3.11+ 和 venv。 |
+
+Windows 需要 WebView2。离线版可离线完成本机配置，云模型和在线检索仍需联网。[校验下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/SHA256SUMS)
+
+**已安装 v1.0.0？** 保存工作，在托盘菜单选择「停止服务并退出」，再运行新版安装包。免安装版请解压到新目录。
+
+<details>
+<summary><strong>在 Linux 上安装并启动</strong></summary>
+
+在下载目录中运行以下命令。
+
+```bash
+sudo apt install \
+  python3 python3-venv \
+  ./sciauto_1.0.0_amd64.deb
+sciauto --configure \
+  --mode=local-python
+sciauto
+```
+
+</details>
+
+<details>
+<summary><strong>按需添加 R、排版工具或 Docker</strong></summary>
+
+在 Windows 本机模式下，打开「设置 → 环境管理」，点击 R、Typst 或 XeLaTeX 卡片，按提示安装并复检。
+
+要隔离计算环境，选择「安装 Docker Desktop」，按提示处理许可和 WSL 2 设置。引擎就绪后，在「配置 SCIAuto 环境」中选择「Docker 容器」。首次构建需要联网。
+
+</details>
+
+<details>
+<summary><strong>从源码运行</strong></summary>
+
+在仓库根目录使用 Python 3.11+ 运行 `python -m frontend.local_server`，或用 `docker compose up --build -d` 启动容器。
+
+下图为早期架构示意。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/product/architecture-dark.svg">
+  <img src="docs/product/architecture-light.svg" width="100%" alt="早期技术架构示意图，展示桌面端、模型连接与运行环境的关系">
+</picture>
+
+</details>
+
+**数据与升级**　项目保存在本机目录或 Docker 数据卷。使用外部模型和工具时，相关内容可能发送给服务方。升级或切换运行环境前，请备份项目和配置。
+
+---
+
+<div align="center">
+
+[更新日志](CHANGELOG.md) · [反馈问题](https://github.com/Frrrrred/SCIAuto/issues) · [第三方组件](THIRD_PARTY_NOTICES.md) · [MIT 许可](LICENSE)
+
+<sub>SCIAuto · Vibe Research</sub>
+
+</div>

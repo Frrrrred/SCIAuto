@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 610" width="1080" height="610" role="img" aria-label="SCIAuto Panoramic System Architecture">
+  <defs>
+    <style>
+      .f-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .f-mono { font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#94A3B8" />
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="2" y="2" width="1076" height="606" rx="18" fill="#FAF9F5" stroke="#DCD9D0" stroke-width="1.5" />
+
+  <!-- Top Header Strip -->
+  <text x="36" y="38" class="f-sans" font-size="16" font-weight="700" fill="#18181B">SCIAuto 全景分层架构 · Local-First Scientific Research Architecture</text>
+  <rect x="820" y="18" width="224" height="26" rx="13" fill="#ECFDF5" stroke="#059669" stroke-width="1" />
+  <text x="932" y="35" text-anchor="middle" class="f-mono" font-size="11" font-weight="600" fill="#059669">100% LOCAL · ZERO RELAY LEAK</text>
+
+  <!-- LAYER 1: Native Desktop Shell -->
+  <rect x="36" y="56" width="1008" height="76" rx="12" fill="#FFFFFF" stroke="#E2DFD7" stroke-width="1.2" />
+  <rect x="52" y="70" width="176" height="48" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1" />
+  <text x="140" y="91" text-anchor="middle" class="f-sans" font-size="12.5" font-weight="700" fill="#2563EB">原生桌面壳层与托盘</text>
+  <text x="140" y="108" text-anchor="middle" class="f-mono" font-size="10.5" fill="#52525B">Native Desktop Shell</text>
+
+  <rect x="244" y="72" width="248" height="44" rx="8" fill="#F3F1EC" />
+  <text x="368" y="91" text-anchor="middle" class="f-sans" font-size="12" font-weight="600" fill="#18181B">Windows WebView2 (~2.85 MiB .exe)</text>
+  <text x="368" y="107" text-anchor="middle" class="f-mono" font-size="10" fill="#52525B">Win11 Dark Titlebar · 15-Action Live Tray</text>
+
+  <rect x="506" y="72" width="248" height="44" rx="8" fill="#F3F1EC" />
+  <text x="630" y="91" text-anchor="middle" class="f-sans" font-size="12" font-weight="600" fill="#18181B">Linux .deb (~2.32 MiB) &amp; macOS</text>
+  <text x="630" y="107" text-anchor="middle" class="f-mono" font-size="10" fill="#52525B">Offline Geist &amp; JetBrains Mono Fonts</text>
+
+  <rect x="768" y="72" width="260" height="44" rx="8" fill="#F3F1EC" />
+  <text x="898" y="91" text-anchor="middle" class="f-sans" font-size="12" font-weight="600" fill="#18181B">Studio UI 原语 &amp; 离线更新中心</text>
+  <text x="898" y="107" text-anchor="middle" class="f-mono" font-size="10" fill="#52525B">StudioSelect · &lt;kbd&gt; Tooltip · What's New</text>
+
+  <!-- Connector L1 -> L2 -->
+  <line x1="540" y1="132" x2="540" y2="152" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrow)" />
+
+  <!-- LAYER 2: 11 Workspaces & Unobstructed Split-Pane Workbench -->
+  <rect x="36" y="154" width="1008" height="122" rx="12" fill="#FFFFFF" stroke="#E2DFD7" stroke-width="1.2" />
+  <text x="54" y="178" class="f-sans" font-size="13" font-weight="700" fill="#18181B">十一大科研工作区与左右无遮罩实时分屏画布 · 11 Workspaces &amp; Split-Pane Research Canvas</text>
+
+  <rect x="52" y="190" width="234" height="72" rx="8" fill="#F3F1EC" stroke="#E2DFD7" stroke-width="1" />
+  <text x="169" y="211" text-anchor="middle" class="f-sans" font-size="12" font-weight="700" fill="#18181B">多标签对话 &amp; 实时领航 HUD</text>
+  <text x="169" y="229" text-anchor="middle" class="f-sans" font-size="10.5" fill="#52525B">Agent / Plan / Research · Steps(k/N)</text>
+  <text x="169" y="247" text-anchor="middle" class="f-mono" font-size="10" fill="#2563EB">Editorial Serif · /btw · Process.md</text>
+
+  <rect x="298" y="190" width="234" height="72" rx="8" fill="#F3F1EC" stroke="#E2DFD7" stroke-width="1" />
+  <text x="415" y="211" text-anchor="middle" class="f-sans" font-size="12" font-weight="700" fill="#18181B">总控台 · 收件箱 · 定时巡检</text>
+  <text x="415" y="229" text-anchor="middle" class="f-sans" font-size="10.5" fill="#52525B">Mission Control · SSE Attention Inbox</text>
+  <text x="415" y="247" text-anchor="middle" class="f-mono" font-size="10" fill="#D97706">4-Tier Citation Audit (OpenAlex/DOI)</text>
+
+  <rect x="544" y="190" width="234" height="72" rx="8" fill="#F3F1EC" stroke="#E2DFD7" stroke-width="1" />
+  <text x="661" y="211" text-anchor="middle" class="f-sans" font-size="12" font-weight="700" fill="#18181B">论文实时编译 &amp; Ctrl+I 门禁</text>
+  <text x="661" y="229" text-anchor="middle" class="f-sans" font-size="10.5" fill="#52525B">LaTeX / Typst PDF · 数值/引文键不变量</text>
+  <text x="661" y="247" text-anchor="middle" class="f-mono" font-size="10" fill="#059669">Split / Unified Per-Hunk Diff Review</text>
+
+  <rect x="790" y="190" width="238" height="72" rx="8" fill="#F3F1EC" stroke="#E2DFD7" stroke-width="1" />
+  <text x="909" y="211" text-anchor="middle" class="f-sans" font-size="12" font-weight="700" fill="#18181B">持久 .ipynb 内核 &amp; 气隙画布</text>
+  <text x="909" y="229" text-anchor="middle" class="f-sans" font-size="10.5" fill="#52525B">SVG 框选重绘 · 30+ 科学数据 (.mrc/.pdb)</text>
+  <text x="909" y="247" text-anchor="middle" class="f-mono" font-size="10" fill="#7C3AED">Air-Gapped GenUI (connect-src 'none')</text>
+
+  <!-- Connectors L2 -> L3 -->
+  <line x1="286" y1="276" x2="286" y2="298" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrow)" />
+  <line x1="794" y1="276" x2="794" y2="298" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrow)" />
+
+  <!-- LAYER 3 LEFT: Self-Contained Multi-Protocol Model Gateway & Budget Ledger -->
+  <rect x="36" y="300" width="494" height="140" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.3" />
+  <rect x="52" y="314" width="462" height="28" rx="6" fill="#EFF6FF" />
+  <text x="283" y="333" text-anchor="middle" class="f-sans" font-size="12.5" font-weight="700" fill="#2563EB">自包含多协议模型网关与流量预算账本 (Zero External Proxy Dependency)</text>
+  <text x="56" y="362" class="f-sans" font-size="11.5" fill="#18181B">• 原生四协议直连：Anthropic · OpenAI · Google Gemini · 本地 Ollama</text>
+  <text x="56" y="383" class="f-sans" font-size="11.5" fill="#18181B">• 0600 SQLite 消费账本：日/月美元上限熔断 · 成本倍率 · 优先级自动故障转移</text>
+  <text x="56" y="404" class="f-sans" font-size="11.5" fill="#18181B">• 静默无感兼容：检测到本机回环聚合网关时自动接入，未安装时完全隐形零报错</text>
+  <text x="56" y="425" class="f-mono" font-size="10.5" fill="#52525B">Composer 1-Click Switcher · Auto Effort Reconciliation · 0600 API Key Vault</text>
+
+  <!-- LAYER 3 RIGHT: Cross-IDE Ecosystem Hub -->
+  <rect x="550" y="300" width="494" height="140" rx="12" fill="#FFFFFF" stroke="#059669" stroke-width="1.3" />
+  <rect x="566" y="314" width="462" height="28" rx="6" fill="#ECFDF5" />
+  <text x="797" y="333" text-anchor="middle" class="f-sans" font-size="12.5" font-weight="700" fill="#059669">跨端技能 · 复合插件 · MCP 扩展中心 (Cross-IDE Ecosystem Hub)</text>
+  <text x="570" y="362" class="f-sans" font-size="11.5" fill="#18181B">• 多端只读发现与一键同步：Claude · Codex · Antigravity · 通用 .agents (外部 0 写回)</text>
+  <text x="570" y="383" class="f-sans" font-size="11.5" fill="#18181B">• 多格式手动导入：.zip / .tar.gz / Git 复合插件整包启停 + mcpServers JSON 批量导入</text>
+  <text x="570" y="404" class="f-sans" font-size="11.5" fill="#18181B">• 在线可视化新增与分发：新建 SKILL.md (@立即可调) · stdio/http/sse MCP · 0密钥 .zip 导出</text>
+  <text x="570" y="425" class="f-mono" font-size="10.5" fill="#52525B">Auto Secret Extraction → ${SCIAUTO_MCP_*} (0600 Vault) · Token Cost Badges</text>
+
+  <!-- Connectors L3 -> L4 -->
+  <line x1="286" y1="440" x2="286" y2="464" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrow)" />
+  <line x1="794" y1="440" x2="794" y2="464" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrow)" />
+
+  <!-- LAYER 4: Dual Local Execution Engines -->
+  <rect x="36" y="466" width="494" height="120" rx="12" fill="#FFFFFF" stroke="#E2DFD7" stroke-width="1.2" />
+  <text x="56" y="490" class="f-sans" font-size="12.5" font-weight="700" fill="#18181B">运行引擎 A：免 Docker 本机 Python 虚拟环境模式</text>
+  <text x="56" y="511" class="f-sans" font-size="11" fill="#52525B">自动发现 Python 3.11+ / Conda 解释器，离线秒级创建隔离虚拟环境</text>
+  <rect x="56" y="524" width="454" height="46" rx="8" fill="#F3F1EC" />
+  <text x="283" y="544" text-anchor="middle" class="f-mono" font-size="10.5" fill="#18181B">Local Projects (SCIAuto/projects) · 0600 Credentials &amp; SQLite WAL</text>
+  <text x="283" y="561" text-anchor="middle" class="f-mono" font-size="10" fill="#2563EB">Loopback CSRF(405) + Bearer(401) + DNS-Rebind Guard(403)</text>
+
+  <rect x="550" y="466" width="494" height="120" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2" />
+  <text x="570" y="490" class="f-sans" font-size="12.5" font-weight="700" fill="#18181B">运行引擎 B：本地四角色隔离 Docker 沙箱 + TLS HostPair 桥</text>
+  <text x="570" y="511" class="f-sans" font-size="11" fill="#52525B">256-bit Bearer + X.509 指纹钉扎守护进程，容器零宿主 $HOME 挂载安全共享模型与生态</text>
+  <rect x="570" y="524" width="454" height="46" rx="8" fill="#F5F3FF" />
+  <text x="797" y="544" text-anchor="middle" class="f-mono" font-size="10.5" fill="#18181B">workbench · paper-mcp · science-runner(Py/R) · typesetter(TeX/Typst)</text>
+  <text x="797" y="561" text-anchor="middle" class="f-mono" font-size="10" fill="#7C3AED">cap_drop: ALL · read_only rootfs · Named Volumes 100% Preserved</text>
+</svg>

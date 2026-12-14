@@ -1,0 +1,218 @@
+{
+  "product": "SCIAuto",
+  "version": "1.0.0",
+  "applicationCommit": "cacf62b5083ceb42a1a9b89f2832d660ad75dd8f",
+  "installerMode": "local-self-configuring",
+  "desktopToolsWhenBundled": [
+    {
+      "wheel": "pypdf-5.9.0-py3-none-any.whl",
+      "url": "https://pypi.org/project/pypdf/5.9.0/",
+      "sha256": "be10a4c54202f46d9daceaa8788be07aa8cd5ea8c25c529c50dd509206382c35",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "wheel": "tzdata-2026.6-py2.py3-none-any.whl",
+      "url": "https://pypi.org/project/tzdata/2026.6/",
+      "sha256": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec",
+      "license": "Apache-2.0"
+    }
+  ],
+  "embeddedDesktopAndFontComponents": [
+    {
+      "name": "Microsoft.Web.WebView2",
+      "version": "1.0.2903.40",
+      "license": "BSD-3-Clause",
+      "upstreamUrl": "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40",
+      "files": {
+        "Microsoft.Web.WebView2.Core.dll": {
+          "sha256": "88a3b62f45225a811cdb85df6dfd95c2bff9a0e43e3b04f813b125eaca56cc9f",
+          "bytes": 603712
+        },
+        "Microsoft.Web.WebView2.WinForms.dll": {
+          "sha256": "29fc954c3fde1749817d158f3dd5ebe9efd3b3ce9708d86092fb1e9f023a1cb0",
+          "bytes": 38488
+        },
+        "WebView2Loader.dll": {
+          "sha256": "462b36fd1be6ca9f7563466a89e57c41ef4a4def3e0a84fa885d203aea4a3aaf",
+          "bytes": 165968
+        },
+        "LICENSE.txt": {
+          "sha256": "0af8f1b807512aae39c2ac1aa4d0cae65cabecb6fd554b8439a5162a0d6eca55",
+          "bytes": 1487
+        }
+      }
+    },
+    {
+      "name": "Geist Sans Variable WOFF2",
+      "version": "1.3.1",
+      "license": "OFL-1.1",
+      "upstreamUrl": "https://github.com/vercel/geist-font",
+      "files": {
+        "geist-latin.woff2": {
+          "sha256": "28258d0621216948416a859d32487ab6ad1c9effa0d08795698e70be3c917630",
+          "bytes": 56800
+        },
+        "OFL-1.1.txt": {
+          "sha256": "34b3b1e383abb0e28ce61400c5e1d8721a25b968e1538812f2e9f3a3266a8596",
+          "bytes": 4423
+        }
+      }
+    },
+    {
+      "name": "JetBrains Mono Variable WOFF2",
+      "version": "2.304",
+      "license": "OFL-1.1",
+      "upstreamUrl": "https://github.com/JetBrains/JetBrainsMono",
+      "files": {
+        "jetbrains-mono-latin.woff2": {
+          "sha256": "18be452724bfdc236c074ca94a249a7f41a86752c7d04ab258ce9ed5651f6a7e",
+          "bytes": 40404
+        },
+        "OFL-1.1.txt": {
+          "sha256": "34b3b1e383abb0e28ce61400c5e1d8721a25b968e1538812f2e9f3a3266a8596",
+          "bytes": 4423
+        }
+      }
+    }
+  ],
+  "offlineWindowsPython": {
+    "source": "https://www.python.org/ftp/python/index-windows.json",
+    "id": "pythoncore-3.13-64",
+    "version": "3.13.17",
+    "bytes": 31162518,
+    "sha256": "b26ca4b4ee51e157836049934d2b8eabd55939be296f3130254251b6df96ec2f",
+    "archive": "python-3.13.17-amd64.zip",
+    "license": "LICENSE.txt in the Python runtime",
+    "distribution": "Windows offline installer and portable offline ZIP only"
+  },
+  "optionalContainerRecipes": {
+    "workbench": {
+      "recipe": "docker-recipe/Dockerfile.workbench",
+      "sha256": "2cb2076e9283fe4e94a39a52fa2e27bf7e4867d06faeee28dc5ff6a94ce86ba6",
+      "pypiPins": [
+        {
+          "name": "nibabel",
+          "version": "5.3.2",
+          "source": "https://pypi.org/project/nibabel/5.3.2/"
+        },
+        {
+          "name": "numpy",
+          "version": "2.2.6",
+          "source": "https://pypi.org/project/numpy/2.2.6/"
+        },
+        {
+          "name": "pydicom",
+          "version": "3.0.2",
+          "source": "https://pypi.org/project/pydicom/3.0.2/"
+        },
+        {
+          "name": "pypdf",
+          "version": "5.9.0",
+          "source": "https://pypi.org/project/pypdf/5.9.0/"
+        },
+        {
+          "name": "typst",
+          "version": "0.15.2",
+          "source": "https://pypi.org/project/typst/0.15.2/"
+        }
+      ]
+    },
+    "paper": {
+      "recipe": "docker-recipe/Dockerfile.paper",
+      "sha256": "05dc34d517958554dd712eb0f0923613c04a9d53652bce032c75ec9ba3d4beac",
+      "pypiPins": [
+        {
+          "name": "pypdf",
+          "version": "5.9.0",
+          "source": "https://pypi.org/project/pypdf/5.9.0/"
+        }
+      ]
+    },
+    "science": {
+      "recipe": "docker-recipe/Dockerfile.science",
+      "sha256": "b1ad36eb617096efe190a245763bfc8654507003decbc8dd4d8534f599c20269",
+      "pypiPins": [
+        {
+          "name": "matplotlib",
+          "version": "3.10.1",
+          "source": "https://pypi.org/project/matplotlib/3.10.1/"
+        },
+        {
+          "name": "numpy",
+          "version": "2.2.6",
+          "source": "https://pypi.org/project/numpy/2.2.6/"
+        },
+        {
+          "name": "pandas",
+          "version": "2.2.3",
+          "source": "https://pypi.org/project/pandas/2.2.3/"
+        },
+        {
+          "name": "pypdf",
+          "version": "5.9.0",
+          "source": "https://pypi.org/project/pypdf/5.9.0/"
+        },
+        {
+          "name": "pyreadstat",
+          "version": "1.3.8",
+          "source": "https://pypi.org/project/pyreadstat/1.3.8/"
+        },
+        {
+          "name": "scikit-learn",
+          "version": "1.6.1",
+          "source": "https://pypi.org/project/scikit-learn/1.6.1/"
+        },
+        {
+          "name": "scipy",
+          "version": "1.15.2",
+          "source": "https://pypi.org/project/scipy/1.15.2/"
+        },
+        {
+          "name": "sympy",
+          "version": "1.13.3",
+          "source": "https://pypi.org/project/sympy/1.13.3/"
+        },
+        {
+          "name": "typst",
+          "version": "0.15.2",
+          "source": "https://pypi.org/project/typst/0.15.2/"
+        }
+      ]
+    },
+    "typesetter": {
+      "recipe": "docker-recipe/Dockerfile.typesetter",
+      "sha256": "918ec9fe01ce78fab3454950f6ef4cd7b9601a14ae872b008354d8ceb24bae29",
+      "pypiPins": [
+        {
+          "name": "pypdf",
+          "version": "5.9.0",
+          "source": "https://pypi.org/project/pypdf/5.9.0/"
+        },
+        {
+          "name": "typst",
+          "version": "0.15.2",
+          "source": "https://pypi.org/project/typst/0.15.2/"
+        }
+      ]
+    }
+  },
+  "correspondingSourceAccess": {
+    "primaryArchive": "Upstream Debian 13 (trixie) source packages (.dsc, .orig.tar.*, .debian.tar.*) referenced by optional local Docker role builds are archived at https://snapshot.debian.org/package/<source>/<sourceVersion>/ and https://sources.debian.org/src/<source>/<sourceVersion>/.",
+    "localBuildNote": "SCIAuto v1.0.0 lightweight installers ship zero pre-built container binaries (*.oci.tar); users select either offline local Python venv mode or local Docker role build mode on their own host.",
+    "inContainerCopyrightLocations": [
+      "/usr/share/doc/<package>/copyright (Debian packages in locally built roles)",
+      "/usr/local/lib/python3.12/LICENSE.txt (CPython 3.12)",
+      "/usr/local/lib/python3.12/site-packages/*.dist-info/ (Python wheels and fonts)",
+      "/app/LICENSE, /app/THIRD_PARTY_NOTICES.md, and /app/third_party/hacl/CPython-LICENSE"
+    ]
+  },
+  "optionalScienceImages": {
+    "manifest": "release/images.json",
+    "notes": "Local scientific images and Docker build dependencies are not bundled with the desktop installers. See the runtime ZIP for the Docker recipes. The installed package versions depend on the local build."
+  },
+  "previousSourceIndex": {
+    "build": "8a07f84129e09622ccd25468db6035c51bda771a",
+    "scope": "Historical package references only. This is not an inventory of any newly built container.",
+    "url": "https://github.com/Frrrrred/SCIAuto/blob/15da9a862a1265c3e04ba43c5670bda09e9c4710/THIRD_PARTY_SOURCES.json"
+  }
+}

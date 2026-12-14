@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sciauto"
+version = "1.0.0"
+description = "Local-first scientific research workbench unifying Vibe Research, parallel resumable SVG DAGs, and tri-host model governance."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [
+  {name = "SCIAuto Contributors"}
+]
+keywords = ["scientific-computing", "reproducible-research", "dag-workflow", "latex", "typst", "4d-stem", "cryo-em"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+]
+dependencies = []
+
+[project.scripts]
+sciauto-cli = "workbench.bound_cli:main"
+sciauto-workbench = "frontend.local_server:main"
+sciauto-research-mcp = "workbench.research_mcp_server:main"
+
+[tool.setuptools]
+include-package-data = false
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "third_party/hacl/CPython-LICENSE"]
+
+[tool.setuptools.packages.find]
+include = ["sciauto", "sciauto.builtin_skills", "workbench", "workbench.*", "docker", "release", "frontend", "frontend.rpc", "frontend.open_shell"]
+
+[tool.setuptools.package-data]
+sciauto = ["builtin_skills/*/SKILL.md"]
+frontend = ["ui/*.js", "ui/*.mjs", "ui/*.css", "ui/brand-logo.svg", "ui/desktop-labels.json", "ui/thumbnail-checksums.json", "open_shell/*.js", "open_shell/*.css", "open_shell/*/*.js", "open_shell/*/*.css", "open_shell/fonts/*.woff2", "open_shell/fonts/*.txt", "package.json", "ssh-password.sh", "terminal-helper.cjs", "modules.mjs", "readable.mjs", "research-browser.mjs"]
+workbench = ["memory_weights/README.md", "memory_weights/source.json"]
+release = ["images.json", "medium.ps1", "make_medium.ps1", "SCIAutoTray.ico", "desktop/local_setup.py"]

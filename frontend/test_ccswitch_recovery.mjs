@@ -1,0 +1,184 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {h,loadShell,mount,tick} from "./tests/shell_dom.mjs";
+
+const [{StudioModelPicker:Picker,ModelProviderManagerPanel:Manager}]=await loadShell("../ui/model-picker.js");
+const items=[{id:"proxy",label:"Proxy"},{id:"direct",label:"Direct"}];
+const status=(localProxyStatus,models=[])=>({ok:true,customProviders:[],
+  gateway:{localProxyStatus,localProxyModels:models}});
+const ready=status("ready",[items[0]]);
+const offline=status("unreachable");
+const click=async el=>{assert.ok(el,"missing action");el.fire("click");await tick();await tick();};
+
+async function picker(t,respond,sync=()=>true) {
+  const ui=mount(t),calls=[];
+  async function request(api,{op,project}) {
+    calls.push([project,op]);
+    return respond(op,project);
+  }
+  const show=async projectId=>{
+    ui.root.render(h(Picker,{projectId,items,request,onManageModels:()=>calls.push([projectId,"settings"]),
+      onReloadModels:()=>{calls.push([projectId,"sync"]);return sync();}}));
+    await tick();
+  };
+  const trigger=()=>ui.find("data-composer-model-trigger","true");
+  await show("a");await click(trigger());
+  return {...ui,show,calls,trigger,refresh:()=>ui.find("data-refresh-model-catalog","true"),
+    filter:()=>ui.find("data-filter-proxy","true")};
+}
+
+test("disconnected picker performs one live probe before reloading the session catalog",async t=>{
+  const live=Promise.withResolvers();
+  const ui=await picker(t,op=>op==="status"?offline:live.promise);
+  assert.match(ui.box.textContent,/CC Switch.*无法连接/);
+  const button=ui.refresh();
+  button.fire("click");button.fire("click");await tick();
+  assert.deepEqual(ui.calls,[["a","status"],["a","status_live"]]);
+  assert.ok(ui.refresh().disabled);
+  assert.match(ui.box.textContent,/检测中/);
+  live.resolve(ready);await tick();await tick();
+  assert.deepEqual(ui.calls,[["a","status"],["a","status_live"],["a","sync"]]);
+  assert.ok(ui.filter());
+  assert.ok(!ui.refresh().disabled);
+});
+
+test("an older cached model status cannot replace a completed live probe",async t=>{
+  const cached=Promise.withResolvers();
+  const ui=await picker(t,op=>op==="status"?cached.promise:ready);
+  await click(ui.refresh());
+  assert.ok(ui.filter());
+  cached.resolve(offline);await tick();
+  assert.ok(ui.filter());
+});
+
+test("closing or changing the picker retires a pending probe without syncing the old project",async t=>{
+  for(const leave of ["close","move"]){
+    const live=Promise.withResolvers();
+    const ui=await picker(t,op=>op==="status"?offline:live.promise);
+    await click(ui.refresh());
+    if(leave==="move")await ui.show("b");
+    else {await click(ui.trigger());await click(ui.trigger());}
+    live.resolve(ready);await tick();await tick();
+    assert.ok(!ui.filter());
+    assert.ok(!ui.calls.some(([,op])=>op==="sync"));
+    assert.ok(!ui.refresh().disabled);
+  }
+});
+
+test("a failed picker refresh hides stale proxy filters and recovers without exposing an error payload",async t=>{
+  let fail=true;
+  const ui=await picker(t,op=>{
+    if(fail && op==="status_live")throw Error("sensitive-detail");
+    return ready;
+  });
+  assert.ok(ui.filter());
+  await click(ui.filter());
+  assert.ok(!ui.find("data-model-choice","direct"));
+  await click(ui.refresh());
+  assert.ok(!ui.filter());
+  assert.ok(ui.find("data-model-choice","direct"));
+  assert.equal(ui.refresh().textContent,"重新检测");
+  assert.match(ui.find("role","alert").textContent,/重新检测/);
+  assert.doesNotMatch(ui.box.textContent,/sensitive-detail/);
+  fail=false;
+  await click(ui.refresh());
+  assert.ok(ui.filter());
+  assert.ok(!ui.find("role","alert"));
+});
+
+test("an unconfirmed picker catalog disables stale options until the next successful sync",async t=>{
+  let synced=false;
+  const ui=await picker(t,()=>ready,()=>synced);
+  await click(ui.refresh());
+  assert.ok(ui.find("data-model-choice","proxy").disabled);
+  assert.match(ui.find("role","alert").textContent,/未同步/);
+  synced=true;
+  await click(ui.refresh());
+  assert.ok(!ui.find("data-model-choice","proxy").disabled);
+  assert.ok(ui.filter());
+});
+
+test("broken host pairing does not sync a fallback provider and model-only grants do not prompt local setup",async t=>{
+  let paired=false;
+  const ui=await picker(t,()=>paired
+    ? {hostPairActive:true,hostGateway:{catalogOnly:true,models:items}}
+    : {...ready,hostPairNotice:"offline"});
+  await click(ui.refresh());
+  assert.ok(!ui.calls.some(([,op])=>op==="sync"));
+  assert.match(ui.box.textContent,/宿主机连接中断/);
+  paired=true;
+  await click(ui.refresh());
+  assert.match(ui.box.textContent,/宿主机授权模型/);
+  assert.doesNotMatch(ui.box.textContent,/接入 CC Switch/);
+});
+
+async function manager(t,reply,sync) {
+  const ui=mount(t),calls=[];
+  const request=async(api,{op})=>{calls.push(op);return reply(op);};
+  const show=async(projectId="p",writable=true)=>{
+    ui.root.render(h(Manager,{request,projectId,writable,catalogItems:items,onQuickSelectModel:id=>calls.push(id),
+      onCatalogChanged:()=>{calls.push("sync");return sync?.();}}));
+    await tick();await tick();
+  };
+  await show();
+  return {...ui,calls,show};
+}
+
+test("an unsynced provider catalog cannot choose a stale model and retries only the catalog",async t=>{
+  let synced=false;
+  const ui=await manager(t,()=>ready,()=>synced);
+  await click(ui.find("data-provider-refresh-live","true"));
+  assert.ok(!ui.find("data-ccswitch-use","true"));
+  assert.match(ui.box.textContent,/未同步/);
+  const retry=ui.find("data-provider-retry-catalog","true");
+  assert.ok(!ui.find("data-provider-refresh-live","true"));
+  assert.match(ui.box.textContent,/待同步/);
+  assert.doesNotMatch(ui.box.textContent,/请重新检测/);
+  synced=true;
+  retry.fire("click");retry.fire("click");await tick();await tick();
+  assert.deepEqual(ui.calls,["status","status_live","sync","sync"]);
+  assert.doesNotMatch(ui.box.textContent,/未同步/);
+  await click(ui.find("data-ccswitch-use","true"));
+  assert.equal(ui.calls.at(-1),"proxy");
+});
+
+test("authentication failures expose the editable key immediately, with no false success",async t=>{
+  const auth=status("auth_required");
+  const ui=await manager(t,()=>auth);
+  const key=ui.find("data-ccswitch-input","apiKey");
+  assert.ok(key);
+  key.fire("input",{target:{value:"local-secret"}});await tick();
+  await click(ui.find("data-ccswitch-action","save"));
+  assert.ok(!ui.find("data-provider-banner","ok"));
+  assert.match(ui.box.textContent,/密钥/);
+  assert.doesNotMatch(ui.box.textContent,/local-secret/);
+  await ui.show("other",false);
+  assert.ok(!ui.find("data-ccswitch-input","apiKey"));
+});
+
+test("a late proxy save cannot update the next project's model list",async t=>{
+  const pending=Promise.withResolvers();
+  const ui=await manager(t,op=>op==="status"?offline:pending.promise);
+  await click(ui.find("data-toggle-ccswitch-override","true"));
+  await click(ui.find("data-ccswitch-action","save"));
+  await ui.show("other");
+  pending.resolve(ready);await tick();await tick();
+  assert.deepEqual(ui.calls,["status","configure_ccswitch","status"]);
+  assert.match(ui.box.textContent,/无法连接/);
+  assert.ok(!ui.find("data-ccswitch-use","true"));
+});
+
+test("embedded pickers can refresh a supplied gateway or use a status-only bridge",async t=>{
+  const catalog=mount(t),statusOnly=mount(t);
+  let syncs=0;
+  catalog.root.render(h(Picker,{items,gateway:ready.gateway,onManageModels:()=>{},onReloadModels:()=>{syncs++;}}));
+  statusOnly.root.render(h(Picker,{items,request:async()=>ready}));
+  await tick();
+  for(const ui of [catalog,statusOnly]){
+    await click(ui.find("data-composer-model-trigger","true"));
+    await click(ui.find("data-refresh-model-catalog","true"));
+    assert.ok(ui.find("data-filter-proxy","true"));
+    assert.ok(!ui.find("role","alert"));
+  }
+  assert.equal(syncs,1);
+});

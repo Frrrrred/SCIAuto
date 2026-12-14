@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "description": "Canonical offline container image digests for SCIAuto scientific sandboxes (overridable via SCIAUTO_IMAGE_<ROLE> env vars or SCIAUTO_IMAGES_MANIFEST).",
+  "images": {
+    "science_notebook": "sha256:faf7349c41421cc06ee9d6e5122160d861c981f6e2078ed35a23e76cf67f14be",
+    "spss_reader": "sha256:3fc5d343b3cde41b6446dcf791584c38174f5f19db08434c253d82338301f4ea",
+    "manuscript_compiler": "sha256:36d8ecafe1f281754ab71ab9b9a7dbb00091cce3224384ff45eb77c4ebfc0d80",
+    "tex_links": "sha256:31e0bf097f21dabf0117a08aae0d4201fd795fed4e8784c32dc1fc7b7cec615e",
+    "ocr": "sha256:b4b455017f1f85e53709b7b254f9abad5b4acb69f18ae8b51ecea8427886093b",
+    "ocr_asr": "sha256:b4b455017f1f85e53709b7b254f9abad5b4acb69f18ae8b51ecea8427886093b",
+    "speech": "sha256:77241c50cc49754e09fdc0b2e8a8bd6514840873a408a75f43618603f67450f2",
+    "diarization": "sha256:b326a839da43a6c04b0dce46480660cede44d986059023643a4be3ecce3e8583",
+    "r_kernel": "sha256:742a8f33a5a3766adf932c2c963834a1a3ff7e73043ab577c08f008583634123"
+  }
+}

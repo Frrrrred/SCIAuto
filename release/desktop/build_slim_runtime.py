@@ -1,0 +1,451 @@
+"""Build a lightweight, cloud-independent desktop runtime directory (wheel + local Docker recipes)."""
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+from email.parser import BytesParser
+import hashlib
+import io
+import json
+from pathlib import Path, PurePosixPath
+import shutil
+import subprocess as sp
+import sys
+import tomllib
+import zipfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from frontend.workbench_ui import WORKBENCH_UI_FILES  # noqa: E402
+from release.desktop.local_setup import MIRROR_PROFILES, ROLE_DOCKERFILE, local_image_tag, sha256_file  # noqa: E402
+
+# Only pinned, zip-importable pure Python wheels. Keep their original license files.
+DESKTOP_TOOLS = {
+    "pypdf-5.9.0-py3-none-any.whl": "be10a4c54202f46d9daceaa8788be07aa8cd5ea8c25c529c50dd509206382c35",
+    "tzdata-2026.6-py2.py3-none-any.whl": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec",
+}
+
+
+def _desktop_files(directory: Path | None) -> dict[str, bytes]:
+    if directory is None:
+        return {}
+    files = {}
+    for name, digest in DESKTOP_TOOLS.items():
+        data = (directory / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"Desktop tool SHA-256 mismatch: {name}")
+        files["release/desktop/tools/" + name] = data
+    # A path-only site file keeps existing packages first. Avoid extracting hundreds
+    # of zone files and avoid any dependency on pip or the network on first launch.
+    files["sciauto_desktop_tools.pth"] = "".join(path + "\n" for path in files).encode("ascii")
+    return files
+
+
+KEEP_RELEASE_FILES = {
+    "release/__init__.py",
+    "release/images.json",
+    "release/SCIAutoTray.ico",
+    "release/desktop/__init__.py",
+    "release/desktop/local_setup.py",
+}
+
+# Source-only adapters for the restored renderer. Do not filter by a broad
+# local_* pattern: e.g. local_laboratory and local_editor_drafts serve live RPCs.
+LEGACY_RENDERER_FILES = frozenset("""
+    legacy_assets.py modules.mjs readable.mjs
+    local_agent_skills.py local_alignment_view.py local_array_view.py local_connector_view.py
+    local_conversation.py local_desktop_view.py local_editor.py local_git_renderer.py
+    local_hosts_view.py local_memory_view.py local_mesh_view.py local_molecule_view.py
+    local_panels.py local_point_view.py local_ssh_view.py local_subagent_view.py
+    local_ticket_view.py local_tree_view.py local_vnc_view.py local_volume_view.py
+""".split())
+
+
+def _should_strip_wheel_member(posix_name: str) -> bool:
+    p = PurePosixPath(posix_name)
+    if "__pycache__" in p.parts:
+        return True
+    if ".dist-info" in posix_name:
+        return False
+    if p.name.startswith(("test_", "test-")) or "tests" in p.parts:
+        return True
+    if p.parts[:2] == ("frontend", "ui"):
+        return len(p.parts) != 3 or p.name not in WORKBENCH_UI_FILES
+    if p.parts[:-1] == ("frontend",) and p.name in LEGACY_RENDERER_FILES:
+        return True
+    if p.parts and p.parts[0] == "release" and posix_name not in KEEP_RELEASE_FILES:
+        return True
+    return False
+
+
+def _runtime_members(archive, extra):
+    for info in archive.infolist():
+        if info.is_dir() or _should_strip_wheel_member(info.filename):
+            continue
+        if info.filename in extra:
+            raise ValueError(f"Duplicate bundled tool path: {info.filename}")
+        yield info.filename, info.external_attr, archive.read(info)
+    for name, data in extra.items():
+        yield name, 0, data
+
+
+def sanitize_runtime_wheel(raw_wheel: Path, out_wheel: Path, *, extra=None) -> str:
+    """Remove tests, legacy renderer inputs and build-only helpers, then rebuild RECORD."""
+    out_wheel.parent.mkdir(parents=True, exist_ok=True)
+    kept_records: list[list[str]] = []
+    record_member: str | None = None
+
+    with zipfile.ZipFile(raw_wheel, "r") as zin, zipfile.ZipFile(
+        out_wheel, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        for name, attrs, data in _runtime_members(zin, extra or {}):
+            if name.endswith(".dist-info/RECORD"):
+                record_member = name
+                continue
+            zi = zipfile.ZipInfo(filename=name, date_time=(2026, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = attrs or (0o644 << 16)
+            zout.writestr(zi, data)
+            # RECORD uses unpadded URL-safe base64. The outer installer manifest uses hex.
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+            kept_records.append([name, f"sha256={digest}", str(len(data))])
+
+        if not record_member:
+            raise ValueError(f"Wheel {raw_wheel} is missing .dist-info/RECORD")
+        kept_records.append([record_member, "", ""])
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerows(kept_records)
+        rec_bytes = buf.getvalue().encode("utf-8")
+        zi_rec = zipfile.ZipInfo(filename=record_member, date_time=(2026, 1, 1, 0, 0, 0))
+        zi_rec.compress_type = zipfile.ZIP_DEFLATED
+        zi_rec.external_attr = 0o644 << 16
+        zout.writestr(zi_rec, rec_bytes)
+
+    with zipfile.ZipFile(out_wheel, "r") as verify_zf:
+        if verify_zf.testzip() is not None:
+            raise ValueError(f"Sanitized wheel failed zip integrity check: {out_wheel}")
+    return sha256_file(out_wheel)
+
+
+def _render_local_dockerfiles(wheel_name: str) -> dict[str, str]:
+    apt_rewrite = (
+        'if [ -f /etc/apt/sources.list.d/debian.sources ]; then '
+        'sed -i "s|http://deb.debian.org|${APT_MIRROR}|g; s|https://deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; '
+        'fi'
+    )
+    common_app_install = (
+        f"COPY {wheel_name} install_runtime.py /tmp/sciauto-dist/\n"
+        "RUN python3 -m pip install --no-index --no-deps --no-compile --no-cache-dir /tmp/sciauto-dist/*.whl "
+        "&& python3 -B /tmp/sciauto-dist/install_runtime.py "
+        "&& rm -rf /tmp/sciauto-dist\n"
+        "COPY LICENSE THIRD_PARTY_NOTICES.md /app/\n"
+        "COPY third_party/hacl/CPython-LICENSE /app/third_party/hacl/CPython-LICENSE\n"
+        "ARG SOURCE_COMMIT=local\n"
+        "ARG VERSION=1.0.0\n"
+        'LABEL org.opencontainers.image.revision="${SOURCE_COMMIT}" '
+        'org.opencontainers.image.version="${VERSION}" '
+        'org.opencontainers.image.licenses="MIT"\n'
+    )
+
+    workbench_df = (
+        "ARG PYTHON_BASE=python:3.12-slim\n"
+        "FROM ${PYTHON_BASE} AS workbench\n"
+        "ARG APT_MIRROR=https://deb.debian.org\n"
+        "ARG PYPI_MIRROR=https://pypi.org/simple\n"
+        "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 SCIAUTO_CONTAINER_MODE=1 SCIAUTO_BIND_HOST=0.0.0.0\n"
+        f"RUN {apt_rewrite} \\\n"
+        "    && apt-get -o Acquire::Retries=2 update \\\n"
+        "    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \\\n"
+        "        git openssh-client ca-certificates \\\n"
+        "    && rm -rf /var/lib/apt/lists/*\n"
+        'RUN python3 -m pip install --no-cache-dir --only-binary=:all: -i "${PYPI_MIRROR}" \\\n'
+        "    numpy==2.2.6 nibabel==5.3.2 pydicom==3.0.2 typst==0.15.2 pypdf==5.9.0\n"
+        "RUN useradd -m -u 1000 -s /bin/bash sciauto && mkdir -p /app\n"
+        "WORKDIR /app\n"
+        + common_app_install
+        + "RUN install -d -m 0755 -o sciauto -g sciauto /data/projects \\\n"
+        "    && install -d -m 0700 -o sciauto -g sciauto /home/sciauto/.sciauto_blind_vault /home/sciauto/.config/sciauto/credentials /run/sciauto-ipc\n"
+        "USER sciauto\n"
+        "EXPOSE 56442\n"
+        'CMD ["sciauto-workbench","--no-browser","--port","56442","--library","/data/projects"]\n'
+    )
+
+    paper_df = (
+        "ARG PYTHON_BASE=python:3.12-slim\n"
+        "FROM ${PYTHON_BASE} AS paper\n"
+        "ARG APT_MIRROR=https://deb.debian.org\n"
+        "ARG PYPI_MIRROR=https://pypi.org/simple\n"
+        "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1\n"
+        f"RUN {apt_rewrite} \\\n"
+        "    && apt-get -o Acquire::Retries=2 update \\\n"
+        "    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends ca-certificates \\\n"
+        "    && rm -rf /var/lib/apt/lists/* \\\n"
+        '    && python3 -m pip install --no-cache-dir --only-binary=:all: -i "${PYPI_MIRROR}" pypdf==5.9.0\n'
+        "RUN useradd -m -u 1000 -s /bin/bash sciauto && mkdir -p /app /run/sciauto-ipc && chown sciauto:sciauto /run/sciauto-ipc\n"
+        "WORKDIR /app\n"
+        + common_app_install
+        + "USER sciauto\n"
+        "EXPOSE 8766\n"
+        'CMD ["python3","-B","-m","workbench.research_mcp_server","--bind","0.0.0.0","--http-port","8766"]\n'
+    )
+
+    science_df = (
+        "ARG PYTHON_BASE=python:3.12-slim\n"
+        "FROM ${PYTHON_BASE} AS science\n"
+        "ARG APT_MIRROR=https://deb.debian.org\n"
+        "ARG PYPI_MIRROR=https://pypi.org/simple\n"
+        'ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 NO_PROXY="*"\n'
+        f"RUN {apt_rewrite} \\\n"
+        "    && apt-get -o Acquire::Retries=2 update \\\n"
+        "    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \\\n"
+        "        ca-certificates r-base-core \\\n"
+        "    && rm -rf /var/lib/apt/lists/*\n"
+        'RUN python3 -m pip install --no-cache-dir --only-binary=:all: -i "${PYPI_MIRROR}" \\\n'
+        "    numpy==2.2.6 scipy==1.15.2 pandas==2.2.3 matplotlib==3.10.1 scikit-learn==1.6.1 sympy==1.13.3 typst==0.15.2 pypdf==5.9.0 pyreadstat==1.3.8\n"
+        "RUN groupadd -g 10001 sandbox-exec \\\n"
+        "    && useradd -m -u 10001 -g 10001 -s /usr/sbin/nologin sandbox-exec \\\n"
+        "    && useradd -m -u 1000 -s /bin/bash sciauto \\\n"
+        "    && mkdir -p /app /workspace /run/sciauto-ipc \\\n"
+        "    && chown sciauto:sciauto /workspace /run/sciauto-ipc\n"
+        "WORKDIR /app\n"
+        + common_app_install
+        + "WORKDIR /workspace\n"
+        "EXPOSE 8765\n"
+        'CMD ["python3","-B","/app/docker/sandbox_runner.py","--role","science","--port","8765","--workspace","/workspace"]\n'
+    )
+
+    typesetter_df = (
+        "ARG PYTHON_BASE=python:3.12-slim\n"
+        "FROM ${PYTHON_BASE} AS typesetter\n"
+        "ARG APT_MIRROR=https://deb.debian.org\n"
+        "ARG PYPI_MIRROR=https://pypi.org/simple\n"
+        'ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 NO_PROXY="*"\n'
+        f"RUN {apt_rewrite} \\\n"
+        "    && apt-get -o Acquire::Retries=2 update \\\n"
+        "    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \\\n"
+        "        ca-certificates texlive-xetex texlive-luatex texlive-fonts-recommended fonts-wqy-microhei biber \\\n"
+        "    && rm -rf /var/lib/apt/lists/*\n"
+        'RUN python3 -m pip install --no-cache-dir --only-binary=:all: -i "${PYPI_MIRROR}" \\\n'
+        "    typst==0.15.2 pypdf==5.9.0\n"
+        "RUN python3 - <<'PY'\n"
+        "import hashlib, io, platform, shutil, tarfile\n"
+        "from pathlib import Path\n"
+        "from urllib.request import urlopen\n"
+        "machine = platform.machine().lower()\n"
+        "mapping = {\n"
+        "    'x86_64': ('x86_64', '8533d07f9ccbd7a65824b9e0459041bca34af1eb33daba48f59215593753a3b7'),\n"
+        "    'amd64': ('x86_64', '8533d07f9ccbd7a65824b9e0459041bca34af1eb33daba48f59215593753a3b7'),\n"
+        "    'aarch64': ('aarch64', 'b10954a95404f3ab2328d2fa59a5ebab8e657f893fab096f98be8db7c0c979b8'),\n"
+        "    'arm64': ('aarch64', 'b10954a95404f3ab2328d2fa59a5ebab8e657f893fab096f98be8db7c0c979b8'),\n"
+        "}\n"
+        "if machine in mapping:\n"
+        "    target, expected = mapping[machine]\n"
+        "    url = f'https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%400.17.0/tectonic-0.17.0-{target}-unknown-linux-musl.tar.gz'\n"
+        "    try:\n"
+        "        with urlopen(url, timeout=60) as r:\n"
+        "            archive = r.read()\n"
+        "        if hashlib.sha256(archive).hexdigest() == expected:\n"
+        "            with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as pkg:\n"
+        "                dst = Path('/usr/local/bin/tectonic')\n"
+        "                with pkg.extractfile(pkg.getmember('tectonic')) as s, dst.open('wb') as d:\n"
+        "                    shutil.copyfileobj(s, d)\n"
+        "                dst.chmod(0o755)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "PY\n"
+        "RUN groupadd -g 10001 sandbox-exec \\\n"
+        "    && useradd -m -u 10001 -g 10001 -s /usr/sbin/nologin sandbox-exec \\\n"
+        "    && useradd -m -u 1000 -s /bin/bash sciauto \\\n"
+        "    && mkdir -p /app /workspace /run/sciauto-ipc \\\n"
+        "    && chown sciauto:sciauto /workspace /run/sciauto-ipc\n"
+        "WORKDIR /app\n"
+        + common_app_install
+        + "WORKDIR /workspace\n"
+        "EXPOSE 8767\n"
+        'CMD ["python3","-B","/app/docker/sandbox_runner.py","--role","typesetter","--port","8767","--workspace","/workspace"]\n'
+    )
+
+    return {
+        ROLE_DOCKERFILE["workbench"]: workbench_df,
+        ROLE_DOCKERFILE["paper"]: paper_df,
+        ROLE_DOCKERFILE["science"]: science_df,
+        ROLE_DOCKERFILE["typesetter"]: typesetter_df,
+    }
+
+
+def populate_slim_runtime_dir(
+    *,
+    repo_root: Path,
+    raw_wheel: Path,
+    out_dir: Path,
+    version: str,
+    application_commit: str,
+    distribution_commit: str,
+    platform: str,
+    desktop_tools: Path | None = None,
+) -> dict:
+    """Create the complete cloud-free MB-scale runtime payload directory."""
+    extras = _desktop_files(desktop_tools)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    expected_wheel_name = f"sciauto-{version}-py3-none-any.whl"
+    if raw_wheel.name != expected_wheel_name:
+        raise ValueError(f"Unexpected wheel filename {raw_wheel.name!r}, expected {expected_wheel_name!r}")
+
+    with zipfile.ZipFile(raw_wheel) as zf:
+        meta_name, = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+        if BytesParser().parsebytes(zf.read(meta_name))["Version"] != version:
+            raise ValueError("Wheel METADATA version mismatch")
+
+    clean_wheel = out_dir / expected_wheel_name
+    wheel_sha = sanitize_runtime_wheel(raw_wheel, clean_wheel, extra=extras)
+
+    shutil.copyfile(HERE / "local_setup.py", out_dir / "local_setup.py")
+    shutil.copyfile(HERE / "install_runtime.py", out_dir / "install_runtime.py")
+    tray_ico_src = repo_root / "release/SCIAutoTray.ico"
+    if not tray_ico_src.is_file():
+        raise FileNotFoundError(f"Missing required tray icon asset: {tray_ico_src}")
+    shutil.copyfile(tray_ico_src, out_dir / "SCIAutoTray.ico")
+    for rel in (
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+        "third_party/hacl/CPython-LICENSE",
+        "third_party/webview2/Microsoft.Web.WebView2.Core.dll",
+        "third_party/webview2/Microsoft.Web.WebView2.WinForms.dll",
+        "third_party/webview2/WebView2Loader.dll",
+        "third_party/webview2/LICENSE.txt",
+    ):
+        src_rel = repo_root / rel
+        if not src_rel.is_file() and rel.startswith("third_party/webview2/"):
+            continue
+        dst = out_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_rel, dst)
+
+    (out_dir / ".dockerignore").write_text(
+        "*\n"
+        f"!{expected_wheel_name}\n"
+        "!install_runtime.py\n"
+        "!LICENSE\n"
+        "!THIRD_PARTY_NOTICES.md\n"
+        "!third_party/\n"
+        "!third_party/hacl/\n"
+        "!third_party/hacl/CPython-LICENSE\n"
+        "!docker-recipe/\n"
+        "!docker-recipe/*\n",
+        encoding="utf-8",
+    )
+
+    dockerfiles = _render_local_dockerfiles(expected_wheel_name)
+    dockerfile_shas: dict[str, str] = {}
+    for rel_path, content in dockerfiles.items():
+        df_path = out_dir / rel_path
+        df_path.parent.mkdir(parents=True, exist_ok=True)
+        df_path.write_text(content, encoding="utf-8")
+        dockerfile_shas[rel_path] = sha256_file(df_path)
+
+    manifest = {
+        "schemaVersion": 2,
+        "installerMode": "local-self-configuring",
+        "cloudRegistryDependency": False,
+        "version": version,
+        "applicationCommit": application_commit,
+        "distributionCommit": distribution_commit,
+        "platform": platform,
+        "wheel": expected_wheel_name,
+        "wheelSHA256": wheel_sha,
+        "wheelBytes": clean_wheel.stat().st_size,
+        "desktopTools": dict(DESKTOP_TOOLS) if extras else {},
+        "localSetupSHA256": sha256_file(out_dir / "local_setup.py"),
+        "installRuntimeSHA256": sha256_file(out_dir / "install_runtime.py"),
+        "trayIcon": "SCIAutoTray.ico",
+        "trayIconSHA256": sha256_file(out_dir / "SCIAutoTray.ico"),
+        "supportedModes": ["local-python", "local-docker"],
+        "roles": {
+            "workbench": {
+                "required": True,
+                "defaultSelected": True,
+                "localTag": local_image_tag("workbench", version),
+                "dockerfile": ROLE_DOCKERFILE["workbench"],
+                "dockerfileSHA256": dockerfile_shas[ROLE_DOCKERFILE["workbench"]],
+                "summary": "核心科研工作台与内置轻量 Typst 编译服务",
+            },
+            "paper": {
+                "required": False,
+                "defaultSelected": True,
+                "localTag": local_image_tag("paper", version),
+                "dockerfile": ROLE_DOCKERFILE["paper"],
+                "dockerfileSHA256": dockerfile_shas[ROLE_DOCKERFILE["paper"]],
+                "summary": "多源学术文献检索与引文核验隔离边车（未选时自动使用工作台本地进程）",
+            },
+            "science": {
+                "required": False,
+                "defaultSelected": True,
+                "localTag": local_image_tag("science", version),
+                "dockerfile": ROLE_DOCKERFILE["science"],
+                "dockerfileSHA256": dockerfile_shas[ROLE_DOCKERFILE["science"]],
+                "summary": "断网科学计算沙箱（Python NumPy/SciPy/Matplotlib + R）",
+            },
+            "typesetter": {
+                "required": False,
+                "defaultSelected": False,
+                "localTag": local_image_tag("typesetter", version),
+                "dockerfile": ROLE_DOCKERFILE["typesetter"],
+                "dockerfileSHA256": dockerfile_shas[ROLE_DOCKERFILE["typesetter"]],
+                "summary": "重型学术排版隔离沙箱（XeLaTeX / LuaLaTeX / Tectonic / Typst，按需本地构建）",
+            },
+        },
+        "mirrors": {
+            k: {"label": v["label"], "apt": v["APT_MIRROR"], "pypi": v["PYPI_MIRROR"]}
+            for k, v in MIRROR_PROFILES.items()
+        },
+    }
+    (out_dir / "components.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    return manifest
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--identity", type=Path, required=True)
+    parser.add_argument("--wheel", type=Path, required=True)
+    parser.add_argument("--wheel-lock", type=Path, required=True)
+    parser.add_argument("--desktop-tools", type=Path, help="Directory of pinned pypdf and tzdata wheels for offline use")
+    parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+
+    identity = json.loads(args.identity.read_bytes())
+    version = identity["productVersion"]
+    commit = identity["applicationCommit"]
+    lock = json.loads(args.wheel_lock.read_bytes())
+    if lock["applicationCommit"] != commit or args.wheel.name != lock["wheel"] or sha256_file(args.wheel) != lock["wheelSHA256"]:
+        raise ValueError("Wheel differs from the frozen application build")
+
+    git = lambda *cmd: sp.check_output(["git", "-C", str(ROOT), *cmd])
+    if git("rev-parse", commit + "^{commit}").decode().strip() != commit:
+        raise ValueError("Unresolved application commit")
+    if tomllib.loads(git("show", commit + ":pyproject.toml").decode())["project"]["version"] != version:
+        raise ValueError("pyproject.toml version mismatch")
+
+    populate_slim_runtime_dir(
+        repo_root=ROOT,
+        raw_wheel=args.wheel,
+        out_dir=args.out,
+        version=version,
+        application_commit=commit,
+        distribution_commit=identity.get("distributionCommit", ""),
+        platform=args.platform,
+        desktop_tools=args.desktop_tools,
+    )
+    print("Verified slim local-self-configuring runtime", args.platform, version, commit)
+
+
+if __name__ == "__main__":
+    main()

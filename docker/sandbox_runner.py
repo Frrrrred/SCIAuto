@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""HMAC-authenticated isolated container sandbox daemon (`docker/sandbox_runner.py`).
+
+Replaces placeholder `sleep infinity` sidecars in `docker-compose.yml` with real,
+non-root, air-gapped execution daemons for:
+  - `role="science"` (`sciauto-science-runner`, port 8765): isolated Python (`-I -B`) & R (`Rscript`) execution
+  - `role="typesetter"` (`sciauto-typesetter`, port 8767): isolated Typst & Tectonic / XeLaTeX compilation
+
+Security invariants:
+  - Constant-time HMAC comparison on `X-SCIAuto-Internal-Secret` (`403` on mismatch).
+  - Strict containment inside `workspace_root` (rejecting `..`, absolute paths, drive letters,
+    symlinks/reparse points, `.sciauto`, and VCS metadata directories).
+  - Scrubbed child environment (`NO_PROXY=*`, `PYTHONDONTWRITEBYTECODE=1`, `HOME=/tmp`).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+from http.server import ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from uuid import uuid4
+
+_FORBIDDEN_SEGMENTS = frozenset(
+    {
+        ".",
+        "..",
+        ".sciauto",
+        ".git",
+        ".hg",
+        ".svn",
+        ".jj",
+        ".sl",
+        ".bzr",
+    }
+)
+_ALLOWED_SANDBOX_COMMANDS = frozenset(
+    {
+        "python",
+        "python3",
+        "rscript",
+        "tectonic",
+        "typst",
+        "pytest",
+        "xelatex",
+        "pdflatex",
+        "lualatex",
+        "latexmk",
+        "bibtex",
+        "biber",
+        "snakemake",
+        "cmake",
+        "make",
+        "ruff",
+        "mypy",
+        "uv",
+    }
+)
+_MAX_BODY_BYTES = 4 * 1024 * 1024
+SANDBOX_EXEC_USER = "sandbox-exec"
+SANDBOX_EXEC_UID = 10001
+SANDBOX_EXEC_GID = 10001
+WORKBENCH_OWNER_UID = 1000
+WORKBENCH_OWNER_GID = 1000
+
+
+def _resolve_sandbox_exec_identity() -> tuple[int, int] | None:
+    """Return `(uid, gid)` (`10001, 10001`) when running as root in POSIX container with `sandbox-exec`."""
+    if os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None
+    try:
+        import pwd
+
+        pw = pwd.getpwnam(SANDBOX_EXEC_USER)
+        return int(pw.pw_uid), int(pw.pw_gid)
+    except (ImportError, KeyError):
+        return None
+
+
+def _child_subprocess_ugid_kwargs() -> dict:
+    ident = _resolve_sandbox_exec_identity()
+    if ident is None:
+        return {}
+    uid, gid = ident
+    return {"user": uid, "group": gid, "extra_groups": []}
+
+
+def _prepare_project_for_unprivileged_exec(proj_dir: Path, ident: tuple[int, int] | None) -> None:
+    """Keep `.sciauto/` private to the workbench inside the sticky project root
+    while allowing `sandbox-exec` (`gid=10001`) to read/write normal project working files."""
+    if ident is None or os.name == "nt":
+        return
+    _exec_uid, exec_gid = ident
+    try:
+        os.chown(proj_dir, WORKBENCH_OWNER_UID, exec_gid)
+        os.chmod(proj_dir, 0o1775)
+    except OSError:
+        return
+    for root_str, dirnames, filenames in os.walk(proj_dir, followlinks=False):
+        cur_root = Path(root_str)
+        if cur_root == proj_dir and ".sciauto" in dirnames:
+            # The payload needs working files only. Keep ledger contents and file modes intact.
+            dirnames.remove(".sciauto")
+            fd = os.open(cur_root / ".sciauto", os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if os.fstat(fd).st_uid != WORKBENCH_OWNER_UID:
+                    raise PermissionError("Unexpected project control owner")
+                os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+        for dn in dirnames:
+            dp = cur_root / dn
+            if dp.is_symlink():
+                continue
+            try:
+                os.chown(dp, WORKBENCH_OWNER_UID, exec_gid)
+                os.chmod(dp, 0o2775)
+            except OSError:
+                pass
+        for fn in filenames:
+            fp = cur_root / fn
+            if not fp.is_symlink():
+                try:
+                    st_mode = fp.stat().st_mode & 0o777
+                    exec_bits = 0o110 if (st_mode & 0o111) else 0
+                    os.chown(fp, WORKBENCH_OWNER_UID, exec_gid)
+                    os.chmod(fp, 0o664 | exec_bits)
+                except OSError:
+                    pass
+
+
+def _normalize_project_after_exec(proj_dir: Path, ident: tuple[int, int] | None) -> None:
+    """Ensure files newly created by `sandbox-exec` (`10001`) remain owned/writable by `sciauto` (`1000`)."""
+    if ident is None or os.name == "nt":
+        return
+    exec_uid, exec_gid = ident
+    for root_str, dirnames, filenames in os.walk(proj_dir, followlinks=False):
+        cur_root = Path(root_str)
+        rel_parts = cur_root.relative_to(proj_dir).parts if cur_root != proj_dir else ()
+        if rel_parts and rel_parts[0] == ".sciauto":
+            dirnames[:] = []
+            continue
+        for dn in dirnames:
+            if cur_root == proj_dir and dn == ".sciauto":
+                continue
+            dp = cur_root / dn
+            if not dp.is_symlink():
+                try:
+                    if dp.stat().st_uid == exec_uid:
+                        os.chown(dp, WORKBENCH_OWNER_UID, exec_gid)
+                        os.chmod(dp, 0o2775)
+                except OSError:
+                    pass
+        for fn in filenames:
+            fp = cur_root / fn
+            if not fp.is_symlink():
+                try:
+                    st = fp.stat()
+                    if st.st_uid == exec_uid:
+                        exec_bits = 0o110 if (st.st_mode & 0o111) else 0
+                        os.chown(fp, WORKBENCH_OWNER_UID, exec_gid)
+                        os.chmod(fp, 0o664 | exec_bits)
+                except OSError:
+                    pass
+
+
+def _run_child_subprocess(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout_sec: int, input_bytes: bytes | None = None):
+    return subprocess.run(
+        cmd,
+        input=input_bytes,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        timeout=timeout_sec,
+        **_child_subprocess_ugid_kwargs(),
+    )
+
+
+def ensure_shared_secret(secret_file: Path | str, *, wait_seconds: float = 0.0) -> str:
+    """Load or atomically initialize a >=32-char shared RPC secret (`0600` on POSIX)."""
+    env_secret = os.environ.get("SCIAUTO_INTERNAL_RPC_SECRET", "").strip()
+    target = Path(secret_file)
+    if len(env_secret) >= 32:
+        if not target.is_file():
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if os.name != "nt":
+                    os.chmod(target.parent, 0o700)
+                target.write_text(env_secret + "\n", encoding="utf-8")
+                if os.name != "nt":
+                    os.chmod(target, 0o600)
+            except OSError:
+                pass
+        return env_secret
+
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while True:
+        if target.is_file():
+            existing = target.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                return existing
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(target.parent, 0o700)
+            except OSError:
+                pass
+        generated = secrets.token_hex(32)
+        tmp_file = target.with_name(f".rpc-secret-{uuid4().hex[:8]}.tmp")
+        try:
+            tmp_file.write_text(generated + "\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(tmp_file, 0o600)
+            if not target.is_file():
+                tmp_file.replace(target)
+            else:
+                tmp_file.unlink(missing_ok=True)
+                raced = target.read_text(encoding="utf-8").strip()
+                if len(raced) >= 32:
+                    return raced
+        finally:
+            tmp_file.unlink(missing_ok=True)
+        return generated
+    except OSError:
+        # Read-only `/run/sciauto-ipc` mount before init finishes: return ephemeral placeholder until disk secret appears
+        return secrets.token_hex(32)
+
+
+def _validate_rel_segments(raw_rel: str, *, allow_empty: bool = False) -> list[str]:
+    if not isinstance(raw_rel, str) or "\x00" in raw_rel or len(raw_rel) > 512:
+        raise PermissionError("Invalid relative path")
+    cleaned = raw_rel.replace("\\", "/").strip()
+    if cleaned in ("", "."):
+        if allow_empty:
+            return []
+        raise PermissionError("Relative path must not be empty")
+    if cleaned.startswith("/") or ":" in cleaned:
+        raise PermissionError("Absolute or drive-prefixed paths are forbidden")
+    segs = [s for s in cleaned.split("/") if s != ""]
+    if not segs or len(segs) > 24:
+        raise PermissionError("Invalid path depth")
+    for seg in segs:
+        if seg.casefold() in _FORBIDDEN_SEGMENTS or seg != seg.rstrip(". ") or any(ord(c) < 32 for c in seg):
+            raise PermissionError(f"Path segment `{seg}` rejected by sandbox containment policy")
+    return segs
+
+
+def _resolve_contained_dir(workspace_root: Path, project_rel: str) -> Path:
+    ws_root = workspace_root.resolve()
+    if not ws_root.is_dir() or ws_root.is_symlink():
+        raise PermissionError("Sandbox workspace root is missing or is a symlink")
+    segs = _validate_rel_segments(project_rel, allow_empty=False)
+    cur = ws_root
+    for seg in segs:
+        cur = cur / seg
+        if cur.is_symlink():
+            raise PermissionError("Symlink traversal inside workspace is forbidden")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(ws_root) or resolved == ws_root:
+        raise PermissionError("Path escapes sandbox workspace root")
+    if not resolved.is_dir():
+        raise FileNotFoundError(f"Project directory does not exist inside workspace: {project_rel}")
+    return resolved
+
+
+def _resolve_contained_file(proj_dir: Path, file_rel: str) -> Path:
+    segs = _validate_rel_segments(file_rel, allow_empty=False)
+    cur = proj_dir
+    for seg in segs:
+        cur = cur / seg
+        if cur.is_symlink():
+            raise PermissionError("Symlink file target is forbidden")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(proj_dir) or resolved == proj_dir:
+        raise PermissionError("Target file escapes project directory")
+    return resolved
+
+
+def _scrubbed_env() -> dict[str, str]:
+    keep_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    return {
+        "PATH": keep_path,
+        "HOME": "/tmp",
+        "XDG_CACHE_HOME": "/tmp/.cache",
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUNBUFFERED": "1",
+        "NO_PROXY": "*",
+        "no_proxy": "*",
+    }
+
+
+def _ensure_tmp_cache_dir() -> None:
+    if os.name == "nt":
+        return
+    cache_dir = Path("/tmp/.cache")
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(cache_dir, 0o1777)
+    except OSError:
+        pass
+
+
+def _run_typeset(proj_dir: Path, file_rel: str, kind: str, timeout_sec: int, role: str) -> dict:
+    src_file = _resolve_contained_file(proj_dir, file_rel)
+    if not src_file.is_file():
+        return {"ok": False, "exitCode": 2, "stdout": "", "stderr": f"Source manuscript not found: {file_rel}", "role": role}
+    ext = src_file.suffix.lower()
+    is_typ = kind == "typeset_typ" or (kind == "typeset" and ext == ".typ")
+    pdf_path = src_file.with_suffix(".pdf")
+    _ensure_tmp_cache_dir()
+    env = _scrubbed_env()
+
+    if is_typ:
+        typst_bin = shutil.which("typst")
+        if typst_bin:
+            cmd = [typst_bin, "compile", str(src_file), str(pdf_path)]
+        else:
+            cmd = [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                "import pathlib, sys, typst; pathlib.Path(sys.argv[2]).write_bytes(typst.compile(sys.argv[1]))",
+                str(src_file),
+                str(pdf_path),
+            ]
+        cp = _run_child_subprocess(cmd, cwd=proj_dir, env=env, timeout_sec=timeout_sec)
+        pdf_b64 = base64.b64encode(pdf_path.read_bytes()).decode("ascii") if cp.returncode == 0 and pdf_path.is_file() else ""
+        return {
+            "ok": cp.returncode == 0,
+            "exitCode": cp.returncode,
+            "stdout": cp.stdout.decode("utf-8", "replace") or (f"Compiled {file_rel} via typst" if cp.returncode == 0 else ""),
+            "stderr": cp.stderr.decode("utf-8", "replace"),
+            "pdfBase64": pdf_b64,
+            "role": role,
+        }
+
+    tectonic_bin = shutil.which("tectonic")
+    xelatex_bin = shutil.which("xelatex")
+    xelatex_cmd = (
+        [xelatex_bin, "-interaction=nonstopmode", "-halt-on-error", "-output-directory", str(src_file.parent), str(src_file)]
+        if xelatex_bin
+        else None
+    )
+    air_gapped = os.environ.get("NO_PROXY", "").strip() == "*"
+    used_xelatex = False
+    if air_gapped and xelatex_cmd:
+        cp = _run_child_subprocess(xelatex_cmd, cwd=proj_dir, env=env, timeout_sec=timeout_sec)
+        used_xelatex = True
+    elif tectonic_bin:
+        cp = _run_child_subprocess([tectonic_bin, "-X", "compile", str(src_file)], cwd=proj_dir, env=env, timeout_sec=timeout_sec)
+        if cp.returncode != 0 and xelatex_cmd:
+            cp = _run_child_subprocess(xelatex_cmd, cwd=proj_dir, env=env, timeout_sec=timeout_sec)
+            used_xelatex = True
+    elif xelatex_cmd:
+        cp = _run_child_subprocess(xelatex_cmd, cwd=proj_dir, env=env, timeout_sec=timeout_sec)
+        used_xelatex = True
+    else:
+        return {"ok": False, "exitCode": 127, "stdout": "", "stderr": "Neither tectonic nor xelatex is installed", "role": role}
+
+    if used_xelatex and cp.returncode == 0 and xelatex_cmd and b"Rerun to get" in cp.stdout:
+        cp = _run_child_subprocess(xelatex_cmd, cwd=proj_dir, env=env, timeout_sec=timeout_sec)
+
+    pdf_b64 = base64.b64encode(pdf_path.read_bytes()).decode("ascii") if cp.returncode == 0 and pdf_path.is_file() else ""
+    return {
+        "ok": cp.returncode == 0,
+        "exitCode": cp.returncode,
+        "stdout": cp.stdout.decode("utf-8", "replace"),
+        "stderr": cp.stderr.decode("utf-8", "replace"),
+        "pdfBase64": pdf_b64,
+        "role": role,
+    }
+
+
+def _snapshot_control_plane(proj_dir: Path) -> dict[str, bytes]:
+    ctrl = proj_dir / ".sciauto"
+    if not ctrl.is_dir():
+        return {}
+    snap: dict[str, bytes] = {}
+    for p in sorted(ctrl.rglob("*")):
+        if p.is_file() and not p.is_symlink() and p.stat().st_size <= 16 * 1024 * 1024:
+            snap[p.relative_to(ctrl).as_posix()] = p.read_bytes()
+    return snap
+
+
+def _verify_and_restore_control_plane(proj_dir: Path, before: dict[str, bytes]) -> str | None:
+    ctrl = proj_dir / ".sciauto"
+    if not before and not ctrl.exists():
+        return None
+    after = _snapshot_control_plane(proj_dir)
+    if after == before:
+        return None
+    # Restore `.sciauto` control plane immediately on unauthorized child tampering!
+    if ctrl.exists():
+        for p in sorted(ctrl.rglob("*"), reverse=True):
+            if p.is_file() or p.is_symlink():
+                rel = p.relative_to(ctrl).as_posix() if not p.is_symlink() else None
+                if rel is None or rel not in before:
+                    p.unlink(missing_ok=True)
+    for rel, raw in before.items():
+        dest = ctrl / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+    return "Sandbox security violation: unauthorized modification of `.sciauto/` control plane rolled back"
+
+
+def _bound_typst(payload, timeout):
+    request = json.loads(payload["code"])
+    raw = base64.b64decode(request["source"], validate=True)
+    driver = Path(__file__).resolve().parent.parent / "workbench" / "manuscript_driver.py"
+    child = _resolve_sandbox_exec_identity()
+    if not child:
+        raise RuntimeError("排版角色缺少受限执行用户")
+    with tempfile.TemporaryDirectory() as tmp:
+        os.chown(tmp, *child)
+        def invoke(method, args):
+            env = _scrubbed_env()
+            env["SCIAUTO_MANUSCRIPT_WORK"] = str(Path(tmp) / method)
+            body = json.dumps([method, args]).encode()
+            cp = _run_child_subprocess([sys.executable, "-IB", str(driver)], cwd=Path(tmp), env=env,
+                                       input_bytes=body, timeout_sec=timeout)
+            if cp.returncode:
+                raise ValueError("排版角色子进程退出 " + str(cp.returncode))
+            value = json.loads(cp.stdout)
+            if value.get("failure") or value.get("ok") is False:
+                raise ValueError(value.get("failure") or value.get("error"))
+            return value
+        built = invoke("compile", {"kind":"typ", "source":raw.decode("utf-8-sig")})
+        parsed = invoke("pages", {"data":built["pdf"], "allowScan":True})
+        return dict(built, action=request["action"], sourceSha256=hashlib.sha256(raw).hexdigest(),
+                    verifiedPages=len(parsed["pages"]), pdfSha256=hashlib.sha256(base64.b64decode(built["pdf"])).hexdigest(),
+                    sandbox={"backend":"container","role":"manuscript_compiler","container":os.uname().nodename,
+                             "image":os.environ.get("SCIAUTO_ROLE_IMAGE"),"transport":"typesetter-rpc"})
+
+
+def execute_sandbox_payload(workspace_root: Path, payload: dict, default_role: str = "science") -> dict:
+    kind = str(payload.get("kind") or "").strip().lower()
+    project_rel = str(payload.get("project_rel") or "")
+    try:
+        timeout_sec = max(1, min(int(payload.get("timeout_sec") or 60), 600))
+    except (ValueError, TypeError, OverflowError):
+        return {"ok": False, "error": "invalid_timeout"}
+    try:
+        proj_dir = _resolve_contained_dir(workspace_root, project_rel)
+    except (PermissionError, FileNotFoundError, ValueError) as exc:
+        return {"ok": False, "exitCode": 126, "stdout": "", "stderr": str(exc), "error": str(exc), "role": default_role}
+
+    if kind == "benchmark_case":
+        if default_role != "science":
+            return {"ok":False,"error":"需要科研角色"}
+        try:
+            if __package__:
+                from .benchmark_case import execute
+            else:
+                from benchmark_case import execute
+            return execute(payload["document"], _resolve_sandbox_exec_identity(), _scrubbed_env(), timeout_sec)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+            return {"ok":False,"error":str(exc)}
+    if kind == "bound_typst":
+        if default_role != "typesetter":
+            return {"ok":False,"error":"需要排版角色"}
+        try:
+            return _bound_typst(payload, timeout_sec)
+        except subprocess.TimeoutExpired:
+            return {"ok":False,"effectUnknown":True,"error":"排版角色响应超时"}
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            return {"ok":False,"error":str(exc)}
+    ident = _resolve_sandbox_exec_identity()
+    _prepare_project_for_unprivileged_exec(proj_dir, ident)
+    ctrl_before = _snapshot_control_plane(proj_dir)
+    try:
+        res = _execute_sandbox_inner(proj_dir, kind, payload, timeout_sec, default_role)
+    finally:
+        _normalize_project_after_exec(proj_dir, ident)
+    tamper_err = _verify_and_restore_control_plane(proj_dir, ctrl_before)
+    if tamper_err:
+        return {
+            "ok": False,
+            "exitCode": 126,
+            "stdout": res.get("stdout", ""),
+            "stderr": f"{res.get('stderr', '')}\n{tamper_err}".strip(),
+            "error": tamper_err,
+            "role": default_role,
+        }
+    return res
+
+
+def _execute_sandbox_inner(proj_dir: Path, kind: str, payload: dict, timeout_sec: int, default_role: str) -> dict:
+    env = _scrubbed_env()
+    try:
+        if kind == "python":
+            code = str(payload.get("code") or "")
+            if not code.strip() or len(code) > 250_000:
+                return {"ok": False, "exitCode": 2, "stdout": "", "stderr": "Invalid Python code payload", "role": default_role}
+            cp = _run_child_subprocess(
+                [sys.executable, "-I", "-B", "-"],
+                input_bytes=code.encode("utf-8"),
+                cwd=proj_dir,
+                env=env,
+                timeout_sec=timeout_sec,
+            )
+            return {
+                "ok": cp.returncode == 0,
+                "exitCode": cp.returncode,
+                "stdout": cp.stdout.decode("utf-8", "replace"),
+                "stderr": cp.stderr.decode("utf-8", "replace"),
+                "role": default_role,
+            }
+
+        if kind == "r":
+            code = str(payload.get("code") or "")
+            # Keep room for the cooperative checkpoint prelude on a full-length user script.
+            if not code.strip() or len(code) > 500_000 + 12_288:
+                return {"ok": False, "exitCode": 2, "stdout": "", "stderr": "Invalid R code payload", "role": default_role}
+            rscript = shutil.which("Rscript")
+            if not rscript:
+                return {"ok": False, "exitCode": 127, "stdout": "", "stderr": "Rscript not installed in sandbox", "role": default_role}
+            cp = _run_child_subprocess(
+                [rscript, "--no-restore-data", "--no-save", "-"],
+                input_bytes=code.encode("utf-8"),
+                cwd=proj_dir,
+                env=env,
+                timeout_sec=timeout_sec,
+            )
+            return {
+                "ok": cp.returncode == 0,
+                "exitCode": cp.returncode,
+                "stdout": cp.stdout.decode("utf-8", "replace"),
+                "stderr": cp.stderr.decode("utf-8", "replace"),
+                "role": default_role,
+            }
+
+        if kind in ("typeset", "typeset_typ", "typeset_tex"):
+            return _run_typeset(proj_dir, str(payload.get("path") or ""), kind, timeout_sec, default_role)
+
+        if kind == "command":
+            raw_argv = payload.get("argv")
+            if not isinstance(raw_argv, list) or not 1 <= len(raw_argv) <= 256 or not all(isinstance(x, str) and x for x in raw_argv):
+                return {"ok": False, "exitCode": 2, "stdout": "", "stderr": "Invalid command argv payload", "role": default_role}
+            raw_cmd = raw_argv[0].strip()
+            if "/" in raw_cmd or "\\" in raw_cmd or ":" in raw_cmd or Path(raw_cmd).name != raw_cmd:
+                return {"ok": False, "exitCode": 126, "stdout": "", "stderr": "Path separators in command name are forbidden", "role": default_role}
+            prog = Path(raw_cmd).stem.casefold()
+            if prog not in _ALLOWED_SANDBOX_COMMANDS:
+                return {"ok": False, "exitCode": 126, "stdout": "", "stderr": f"Command `{raw_cmd}` not allowlisted in sandbox", "role": default_role}
+            if prog in ("python", "python3"):
+                exe = sys.executable
+            elif prog == "rscript":
+                exe = shutil.which("Rscript") or shutil.which("rscript")
+            else:
+                exe = shutil.which(raw_cmd) or shutil.which(prog)
+            if not exe:
+                return {"ok": False, "exitCode": 127, "stdout": "", "stderr": f"Executable not installed in sandbox: {raw_cmd}", "role": default_role}
+            cp = _run_child_subprocess(
+                [exe, *raw_argv[1:]],
+                cwd=proj_dir,
+                env=env,
+                timeout_sec=timeout_sec,
+            )
+            return {
+                "ok": cp.returncode == 0,
+                "exitCode": cp.returncode,
+                "stdout": cp.stdout.decode("utf-8", "replace"),
+                "stderr": cp.stderr.decode("utf-8", "replace"),
+                "role": default_role,
+            }
+
+        return {"ok": False, "exitCode": 2, "stdout": "", "stderr": f"Unsupported execution kind: {kind}", "role": default_role}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "exitCode": 124, "stdout": "", "stderr": f"Sandbox execution timed out after {timeout_sec}s", "role": default_role}
+    except (PermissionError, ValueError, OSError) as exc:
+        return {"ok": False, "exitCode": 126, "stdout": "", "stderr": str(exc), "error": str(exc), "role": default_role}
+
+
+def create_sandbox_server(
+    host: str,
+    port: int,
+    role: str,
+    workspace_root: Path | str,
+    secret: str,
+) -> ThreadingHTTPServer:
+    ws_path = Path(workspace_root)
+    ws_path.mkdir(parents=True, exist_ok=True)
+    expected_secret = str(secret or "").strip()
+    if len(expected_secret) < 16:
+        raise ValueError("Sandbox server requires a shared secret of at least 16 characters")
+
+    if __package__:
+        from .rpc_http import RpcHandler
+    else:
+        from rpc_http import RpcHandler
+
+    class SandboxHandler(RpcHandler):
+        secret = expected_secret
+        limits = {"/exec": _MAX_BODY_BYTES, "/exec/snapshot": 32 * 1024 * 1024}
+
+        def health(self):
+            ident = _resolve_sandbox_exec_identity()
+            return {
+                "ok": True,
+                "role": role,
+                "service": f"sciauto-{role}-sandbox",
+                "python": sys.version.split()[0],
+                "execUid": ident[0] if ident else (os.geteuid() if hasattr(os, "geteuid") else None),
+            }
+
+        def dispatch(self, payload):
+            if not isinstance(payload, dict):
+                return self.reject(400, "expected_object")
+            if self.path == "/exec/snapshot" and payload.get("kind") not in ("benchmark_case", "bound_typst"):
+                return self.reject(400, "invalid_snapshot_operation")
+            result = execute_sandbox_payload(ws_path, payload, default_role=role)
+            self._send_json(400 if result.get("error") == "invalid_timeout" else 200, result)
+
+    return ThreadingHTTPServer((host, port), SandboxHandler)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default=os.environ.get("SCIAUTO_SANDBOX_BIND", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("SCIAUTO_SANDBOX_PORT", "8765")))
+    parser.add_argument("--role", choices=("science", "typesetter"), default=os.environ.get("SCIAUTO_SANDBOX_ROLE", "science"))
+    parser.add_argument("--workspace", default=os.environ.get("SCIAUTO_SANDBOX_WORKSPACE", "/workspace"))
+    parser.add_argument("--secret-file", default=os.environ.get("SCIAUTO_INTERNAL_RPC_SECRET_FILE", "/run/sciauto-ipc/rpc.secret"))
+    args = parser.parse_args(argv)
+
+    secret = ensure_shared_secret(Path(args.secret_file), wait_seconds=10.0)
+    srv = create_sandbox_server(
+        host=args.host,
+        port=args.port,
+        role=args.role,
+        workspace_root=Path(args.workspace),
+        secret=secret,
+    )
+
+    def _graceful_stop(signum, frame):
+        Thread_stop = srv.shutdown
+        import threading
+
+        threading.Thread(target=Thread_stop, daemon=True).start()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _graceful_stop)
+            except ValueError:
+                pass
+
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

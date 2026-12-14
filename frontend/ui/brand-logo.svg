@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="sciauto-bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F1C36"/>
+      <stop offset="100%" stop-color="#070D1B"/>
+    </linearGradient>
+    <radialGradient id="sciauto-glow" cx="32" cy="32" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#070D1B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sciauto-beam" x1="16" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#sciauto-bg)" stroke="#1E3A5F" stroke-width="1.5"/>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#sciauto-glow)"/>
+  <polygon points="32,10 51.05,21 51.05,43 32,54 12.95,43 12.95,21" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1.8" stroke-linejoin="round"/>
+  <ellipse cx="32" cy="32" rx="20" ry="8.5" transform="rotate(-32 32 32)" stroke="#60A5FA" stroke-opacity="0.58" stroke-width="1.7"/>
+  <path d="M43.5 18.5C33.5 15 20.5 19.5 21.5 27.2C22.4 34.2 41.6 29.8 42.5 36.8C43.5 44.5 30.5 49 20.5 45.5" stroke="url(#sciauto-beam)" stroke-width="4.2" stroke-linecap="round"/>
+  <circle cx="32" cy="10" r="2.4" fill="#7DD3FC"/>
+  <circle cx="51.05" cy="21" r="2.1" fill="#38BDF8"/>
+  <circle cx="12.95" cy="43" r="2.1" fill="#2DD4BF"/>
+  <circle cx="32" cy="54" r="2.4" fill="#2DD4BF"/>
+  <circle cx="32" cy="32" r="5.2" fill="#38BDF8" fill-opacity="0.32"/>
+  <circle cx="32" cy="32" r="2.9" fill="#F8FAFC"/>
+</svg>

@@ -1,0 +1,116 @@
+"""Scope local inference sessions and project only counts from the actual wire body."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
+import json
+import re
+import secrets
+import time
+
+from . import toolpack_router
+
+_active=ContextVar("request_scope",default=None)
+_registry={}
+_lock=Lock()
+
+@contextmanager
+def scope(project,lease,chat,job,model,*,child="",rules="",memory="",files=()):
+    token=secrets.token_hex(24)
+    identity=(str(project.path),json.dumps([lease.sid,lease.generation,chat,child]))
+    scope_order=None
+    if not child and model is not None:
+        with project.transaction(write=True) as db:
+            project.authorize(db,lease,"read")
+            db.execute("CREATE TABLE IF NOT EXISTS context_generations(chat TEXT, actor TEXT, generation INTEGER, seq INTEGER NOT NULL, PRIMARY KEY(chat,actor,generation))")
+            key=(chat,lease.sid,lease.generation)
+            db.execute("INSERT INTO context_generations VALUES(?,?,?,1) ON CONFLICT(chat,actor,generation) DO UPDATE SET seq=seq+1",key)
+            scope_order=db.execute("SELECT seq FROM context_generations WHERE chat=? AND actor=? AND generation=?",key).fetchone()[0]
+    ctx=dict(token=token,model=model,rules=rules,memory=memory,files=files,project=project,lease=lease,chat=chat,job=job,child=child,sequence=0,scope_order=scope_order)
+    with _lock: _registry[token]=identity
+    previous=_active.set(ctx)
+    try:
+        yield
+    finally:
+        _active.reset(previous)
+        with _lock: _registry.pop(token,None)
+
+def token():
+    ctx=_active.get()
+    return ctx["token"] if ctx else ""
+
+def binding(key):
+    with _lock: return _registry.get(key)
+
+def current_sample(job):
+    ctx = _active.get()
+    if ctx and not ctx["child"] and ctx["job"] == job:
+        return ctx.get("sample")
+    return None
+
+
+def sampled(body, *, wire_bytes: int | None = None):
+    ctx=_active.get()
+    if not ctx or not body:return
+    model=ctx["model"]
+    label=getattr(model,"window_label","")
+    match=re.fullmatch(r"([0-9]+)([KM]?)",label or "")
+    window=int(match[1])*{"":1,"K":1000,"M":1000000}[match[2]] if match else None
+    system=body.get("system","")
+    system=system if isinstance(system,str) else json.dumps(system,ensure_ascii=False)
+    rules=ctx["rules"] if ctx["rules"] and ctx["rules"] in system else ""
+    memory=ctx["memory"]
+    files = [f for f in ctx["files"] if isinstance(f,dict)]
+    attached = [f"【附件 {f['name']}】\n{f['text']}" for f in files if f.get("name") and f.get("text")]
+    attachment_bytes = images = 0
+    messages = []
+    memory_seen = False
+    for msg in body.get("messages",[]):
+        item = dict(msg)
+        content = item.get("content")
+        if isinstance(content,str):
+            if memory and content.endswith(memory):
+                content = content[:-len(memory)]
+                memory_seen = True
+            for entry in attached:
+                if entry in content:
+                    content = content.replace(entry,"",1)
+                    attachment_bytes += len(entry.encode())
+            item["content"] = content
+        elif isinstance(content,list):
+            kept = []
+            for block in content:
+                if isinstance(block,dict) and block.get("type")=="image" and block.get("source"):
+                    images += 1
+                else:
+                    kept.append(block)
+            item["content"] = kept
+        messages.append(item)
+    counts=toolpack_router.compute_context_anatomy(model_window=window,system_text=system.replace(rules,"",1) if rules else system,
+        instructions_text=rules,memory_text=memory if memory_seen else "",tools=body.get("tools",()),messages=messages,
+        attachments_bytes=attachment_bytes,image_count=images)
+    ctx["sequence"] += 1
+    counts.update(project=ctx["project"].id, chat=ctx["chat"], generation=ctx["lease"].generation,
+                  sampledAtMs=time.time_ns()//1000000, scopeOrder=ctx["scope_order"], model=body.get("model"),modelWindow=window,windowSource="catalogue" if window else "unknown",
+                  source="sent-request",wireBodyBytes=len(json.dumps(body,ensure_ascii=False).encode()) if wire_bytes is None else int(wire_bytes),requestNumber=ctx["sequence"],
+                  job=ctx["job"],attachedTextBytes=attachment_bytes,imagesSent=images,
+                  imageReferences=sum(str(f.get("name","")).lower().endswith((".png",".jpg",".jpeg",".webp",".gif")) for f in files),
+                  tokenMethod="estimated")
+    if not window:
+        counts.update(utilizationPct=None,shouldAutoCompact=None)
+        for seg in counts["segments"].values():seg["windowPct"]=None
+    ctx["sample"] = counts
+    if not ctx["child"]:
+        project,lease = ctx["project"],ctx["lease"]
+        with project.transaction(write=True) as db:
+            project.authorize(db,lease,"read")
+            db.execute("""CREATE TABLE IF NOT EXISTS context_samples(chat TEXT,actor TEXT,generation INTEGER,
+                         job TEXT,stats TEXT, PRIMARY KEY(chat,actor,generation))""")
+            previous=db.execute("SELECT job,stats FROM context_samples WHERE chat=? AND actor=? AND generation=?",
+                                (ctx["chat"],lease.sid,lease.generation)).fetchone()
+            if previous:
+                old=json.loads(previous[1])
+                if old.get("scopeOrder") and ctx["scope_order"] and old["scopeOrder"]>ctx["scope_order"]:return
+                if previous[0]==ctx["job"]:
+                    counts["requestNumber"]=max(counts["requestNumber"],old.get("requestNumber",0)+1)
+            db.execute("INSERT OR REPLACE INTO context_samples VALUES(?,?,?,?,?)",
+                       (ctx["chat"],lease.sid,lease.generation,ctx["job"],json.dumps(counts)))

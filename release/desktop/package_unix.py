@@ -1,0 +1,204 @@
+"""Package a lightweight platform runtime supporting local Python venv and local Docker self-build."""
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+
+
+def stage(runtime: Path, dest: Path, arch: str) -> str:
+    manifest = json.loads((runtime / "components.json").read_bytes())
+    if manifest["platform"] != "linux/" + arch:
+        raise ValueError("Runtime architecture differs")
+    dest.mkdir(parents=True, exist_ok=True)
+
+    if manifest.get("installerMode") == "local-self-configuring":
+        core_files = [
+            "components.json",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md",
+            "third_party/hacl/CPython-LICENSE",
+            manifest["wheel"],
+            "local_setup.py",
+            "install_runtime.py",
+            ".dockerignore",
+            *[row["dockerfile"] for row in manifest["roles"].values()],
+        ]
+    else:
+        core_files = [
+            "runtime.tsv",
+            "compose.json",
+            "components.json",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md",
+            "third_party/hacl/CPython-LICENSE",
+            *[x["archive"] for x in manifest["images"].values()],
+        ]
+
+    for file in core_files:
+        dst = dest / file
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(runtime / file, dst)
+
+    (dest / "architecture").write_text(arch + "\n", "ascii")
+    shutil.copyfile(HERE / "launch.sh", dest / "launch.sh")
+    (dest / "launch.sh").chmod(0o755)
+    return manifest["version"]
+
+
+def debian_copyright(runtime: Path) -> str:
+    mit = (runtime / "LICENSE").read_text("utf8").strip().splitlines()
+    indented = "\n".join(" " + line if line else " ." for line in mit)
+    manifest_path = runtime / "components.json"
+    is_slim = False
+    if manifest_path.is_file():
+        is_slim = json.loads(manifest_path.read_bytes()).get("installerMode") == "local-self-configuring"
+
+    payload_stanza = (
+        "Files: opt/sciauto/*.whl opt/sciauto/docker-recipe/*\n"
+        "Copyright: 2026 SCIAuto contributors\n"
+        "License: MIT\n"
+        " Comment: Bundled SCIAuto pure-Python runtime wheel and local container build recipes;\n"
+        "  upstream dependency notices for optional local builds are documented in\n"
+        "  /opt/sciauto/THIRD_PARTY_NOTICES.md and THIRD_PARTY_SOURCES.json on the release page.\n\n"
+        if is_slim
+        else "Files: opt/sciauto/*.oci.tar\n"
+        "Copyright: SCIAuto contributors, Debian Project, and respective upstream authors\n"
+        "License: Mixed-Container-Aggregate\n"
+        " Comment: Pre-built isolated OCI container images; see /opt/sciauto/THIRD_PARTY_NOTICES.md,\n"
+        "  THIRD_PARTY_SOURCES.json on the release page, and /usr/share/doc/*/copyright inside each image.\n\n"
+    )
+
+    return (
+        "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
+        "Upstream-Name: sciauto\n"
+        "Source: https://github.com/Frrrrred/SCIAuto\n\n"
+        "Files: *\n"
+        "Copyright: 2026 SCIAuto contributors\n"
+        "License: MIT\n\n"
+        "Files: opt/sciauto/third_party/hacl/*\n"
+        "Copyright: Python Software Foundation and HACL* contributors\n"
+        "License: PSF-2.0-and-Apache-2.0-or-MIT\n"
+        " Comment: Full text installed at /opt/sciauto/third_party/hacl/CPython-LICENSE.\n\n"
+        f"{payload_stanza}"
+        "License: MIT\n"
+        f"{indented}\n"
+    )
+
+
+def linux(runtime: Path, out: Path) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "pkg"
+        version = stage(runtime, root / "opt/sciauto", "amd64")
+        installed_kib = max(1, sum(p.stat().st_size for p in root.rglob("*") if p.is_file()) // 1024)
+        files = {
+            "usr/bin/sciauto": '#!/bin/sh\nexec /opt/sciauto/launch.sh "$@"\n',
+            "usr/share/doc/sciauto/copyright": debian_copyright(runtime),
+            "usr/share/applications/sciauto.desktop": (
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Version=1.0\n"
+                "Name=SCIAuto\n"
+                "Comment=Local scientific research workbench\n"
+                "Exec=/usr/bin/sciauto\n"
+                "Terminal=false\n"
+                "Categories=Science;Education;\n"
+                "Actions=Configure;Stop;\n\n"
+                "[Desktop Action Configure]\n"
+                "Name=Configure SCIAuto Environment\n"
+                "Name[zh_CN]=配置 SCIAuto 本地环境\n"
+                "Exec=/usr/bin/sciauto --configure\n\n"
+                "[Desktop Action Stop]\n"
+                "Name=Stop SCIAuto\n"
+                "Name[zh_CN]=停止 SCIAuto\n"
+                "Exec=/usr/bin/sciauto --stop\n"
+            ),
+            "DEBIAN/control": (
+                f"Package: sciauto\n"
+                f"Version: {version}\n"
+                "Section: science\n"
+                "Priority: optional\n"
+                "Architecture: amd64\n"
+                "Maintainer: SCIAuto contributors <Frrrrred@users.noreply.github.com>\n"
+                f"Installed-Size: {installed_kib}\n"
+                "Depends: xdg-utils\n"
+                "Recommends: python3 (>= 3.11) | docker.io\n"
+                "Description: Local scientific research workbench\n"
+                " Includes a lightweight launcher, bundled runtime wheel, and cloud-independent\n"
+                " local Python / local Docker setup wizard.\n"
+            ),
+        }
+        for name, body in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body, "utf8")
+        for path in root.rglob("*"):
+            if path.is_dir():
+                path.chmod(0o755)
+            else:
+                path.chmod(0o755 if path.name in ("launch.sh", "sciauto") else 0o644)
+        subprocess.run(
+            ["dpkg-deb", "--root-owner-group", "-Zxz", "--build", str(root), str(out / ("sciauto_" + version + "_amd64.deb"))],
+            check=True,
+        )
+
+
+def mac(runtime: Path, out: Path, sign: str | None) -> None:
+    if sys.platform != "darwin" or os.uname().machine != "arm64":
+        raise SystemExit("Build the macOS disk image on an Apple Silicon Mac.")
+    with tempfile.TemporaryDirectory() as tmp:
+        staging = Path(tmp) / "image"
+        app = staging / "SCIAuto.app"
+        contents = app / "Contents"
+        version = stage(runtime, contents / "Resources", "arm64")
+        exe = contents / "MacOS/SCIAuto"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text(
+            '#!/bin/sh\nroot=$(CDPATH= cd -- "$(dirname -- "$0")/../Resources" && pwd)\nexec "$root/launch.sh" "$@"\n',
+            "utf8",
+        )
+        exe.chmod(0o755)
+        with (contents / "Info.plist").open("wb") as f:
+            plistlib.dump(
+                dict(
+                    CFBundleIdentifier="io.github.frrrrred.sciauto.desktop",
+                    CFBundleName="SCIAuto",
+                    CFBundleDisplayName="SCIAuto",
+                    CFBundleExecutable="SCIAuto",
+                    CFBundlePackageType="APPL",
+                    CFBundleShortVersionString=version,
+                    CFBundleVersion=version,
+                    LSMinimumSystemVersion="13.0",
+                ),
+                f,
+            )
+        if sign:
+            subprocess.run(["codesign", "--force", "--options", "runtime", "--timestamp", "--sign", sign, str(app)], check=True)
+            subprocess.run(["codesign", "--verify", "--strict", str(app)], check=True)
+        (staging / "Applications").symlink_to("/Applications")
+        dmg = out / ("SCIAuto-" + version + "-macos-arm64.dmg")
+        subprocess.run(
+            ["hdiutil", "create", "-fs", "HFS+", "-format", "UDZO", "-volname", "SCIAuto", "-srcfolder", str(staging), str(dmg)],
+            check=True,
+        )
+        subprocess.run(["hdiutil", "verify", str(dmg)], check=True)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("target", choices=["linux", "mac"])
+    p.add_argument("--runtime", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--sign")
+    a = p.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    if a.target == "linux":
+        linux(a.runtime, a.out)
+    else:
+        mac(a.runtime, a.out, a.sign)

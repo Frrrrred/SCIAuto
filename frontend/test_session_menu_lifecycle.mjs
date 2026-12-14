@@ -1,0 +1,207 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {registerHooks} from "node:module";
+import {h,loadShell,mount,tick} from "./tests/shell_dom.mjs";
+import {ChatState} from "./ui/chat-state.mjs";
+
+const [{ResearchComposerDock}]=await loadShell("components/shell-chrome.js");
+// Render the full compatibility template at its real file URL. Only adapt its generated imports.
+const runtime=new URL("./open_shell/jsx-runtime.js",import.meta.url).href;
+const shims={
+  "./sciauto-jsx-runtime.js":`export {n} from "${runtime}"; export const t=()=>({})`,
+  "./dropdown-menu-Dargi7P8.js":`
+    import {n} from "${runtime}";
+    const h=n().createElement;
+    export const t="section", hTrigger="button", r="div", f="div", m="strong", a="button", p="div", l="button";
+    export {hTrigger as h};
+    export function c({children,onValueChange}) {
+      return h("div",null,[children].flat(Infinity).map(item=>h("button",{
+        key:item.key,disabled:item.props.disabled,"data-value":item.props.value,
+        onClick:()=>onValueChange(item.props.value)},item.children)));
+    }
+  `,
+  "./sciauto-tool-permissions.js":"export const resolveEffectivePreset=data=>data.preset",
+};
+const aliases={"./sciauto-use-read.js":"./ui/use-read.js","./sciauto-prose-craft.js":"./ui/prose-craft.js",
+  "./sciauto-icons.js":"./ui/icons.js","./sciauto-button-primitive.js":"./open_shell/button-primitive.js",
+  "./sciauto-model-icon.js":"./open_shell/button-primitive.js"};
+const hooks=registerHooks({resolve(id,ctx,next){
+  if(aliases[id])return {url:new URL(aliases[id],import.meta.url).href,shortCircuit:true};
+  if(shims[id])return {url:"data:text/javascript,"+encodeURIComponent(shims[id]),shortCircuit:true};
+  return next(id,ctx);
+}});
+const {SessionMenu}=await import("./ui/session-menu.in.js").finally(()=>hooks.deregister());
+
+const items=[{id:"a",label:"Primary",window:120000},{id:"b",label:"Reviewer"}];
+async function restored(t, request, settings={}) {
+  const {root,box,find}=mount(t);
+  const chat=new ChatState({id:"one",project:"p",model:"a",options:{mode:"research",effort:"high"}},false,
+    request,()=>{},()=>{});
+  chat.catalog={version:"v",items};
+  const draw=async(next=chat)=>{root.render(h(SessionMenu,{chat:next,...settings}));await tick();};
+  await draw();
+  return {chat,draw,box,choice:id=>find("data-value",id)};
+}
+
+test("a failed mode change preserves the current execution flags and exposes the backend error",async t=>{
+  const ui=await restored(t,async op=>{if(op==="options")throw Error("connection lost");return {};});
+  ui.choice("cluster").fire("click");await tick();
+  assert.equal(ui.chat.notice,"connection lost");
+  assert.equal(Boolean(ui.chat.clusterMode),false);
+});
+
+test("a second mode click or a late save cannot set flags after changing session",async t=>{
+  const wait=Promise.withResolvers();
+  let count=0;
+  const ui=await restored(t,async op=>{if(op!=="options")return {};count++;return wait.promise;});
+  ui.choice("delegate").fire("click");
+  ui.choice("cluster").fire("click");
+  await ui.draw({...ui.chat,scope:{project:"p",chat:"two"}});
+  wait.resolve({options:{mode:"research",effort:"high"}});await tick();
+  assert.equal(count,1);
+  assert.equal(Boolean(ui.chat.clusterMode||ui.chat.delegateMode),false);
+});
+
+test("restored template handles missing connector metadata and limits reviewer choices",async t=>{
+  const ui=await restored(t,async()=>({canProbe:true,items:[null,{}, {name:"Tool",version:"tool1",config:{type:"sse"}}]}));
+  assert.match(ui.box.textContent,/120k/);
+  assert.equal(ui.choice("a"),undefined);
+  ui.choice("b").fire("click");assert.equal(ui.chat.reviewerMode,"b");
+  ui.choice("tool1").fire("click");assert.deepEqual(ui.chat.researchConnector,{name:"Tool",version:"tool1"});
+});
+
+test("restored mode changes wait for the saved wire mode, leaving other settings intact",async t=>{
+  const ui=await restored(t,async(op,args)=>op==="options"?{options:args.options}:{});
+  ui.choice("delegate").fire("click");await tick();
+  assert.equal(ui.chat.delegateMode,true);assert.equal(ui.chat.clusterMode,false);
+  await ui.draw();
+  ui.choice("plan").fire("click");await tick();
+  assert.deepEqual(ui.chat.session.options,{mode:"plan",effort:"high"});
+  assert.equal(ui.chat.delegateMode,false);
+});
+
+async function dock(t,props={}) {
+  const {root,find}=mount(t);
+  const draw=async(sessionId="chat")=>{
+    root.render(h("section",null,h(ResearchComposerDock,{draft:"",agentMode:"dual",projectId:"p",sessionId,
+      writable:true,sessionModel:"a",catalog:{items},...props})));
+    await tick();
+  };
+  await draw();
+  find("data-composer-session-options-trigger","true").fire("click");await tick();
+  return {draw,find};
+}
+
+test("open composer excludes its primary from reviewers and closes options on session change",async t=>{
+  const ui=await dock(t);
+  assert.equal(ui.find("data-session-opt-reviewer","a"),undefined);
+  assert.ok(ui.find("data-session-opt-reviewer","b"));
+  await ui.draw("other");
+  assert.equal(ui.find("data-composer-popover","session-options"),undefined);
+});
+
+test("fixed effort is respected when only the model row carries the capability",async t=>{
+  const ui=await dock(t,{catalog:{items:[{id:"a",supportsEffort:false}]}});
+  assert.equal(ui.find("data-session-opt-effort","default").attrs["data-active"],"true");
+  assert.ok("disabled" in ui.find("data-session-opt-effort","max").attrs);
+});
+
+test("read-only sessions cannot change agent, reviewer, effort or tool policy",async t=>{
+  const ui=await dock(t,{writable:false});
+  for(const [kind,value] of [["agent","single"],["reviewer","b"],["effort","high"],["perm","ask"]])
+    assert.ok("disabled" in ui.find("data-session-opt-"+kind,value).attrs,kind);
+});
+
+const [{saveSessionOptions,resolveReviewerModel}]=await loadShell("api/turn-submit.js");
+test("an independent reviewer never silently resolves to the primary model",()=>{
+  assert.equal(resolveReviewerModel("a",{items},"a","dual"),"b");
+  assert.equal(resolveReviewerModel("a",{items:[items[0]]},"a","dual"),null);
+  assert.equal(resolveReviewerModel("a",{items},"","single"),null);
+});
+function fixture(request) {
+  const patches=[],active={current:true};
+  const context={req:request,store:{patch:x=>patches.push(x)},curPid:"p",curCid:"c",session:{model:"a",options:{mode:"plan",effort:"high"}},
+    writable:true,ownsSelection:()=>active.current,canUseCatalog:()=>true,catalog:{version:"v",items},
+    lock:{current:null},loadSession:()=>patches.push("reload")};
+  return {context,patches,active};
+}
+test("open settings only publish one matching save and ignore delayed responses",async()=>{
+  for(const failed of [false,true]){
+    const wait=Promise.withResolvers(),requests=[];
+    const {context,patches,active}=fixture((op,args)=>{requests.push(args);return wait.promise;});
+    const saving=saveSessionOptions(context,{effort:"low"},{effortLevel:"low"});
+    await saveSessionOptions(context,{effort:"max"},{effortLevel:"max"});
+    assert.equal(requests.length,1);
+    assert.deepEqual(requests[0].options,{mode:"plan",effort:"low"});
+    active.current=false;
+    if(failed)wait.reject(Error("old error"));else wait.resolve({options:requests[0].options});
+    await saving;
+    assert.deepEqual(patches,[]);
+  }
+});
+test("unconfirmed or failed saves preserve settings and a retry can succeed",async()=>{
+  let attempt=0;
+  const {context,patches}=fixture(async(op,args)=>{
+    if(!attempt++)throw Error("failed");
+    return attempt===2?{options:{mode:"plan"}}:{options:args.options};
+  });
+  for(let i=0;i<3;i++)await saveSessionOptions(context,{mode:"research"},{agentMode:"dual"});
+  assert.ok(patches[0].errorBanner);
+  assert.ok(patches[1].errorBanner);
+  assert.deepEqual(patches.slice(2),[{agentMode:"dual"},"reload"]);
+});
+
+test("home mode and permission choices preserve synchronous setters, typography, and effort",async t=>{
+  const changes=[];
+  const permissionControl={preset:"ask",onSelectPreset:preset=>changes.push(preset)};
+  const ui=await restored(t,async()=>({}),{permissionControl});
+  const home={...ui.chat,configure:options=>changes.push(options),
+    setDelegateMode:flag=>changes.push(["delegate",flag]),
+    setClusterMode:flag=>changes.push(["cluster",flag]),
+    setReviewerMode:mode=>changes.push(["reviewer",mode])};
+  await ui.draw(home);
+  ui.choice("cluster").fire("click");await tick();
+  ui.choice("auto_edit").fire("click");
+  ui.choice("b").fire("click");
+  ui.choice("serif").fire("click");await tick();
+  assert.match(ui.box.textContent,/学术衬线/);
+  ui.choice("low").fire("click");
+  assert.deepEqual(changes,[{mode:"research",effort:"high"},["delegate",false],["cluster",true],
+    "auto_edit",["reviewer","b"],{mode:"research",effort:"low"}]);
+});
+
+test("read-only and stale catalog settings cannot send writes",async()=>{
+  const {context,patches}=fixture(()=>assert.fail("should not request options"));
+  context.writable=false;
+  await saveSessionOptions(context,{effort:"low"},{effortLevel:"low"});
+  assert.deepEqual(patches,[]);
+  context.writable=true;
+  context.canUseCatalog=()=>false;
+  await saveSessionOptions(context,{effort:"low"},{effortLevel:"low"});
+  assert.match(patches[0].errorBanner,/模型目录/);
+  context.curCid="";
+  await saveSessionOptions(context,{effort:"low"},{effortLevel:"low"});
+  assert.deepEqual(patches[1],{effortLevel:"low"});
+});
+
+
+test("explicit reviewer survives only while present in the model directory",()=>{
+  assert.equal(resolveReviewerModel("a",{items},"b","multi"),"b");
+  assert.equal(resolveReviewerModel("a",{items},"retired","multi"),null);
+});
+
+test("an absent saved option never enables a local mode or leaks a JavaScript exception",async t=>{
+  const ui=await restored(t,async op=>op==="options"?{options:null}:{});
+  ui.choice("cluster").fire("click");await tick();
+  assert.equal(Boolean(ui.chat.clusterMode),false);
+  assert.doesNotMatch(ui.chat.notice,/null|undefined|TypeError/);
+});
+test("queued and empty prompts do not touch the workbench store",async()=>{
+  const {dispatchWorkbenchPrompt}=await import("./open_shell/api/turn-submit.js");
+  const {draftKey}=await import("./open_shell/store/draft-store.js");
+  for(const [rawText,curPid,sendingKeys] of [["","p",[]],["draft","",[]],["draft","p",[draftKey("p","c")]]]){
+    const patches=[];
+    await dispatchWorkbenchPrompt({curPid,curCid:"c",rawText,store:{getSnapshot:()=>({sendingKeys}),patch:state=>patches.push(state)}});
+    assert.equal(patches.length,0);
+  }
+});

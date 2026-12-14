@@ -1,0 +1,68 @@
+name: Promote frozen release
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_id:
+        description: Immutable candidate artifact ID from the successful build and installation run
+        required: true
+        type: string
+      source_commit:
+        description: Full accepted Git commit
+        required: true
+        type: string
+      manifest_sha256:
+        description: Accepted SHA-256 of release.json
+        required: true
+        type: string
+
+concurrency:
+  group: frozen-release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ARTIFACT_ID: ${{ inputs.artifact_id }}
+      SOURCE_COMMIT: ${{ inputs.source_commit }}
+      MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bind the accepted artifact to the successful candidate workflow
+        id: origin
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
+          jq -e --arg commit "$SOURCE_COMMIT" '.name=="candidate" and .expired==false and .workflow_run.head_sha==$commit' "$RUNNER_TEMP/artifact.json"
+          run_id=$(jq -er '.workflow_run.id' "$RUNNER_TEMP/artifact.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" |
+            jq -e --arg commit "$SOURCE_COMMIT" --arg repo "$GITHUB_REPOSITORY" '.path==".github/workflows/ci-and-ghcr.yml" and .head_sha==$commit and .head_repository.full_name==$repo and .event=="workflow_dispatch" and .status=="completed" and .conclusion=="success"'
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ inputs.artifact_id }}
+          run-id: ${{ steps.origin.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          merge-multiple: true
+          path: dist-set
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Preflight, transfer missing content and read back published bytes
+        run: python3 -m release.promotion promote dist-set --repository "$GITHUB_REPOSITORY" --commit "$SOURCE_COMMIT" --manifest-sha256 "$MANIFEST_SHA" --journal "$RUNNER_TEMP/promotion.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: promotion-progress-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/promotion.json
+          if-no-files-found: ignore

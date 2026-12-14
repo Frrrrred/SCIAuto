@@ -1,0 +1,26 @@
+[
+  {
+    "file": "embedding.onnx",
+    "size": 28281165,
+    "sha256": "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+  },
+  {
+    "file": "segmentation.tar.bz2",
+    "size": 10918585,
+    "sha256": "615761e980be1688da0ef81618c056134d63aa55ea0a5f1494c47393b9398eab",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-reverb-diarization-v1.tar.bz2"
+  },
+  {
+    "file": "sherpa_onnx-2.0.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    "size": 4629721,
+    "sha256": "47375cbb646f9514fb352c0c68154d787d7d4a3cefd4a90c3bc2918a35eba8fb",
+    "url": "https://files.pythonhosted.org/packages/91/2f/7a7d02059f0646255b89a3c23b094f28c86b1cdd2af009738cfba3a6da9e/sherpa_onnx-2.0.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+  },
+  {
+    "file": "sherpa_onnx_core-2.0.2-py3-none-manylinux2014_x86_64.whl",
+    "size": 10930299,
+    "sha256": "ce8ebd70fa5fe887991bccaacaa86fc21ae64c843b7db4e76c7950695265895e",
+    "url": "https://files.pythonhosted.org/packages/ac/b1/74a7a5eea77de5d9c2d5a508b27e6d1cc16ff188c31554d014c191f883d2/sherpa_onnx_core-2.0.2-py3-none-manylinux2014_x86_64.whl"
+  }
+]

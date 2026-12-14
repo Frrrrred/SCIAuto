@@ -1,0 +1,37 @@
+ARG PYTHON_BASE=python:3.12-slim
+FROM ${PYTHON_BASE} AS paper-runtime
+
+LABEL org.opencontainers.image.title="SCIAuto Research MCP"
+LABEL org.opencontainers.image.description="Unified multi-source academic search, DOI/BibTeX verification, and integrity audit MCP sidecar (MIT License)"
+LABEL org.opencontainers.image.licenses="MIT"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=2 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --no-cache-dir --only-binary=:all: pypdf==5.9.0
+
+RUN useradd -m -u 1000 -s /bin/bash sciauto \
+    && mkdir -p /app /run/sciauto-ipc \
+    && chown sciauto:sciauto /run/sciauto-ipc
+
+FROM paper-runtime AS paper-mcp
+WORKDIR /app
+COPY pyproject.toml LICENSE THIRD_PARTY_NOTICES.md /app/
+COPY sciauto /app/sciauto
+COPY workbench /app/workbench
+COPY release /app/release
+COPY docker /app/docker
+RUN chown -R root:root /app && chmod -R go-w /app
+
+USER sciauto
+EXPOSE 8766
+
+HEALTHCHECK --interval=25s --timeout=4s --start-period=6s --retries=3 \
+    CMD ["python3", "-c", "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8766/healthz', timeout=3)"]
+
+CMD ["python3", "-B", "-m", "workbench.research_mcp_server", "--bind", "0.0.0.0", "--http-port", "8766"]

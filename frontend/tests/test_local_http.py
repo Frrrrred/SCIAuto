@@ -1,0 +1,256 @@
+import http.client
+import json
+from pathlib import Path
+import tempfile
+import socket
+import os
+from threading import Thread
+from unittest.mock import patch, MagicMock
+from contextlib import redirect_stdout
+from io import StringIO, BytesIO
+import sys
+import unittest
+
+from local_backend import Library
+import local_server
+from local_host_worker import MediumOffline, WorkerFailure
+from local_server import server_for, WorkbenchHandler
+
+
+class DesktopHTTPTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        site = root / "site"
+        site.mkdir()
+        (site / "index.html").write_text("fixture")
+        library = Library(root / "projects", [])
+        self.server, launch = server_for(site, library)
+        self.assertGreater(self.server.server_port,1024)
+        self.enterContext(self.server)
+        Thread(target=self.server.serve_forever, kwargs={"poll_interval":0.01},daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+        self.origin, key = launch.split("/#")
+        self.headers = {"Origin":self.origin, "Authorization":"Bearer "+key, "Content-Type":"application/json"}
+
+    def request(self, method, path, data=None, **headers):
+        connection = http.client.HTTPConnection(*self.server.server_address)
+        try:
+            connection.request(method, path, None if data is None else json.dumps(data), self.headers | headers)
+            reply = connection.getresponse()
+            body = reply.read()
+            return reply.status, json.loads(body) if reply.getheader("Content-Type","").startswith("application/json") else None
+        finally:
+            connection.close()
+
+    def test_reload_open_shell_sections_serves_only_known_pages(self):
+        sections = ("models", "environment", "rules", "connectors", "imports", "discover",
+                    "runtime", "tickets", "about", "providers", "instructions", "general", "skills", "agents")
+        for path in ["/hosts/ssh", "/settings/environment?desktop=1", *("/settings/" + s for s in sections)]:
+            with self.subTest(path=path):
+                self.assertEqual(200, self.request("GET", path, Accept="text/html")[0])
+        for path in ("/settings/unknown", "/settings/models/extra", "/hosts/other", "/settings/../models"):
+            with self.subTest(path=path):
+                self.assertEqual(404, self.request("GET", path, Accept="text/html")[0])
+
+    def test_small_json_fits_one_write_and_large_json_stays_separate(self):
+        from socketserver import _SocketWriter
+
+        write = _SocketWriter.write
+        for size, expected_writes in ((16383, 1), (16384, 1), (16385, 2)):
+            with self.subTest(size=size):
+                value = "x" * (size - 2)
+                self.server.routes["/local/projects"] = (lambda: value, ())
+                chunks = []
+
+                def capture(stream, data):
+                    chunks.append(bytes(data))
+                    return write(stream, data)
+
+                with patch.object(_SocketWriter, "write", capture):
+                    self.assertEqual((200, value), self.request("POST", "/local/projects", {}))
+                head, body = b"".join(chunks).split(b"\r\n\r\n", 1)
+                self.assertIn(f"Content-Length: {size}".encode(), head.split(b"\r\n"))
+                self.assertEqual(json.dumps(value).encode(), body)
+                self.assertEqual(expected_writes, len(chunks))
+                if expected_writes == 2:
+                    self.assertEqual(body, chunks[-1])
+
+    def test_large_chinese_transcript_roundtrips_without_ascii_expansion(self):
+        value = [{"content":"科研记录与数值校验。" * 4000, "label":"🔬"}]
+        self.server.routes["/local/projects"] = (lambda: value, ())
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=4)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/local/projects", b"{}", self.headers)
+        response = conn.getresponse()
+        raw = response.read()
+        self.assertEqual(json.loads(raw), value)
+        self.assertEqual(int(response.getheader("Content-Length")), len(raw))
+        self.assertLessEqual(len(raw), len(json.dumps(value, ensure_ascii=False).encode()))
+
+    def test_reject_duplicate_single_value_headers(self):
+        for key in ("Host", "Origin", "Authorization", "Content-Type"):
+            with self.subTest(key=key):
+                conn = http.client.HTTPConnection(*self.server.server_address, timeout=4)
+                self.addCleanup(conn.close)
+                conn.putrequest("POST", "/local/projects")
+                for k, v in self.headers.items():
+                    conn.putheader(k, v)
+                conn.putheader(key, self.headers.get(key, self.origin[7:]))
+                conn.putheader("Content-Length", "2")
+                conn.endheaders(b"{}")
+                self.assertEqual(conn.getresponse().status, 400)
+
+    def test_only_authenticated_quit_ends_service(self):
+        self.assertEqual(403,self.request("POST","/local/quit",{},Authorization="wrong")[0])
+        self.assertEqual(200,self.request("POST","/local/projects",{})[0])
+        self.assertEqual((200,{"closing":True}),self.request("POST","/local/quit",{}))
+        self.assertTrue(self.server.closing.wait(1))
+
+    def test_project_flow_checks_real_user_and_stored_session(self):
+        status, p = self.request("POST","/local/create",{"name":"研究"})
+        self.assertEqual(200,status)
+        status, chat = self.request("POST","/local/new-chat",{"project":p["id"]})
+        self.assertEqual(200,status)
+        self.assertEqual((200,{"id":chat["id"],"project":p["id"],"messages":[]}),
+                         self.request("POST","/local/history",{"project":p["id"],"chat":chat["id"]}))
+        self.assertEqual(409,self.request("POST","/local/create",{"name":"研究"})[0])
+        self.assertEqual(404,self.request("POST","/local/open",{"project":"missing"})[0])
+
+    def test_server_rejects_cross_origin_wrong_window_and_caller_identity(self):
+        for headers in ({"Origin":"http://elsewhere.invalid"},{"Authorization":"Bearer wrong"},{"Host":"elsewhere.invalid"}):
+            self.assertEqual(403,self.request("POST","/local/projects",{},**headers)[0])
+        self.assertEqual(400,self.request("POST","/local/projects",{"sid":"caller"})[0])
+        self.assertEqual(400,self.request("POST","/local/projects",{},**{"Content-Type":"text/plain"})[0])
+
+    def test_subagent_route_preserves_long_escaped_prompt_and_conflict(self):
+        from test_subagents import fields
+        data={"project":None,"filename":None,"version":None,"fields":fields()|{"prompt":"图"*50000}}
+        status,entry=self.request("POST","/local/save-subagent",data)
+        self.assertEqual(200,status)
+        status,rows=self.request("POST","/local/subagents",{"project":None})
+        self.assertEqual(200,status,rows.get("error"))
+        self.assertEqual([],rows["skills"])
+        self.assertEqual(data["fields"]["prompt"],rows["items"][0]["prompt"])
+        original={"project":None,"filename":entry["filename"],"version":entry["version"]}
+        edit=original|{"fields":fields("更新档案")}
+        status,updated=self.request("POST","/local/save-subagent",edit)
+        self.assertEqual(200,status)
+        self.assertNotEqual(entry["version"],updated["version"])
+        self.assertEqual(409,self.request("POST","/local/save-subagent",edit)[0])
+        self.assertEqual(409,self.request("POST","/local/delete-subagent",original)[0])
+        status,rows=self.request("POST","/local/subagents",{"project":None})
+        self.assertEqual(200,status)
+        self.assertEqual([updated],rows["items"])
+        self.assertEqual(200,self.request("POST","/local/delete-subagent",original|{"version":updated["version"]})[0])
+
+    def test_stalled_download_releases_the_file_and_server_thread(self):
+        _,project=self.request("POST","/local/create",{"name":"下载退出"})
+        path=Path(project["workdir"])/"large.bin"
+        with path.open("wb") as stream:stream.truncate(32<<20)
+        _,members=self.request("POST","/local/members",{"project":project["id"],"path":""})
+        client=http.client.HTTPConnection(*self.server.server_address,timeout=5)
+        self.addCleanup(client.close)
+        client.connect()
+        client.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4096)
+        with patch.object(local_server,"WRITE_TIMEOUT",0.5):
+            client.request("POST","/local/host-download",json.dumps({"project":project["id"],"item":members["items"][0]}),self.headers)
+            response=client.getresponse()
+            self.addCleanup(response.close)
+            self.assertEqual((response.status,int(response.headers["Content-Length"])),(200,32<<20))
+            self.server.shutdown()
+            closer=Thread(target=self.server.server_close)
+            closer.start()
+            closer.join(timeout=4)
+            self.assertFalse(closer.is_alive())
+            os.rename(path,path.with_name("已释放.bin"))
+
+    def test_host_open_accepts_only_the_project_and_preserves_refusals(self):
+        _, project = self.request("POST","/local/create",{"name":"主机工程"})
+        route="/local/host-open"
+        data={"project":project["id"]}
+        self.assertEqual(403,self.request("POST",route,data,Authorization="Bearer wrong")[0])
+        for extra in ({"sid":"caller"},{"path":"C:/other"},{"worker_release":"other"}):
+            self.assertEqual(400,self.request("POST",route,data|extra)[0])
+        self.assertEqual(404,self.request("POST",route,{"project":"unknown"})[0])
+        library=self.server.routes[route][0].__self__
+        for error,expected in [(MediumOffline(),200),(PermissionError(),403),(WorkerFailure(),503)]:
+            with patch.object(library,"host_reader",side_effect=error):
+                status,result=self.request("POST",route,data)
+                self.assertEqual(expected,status)
+                if status==200:self.assertEqual({"state":"offline"},result["worker"])
+                else:self.assertNotIn("worker",result)
+
+    def test_removed_routes_are_absent_and_local_deep_links_work(self):
+        for name in ("login","register","update","recharge","subscribe","billing"):
+            self.assertEqual(404,self.request("GET","/"+name)[0])
+            self.assertEqual(404,self.request("POST","/local/"+name,{})[0])
+        url="/project/"+32*"1"+"/chat/"+32*"2"
+        self.assertEqual(200,self.request("GET",url,Accept="text/html")[0])
+        self.assertEqual(200,self.request("GET","/",Accept="text/html")[0])
+
+    def test_request_size_limit(self):
+        for length in (-1,0,1,2,2049,2048):
+            handler=object.__new__(WorkbenchHandler)
+            handler.path="/local/projects"
+            from email.message import Message
+            handler.headers=Message()
+            handler.headers["Content-Type"]="application/json"
+            handler.headers["Content-Length"]=str(length)
+            handler.rfile=BytesIO(b"{}".ljust(2049))
+            if length in (2,2048):
+                self.assertEqual([],handler.arguments(()))
+            else:
+                with self.assertRaises(ValueError):
+                    handler.arguments(())
+
+    def test_ambiguous_json_never_reaches_a_route(self):
+        for payload in (b'{"op":"enable","op":"disable"}', b'{"op":"enable","extra":1}',
+                        b'{"op":NaN}', b'{"op":' + b'['*995 + b']'*995 + b'}'):
+            with self.subTest(payload=payload[:38]):
+                conn = http.client.HTTPConnection(*self.server.server_address, timeout=4)
+                self.addCleanup(conn.close)
+                conn.request("POST","/safe-mode",payload,self.headers)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status,400)
+                self.assertTrue(json.loads(resp.read())["error"])
+        for raw in (b'{"query":"first","query":"second"}', b'{"query": Infinity}'):
+            handler = object.__new__(WorkbenchHandler)
+            from email.message import Message
+            handler.path = "/local/navigation"
+            handler.headers = Message()
+            handler.headers["Content-Type"] = "application/json"
+            handler.headers["Content-Length"] = str(len(raw))
+            handler.rfile = BytesIO(raw)
+            with self.assertRaises(ValueError):
+                handler.arguments(("query",))
+
+    def test_noninteractive_launcher_reports_only_its_window_url(self):
+        server=MagicMock()
+        server.serve_forever.side_effect=KeyboardInterrupt
+        with patch.object(sys,"argv",["local_server","--no-browser"]), patch.object(local_server,"Library"), \
+             patch.object(local_server.local_assets,"build"), patch.object(local_server,"server_for",return_value=(server,"test-window")) as start, \
+             redirect_stdout(StringIO()) as output:
+            local_server.main()
+        self.assertEqual("test-window",output.getvalue().strip())
+        self.assertIsNone(start.call_args.args[-1])
+
+    def test_browser_origin_reopens_on_the_same_port_and_live_windows_are_isolated(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            library=Library(root/"projects",[])
+            with local_server.desktop_socket(root,library,None) as first:
+                port=first.server_port
+                with local_server.desktop_socket(root,library,None) as second:
+                    self.assertNotEqual(port,second.server_port)
+            with local_server.desktop_socket(root,library,None) as reopened:
+                self.assertEqual(port,reopened.server_port)
+
+    def test_ego_launcher_keeps_the_window_secret_off_the_command_line(self):
+        process = MagicMock()
+        with patch.object(local_server.subprocess,"Popen",return_value=process) as start:
+            self.assertIs(process,local_server.open_ego("http://127.0.0.1:1234/#window-secret"))
+        self.assertEqual(["ego-browser","nodejs"],start.call_args.args[0])
+        script = process.stdin.write.call_args.args[0]
+        self.assertIn(b"SCIAuto 1234",script)
+        self.assertIn(b"/#window-secret",script)
+        self.assertIn(b"finish({keep:['p1']})",script)

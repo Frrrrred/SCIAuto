@@ -1,0 +1,215 @@
+{
+  "planId": "sciauto-r22-remediation",
+  "revision": 1,
+  "items": [
+    {
+      "id": "S1.1",
+      "stage": "阶段1 · 意图路由",
+      "title": "工具包意图路由与只增不减粘性挂载",
+      "symbol": "workbench.toolpack_router:mount_intent_packs",
+      "caller": "workbench/turns.py:configure"
+    },
+    {
+      "id": "S1.2",
+      "stage": "阶段1 · 前缀目录",
+      "title": "技能索引内置工具包简介（<=1500 字符）与 20 源描述",
+      "symbol": "workbench.toolpack_router:build_toolpack_catalog",
+      "caller": "workbench/skill_router.py:build_compact_skill_index"
+    },
+    {
+      "id": "S1.3",
+      "stage": "阶段1 · 规划引擎包",
+      "title": "截稿倒排 / 9维学者评估 / 评测集审计 / 轨迹评测 / 单变量实验台账",
+      "symbol": "workbench.research_planning_pack:record_experiment",
+      "agentTools": [
+        "sciauto_submission_planner",
+        "sciauto_scholar_evaluate",
+        "sciauto_benchmark_design_audit",
+        "sciauto_trajectory_bench",
+        "sciauto_experiment_ledger"
+      ]
+    },
+    {
+      "id": "S2.1",
+      "stage": "阶段2 · 深度调研",
+      "title": "跨独立来源核验（corroborated/contradicted/single_source）+ 可选逐句撰写核验",
+      "symbol": "workbench.integrity_gates:assess_independent_corroboration",
+      "caller": "workbench/deep_research_pipeline.py:run_deep_research_synthesis",
+      "agentTools": ["sciauto_deep_research"]
+    },
+    {
+      "id": "S3.1",
+      "stage": "阶段3 · 实时主链路",
+      "title": "只读分析工具能力登记与免逐次确认单一真源（READ_ONLY_ANALYSIS）",
+      "symbol": "workbench.tool_capabilities:READ_ONLY_ANALYSIS",
+      "caller": "workbench/models.py:is_plan_mode_safe_tool"
+    },
+    {
+      "id": "S4.01",
+      "stage": "阶段4 · B站3 找 idea",
+      "title": "机制×任务×假设近邻矩阵、未核验标记与 A+B 缝合风险检测",
+      "symbol": "workbench.neighbour_matrix:build_neighbour_matrix",
+      "caller": "workbench/integrity_review_pack.py:_h_neighbours",
+      "agentTools": ["sciauto_neighbour_matrix"]
+    },
+    {
+      "id": "S4.02",
+      "stage": "阶段4 · B站2 十大误区",
+      "title": "润色前定量证据缺口门禁（EVIDENCE_GAPS_BEFORE_POLISH）",
+      "symbol": "workbench.release_gate:find_evidence_gaps",
+      "caller": "workbench/academic_deliverables.py:_tool_humanize_prose",
+      "agentTools": ["sciauto_humanize_prose"]
+    },
+    {
+      "id": "S4.03",
+      "stage": "阶段4 · B站4 自证 idea",
+      "title": "7 类方法-贡献对齐、测试集重复评估污染审计、5 态就绪结论与任务关键路径",
+      "symbol": "workbench.release_gate:check_contribution_alignment",
+      "caller": "workbench/release_gate.py:_audit_contributions",
+      "agentTools": ["sciauto_release_gate", "sciauto_submission_planner"]
+    },
+    {
+      "id": "S4.04",
+      "stage": "阶段4 · PDF1 论文重编译",
+      "title": "arXiv 术语锁定翻译经 sciauto-typesetter 编译 PDF（不可达时显式报错）",
+      "symbol": "workbench.mcp_providers.arxiv_tex_translator:_compile_translated_pdf",
+      "caller": "workbench/research_mcp_server.py:dispatch_research_mcp_tool"
+    },
+    {
+      "id": "S4.05",
+      "stage": "阶段4 · PDF2 双视角止损",
+      "title": "双视角 <60% 置信度接入实时熔断器与前端切换备选方案止损卡",
+      "symbol": "workbench.integrity_review_pack:_h_dual_view",
+      "caller": "workbench/research_turn.py:run",
+      "frontendCheck": {
+        "file": "frontend/open_shell/gates/circuit-breaker-gate.js",
+        "token": "data-dual-view-stoploss"
+      },
+      "agentTools": ["sciauto_dual_view_diagnosis"]
+    },
+    {
+      "id": "S4.06",
+      "stage": "阶段4 · academic-skills",
+      "title": "AI 使用声明生成与子智能体 data_access_level（none/metadata/full）强制隔离",
+      "symbol": "workbench.parallel_subagents:resolve_data_access_level",
+      "caller": "workbench/parallel_subagents.py:run_single_subagent",
+      "agentTools": ["sciauto_ai_disclosure", "sciauto_delegate_subagent"]
+    },
+    {
+      "id": "S4.07",
+      "stage": "阶段4 · ECC 系统综述",
+      "title": "题摘→全文→纳入三阶漏斗、逐条排除原因与预印本出版状态标注",
+      "symbol": "workbench.sr_screener:publication_status",
+      "caller": "workbench/sr_screener.py:run_systematic_screening",
+      "agentTools": ["sciauto_sr_screen"]
+    },
+    {
+      "id": "S4.08",
+      "stage": "阶段4 · dsh-cot-leakage",
+      "title": "两阶段会话泄漏清洗器（保留许可证/公式/引用，含事实句独立改写与差异预览）",
+      "symbol": "workbench.cot_leakage:clean_session_leakage",
+      "caller": "workbench/academic_closures.py:clean_cot_leakage"
+    },
+    {
+      "id": "S4.09",
+      "stage": "阶段4 · Anthropic 审查",
+      "title": "行区间重叠共识聚类、原文引述假阳性仲裁、增量版本跳过与评审评估台账",
+      "symbol": "workbench.research_contracts:arbitrate_review_findings",
+      "caller": "workbench/research_contracts.py:_tool_specialist_review",
+      "agentTools": ["sciauto_specialist_review"]
+    },
+    {
+      "id": "S4.10",
+      "stage": "阶段4 · office-hours",
+      "title": "外发文献检索隐私脱敏门与只读规划回合「前提+备选+止损」结构校验",
+      "symbol": "workbench.plan_structure:check_plan_structure",
+      "caller": "workbench/research_turn.py:run",
+      "agentTools": ["sciauto_literature_search"]
+    },
+    {
+      "id": "S4.11",
+      "stage": "阶段4 · TokenEconomizer",
+      "title": "跨 3 会话窗口重复失败签名自动提纯与反例消退机制",
+      "symbol": "workbench.experience_evolver:RepoMicroSkillStore._observe_session_failures",
+      "caller": "workbench/research_turn.py:Reply.apply"
+    },
+    {
+      "id": "S4.12",
+      "stage": "阶段4 · @poteto",
+      "title": "sciauto_teach（AST 定义/引用+Git 历史+记忆）与 AGENTS.md 棘轮退役提示",
+      "symbol": "tools.lint_sciauto_arch:audit_agents_md_ratchet_retirement",
+      "caller": "tools/lint_sciauto_arch.py:run_lint",
+      "agentTools": ["sciauto_teach"]
+    },
+    {
+      "id": "S4.13",
+      "stage": "阶段4 · 大 bench",
+      "title": "从历史会话挖掘失败→修复片段并反演初始/标准解切片生成评测包",
+      "symbol": "workbench.trajectory_bench:slice_episode_files",
+      "caller": "workbench/research_planning_pack.py:_h_trajectory",
+      "agentTools": ["sciauto_trajectory_bench"]
+    },
+    {
+      "id": "S4.14",
+      "stage": "阶段4 · 记忆检索与巩固",
+      "title": "SQLite FTS5 BM25 + ONNX/三元组稠密回退标注 + 回合后非阻塞 Dreaming 整合",
+      "symbol": "workbench.memory_dreamer:schedule_post_turn_dream",
+      "caller": "workbench/research_turn.py:Reply.apply",
+      "agentTools": ["sciauto_memory_reflect"]
+    },
+    {
+      "id": "S4.15",
+      "stage": "阶段4 · superpowers",
+      "title": "基于实时/历史回合轨迹的重复调用、连续失败与输出外溢自诊断",
+      "symbol": "workbench.integrity_review_pack:_h_diagnose",
+      "agentTools": ["sciauto_diagnose_session"]
+    },
+    {
+      "id": "S4.16",
+      "stage": "阶段4 · dsh-context",
+      "title": "按轮输入/缓存 Token 时间线、上下文事件标注与主/子代理家族汇总前端面板",
+      "symbol": "workbench.telemetry:record_context_event",
+      "caller": "workbench/research_turn.py:_execute_one_call",
+      "frontendCheck": {
+        "file": "frontend/open_shell/workspaces/settings-workspace.js",
+        "token": "data-timeline-rounds"
+      }
+    },
+    {
+      "id": "S4.17",
+      "stage": "阶段4 · 异步任务总线",
+      "title": "长耗时引擎异步提交即时回执、持久化状态与完成唤醒队列",
+      "symbol": "workbench.services.async_jobs:submit",
+      "caller": "workbench/scientific_engines_pack.py:_h_async_job",
+      "agentTools": ["sciauto_async_job"]
+    },
+    {
+      "id": "S5.1",
+      "stage": "阶段5 · 巨石模块拆分",
+      "title": "五大巨石文件与全部 38 个子包模块行数硬预算 <= 800 行",
+      "symbol": "workbench.permissions_pkg.cascade_evaluator:evaluate_permission_cascade",
+      "caller": "workbench/tools_pkg/manuscript_and_dispatch.py:execute_tool"
+    },
+    {
+      "id": "S5.2",
+      "stage": "阶段5 · 异常卫生棘轮",
+      "title": "60 处静默吞异常清零（窄异常或结构化日志）与 lint 棘轮阻断",
+      "symbol": "tools.lint_sciauto_arch:run_lint",
+      "caller": "tools/lint_sciauto_arch.py:main"
+    },
+    {
+      "id": "S5.3",
+      "stage": "阶段5 · 测试包迁移",
+      "title": "210 个 frontend/test_*.py 迁入 frontend/tests/ 并统一路径辅助",
+      "symbol": "frontend.tests._paths:ensure_test_paths",
+      "caller": "frontend/tests/__init__.py"
+    },
+    {
+      "id": "S5.4",
+      "stage": "阶段5 · 沙箱 UID 降权",
+      "title": "science/typesetter 子进程降权至 sandbox-exec (10001)、rpc.secret 0600 与 .sciauto 只读",
+      "symbol": "docker.sandbox_runner:_child_subprocess_ugid_kwargs",
+      "caller": "docker/sandbox_runner.py:_run_child_subprocess"
+    }
+  ]
+}

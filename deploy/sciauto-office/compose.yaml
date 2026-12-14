@@ -1,0 +1,65 @@
+name: sciauto-office
+services:
+  documentserver:
+    image: sciauto-office-instance:9.4.0.1-local-3f6b140a2be8
+    pull_policy: never
+    hostname: "3f6b140a2be8"
+    restart: "no"
+    cpus: 2
+    mem_limit: 4g
+    memswap_limit: 8g
+    shm_size: 64m
+    logging:
+      driver: local
+    ports:
+      - "127.0.0.1:18880:80/tcp"
+    networks:
+      office:
+        aliases:
+          - clawsgo-selfhost-office-documentserver-1
+    volumes:
+      - type: volume
+        source: library
+        target: /var/lib/onlyoffice
+        volume:
+          nocopy: true
+      - type: volume
+        source: database
+        target: /var/lib/postgresql
+        volume:
+          nocopy: true
+      - type: volume
+        source: logs
+        target: /var/log/onlyoffice
+        volume:
+          nocopy: true
+      - type: volume
+        source: data
+        target: /var/www/onlyoffice/Data
+        volume:
+          nocopy: true
+      - type: volume
+        source: fonts
+        target: /usr/share/fonts/truetype/custom
+        volume:
+          nocopy: true
+networks:
+  office:
+    external: true
+    name: clawsgo-selfhost-office_default
+volumes:
+  library:
+    external: true
+    name: "clawsgo-selfhost-office_docs_lib"
+  database:
+    external: true
+    name: "clawsgo-selfhost-office_docs_db"
+  logs:
+    external: true
+    name: "clawsgo-selfhost-office_docs_logs"
+  data:
+    external: true
+    name: "clawsgo-selfhost-office_docs_data"
+  fonts:
+    external: true
+    name: "8df1fbb5b357fbede71b0cd9b5ef525bc9e063bd72a781ded25d92d496727e77"

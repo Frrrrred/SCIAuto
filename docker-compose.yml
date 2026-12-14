@@ -1,0 +1,212 @@
+x-probe: &probe >-
+  import http.client,json,sys;
+  c=http.client.HTTPConnection('127.0.0.1',int(sys.argv[1]),timeout=3);
+  c.request('GET','/healthz'); r=c.getresponse(); h=json.load(r);
+  sys.exit(0 if r.status==200 and h.get('ok') is True and h.get(sys.argv[2])==sys.argv[3] else 1)
+
+x-ready: &ready
+  interval: 20s
+  timeout: 5s
+  start_period: 15s
+  retries: 3
+
+x-sandbox: &sandbox
+  working_dir: /workspace
+  volumes:
+    - sciauto_projects:/workspace
+    - sciauto_ipc:/run/sciauto-ipc:ro
+  networks:
+    - sciauto_sandbox
+  depends_on:
+    sciauto-ipc-init:
+      condition: service_completed_successfully
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=256m
+  cap_drop:
+    - ALL
+  cap_add:
+    - SETUID
+    - SETGID
+    - CHOWN
+    - FOWNER
+    - DAC_OVERRIDE
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+
+services:
+  sciauto-ipc-init:
+    image: ${SCIAUTO_WORKBENCH_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-workbench:${SCIAUTO_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - "python3"
+      - "-B"
+      - "-c"
+      - "import os, pathlib, secrets; p = pathlib.Path('/run/sciauto-ipc/rpc.secret'); p.parent.mkdir(parents=True, exist_ok=True); os.chmod(p.parent, 0o700); p.write_text(secrets.token_hex(32) + '\\n', encoding='utf-8') if not p.is_file() or len(p.read_text(encoding='utf-8').strip()) < 32 else None; os.chmod(p, 0o600)"
+    volumes:
+      - sciauto_ipc:/run/sciauto-ipc
+    networks:
+      - sciauto_sandbox
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  sciauto-web:
+    image: ${SCIAUTO_WORKBENCH_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-workbench:${SCIAUTO_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python3", "-B", "frontend/local_server.py", "--no-browser", "--port", "${SCIAUTO_WEB_PORT:-56442}", "--library", "/data/projects"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', ${SCIAUTO_WEB_PORT:-56442}), 3).close()"]
+    ports:
+      - "127.0.0.1:${SCIAUTO_WEB_PORT:-56442}:${SCIAUTO_WEB_PORT:-56442}"
+    environment:
+      SCIAUTO_CONTAINER_MODE: "1"
+      SCIAUTO_BIND_HOST: "0.0.0.0"
+      SCIAUTO_PROJECTS_ROOT: "/data/projects"
+      SCIAUTO_DIST_DIR: "${SCIAUTO_DIST_DIR:-}"
+      SCIAUTO_RENDERER_DIR: "${SCIAUTO_RENDERER_DIR:-}"
+      SCIAUTO_HOST_PAIR: "${SCIAUTO_HOST_PAIR:-}"
+      SCIAUTO_GATEWAY_URL: "${SCIAUTO_GATEWAY_URL:-}"
+      SCIAUTO_INTERNAL_RPC_SECRET_FILE: "/run/sciauto-ipc/rpc.secret"
+      SCIAUTO_SCIENCE_RPC_URL: "http://sciauto-science-runner:8765"
+      SCIAUTO_TYPESETTER_RPC_URL: "http://sciauto-typesetter:8767"
+      SCIAUTO_PAPER_MCP_URL: "http://sciauto-paper-mcp:8766"
+    volumes:
+      - sciauto_projects:/data/projects
+      - sciauto_vault:/home/sciauto/.sciauto_blind_vault
+      - sciauto_credentials:/home/sciauto/.config/sciauto/credentials
+      - sciauto_ipc:/run/sciauto-ipc
+    networks:
+      - sciauto_egress
+      - sciauto_sandbox
+      - sciauto_mcp_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      sciauto-ipc-init:
+        condition: service_completed_successfully
+      sciauto-science-runner:
+        condition: service_healthy
+      sciauto-typesetter:
+        condition: service_healthy
+      sciauto-paper-mcp:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  sciauto-science-runner:
+    <<: *sandbox
+    image: ${SCIAUTO_SCIENCE_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-science-runner:${SCIAUTO_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: Dockerfile.science
+      target: science-runner
+    command: ["python3", "-B", "/app/docker/sandbox_runner.py", "--role", "science", "--port", "8765", "--workspace", "/workspace"]
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "python3", "-I", "-c", *probe, "8765", role, science]
+    environment:
+      SCIAUTO_ROLE_IMAGE: ${SCIAUTO_SCIENCE_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-science-runner:${SCIAUTO_TAG:-latest}}
+      SCIAUTO_INTERNAL_RPC_SECRET_FILE: "/run/sciauto-ipc/rpc.secret"
+
+  sciauto-typesetter:
+    <<: *sandbox
+    image: ${SCIAUTO_TYPESETTER_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-typesetter:${SCIAUTO_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: Dockerfile.science
+      target: typesetter-runner
+    command: ["python3", "-B", "/app/docker/sandbox_runner.py", "--role", "typesetter", "--port", "8767", "--workspace", "/workspace"]
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "python3", "-I", "-c", *probe, "8767", role, typesetter]
+    environment:
+      SCIAUTO_ROLE_IMAGE: ${SCIAUTO_TYPESETTER_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-typesetter:${SCIAUTO_TAG:-latest}}
+      SCIAUTO_INTERNAL_RPC_SECRET_FILE: "/run/sciauto-ipc/rpc.secret"
+
+  sciauto-paper-mcp:
+    image: ${SCIAUTO_PAPER_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-paper-mcp:${SCIAUTO_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: Dockerfile.paper-mcp
+    command: ["python3", "-B", "-m", "workbench.research_mcp_server", "--bind", "0.0.0.0", "--http-port", "8766"]
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "python3", "-I", "-c", *probe, "8766", service, sciauto-research-mcp]
+    environment:
+      SCIAUTO_INTERNAL_RPC_SECRET_FILE: "/run/sciauto-ipc/rpc.secret"
+    volumes:
+      - sciauto_ipc:/run/sciauto-ipc:ro
+    networks:
+      - sciauto_egress
+      - sciauto_mcp_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      sciauto-ipc-init:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  sciauto-science-gpu:
+    <<: *sandbox
+    profiles: ["gpu"]
+    image: ${SCIAUTO_SCIENCE_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-science-runner:${SCIAUTO_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: Dockerfile.science
+      target: science-runner
+    command: ["python3", "-B", "/app/docker/sandbox_runner.py", "--role", "science", "--port", "8768", "--workspace", "/workspace"]
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "python3", "-I", "-c", *probe, "8768", role, science]
+    environment:
+      SCIAUTO_INTERNAL_RPC_SECRET_FILE: "/run/sciauto-ipc/rpc.secret"
+    gpus: all
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+
+  sciauto-hindsight:
+    profiles: ["memory"]
+    image: ghcr.io/vectorize-io/hindsight:1.1.0
+    networks:
+      - sciauto_mcp_net
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+networks:
+  sciauto_egress:
+    driver: bridge
+  sciauto_mcp_net:
+    driver: bridge
+    internal: true
+  sciauto_sandbox:
+    driver: bridge
+    internal: true
+
+volumes:
+  sciauto_projects:
+    name: ${SCIAUTO_PROJECTS_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_projects}
+  sciauto_vault:
+    name: ${SCIAUTO_VAULT_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_vault}
+  sciauto_credentials:
+    name: ${SCIAUTO_CREDENTIALS_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_credentials}
+  sciauto_ipc:
+    name: ${SCIAUTO_IPC_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_ipc}

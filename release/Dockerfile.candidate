@@ -1,0 +1,32 @@
+# Install the tested wheel on the role's prepared system runtime.
+ARG RUNTIME=scratch
+FROM ${RUNTIME} AS packaged
+USER root
+WORKDIR /opt/sciauto
+COPY *.whl /tmp/sciauto-dist/
+RUN python3 -m pip install --no-index --no-deps --no-cache-dir --force-reinstall /tmp/sciauto-dist/*.whl \
+    && rm -r /tmp/sciauto-dist \
+    && python3 -c "import pathlib, shutil, sysconfig; app=pathlib.Path('/app'); shutil.rmtree(app) if app.is_dir() else None; app.mkdir(); lib=pathlib.Path(sysconfig.get_path('purelib')); [(app/n).symlink_to(lib/n,target_is_directory=True) for n in ('sciauto','frontend','workbench','release','docker')]"
+COPY LICENSE THIRD_PARTY_NOTICES.md /app/
+ARG REVISION
+ARG VERSION
+LABEL org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=${VERSION} org.opencontainers.image.licenses="MIT"
+ENTRYPOINT []
+
+FROM packaged AS workbench
+USER sciauto
+WORKDIR /app
+CMD ["sciauto-workbench","--no-browser","--port","56442","--library","/data/projects"]
+
+FROM packaged AS science
+WORKDIR /workspace
+CMD ["python3","-B","/app/docker/sandbox_runner.py","--role","science","--port","8765","--workspace","/workspace"]
+
+FROM packaged AS typesetter
+WORKDIR /workspace
+CMD ["python3","-B","/app/docker/sandbox_runner.py","--role","typesetter","--port","8767","--workspace","/workspace"]
+
+FROM packaged AS paper
+USER sciauto
+WORKDIR /app
+CMD ["sciauto-research-mcp","--bind","0.0.0.0","--http-port","8766"]

@@ -1,0 +1,392 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
+
+const [{LiteratureShelfAndReadingPanel:Shelf,BibtexAndDraftCompilerPanel:Editor}]=await loadShell("workspaces/manuscript-suite.js");
+const [{createEnvironmentView}]=await loadShell("../ui/environment-checks.js");
+const paper={id:"doi:10.1038/example",title:"Paper"};
+const pdf=btoa("%PDF-1.7\npreview");
+const draft=kind=>({rev:4,source:kind+" manuscript",bibtex:{rev:2,source:"@book{one}"}});
+
+async function open(t, component, overrides={}, writable=true, onManageEnvironment, environmentView) {
+  const {root,box,find}=mount(t), calls=[];
+  const routes={
+    "paper-state":()=>({works:[paper]}), "reading-history":()=>({items:[],memos:[]}),
+    "research-desk":({kind})=>draft(kind),"bib-keys":()=>[{key:"one"}],
+    "save-draft":({base})=>({rev:base+1}),"compile-draft":({rev})=>({rev,ok:true,pdf}),
+    ...overrides
+  };
+  async function request(op,args) {
+    calls.push({op,args});
+    if (!routes[op]) throw Error("Unexpected "+op);
+    return routes[op](args);
+  }
+  const show=(id="p",active=true)=>root.render(h("main",null,h(component,{key:id,project:{id},session:{id:"c"},request,writable,onManageEnvironment,environmentView,active})));
+  const label=name=>find("aria-label",name);
+  const button=text=>box.all().find(n=>n.tagName==="BUTTON"&&n.textContent===text);
+  const type=async(name,value)=>{const el=label(name);el.value=value;el.fire("input");await tick();};
+  const form=()=>box.all().find(el=>el.tagName==="FORM");
+  show();await tick();
+  return {box,show,find,label,button,type,form,requests:op=>calls.filter(c=>c.op===op).map(c=>c.args)};
+}
+
+test("only a fresh check of this manuscript's compiler enables one explicit retry after returning",async t=>{
+  const view=createEnvironmentView();
+  const doctor=(id,ok=true)=>({checks:[{id:"tex_typst",status:"optional",components:[{id,ok}]}]});
+  const recheck=async(project,result,ticket=view.beginProbe(true))=>{
+    view.finishProbe(project,result,ticket);
+    await tick();
+  };
+  const confirmed=doctor("typst");
+  await recheck("p",confirmed);
+  let error={message:"缺少排版工具 typst"};
+  const ui=await open(t,Editor,{"compile-draft":({rev})=>error?{rev,ok:false,error}:{rev,ok:true,pdf}},true,()=>{},view);
+  const retry=()=>ui.find("data-retry-compile","typst");
+  const pending=view.beginProbe(true);
+  ui.button("编译 PDF").fire("click");await tick();
+  await recheck("p",confirmed,pending);
+  assert.equal(retry(),undefined);
+  const unrelated={checks:[{id:"other",components:[{id:"typst",ok:true}]}]};
+  const aggregate={checks:[{id:"tex_typst",status:"ok"}]};
+  for(const [project,result] of [["p",doctor("xelatex")],["other",confirmed],["p",doctor("typst",false)],
+    ["p",aggregate],["p",unrelated],["p",undefined]]){
+    await recheck(project,result);
+    assert.equal(retry(),undefined);
+  }
+  ui.show("p",false);await tick();
+  await recheck("p",confirmed);
+  ui.show();await tick();
+  assert.match(ui.find("role","status").textContent,/Typst 已就绪/);
+  assert.equal(ui.button("编译 PDF"),undefined);
+  assert.equal(ui.find("data-manage-dependency","tex_typst"),undefined);
+  assert.equal(ui.requests("compile-draft").length,1);
+  const button=retry();
+  button.fire("click");button.fire("click");await tick();
+  assert.equal(retry(),undefined);
+  assert.ok(ui.find("data-manage-dependency","tex_typst"));
+  assert.equal(ui.requests("compile-draft").length,2);
+  error=null;
+  await recheck("p",confirmed);
+  retry().fire("click");await tick();
+  assert.equal(ui.requests("compile-draft").length,3);
+  assert.ok(ui.find("data-inline-pdf-viewer","true"));
+  assert.equal(retry(),undefined);
+});
+
+test("a manuscript edit or a change of engine retires a pending compiler retry",async t=>{
+  const view=createEnvironmentView();
+  const ui=await open(t,Editor,{"compile-draft":({rev})=>({rev,ok:false,error:{dependency:"tex_typst",message:"工具缺失"}})},true,()=>{},view);
+  const check=async()=>{
+    const ticket=view.beginProbe(true);
+    view.finishProbe("p",{checks:[{id:"tex_typst",components:[{id:"typst",ok:true}]}]},ticket);
+    await tick();
+  };
+  ui.button("编译 PDF").fire("click");await tick();
+  await check();
+  const old=ui.find("data-retry-compile","typst");
+  assert.ok(old);
+  await ui.type("学术文稿排版源码","new text");
+  assert.equal(old.events.click,undefined);
+  assert.equal(ui.requests("save-draft").length,1);
+  assert.equal(ui.find("data-retry-compile","typst"),undefined);
+  ui.button("编译 PDF").fire("click");await tick();
+  ui.button("LaTeX (.tex)").fire("click");await tick();
+  await check();
+  assert.equal(ui.find("data-retry-compile","typst"),undefined);
+  assert.equal(ui.requests("compile-draft").length,2);
+});
+
+test("only confirmed missing dependencies link to settings, without saving or compiling twice",async t=>{
+  let error={message:"缺少排版工具 typst",line:null};
+  const visits=[];
+  const ui=await open(t,Editor,{"compile-draft":({rev})=>({ok:false,rev,error})},true,id=>visits.push(id));
+  const compile=async()=>{ui.button("编译 PDF").fire("click");await tick();};
+  await compile();
+  const alert = ui.find("role","alert");
+  assert.match(alert.textContent,/缺少排版工具/);
+  assert.ok(alert.all().includes(ui.find("data-manage-dependency","tex_typst")));
+  ui.find("data-manage-dependency","tex_typst").fire("click");
+  assert.deepEqual(visits,["tex_typst"]);
+  assert.equal(ui.requests("compile-draft").length,1);
+  assert.equal(ui.requests("save-draft").length,1);
+  ui.button("LaTeX (.tex)").fire("click");await tick();
+  assert.equal(ui.find("data-manage-dependency","tex_typst"),undefined);
+  error={message:"镜像不可用",dependency:"docker"};
+  await compile();
+  ui.find("data-manage-dependency","docker").fire("click");
+  assert.deepEqual(visits,["tex_typst","docker"]);
+  error={message:"缺少排版工具 xelatex",line:5};
+  await compile();
+  assert.match(ui.box.textContent,/第 5 行/);
+  assert.equal(ui.find("data-manage-dependency","tex_typst"),undefined);
+});
+
+test("personal notes use a write receipt, preserve text across disconnect and reuse one intent",async t=>{
+  let retry=false;
+  const ui=await open(t,Shelf,{"reading-memo":args=>{
+    if (!retry) throw Error("disconnected");
+    return {id:args.intent,identity:paper.id,value:args.value};
+  }});
+  ui.label("新增精读锚点笔记").fire("click");await tick();
+  await ui.type("文献 DOI 或标识",paper.id);
+  await ui.type("方法学摘录或批判笔记","review");
+  const form=ui.form();
+  form.fire("submit");form.fire("submit");await tick();
+  assert.equal(ui.requests("reading-memo").length,1);
+  assert.equal(ui.label("方法学摘录或批判笔记").value,"review");
+  retry=true;ui.form().fire("submit");await tick();
+  const [first,second]=ui.requests("reading-memo");
+  assert.match(first.intent,/^[0-9a-f]{32}$/);
+  assert.deepEqual(first,second);
+  assert.equal(ui.requests("reading-note").length,0);
+  assert.match(ui.box.textContent,/doi:10.1038\/example · review/);
+});
+
+test("load notes separately from lookup history and surface genuine shelf errors",async t=>{
+  const ui=await open(t,Shelf,{
+    "paper-state":()=>{throw Error("offline");},
+    "reading-history":()=>({items:[{seq:3,doi:"10.1038/lookup"}],memos:[{id:"m",identity:"pmid:42",value:"saved"}]})
+  });
+  assert.match(ui.box.textContent,/pmid:42 · saved/);
+  assert.match(ui.box.textContent,/阅读笔记 \(1\)/);
+  assert.match(ui.find("role","alert").textContent,/offline/);
+});
+
+test("failed batch import never claims success, and a late initial load cannot erase a new work",async t=>{
+  const late=Promise.withResolvers();
+  let success=false;
+  const ui=await open(t,Shelf,{
+    "paper-state":()=>late.promise,
+    "paper-import":({intent})=>({works:success?[paper]:[],events:[{intent,id:success?paper.id:null,status:success?"新增":"失败",detail:"无法解析"}]})
+  });
+  ui.label("按 DOI 或 arXiv 批量导入文献").fire("click");await tick();
+  await ui.type("文献标识或论文 URL",paper.id);
+  ui.form().fire("submit");await tick();
+  assert.match(ui.find("role","alert").textContent,/无法解析/);
+  assert.equal(ui.label("文献标识或论文 URL").value,paper.id);
+  success=true;ui.form().fire("submit");await tick();
+  late.resolve({works:[]});await tick();
+  assert.match(ui.box.textContent,/Paper/);
+});
+
+test("mismatched, absent or corrupt PDFs cannot be labelled verified",async t=>{
+  for(const result of [{},{id:"other",pdf,pages:1,sha:"0".repeat(64)},{id:paper.id,pdf,pages:1,sha:"f".repeat(64)}]){
+    const ui=await open(t,Shelf,{"paper-open":()=>result});
+    ui.label("获取开放全文").fire("click");
+    for(let i=0;i<100&&!ui.find("role","alert");i++)await tick(5);
+    assert.doesNotMatch(ui.box.textContent,/已核验全文版本/);
+    assert.ok(ui.find("role","alert"));
+  }
+});
+
+
+test("verified PDFs download on first acquisition or from read-only cache",async t=>{
+  const sha=Buffer.from(await crypto.subtle.digest("SHA-256",Buffer.from(pdf,"base64"))).toString("hex");
+  const downloads=[], previous=globalThis.document;
+  globalThis.document={createElement:()=>({click(){downloads.push(this.href);}})};
+  t.after(()=>{if(previous)globalThis.document=previous; else delete globalThis.document;});
+  const fresh=await open(t,Shelf,{"paper-open":()=>({id:paper.id,pdf,pages:1,sha})});
+  fresh.label("获取开放全文").fire("click");
+  for(let i=0;i<100&&!fresh.find("role","status");i++)await tick(5);
+  assert.match(fresh.box.textContent,/已核验全文版本/);
+  assert.equal(downloads.pop(),"data:application/pdf;base64,"+pdf);
+  const ui=await open(t,Shelf,{
+    "paper-state":()=>({works:[{...paper,file:{sha}}]}),
+    "paper-open":()=>({id:paper.id,pdf,pages:1,sha})
+  },false);
+  ui.label("下载已核 PDF").fire("click");
+  for(let i=0;i<100&&!ui.find("role","status");i++)await tick(5);
+  assert.deepEqual(downloads,["data:application/pdf;base64,"+pdf]);
+  assert.match(ui.box.textContent,/已核验全文版本/);
+  assert.equal(ui.label("新增精读锚点笔记"),undefined);
+});
+
+test("immutable desk snapshots can be saved and malformed build results cannot expose a download",async t=>{
+  const ui=await open(t,Editor,{
+    "research-desk":({kind})=>Object.freeze(draft(kind)),
+    "compile-draft":({rev})=>({rev,ok:true,pdf:"JVBERi0!!"})
+  });
+  ui.button("编译 PDF").fire("click");await tick();
+  assert.equal(ui.requests("compile-draft").length,1);
+  assert.ok(ui.find("role","alert"));
+  assert.equal(ui.label("学术手稿在线 PDF 预览"),undefined);
+  assert.equal(ui.button("下载编译 PDF"),undefined);
+});
+
+test("conflicted drafts require confirmation, survive failed reloads, then save against the refreshed revision",async t=>{
+  let mode="initial";
+  const ui=await open(t,Editor,{
+    "research-desk":({kind})=>{
+      if(mode==="offline"&&kind==="tex")throw Error("offline");
+      return mode==="initial"?draft(kind):{rev:9,source:"new "+kind,bibtex:{rev:3,source:"@book{two}"}};
+    },
+    "save-draft":({base})=>{if(base===4)throw Error("conflict");return {rev:base+1};}
+  });
+  const source="学术文稿排版源码", bib="编辑工程 BibTeX 源码";
+  const click=async name=>{assert.ok(ui.button(name),name);ui.button(name).fire("click");await tick();};
+  await ui.type(source,"typ draft");
+  await click("保存草稿");
+  assert.match(ui.box.textContent,/conflict/);
+  await click("LaTeX (.tex)");
+  await click("读取最新");
+  await click("取消");
+  assert.equal(ui.requests("research-desk").length,2);
+  await ui.type(bib,"bib draft");
+  mode="offline";
+  await click("读取最新");
+  await click("放弃修改并读取");
+  assert.match(ui.box.textContent,/offline/);
+  assert.equal(ui.label(bib).value,"bib draft");
+  await click("Typst (.typ)");
+  assert.equal(ui.label(source).value,"typ draft");
+  await ui.type(source,"typ manuscript");
+  mode="updated";
+  await click("读取最新");
+  await click("放弃修改并读取");
+  assert.equal(ui.label(source).value,"new typ");
+  assert.equal(ui.label(bib).value,"@book{two}");
+  await click("保存草稿");
+  assert.equal(ui.requests("save-draft").at(-1).base,9);
+});
+
+test("reloading clears the old PDF and excludes repeated reads, edits and saves until sources are ready",async t=>{
+  const wait=Promise.withResolvers();
+  let slow=false;
+  const ui=await open(t,Editor,{"research-desk":({kind})=>slow?wait.promise:draft(kind)});
+  ui.button("编译 PDF").fire("click");await tick();
+  assert.ok(ui.label("学术手稿在线 PDF 预览"));
+  slow=true;
+  const reload=ui.button("读取最新");
+  reload.fire("click");reload.fire("click");ui.button("保存草稿").fire("click");await tick();
+  assert.equal(ui.requests("save-draft").length,1);
+  assert.equal(ui.requests("research-desk").length,4);
+  assert.ok(!ui.label("学术手稿在线 PDF 预览"));
+  assert.ok(ui.label("学术文稿排版源码").disabled);
+  wait.resolve(draft("updated"));await tick();
+  assert.equal(ui.label("学术文稿排版源码").value,"updated manuscript");
+});
+
+test("a malformed bibliography index offers retry and a new manuscript embeds the saved library",async t=>{
+  let available=false;
+  const ui=await open(t,Editor,{"bib-keys":()=>available?[{key:"one"}]:[{}]});
+  assert.ok(ui.find("role","alert"));
+  available=true;
+  ui.button("重新加载").fire("click");await tick();
+  ui.button("加入稿件并保存").fire("click");await tick();
+  assert.deepEqual(ui.requests("save-draft")[0].content,{
+    source:"typ manuscript",package:{folder:"",entry:"main.typ",files:{"references.bib":"@book{one}"}}
+  });
+  assert.equal(ui.button("加入稿件并保存"),undefined);
+});
+
+test("a rejected compiler job preserves its log but never displays the previous PDF",async t=>{
+  let failed=false;
+  const ui=await open(t,Editor,{"compile-draft":({rev})=>({ok:!failed,rev,pdf,log:failed?"build failed":""})});
+  ui.button("编译 PDF").fire("click");await tick();
+  assert.ok(ui.label("学术手稿在线 PDF 预览"));
+  await ui.type("学术文稿排版源码","edited");
+  assert.equal(ui.label("学术手稿在线 PDF 预览"),undefined);
+  failed=true;
+  ui.button("编译 PDF").fire("click");await tick();
+  assert.ok(ui.find("role","alert"));
+  assert.ok(ui.box.all().some(el=>el.tagName==="PRE"&&el.textContent==="build failed"));
+  assert.equal(ui.label("学术手稿在线 PDF 预览"),undefined);
+});
+
+
+test("restoring the committed source on disk keeps its revision and adopts the fresh workspace token",async t=>{
+  const workspace={path:"article.typ",filekey:"doc",stamp:"observed"};
+  const updated={...workspace,stamp:"saved"};
+  const ui=await open(t,Editor,{
+    "research-desk":({kind})=>({...draft(kind),workspace,workspaceDirty:true}),
+    "save-draft":()=>({rev:4,workspace:updated})
+  });
+  await ui.type("学术文稿排版源码","original");
+  ui.button("保存草稿").fire("click");await tick();
+  assert.equal(ui.find("role","alert"),undefined);
+  ui.button("编译 PDF").fire("click");await tick();
+  assert.deepEqual(ui.requests("save-draft")[1].content.workspace,updated);
+  assert.equal(ui.requests("compile-draft")[0].rev,4);
+});
+
+
+test("missing or inconsistent memo receipts always retain the editor and intent",async t=>{
+  let receipt;
+  const ui=await open(t,Shelf,{"reading-memo":args=>receipt({id:args.intent,value:args.value,identity:paper.id})});
+  ui.label("新增精读锚点笔记").fire("click");await tick();
+  await ui.type("文献 DOI 或标识",paper.id);
+  await ui.type("方法学摘录或批判笔记","text");
+  for(receipt of [()=>null,r=>({...r,id:"wrong"}),r=>({...r,value:"wrong"}),r=>({...r,identity:""})]){
+    ui.form().fire("submit");await tick();
+    assert.match(ui.find("role","alert").textContent,/尚未确认保存内容/);
+    assert.equal(ui.label("方法学摘录或批判笔记").value,"text");
+  }
+  assert.equal(new Set(ui.requests("reading-memo").map(r=>r.intent)).size,1);
+});
+
+test("a missing build receipt reports a version mismatch",async t=>{
+  const ui=await open(t,Editor,{"compile-draft":()=>null});
+  ui.button("编译 PDF").fire("click");await tick();
+  assert.match(ui.find("role","alert").textContent,/版本不符/);
+});
+
+test("wrong PDF digest is identified even before a paper has a cached version",async t=>{
+  const ui=await open(t,Shelf,{"paper-open":()=>({id:paper.id,pages:1,pdf,sha:"a".repeat(64)})});
+  ui.label("获取开放全文").fire("click");
+  for(let i=0;i<100&&!ui.find("role","alert");i++)await tick(5);
+  assert.match(ui.find("role","alert").textContent,/全文摘要不符/);
+});
+
+test("a compile operation is exclusive and cannot continue after switching projects",async t=>{
+  const wait=Promise.withResolvers();
+  const ui=await open(t,Editor,{"save-draft":()=>wait.promise});
+  const compile=ui.button("编译 PDF");
+  compile.fire("click");compile.fire("click");
+  ui.show("another");await tick();
+  wait.resolve({rev:5});await tick();
+  assert.equal(ui.requests("save-draft").length,1);
+  assert.equal(ui.requests("compile-draft").length,0);
+});
+
+test("draft edits and failed rebuilds retire the old PDF, and invalid save revisions stop compilation",async t=>{
+  let rev=5,fail=false;
+  const ui=await open(t,Editor,{"save-draft":()=>({rev}),"compile-draft":()=>{
+    if(fail)throw Error("failed build");
+    return {rev,ok:true,pdf};
+  }});
+  ui.button("编译 PDF").fire("click");await tick();
+  assert.ok(ui.label("学术手稿在线 PDF 预览"));
+  fail=true;ui.button("编译 PDF").fire("click");await tick();
+  assert.equal(ui.label("学术手稿在线 PDF 预览"),undefined);
+  await ui.type("学术文稿排版源码","new text");
+  rev=3;ui.button("编译 PDF").fire("click");await tick();
+  assert.equal(ui.requests("compile-draft").length,2);
+  assert.equal(ui.label("学术文稿排版源码").value,"new text");
+});
+
+test("attaching the saved library preserves every other package member and workspace binding",async t=>{
+  const bundle={folder:"paper",entry:"article.tex",files:{"notes.tex":"keep","references.bib":"older"}};
+  const workspace={path:"paper/article.tex",filekey:"doc"};
+  const ui=await open(t,Editor,{"research-desk":({kind})=>({...draft(kind),workspace,package:bundle}),
+    "save-draft":()=>({rev:5,workspace})});
+  ui.button("LaTeX (.tex)").fire("click");await tick();
+  ui.button("替换稿件中的 references.bib 并保存").fire("click");await tick();
+  const {content,base,kind}=ui.requests("save-draft")[0];
+  assert.equal(kind,"tex");assert.equal(base,4);
+  assert.deepEqual(content,{source:"tex manuscript",workspace,package:{...bundle,files:{"notes.tex":"keep","references.bib":"@book{one}"}}});
+  assert.equal(bundle.files["references.bib"],"older");
+});
+
+test("compilation cannot silently use a different bibliography than the editor shows",async t=>{
+  const ui=await open(t,Editor,{"bib-save":({source})=>({rev:3,source})});
+  await ui.type("编辑工程 BibTeX 源码","@book{two}");
+  ui.button("编译 PDF").fire("click");await tick();
+  assert.equal(ui.requests("save-draft").length,0);
+  assert.match(ui.find("role","alert").textContent,/保存.*参考文献/);
+  ui.form().fire("submit");await tick();
+  assert.equal(ui.requests("bib-save")[0].base,2);
+  ui.button("LaTeX (.tex)").fire("click");await tick();
+  ui.button("编译 PDF").fire("click");await tick();
+  assert.equal(ui.requests("compile-draft")[0].kind,"tex");
+  assert.ok(ui.label("学术手稿在线 PDF 预览"));
+});

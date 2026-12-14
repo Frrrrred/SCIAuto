@@ -1,0 +1,164 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { h,loadShell,mount,tick } from "./tests/shell_dom.mjs";
+const [{HostsAndComputeWorkspace:Hosts}]=await loadShell("workspaces/hosts-workspace.js");
+const settle=async()=>{await tick();await tick();};
+
+async function fixture(t) {
+  const {box,root,find}=mount(t),hostState={},calls=[];
+  let fail=true;
+  const request=async(op,args)=>{
+    calls.push(op);
+    if(op==="ssh-hosts" && fail){fail=false;throw Error("主机清单不可用");}
+    if(op==="members") return {folder:{path:args.path},items:args.path?[]:[{name:"实验",path:"实验",directory:true,ticket:"fresh"}]};
+    if(op==="terminal-workspace")return {sessions:[]};
+    return {items:[]};
+  };
+  const render=async(section="ssh",writable=true)=>{
+    root.render(section==="away"?null:h(Hosts,{hostState,project:{id:"p"},session:{id:"c"},request,writable,initialSection:section}));
+    await settle();
+  };
+  const click=async label=>{
+    const b=box.all().find(el=>el.tagName==="BUTTON" && el.textContent.startsWith(label));
+    assert.ok(b,label); b.fire("click"); await settle();
+  };
+  return {box,find,calls,hostState,render,click};
+}
+
+test("SSH management does not read files or start a terminal and retries only the missing host list", async t=>{
+  const v=await fixture(t);
+  await v.render();
+  assert.equal(v.find("data-hosts-finder-columns","true"),undefined);
+  assert.match(v.box.textContent,/主机清单不可用/);
+  assert.doesNotMatch(v.box.textContent,/请先添加远程/);
+  const first=v.calls.length;
+  await v.click("重新读取主机");
+  assert.deepEqual(v.calls.slice(first),["ssh-hosts"]);
+  assert.match(v.box.textContent,/尚未配置 SSH/);
+  assert.ok(!v.calls.some(x=>x==="members" || x.startsWith("terminal-")));
+  await v.render("hosts");
+  await v.render("ssh");
+  assert.match(v.box.textContent,/打开终端/);
+  assert.equal(v.find("data-hosts-finder-columns","true"),undefined);
+});
+
+test("the SSH profile draft and folder survive page changes without persisting credentials or file tickets",async t=>{
+  const v=await fixture(t);
+  await v.render();
+  await v.click("添加 SSH 主机");
+  const name=v.find("aria-label","SSH 主机别名");
+  name.value="node1";name.fire(name.events.input?"input":"change");await settle();
+  await v.render("away"); await v.render("hosts");
+  assert.equal(v.find("aria-label","SSH 主机别名")?.value,"node1");
+  await v.click("实验"); await v.render("away");await v.render("hosts");
+  assert.ok(v.find("data-finder-column","1"));
+  assert.doesNotMatch(JSON.stringify(v.hostState),/fresh|password|auth/);
+  await v.render("away");await v.render("ssh",false);
+  assert.equal(v.find("aria-label","SSH 主机别名"),undefined);
+});
+
+async function profileDesk(t) {
+  const ui=mount(t),hostState={},writes=[],calls=[];
+  let rows=[];
+  async function request(op,args) {
+    calls.push(op);
+    if (op==="ssh-hosts") return {items:rows};
+    if (op!=="put-ssh") return {};
+    const job=Promise.withResolvers();
+    writes.push({...job,fields:args.fields});
+    const receipt=await job.promise;
+    if(receipt?.version) rows=[receipt];
+    return receipt;
+  }
+  async function render(id="c",extra={}) {
+    ui.root.render(id?h(Hosts,{hostState,project:{id:"p"},session:{id},request,writable:true,initialSection:"ssh",...extra}):null);
+    await settle();
+  }
+  const alias=()=>ui.find("aria-label","SSH 主机别名");
+  const form=()=>ui.box.all().find(el=>el.tagName==="FORM"&&el.all().includes(alias()));
+  async function fill(name) {
+    ui.box.all().find(el=>el.tagName==="BUTTON"&&el.textContent.includes("添加 SSH 主机")).fire("click");
+    await settle();
+    for(const [field,value] of [["主机别名",name],["用户名","local-fixture"],["主机地址","node.invalid"]]){
+      ui.find("aria-label","SSH "+field).fire("input",{target:{value}});
+      await settle();
+    }
+  }
+  async function finish(index=0) {
+    writes[index].resolve({...writes[index].fields,version:"v"+index});await settle();
+  }
+  await render();await fill("node1");
+  return {...ui,alias,form,render,fill,finish,writes,calls,hostState};
+}
+
+test("leaving and returning while an SSH profile is saving joins the same write and refreshes only hosts",async t=>{
+  const ui=await profileDesk(t);
+  ui.form().fire("submit");ui.form().fire("submit");await settle();
+  assert.equal(ui.writes.length,1);
+  await ui.render(null);await ui.render();
+  assert.match(ui.box.textContent,/正在保存 SSH 主机/);
+  assert.equal(ui.alias().value,"node1");
+  assert.ok(ui.alias().disabled);
+  ui.form().fire("submit");await settle();
+  assert.equal(ui.writes.length,1);
+  const before=ui.calls.length;
+  await ui.finish();
+  assert.deepEqual(ui.calls.slice(before),["ssh-hosts"]);
+  assert.ok(!ui.alias());
+  assert.ok(ui.find("data-ssh-auth-trigger","node1"));
+  await ui.render(null);await ui.render();
+  assert.equal(ui.writes.length,1);
+  assert.ok(!ui.alias());
+});
+
+test("a failed SSH save while away leaves an editable draft with a retryable error",async t=>{
+  const ui=await profileDesk(t);
+  ui.form().fire("submit");await settle();await ui.render(null);
+  ui.writes[0].resolve({version:"invalid"});await settle();
+  await ui.render();
+  assert.match(ui.box.textContent,/回执不符/);
+  assert.equal(ui.alias().value,"node1");
+  assert.ok(!ui.alias().disabled);
+  ui.form().fire("submit");await settle();
+  assert.equal(ui.writes.length,2);
+  await ui.finish(1);
+  assert.doesNotMatch(ui.box.textContent,/回执不符/);
+  assert.ok(!ui.alias());
+});
+
+test("a retired SSH save neither refreshes an old project nor takes over a new session draft",async t=>{
+  const ui=await profileDesk(t);
+  ui.form().fire("submit");await settle();
+  await ui.render("different");
+  assert.ok(!ui.alias());
+  await ui.fill("node2");
+  const before=ui.calls.length;
+  await ui.finish();
+  assert.equal(ui.calls.length,before);
+  assert.equal(ui.alias().value,"node2");
+  await ui.render(null);await ui.render("different");
+  assert.equal(ui.alias().value,"node2");
+  assert.doesNotMatch(JSON.stringify(ui.hostState),/password|secret|auth|ticket/);
+});
+
+test("a confirmed SSH save while away never starts a background read or restores the old draft",async t=>{
+  const ui=await profileDesk(t);
+  ui.form().fire("submit");await settle();await ui.render(null);
+  const before=ui.calls.length;
+  await ui.finish();
+  assert.equal(ui.calls.length,before);
+  await ui.render();
+  assert.ok(!ui.alias());
+  assert.ok(ui.find("data-ssh-auth-trigger","node1"));
+});
+
+test("a new host view cannot inherit in-flight writes after a project role change",async t=>{
+  const ui=await profileDesk(t);
+  ui.form().fire("submit");await settle();
+  await ui.render("c",{project:{id:"p",role:"editor"}});
+  assert.ok(!ui.alias());
+  await ui.fill("node2");
+  ui.writes[0].reject(Error("old owner failure"));await settle();
+  assert.equal(ui.alias().value,"node2");
+  assert.doesNotMatch(ui.box.textContent,/old owner/);
+});

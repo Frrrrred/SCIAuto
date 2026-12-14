@@ -1,0 +1,781 @@
+"""TLS-pinned pairing between a Docker container workbench and the host Windows CC Switch gateway (`workbench/host_pair.py`).
+
+Includes:
+- Dynamic CC Switch catalog & traffic/package quota bridge (`/v1/cc-switch-status`, `/v1/host-providers`, `/v1/models`, `/v1/messages`);
+- Exact sanitized passthrough of upstream `4xx/5xx` JSON errors (e.g. `429 usage_limit_reached`) without swallowing them into generic `502`/`PermissionError`;
+- Hot X.509 certificate rotation (`rotate_pair_certificate`) before 30-day certificate expiry, paired with atomic `host.pem` + `pair.json` reload on the container side.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from hashlib import sha256
+from http.client import HTTPException, HTTPResponse, HTTPSConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
+import io
+import json
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+
+from sciauto import route_policy
+from sciauto.catalog import MAX_CATALOG_BYTES, parse_catalog
+from sciauto.contracts import DomainError
+from sciauto.http_admission import Inbound, SlotLimited
+
+HOST = "host.docker.internal"
+MAX_BODY = 32 << 20
+MAX_REPLY = 64 << 20
+CERT_VALIDITY_DAYS = 30
+CERT_RENEW_BEFORE_SEC = 7 * 86400
+
+
+def _locate_openssl(explicit=None):
+    if explicit:
+        return explicit
+    found = shutil.which("openssl")
+    if found:
+        return found
+    py_dir = Path(sys.executable).resolve().parent
+    candidates = [
+        py_dir / "Library" / "bin" / "openssl.exe",
+        py_dir / "openssl.exe",
+    ]
+    if sys.platform == "win32":
+        candidates.extend(
+            [
+                Path("C:/Program Files/Git/usr/bin/openssl.exe"),
+                Path("C:/Program Files/Git/mingw64/bin/openssl.exe"),
+            ]
+        )
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _generate_self_signed_cert(openssl_bin: str, out_dir: Path, *, days: int = CERT_VALIDITY_DAYS) -> tuple[Path, Path, str]:
+    cert, key = out_dir / "host.pem", out_dir / "key.pem"
+    config = out_dir / "openssl.cnf"
+    config.write_text("[req]\ndistinguished_name=dn\n[dn]\n", encoding="ascii")
+    san = f"DNS:{HOST},DNS:localhost,IP:127.0.0.1"
+    subprocess.run(
+        [
+            openssl_bin,
+            "req",
+            "-config",
+            str(config),
+            "-x509",
+            "-newkey",
+            "rsa:3072",
+            "-nodes",
+            "-days",
+            str(int(days)),
+            "-sha256",
+            "-subj",
+            "/CN=" + HOST,
+            "-addext",
+            "subjectAltName=" + san,
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    fingerprint = sha256(ssl.PEM_cert_to_DER_cert(cert.read_text("ascii"))).hexdigest()
+    return cert, key, fingerprint
+
+
+def _rows(items, allowed, descriptions: dict[str, str] | None = None):
+    allow_all = "*" in allowed
+    desc_map = descriptions or {}
+    out = []
+    for i in items:
+        if not (allow_all or i.id in allowed):
+            continue
+        if route_policy.paid(i.id, i.display_name):
+            continue
+        desc = desc_map.get(i.id) or (f"Paired host · Route · {i.window_label}" if i.window_label else "")
+        out.append({"type": "model", "id": i.id, "display_name": i.display_name, "description": desc})
+    return out
+
+
+def paired_catalogue_view(entry: dict, allowed) -> dict:
+    """Model grants do not authorize host configuration or account-wide usage."""
+    if "*" in allowed:
+        return entry
+    view = {key: entry[key] for key in ("localProxyStatus", "running", "admitted", "installed") if key in entry}
+    for field, count in (("models", "modelCount"), ("localProxyModels", "localProxyModelCount")):
+        if field in entry or count in entry:
+            models = [{key: model[key] for key in ("id", "label") if key in model}
+                      for model in entry.get(field, ()) if model.get("id") in allowed]
+            view[field], view[count] = models, len(models)
+    return view
+
+
+def _reply_parts(reply):
+    size = 0
+    while chunk := reply.read1(65536):
+        size += len(chunk)
+        if size > MAX_REPLY:
+            raise ValueError("配对宿主响应超过上限")
+        yield chunk
+
+
+def _copy_reply(reply, write):
+    for chunk in _reply_parts(reply):
+        write(chunk)
+
+
+def _observe_reply(reply, write, model, pin, expires):
+    from sciauto.messages import parse_chunks
+    from . import telemetry
+
+    def forwarded():
+        for chunk in _reply_parts(reply):
+            write(chunk)
+            yield chunk
+
+    chunks = forwarded()
+    usage, envelope = {}, {}
+    try:
+        parse_chunks(chunks, model, lambda *_: None, usage, strict_model=True, envelope=envelope)
+    except (ValueError, TypeError, KeyError):
+        for _ in chunks:
+            pass
+        return
+    provider_id = envelope.get("id")
+    token = reply.headers.get("X-SCIAuto-Round", "")
+    identity = None
+    if isinstance(provider_id, str) and 0 < len(provider_id) <= 256:
+        identity = ("provider", provider_id)
+    elif re.fullmatch("[0-9a-f]{32}", token):
+        identity = ("pair", token)
+    telemetry.record_gateway_round(
+        host="paired_host",
+        model=model,
+        input_tokens=usage.get("input_tokens"),
+        output_tokens=usage.get("output_tokens"),
+        cache_read_tokens=usage.get("cache_read_input_tokens"),
+        stream_mode="unobserved",
+        paired_identity=(pin, expires, identity) if identity else None,
+    )
+
+
+_SECRET_SCRUB_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{10,}|ccs-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{10,}|(?<=x-api-key[\"':=\s])[A-Za-z0-9._-]{10,})",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_upstream_error_bytes(raw: bytes) -> bytes:
+    if not raw:
+        return b'{"error":{"message":"Upstream request failed"}}'
+    text = raw.decode("utf-8", errors="replace")
+    scrubbed = _SECRET_SCRUB_RE.sub("[REDACTED]", text)
+    return scrubbed.encode("utf-8")
+
+
+class _UpstreamHttpError(Exception):
+    def __init__(self, status: int, body: bytes):
+        super().__init__(f"upstream HTTP {status}")
+        self.status = status
+        self.body = _sanitize_upstream_error_bytes(body)
+
+
+class HostPair:
+    def __init__(self, folder, *, host: str | None = None):
+        self._folder = Path(folder)
+        self._host = str(host or "").strip()
+        self._pair_stamp = (-1, -1, -1, -1)
+        self._load_from_folder()
+
+    @property
+    def token(self) -> str:
+        return self._token
+
+    def _load_from_folder(self):
+        folder = self._folder
+        pair_file = folder / "pair.json"
+        pem_file = folder / "host.pem"
+        st_pair = pair_file.stat()
+        st_pem = pem_file.stat()
+        config = json.loads(pair_file.read_text("utf8"))
+        port, expires = config["port"], config["expires"]
+        pin, token = config["sha256"], config["token"]
+        models = config["models"]
+        if (
+            type(port) is not int
+            or not 1 <= port <= 65535
+            or type(expires) is not int
+            or not re.fullmatch("[0-9a-f]{64}", pin)
+            or not re.fullmatch("[0-9a-f]{64}", token)
+            or not isinstance(models, list)
+            or not models
+            or not all(isinstance(i, str) and i for i in models)
+        ):
+            raise ValueError("宿主配对配置无效")
+        ctx = ssl.create_default_context(cafile=str(pem_file))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.port, self.expires = port, expires
+        self.pin, self._token = pin, token
+        self.allowed = frozenset(models)
+        self.ctx = ctx
+        self._pair_stamp = (st_pair.st_mtime_ns, st_pair.st_size, st_pem.st_mtime_ns, st_pem.st_size)
+
+    def _reload_if_changed(self):
+        folder = getattr(self, "_folder", None)
+        if folder is None:
+            return
+        try:
+            st_pair = (folder / "pair.json").stat()
+            st_pem = (folder / "host.pem").stat()
+            if (st_pair.st_mtime_ns, st_pair.st_size, st_pem.st_mtime_ns, st_pem.st_size) != getattr(
+                self, "_pair_stamp", (-1, -1, -1, -1)
+            ):
+                self._load_from_folder()
+        except (OSError, ValueError, KeyError):
+            pass
+
+    @contextmanager
+    def _response(self, path, data=None, *, dispatch_model=None, expect_json=False, allow_json_error=False):
+        self._reload_if_changed()
+        if time.time() >= self.expires:
+            raise PermissionError("本次宿主配对已过期")
+        if path == "/v1/host-providers" and "*" not in self.allowed:
+            raise PermissionError("当前配对仅允许使用已授权模型")
+        target_host = getattr(self, "_host", "") or HOST
+        connection = HTTPSConnection(target_host, self.port, timeout=15, context=self.ctx)
+        try:
+            try:
+                connection.connect()
+            except ssl.SSLError:
+                connection.close()
+                self._load_from_folder()
+                connection = HTTPSConnection(target_host, self.port, timeout=15, context=self.ctx)
+                connection.connect()
+            if not hmac.compare_digest(self.pin, sha256(connection.sock.getpeercert(binary_form=True)).hexdigest()):
+                connection.close()
+                self._load_from_folder()
+                connection = HTTPSConnection(target_host, self.port, timeout=15, context=self.ctx)
+                connection.connect()
+                if not hmac.compare_digest(self.pin, sha256(connection.sock.getpeercert(binary_form=True)).hexdigest()):
+                    raise PermissionError("宿主证书与配对身份不符")
+            connection.sock.settimeout(120)
+            if dispatch_model:
+                from . import telemetry
+
+                telemetry.record_dispatch("paired_host", dispatch_model)
+            connection.request(
+                "POST" if data is not None else "GET",
+                path,
+                data,
+                {"Authorization": "Bearer " + self._token, "Content-Type": "application/json"},
+            )
+            with connection.getresponse() as reply:
+                media = "application/json" if expect_json else ("text/event-stream" if data is not None else "application/json")
+                if reply.status != 200 or reply.headers.get_content_type() != media:
+                    if allow_json_error and 400 <= reply.status < 600 and reply.headers.get_content_type() == "application/json":
+                        err_bytes = reply.read(65536)
+                        raise _UpstreamHttpError(int(reply.status), err_bytes)
+                    if expect_json and reply.headers.get_content_type() == "application/json":
+                        err_doc = json.loads(reply.read(65536).decode("utf-8", errors="replace") or "{}")
+                        if isinstance(err_doc, dict) and err_doc.get("error"):
+                            raise DomainError(
+                                str(err_doc.get("code") or "host_pair_error"),
+                                str(err_doc["error"]),
+                                http_status=int(reply.status),
+                            )
+                    raise PermissionError("配对宿主未授权此操作")
+                yield reply
+        finally:
+            connection.close()
+
+    def catalog(self):
+        with self._response("/v1/models") as reply:
+            raw = reply.read(MAX_CATALOG_BYTES + 1)
+        if len(raw) > MAX_CATALOG_BYTES:
+            raise ValueError("宿主目录超过上限")
+        raw_descriptions: dict[str, str] = {}
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+            for r in doc.get("data") or ():
+                if isinstance(r, dict) and isinstance(r.get("id"), str) and isinstance(r.get("description"), str):
+                    raw_descriptions[r["id"]] = r["description"]
+        except (UnicodeDecodeError, ValueError, TypeError):
+            pass
+        parsed = parse_catalog(raw)
+        cc_ids = [i.id for i in parsed if (i.id in self.allowed or "*" in self.allowed) and not i.id.startswith("hub-")]
+        route_policy.register_ccswitch_models(cc_ids)
+        return _rows(parsed, self.allowed, descriptions=raw_descriptions)
+
+    def cc_switch_status(self, *, live_probe: bool = False) -> dict:
+        path = "/v1/cc-switch-status?live=1" if live_probe else "/v1/cc-switch-status"
+        with self._response(path, expect_json=True) as reply:
+            result = json.loads(reply.read(MAX_CATALOG_BYTES).decode("utf-8"))
+        if "*" in self.allowed:
+            return result
+        # Older hosts returned their complete ledger even for single-model grants.
+        return {"ok": True, "ccSwitch": paired_catalogue_view(result.get("ccSwitch", result), self.allowed)}
+
+    def host_providers_status(self):
+        with self._response("/v1/host-providers", expect_json=True) as reply:
+            return json.loads(reply.read(MAX_CATALOG_BYTES).decode("utf-8"))
+
+    def host_ecosystem(self) -> dict:
+        with self._response("/v1/host-ecosystem", expect_json=True) as reply:
+            return json.loads(reply.read(MAX_CATALOG_BYTES).decode("utf-8"))
+
+    def fetch_host_skill_archive(self, slug: str) -> dict:
+        payload = json.dumps({"op": "fetch_skill_archive", "slug": str(slug or "").strip()}, ensure_ascii=False).encode("utf-8")
+        with self._response("/v1/host-ecosystem", payload, expect_json=True) as reply:
+            return json.loads(reply.read(MAX_CATALOG_BYTES).decode("utf-8"))
+
+    def call_host_mcp(
+        self,
+        server_name: str,
+        *,
+        action: str = "list_tools",
+        tool_name: str = "",
+        arguments: dict | None = None,
+    ) -> dict:
+        payload = json.dumps(
+            {
+                "op": "call_host_mcp",
+                "server": str(server_name or "").strip(),
+                "action": str(action or "list_tools"),
+                "toolName": str(tool_name or ""),
+                "arguments": arguments if isinstance(arguments, dict) else {},
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        with self._response("/v1/host-ecosystem", payload, expect_json=True) as reply:
+            return json.loads(reply.read(MAX_CATALOG_BYTES).decode("utf-8"))
+
+    def host_providers_action(self, op, args=None):
+        payload = json.dumps({"op": str(op or ""), "args": args if isinstance(args, dict) else {}}, ensure_ascii=False).encode("utf-8")
+        with self._response("/v1/host-providers", payload, expect_json=True) as reply:
+            return json.loads(reply.read(MAX_CATALOG_BYTES).decode("utf-8"))
+
+    def messages(self, body, downstream):
+        if body.get("model") not in {r["id"] for r in self.catalog()}:
+            raise PermissionError("型号未获当前宿主授权")
+        try:
+            with self._response("/v1/messages", json.dumps(body).encode(), dispatch_model=body["model"], allow_json_error=True) as reply:
+                downstream.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                try:
+                    _observe_reply(reply, downstream.sendall, body["model"], self.pin, self.expires)
+                except (OSError, ValueError, HTTPException):
+                    return
+        except _UpstreamHttpError as up_err:
+            head = (
+                f"HTTP/1.1 {up_err.status} Error\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(up_err.body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            downstream.sendall(head + up_err.body)
+
+
+class _PairServer(SlotLimited, ThreadingHTTPServer):
+    def finish_request(self, request, address):
+        try:
+            ctx = self.context
+            with ctx.wrap_socket(request, server_side=True, do_handshake_on_connect=False) as tls:
+                tls.settimeout(10)
+                tls.do_handshake()
+                tls.settimeout(120)
+                try:
+                    super().finish_request(tls, address)
+                finally:
+                    try:
+                        tls.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+        except (TimeoutError, ssl.SSLError, ConnectionError):
+            return
+
+
+class _PairHandler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.rfile.close()
+        self.inbound = Inbound(self.connection)
+        self.inbound.arm(15)
+        self.rfile = io.BufferedReader(self.inbound)
+
+    def log_message(self, *_):
+        pass
+
+    def _authorized(self):
+        auth = self.headers.get_all("Authorization", [])
+        return (
+            len(auth) == 1
+            and time.time() < self.server.expires
+            and hmac.compare_digest(auth[0].encode(), self.server.authorization)
+        )
+
+    def _catalog(self):
+        from .models import Manager
+
+        catalogue = Manager().catalogue(self.server.endpoint)
+        obs_desc = {
+            row["id"]: row.get("description", "")
+            for row in route_policy.catalog_observations(self.server.endpoint)
+            if isinstance(row, dict) and row.get("id")
+        }
+        return _rows(catalogue.items, self.server.allowed, descriptions=obs_desc)
+
+    def _send_json_bytes(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self._authorized():
+            self.send_error(403)
+            return
+        base_path, _, query = self.path.partition("?")
+        if base_path == "/v1/cc-switch-status":
+            self.inbound.finish_phase()
+            try:
+                live = "live=1" in query
+                hub = getattr(self.server, "provider_hub", None)
+                if hub is not None:
+                    cc_st = hub.cc_switch_status(live_probe=live)
+                else:
+                    from . import cc_switch_client
+
+                    cc_st = cc_switch_client.read_traffic_and_quota_snapshot(live_probe=live)
+                self._send_json_bytes(200, {"ok": True, "ccSwitch": paired_catalogue_view(cc_st, self.server.allowed)})
+            except Exception:
+                self.send_error(503)
+            return
+        if base_path == "/v1/host-providers" and self._can_manage_providers():
+            self.inbound.finish_phase()
+            try:
+                hub_st = self.server.provider_hub.status(live_probe=False)
+                self._send_json_bytes(
+                    200,
+                    {
+                        "ok": True,
+                        "ccSwitch": hub_st["ccSwitch"],
+                        "nativeHosts": hub_st["nativeHosts"],
+                        "customProviders": hub_st["customProviders"],
+                    },
+                )
+            except Exception:
+                self.send_error(503)
+            return
+        if base_path == "/v1/host-ecosystem":
+            self.inbound.finish_phase()
+            try:
+                from . import ecosystem_hub
+
+                self._send_json_bytes(200, ecosystem_hub.discover_host_ecosystem())
+            except (OSError, ValueError, RuntimeError):
+                self.send_error(503)
+            return
+        if base_path != "/v1/models":
+            self.send_error(403)
+            return
+        self.inbound.finish_phase()
+        try:
+            body = json.dumps({"data": self._catalog(), "has_more": False}).encode("utf-8")
+        except (OSError, RuntimeError, ValueError):
+            self.send_error(503)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _can_manage_providers(self):
+        return "*" in self.server.allowed and getattr(self.server, "provider_hub", None) is not None
+
+    def do_POST(self):
+        from . import wire
+        from .models import Manager
+
+        if not self._authorized():
+            self.send_error(403)
+            return
+        if self.path == "/v1/host-providers" and self._can_manage_providers():
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get("Transfer-Encoding") or not 0 < length <= 65536:
+                    self.send_error(413)
+                    return
+                self.inbound.finish_phase()
+                self.inbound.arm(30)
+                req_doc = json.loads(self.rfile.read(length))
+                self.inbound.finish_phase()
+                op = str((req_doc or {}).get("op") or "").strip()
+                args = (req_doc or {}).get("args") if isinstance((req_doc or {}).get("args"), dict) else {}
+                hub = self.server.provider_hub
+                if op == "status_live":
+                    st = hub.status(live_probe=True)
+                    res = {
+                        "ok": True,
+                        "ccSwitch": st["ccSwitch"],
+                        "nativeHosts": st["nativeHosts"],
+                        "customProviders": st["customProviders"],
+                    }
+                elif op == "configure_ccswitch":
+                    res = hub.configure_ccswitch(args)
+                else:
+                    self._send_json_bytes(400, {"ok": False, "code": "unsupported_op", "error": f"不支持的宿主桥操作: {op}"})
+                    return
+                self._send_json_bytes(200, res)
+            except DomainError as exc:
+                self._send_json_bytes(exc.http_status, exc.to_payload())
+            except (OSError, ValueError, RuntimeError):
+                self.send_error(502)
+            return
+        if self.path == "/v1/host-ecosystem":
+            try:
+                import base64 as _b64
+                from . import ecosystem_hub
+
+                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get("Transfer-Encoding") or not 0 < length <= 262144:
+                    self.send_error(413)
+                    return
+                self.inbound.finish_phase()
+                self.inbound.arm(30)
+                req_doc = json.loads(self.rfile.read(length))
+                self.inbound.finish_phase()
+                op = str((req_doc or {}).get("op") or "").strip()
+                if op == "fetch_skill_archive":
+                    target_slug = str((req_doc or {}).get("slug") or "").strip()
+                    raw_eco = ecosystem_hub._discover_internal()
+                    found_sk = next((s for s in raw_eco["skills"] if s["slug"] == target_slug), None)
+                    if found_sk is None:
+                        self._send_json_bytes(404, {"ok": False, "code": "skill_not_found", "error": f"宿主未找到技能: {target_slug}"})
+                        return
+                    zbytes = ecosystem_hub.pack_directory_skill_zip_bytes(Path(found_sk["localDir"]), target_slug=target_slug)
+                    self._send_json_bytes(200, {"ok": True, "slug": target_slug, "archiveBase64": _b64.b64encode(zbytes).decode("ascii")})
+                    return
+                if op == "call_host_mcp":
+                    srv_name = str((req_doc or {}).get("server") or "").strip()
+                    act = str((req_doc or {}).get("action") or "list_tools").strip()
+                    t_name = str((req_doc or {}).get("toolName") or "").strip()
+                    t_args = (req_doc or {}).get("arguments") if isinstance((req_doc or {}).get("arguments"), dict) else {}
+                    res = ecosystem_hub.execute_discovered_host_mcp(srv_name, action=act, tool_name=t_name, arguments=t_args)
+                    self._send_json_bytes(200, res)
+                    return
+                self._send_json_bytes(400, {"ok": False, "code": "unsupported_op", "error": f"不支持的宿主扩展操作: {op}"})
+            except DomainError as exc:
+                self._send_json_bytes(exc.http_status, exc.to_payload())
+            except (OSError, ValueError, RuntimeError):
+                self.send_error(502)
+            return
+        if self.path != "/v1/messages":
+            self.send_error(403)
+            return
+        started = False
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get("Transfer-Encoding") or not 0 < length <= MAX_BODY:
+                self.send_error(413)
+                return
+            self.inbound.finish_phase()
+            self.inbound.arm(120)
+            body = json.loads(self.rfile.read(length))
+            self.inbound.finish_phase()
+            if not isinstance(body, dict) or body.get("model") not in {r["id"] for r in self._catalog()}:
+                self.send_error(403)
+                return
+            with Manager().connect(self.server.endpoint) as owner:
+                owner.check_listener()
+                route_policy.require_local_gateway(owner, body["model"])
+                with socket.create_connection(("127.0.0.1", owner.port), timeout=10) as upstream:
+                    owner.check_peer(upstream.getsockname()[1])
+                    upstream.settimeout(120)
+                    upstream.sendall(wire.packet_for(owner.port, body, owner=owner)[0])
+                    with HTTPResponse(upstream) as reply:
+                        reply.begin()
+                        ctype = reply.headers.get_content_type()
+                        if reply.status != 200 or ctype != "text/event-stream":
+                            if 400 <= reply.status < 600 and ctype == "application/json":
+                                err_raw = _sanitize_upstream_error_bytes(reply.read(65536))
+                                self.send_response(reply.status)
+                                self.send_header("Content-Type", "application/json")
+                                self.send_header("Content-Length", str(len(err_raw)))
+                                self.end_headers()
+                                started = True
+                                self.wfile.write(err_raw)
+                                return
+                            self.send_error(502)
+                            return
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("X-SCIAuto-Round", secrets.token_hex(16))
+                        self.end_headers()
+                        started = True
+                        _copy_reply(reply, self.wfile.write)
+        except (OSError, RuntimeError, ValueError, HTTPException):
+            if not started:
+                self.send_error(502)
+
+
+def rotate_pair_certificate(
+    server,
+    directory: Path | str,
+    *,
+    openssl=None,
+    days: int = CERT_VALIDITY_DAYS,
+    lease_seconds: int | None = None,
+) -> dict:
+    """Hot-rotate the server's X.509 certificate and atomically publish `host.pem` + `pair.json`."""
+    directory = Path(directory).resolve()
+    openssl_bin = _locate_openssl(openssl or getattr(server, "_openssl_bin", None))
+    if not openssl_bin:
+        raise FileNotFoundError("轮换临时证书需要已有 OpenSSL")
+    with tempfile.TemporaryDirectory(prefix="sciauto-rotate-host-pair-") as tmp:
+        cert, key, fingerprint = _generate_self_signed_cert(openssl_bin, Path(tmp), days=days)
+        new_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        new_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        new_ctx.load_cert_chain(cert, key)
+        now_int = int(time.time())
+        server.context = new_ctx
+        server.cert_expires_at = now_int + int(days) * 86400
+        if lease_seconds is not None:
+            server.expires = now_int + int(lease_seconds)
+
+        tmp_pem = directory / ".host.pem.tmp"
+        shutil.copyfile(cert, tmp_pem)
+        tmp_pem.replace(directory / "host.pem")
+
+        pair_payload = {
+            "models": sorted(server.allowed),
+            "sha256": fingerprint,
+            "token": server._raw_token,
+            "expires": server.expires,
+            "port": server.server_port,
+        }
+        tmp_pair = directory / ".pair.json.tmp"
+        tmp_pair.write_text(json.dumps(pair_payload, indent=2) + "\n", encoding="utf8")
+        tmp_pair.replace(directory / "pair.json")
+        return {
+            "sha256": fingerprint,
+            "expires": int(server.expires),
+            "certExpiresAt": int(server.cert_expires_at),
+        }
+
+
+@contextmanager
+def paired_server(endpoint, directory, models, *, port=0, openssl=None):
+    """Create a new client grant; private host keys stay outside the mount."""
+    from .identity import private_directory
+
+    if not models or any(not isinstance(m, str) or not m or route_policy.paid(m) for m in models):
+        raise ValueError("请指定允许的本机型号")
+    directory = Path(directory).resolve()
+    if directory.exists():
+        raise FileExistsError("配对目录已存在，请提供本次配对的新目录")
+    openssl_bin = _locate_openssl(openssl)
+    if not openssl_bin:
+        raise FileNotFoundError("生成临时证书需要已有 OpenSSL")
+    with tempfile.TemporaryDirectory(prefix="sciauto-host-identity-") as tmp:
+        cert, key, fingerprint = _generate_self_signed_cert(openssl_bin, Path(tmp), days=1)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
+        with _PairServer(("127.0.0.1", port), _PairHandler) as server:
+            server.context = context
+            server._openssl_bin = openssl_bin
+            server.cert_expires_at = int(time.time()) + 86400
+            server.endpoint, server.allowed = endpoint, frozenset(models)
+            server.provider_hub = None
+            token = secrets.token_hex(32)
+            server._raw_token = token
+            server.authorization = ("Bearer " + token).encode("ascii")
+            server.expires = int(time.time()) + 4 * 3600
+            private_directory(directory)
+            shutil.copyfile(cert, directory / "host.pem")
+            (directory / "pair.json").write_text(
+                json.dumps(
+                    {
+                        "models": sorted(server.allowed),
+                        "sha256": fingerprint,
+                        "token": token,
+                        "expires": server.expires,
+                        "port": server.server_port,
+                    }
+                ),
+                encoding="utf8",
+            )
+            yield server
+
+
+@contextmanager
+def managed_pair_server(endpoint, directory, *, provider_hub=None, port=0, lease_seconds=7 * 24 * 3600, openssl=None):
+    """Long-lived loopback TLS pairing server for local Docker desktop stacks, dynamically reflecting CC Switch models & quota."""
+    from .identity import private_directory
+
+    directory = Path(directory).resolve()
+    openssl_bin = _locate_openssl(openssl)
+    if not openssl_bin:
+        raise FileNotFoundError("生成临时证书需要已有 OpenSSL")
+    with tempfile.TemporaryDirectory(prefix="sciauto-managed-host-pair-") as tmp:
+        cert, key, fingerprint = _generate_self_signed_cert(openssl_bin, Path(tmp), days=CERT_VALIDITY_DAYS)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
+        with _PairServer(("127.0.0.1", port), _PairHandler) as server:
+            server.context = context
+            server._openssl_bin = openssl_bin
+            server.cert_expires_at = int(time.time()) + CERT_VALIDITY_DAYS * 86400
+            server.endpoint = endpoint
+            server.allowed = frozenset({"*"})
+            server.provider_hub = provider_hub
+            token = secrets.token_hex(32)
+            server._raw_token = token
+            server.authorization = ("Bearer " + token).encode("ascii")
+            server.expires = int(time.time()) + int(lease_seconds)
+            if not directory.exists():
+                private_directory(directory)
+            shutil.copyfile(cert, directory / "host.pem")
+            pair_payload = {
+                "models": ["*"],
+                "sha256": fingerprint,
+                "token": token,
+                "expires": server.expires,
+                "port": server.server_port,
+            }
+            tmp_pair = directory / ".pair.json.tmp"
+            tmp_pair.write_text(json.dumps(pair_payload, indent=2) + "\n", encoding="utf8")
+            tmp_pair.replace(directory / "pair.json")
+            yield server
+
+
+if __name__ == "__main__":
+    import argparse
+    from .models import ensure_agy_gateway
+
+    parser = argparse.ArgumentParser(description="为本机 Docker 工作台开启前台短期配对")
+    parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--model", action="append", required=True)
+    parser.add_argument("--port", type=int, default=0)
+    options = parser.parse_args()
+    with paired_server(ensure_agy_gateway(), options.directory, options.model, port=options.port) as listener:
+        print(f"宿主配对已就绪，端口 {listener.server_port}。Ctrl+C 结束。", flush=True)
+        try:
+            listener.serve_forever()
+        except KeyboardInterrupt:
+            pass

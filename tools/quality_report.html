@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SCIAuto · 测试覆盖率与 CRAP</title>
+<style>
+body{font:16px/1.6 system-ui,sans-serif;background:#f5f7fa;color:#142943;max-width:1080px;margin:4vh auto;padding:0 16px}
+h1{font-size:1.55rem}a{color:#065aa4}p,nav{color:#425570}select,input{font:inherit;padding:.35rem;border:1px solid #abc;border-radius:5px;max-width:85%}
+section,div{background:white;border:1px solid #dce3ea;border-radius:10px;padding:12px;margin:16px 0;overflow:auto}
+section{display:flex;gap:1em 2em;flex-wrap:wrap}strong{display:block;color:#005e64;font-size:1.5rem;font-weight:600}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{text-align:right;padding:8px;white-space:nowrap;border-bottom:1px solid #e5edf4}
+td:first-child,th:first-child{text-align:left}td:last-child{font-weight:bold;color:#8d3f14}tr:hover{background:#f4f9fa}
+</style>
+<h1>SCIAuto · 测试覆盖率与 CRAP</h1>
+<label>语言 <select id="language"></select></label>　
+<label>查找函数或模块 <input id="query" type="search" placeholder="例如 dag_executor"></label>
+<section id="metrics"></section>
+<nav><a id="csv">全部函数 CSV</a>　<a id="log">测试明细与跳过项</a>　<a id="lines" href="python/html/index.html">Python 逐行覆盖报告</a></nav>
+<p id="method"></p>
+<p>CRAP 越高，复杂逻辑中缺少测试的部分越值得优先检查。分数达到 10 仅作排查提示。不同语言的统计口径有差异，请分开比较。</p>
+<b id="matches" role="status"></b>
+<div><table><thead><tr><th>模块与函数</th><th>圈复杂度</th><th>函数覆盖率</th><th>CRAP ↓</th></tr></thead><tbody id="ranking"></tbody></table></div>
+<script>
+const {summary,rows} = @@RESULTS@@;
+const byId = id => document.getElementById(id);
+const picker = byId("language"), query = byId("query");
+for (const lang of Object.keys(summary)) picker.add(new Option(lang === "python" ? "Python" : "JavaScript", lang));
+function rank() {
+  const q = query.value.trim().toLowerCase();
+  const found = rows[picker.value].filter(r => (r.namespace+"."+r.name).toLowerCase().includes(q));
+  byId("matches").textContent = "匹配 " + found.length + " 个函数" + (found.length > 100 ? "，显示前 100 个" : "");
+  const body = byId("ranking");
+  body.replaceChildren();
+  for (const r of found.slice(0, 100)) {
+    const tr = body.insertRow();
+    for (const value of [r.namespace+"."+r.name, r.complexity, r.coverage.toFixed(2)+"%", r.crap.toFixed(3)]) tr.insertCell().textContent = value;
+  }
+}
+function show() {
+  const lang = picker.value, s = summary[lang], py = lang === "python";
+  const panel = byId("metrics");
+  panel.replaceChildren();
+  for (const [label, value] of [["纳入文件",s.files],[py?"行覆盖率":"物理行覆盖率",s.line_percent+"%"],
+      ["分支覆盖率",s.branch_percent == null ? "未采集" : s.branch_percent+"%"],["CRAP ≥ 10 的函数",s.at_least_10+" / "+s.functions]]) {
+    const card = document.createElement("span"), number = document.createElement("strong");
+    number.textContent = value;
+    card.append(label,number);
+    panel.append(card);
+  }
+  byId("csv").href = lang + "/functions.csv";
+  byId("log").href = lang + "/test.log";
+  byId("lines").hidden = !py;
+  byId("method").textContent = "命中 " + s.covered + " / " + s.lines + (py
+    ? " 条可执行语句，分支命中 " + s.taken + " / " + s.branches + "。函数评分优先采用分支覆盖率，无分支时采用行覆盖率。逐行报告的总百分比合并了语句和分支。"
+    : " 个物理行，含注释和空行。V8 的重复导入已按源文件合并。函数评分采用行覆盖率。");
+  rank();
+}
+picker.onchange = show;
+query.oninput = rank;
+show();
+</script>
+</html>

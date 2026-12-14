@@ -1,0 +1,6 @@
+{
+  "ego_visit.py": "tools/windows_test/ego_visit.py",
+  "http_smoke.py": "tools/windows_test/http_smoke.py",
+  "report_privacy.py": "release/report_privacy.py",
+  "local_office_process.py": "frontend/local_office_process.py"
+}

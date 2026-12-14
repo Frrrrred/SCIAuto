@@ -1,0 +1,104 @@
+ARG PYTHON_BASE=python:3.12-slim
+FROM ${PYTHON_BASE} AS science-base
+
+LABEL org.opencontainers.image.title="SCIAuto Science Runner"
+LABEL org.opencontainers.image.description="Air-gapped scientific Python/R/Typst execution sandbox for SCIAuto (MIT License)"
+LABEL org.opencontainers.image.licenses="MIT"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NO_PROXY="*"
+
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=2 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+        ca-certificates r-base-core \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python -m pip install --no-cache-dir --only-binary=:all: \
+    numpy==2.2.6 scipy==1.15.2 pandas==2.2.3 matplotlib==3.10.1 scikit-learn==1.6.1 sympy==1.13.3 typst==0.15.2 pypdf==5.9.0
+
+RUN groupadd -g 10001 sandbox-exec \
+    && useradd -m -u 10001 -g 10001 -s /usr/sbin/nologin sandbox-exec \
+    && useradd -m -u 1000 -s /bin/bash sciauto \
+    && mkdir -p /app/docker /workspace /run/sciauto-ipc \
+    && chown sciauto:sciauto /workspace /run/sciauto-ipc
+
+FROM science-base AS science-runner
+
+RUN python -m pip install --no-cache-dir --only-binary=:all: pyreadstat
+
+COPY LICENSE THIRD_PARTY_NOTICES.md /app/
+COPY docker /app/docker
+RUN chown -R root:root /app && chmod -R go-w /app
+
+# Daemon starts as root with minimal capabilities (SETUID/SETGID/CHOWN/FOWNER/DAC_OVERRIDE only)
+# so every user payload drops into unprivileged `sandbox-exec` (uid=10001, gid=10001, CapEff=0)
+# unable to read `/run/sciauto-ipc/rpc.secret` (0600 uid=1000) or mutate `.sciauto/`.
+WORKDIR /workspace
+EXPOSE 8765
+
+HEALTHCHECK --interval=20s --timeout=4s --start-period=6s --retries=3 \
+    CMD ["python3", "-c", "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8765/healthz', timeout=3)"]
+
+CMD ["python3", "-B", "/app/docker/sandbox_runner.py", "--role", "science", "--port", "8765", "--workspace", "/workspace"]
+
+FROM science-base AS typesetter-runtime
+
+LABEL org.opencontainers.image.title="SCIAuto Typesetter"
+LABEL org.opencontainers.image.description="Air-gapped Typst / Tectonic / XeLaTeX academic typesetting sandbox for SCIAuto (MIT License)"
+LABEL org.opencontainers.image.licenses="MIT"
+
+USER root
+RUN apt-get -o Acquire::Retries=2 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+        texlive-xetex texlive-luatex texlive-fonts-recommended fonts-wqy-microhei biber \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN <<'SH'
+set -eu
+arch="$(dpkg --print-architecture)"
+if [ "$arch" = amd64 ] || [ "$arch" = arm64 ]; then
+    python3 - "$arch" <<'PY'
+import hashlib
+import io
+import shutil
+import sys
+import tarfile
+from pathlib import Path
+from urllib.request import urlopen
+
+version = "0.17.0"
+target, expected = {
+    "amd64": ("x86_64", "8533d07f9ccbd7a65824b9e0459041bca34af1eb33daba48f59215593753a3b7"),
+    "arm64": ("aarch64", "b10954a95404f3ab2328d2fa59a5ebab8e657f893fab096f98be8db7c0c979b8"),
+}[sys.argv[1]]
+asset = f"tectonic-{version}-{target}-unknown-linux-musl.tar.gz"
+url = f"https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%40{version}/{asset}"
+with urlopen(url, timeout=90) as response:
+    archive = response.read()
+if hashlib.sha256(archive).hexdigest() != expected:
+    raise ValueError("Tectonic archive checksum mismatch")
+binary = Path("/usr/local/bin/tectonic")
+with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as package:
+    member = package.getmember("tectonic")
+    with package.extractfile(member) as src, binary.open("xb") as dst:
+        shutil.copyfileobj(src, dst)
+binary.chmod(0o755)
+PY
+fi
+SH
+
+FROM typesetter-runtime AS typesetter-runner
+COPY workbench/manuscript_driver.py /app/workbench/manuscript_driver.py
+COPY LICENSE THIRD_PARTY_NOTICES.md /app/
+COPY docker /app/docker
+RUN chown -R root:root /app && chmod -R go-w /app
+
+WORKDIR /workspace
+EXPOSE 8767
+
+HEALTHCHECK --interval=20s --timeout=4s --start-period=6s --retries=3 \
+    CMD ["python3", "-c", "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8767/healthz', timeout=3)"]
+
+CMD ["python3", "-B", "/app/docker/sandbox_runner.py", "--role", "typesetter", "--port", "8767", "--workspace", "/workspace"]

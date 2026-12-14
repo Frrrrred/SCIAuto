@@ -1,0 +1,1136 @@
+// Primary Workspace 1: Editorial Research Conversation Stream + Worked-Through Step Timeline + Deliverable Cards + Context Handoff Inspector.
+import { n as react, ErrorBoundary } from "./sciauto-jsx-runtime.js";
+import { t as Button } from "./sciauto-button-primitive.js";
+import { DagTopologyGraph, InlineWorkflowsPanel } from "./sciauto-dag-workflow.js";
+import { GitForkSvg, SparklesSvg, RefreshSvg, EditPenSvg, RelayWindowSvg, DownloadSvg,
+  AgentKnotSvg, ChevronDownSvg, ChevronRightSvg, SearchLensSvg, GlobeSvg, TerminalSvg, ChartSvg,
+  BookSvg, CopyCloneSvg, RewindSvg } from "./sciauto-icons.js";
+import { triggerBlobDownload } from "../api/rpc-client.js";
+import { ProjectFilesInspector } from "../components/files-workstation.js";
+import { renderMarkdownBlocks } from "../components/streaming-markdown.js";
+import { CollapsibleThinkingCard } from "../../ui/prose-craft.js";
+import { humanizeToolName, LiveExecutionHud } from "../../ui/live-execution-hud.js";
+import { extractTurnArtifacts, ArtifactInlineCard } from "../../ui/generative-artifacts.js";
+import { PierreSplitDiffReviewer, OpenSessionChangesSummaryBar } from "../../ui/split-diff-reviewer.js";
+import { AnimatedHeroEmblem, RadialContextMeter, IllustratedStarterDeck } from "../components/visual-graphics.js";
+import { computeContextBreakdown } from "../store/workbench-store.js";
+import { ToolPermissionGateCard, AskQuestionDecisionCard, PlanProceedGateCard } from "../gates/plan-and-decision-gate.js";
+import { CircuitBreakerGateCard } from "../gates/circuit-breaker-gate.js";
+
+const React = react(),
+  h = React.createElement;
+
+function studioTimeGreeting() {
+  const hr = new Date().getHours();
+  if (hr >= 5 && hr < 12) return "早上好";
+  if (hr >= 12 && hr < 18) return "下午好";
+  return "晚上好";
+}
+
+function pickStepGlyph(tool = {}) {
+  const s = `${tool.name || ""} ${tool.label || ""} ${tool.summary || ""}`.toLowerCase();
+  if (/search|pubmed|arxiv|openalex|scholar|检索|查新/.test(s)) return SearchLensSvg;
+  if (/web|url|http|browser|fetch|阅读|网页/.test(s)) return GlobeSvg;
+  if (/python|bash|cli|shell|pytest|run|终端|脚本|拟合/.test(s)) return TerminalSvg;
+  if (/fig|plot|chart|svg|draw|图/.test(s)) return ChartSvg;
+  if (/write|edit|tex|typst|draft|manuscript|写入|手稿|修订/.test(s)) return EditPenSvg;
+  return BookSvg;
+}
+
+function parseToolRecord(tool = {}) {
+  const value = tool.value ?? tool.result ?? "";
+  const rawVal = typeof value === "string" ? value : JSON.stringify(value);
+  let record = null;
+  try {
+    record = JSON.parse(rawVal);
+  } catch {
+    record = null;
+  }
+  return { rawVal, record };
+}
+
+function inferDeliverables(msg = {}) {
+  const out = [];
+  const seen = new Set();
+  function pushItem(item) {
+    if (!item || !item.path) return;
+    if (seen.has(item.path)) return;
+    seen.add(item.path);
+    const low = String(item.path).toLowerCase();
+    const kind =
+      item.kind ||
+      (/\.(tex|typ|pdf|bib)$/.test(low)
+        ? "latex"
+        : /\.(figure|svg|png|jpg|webp)$/.test(low)
+          ? "figure"
+          : /\.(ipynb)$/.test(low)
+            ? "notebook"
+            : "files");
+    const badge =
+      item.badge ||
+      (low.endsWith(".pdf")
+        ? "PDF"
+        : /\.(tex|typ)$/.test(low)
+          ? "TeX"
+          : kind === "figure"
+            ? "FIG"
+            : kind === "notebook"
+              ? "NB"
+              : "FILE");
+    out.push({
+      kind,
+      badge,
+      path: item.path,
+      title: item.title || item.path.split("/").pop(),
+      subtitle: item.subtitle || item.path,
+      content: item.content || "",
+      actionId: item.actionId || "",
+    });
+  }
+
+  for (const d of Array.isArray(msg.deliverables) ? msg.deliverables : []) pushItem(d);
+  for (const a of Array.isArray(msg.artifacts) ? msg.artifacts : []) pushItem(typeof a === "string" ? { path: a } : a);
+
+  const rawTools = Array.isArray(msg.tools) ? msg.tools : msg.tool ? [msg.tool] : [];
+  for (const t of rawTools) {
+    const { record } = parseToolRecord(t);
+    if (t.deliverable) pushItem(t.deliverable);
+    const candPath = t.path || record?.output || record?.path || "";
+    if (candPath && /\.(pdf|tex|typ|figure|svg|png|ipynb)$/i.test(String(candPath))) {
+      const cli = ["sciauto_cli_factory", "bound_scientific_cli"].includes(t.name) || record?.tool === "typst.compile";
+      const verified = cli && record?.status === "verified" && record.actionId && record.output && record.producer?.container;
+      pushItem({
+        path: String(candPath),
+        title: t.deliverableTitle || record?.title || String(candPath).split("/").pop(),
+        subtitle: `${candPath}${verified ? " · Verified Output" : ""}`,
+        actionId: verified ? record.actionId : "",
+      });
+    }
+  }
+  return out;
+}
+
+function WorkedStepsTimeline({ tools = [], projectId = "", chatId = "", writable = true, request = null, onInsertPrompt = null, onDownloadArtifact }) {
+  const [open, setOpen] = React.useState(true);
+  const [expandedRow, setExpandedRow] = React.useState(-1);
+
+  if (!Array.isArray(tools) || tools.length === 0) return null;
+
+  const terminalSample = tools.find((t) => {
+    const { record } = parseToolRecord(t);
+    return Boolean(t.command || record?.command);
+  });
+  const termParsed = terminalSample ? parseToolRecord(terminalSample) : null;
+  const termCmd = terminalSample?.command || termParsed?.record?.command || "";
+  const termStdout = terminalSample?.stdout || termParsed?.record?.stdout || "";
+
+  const diffSamples = tools
+    .map((t) => {
+      const { record } = parseToolRecord(t);
+      const diffText =
+        t.diff ||
+        record?.diff ||
+        (Array.isArray(record?.hunks)
+          ? record.hunks.map((hk) => `${hk.header || "@@"}\n${(hk.lines || []).map((ln) => (typeof ln === "string" ? ln : ln.text || "")).join("\n")}`).join("\n")
+          : "");
+      if (!diffText) return null;
+      return {
+        path: t.path || record?.path || t.summary || "变更文件",
+        add: Number(t.diffAdd ?? record?.addedLines ?? 0),
+        del: Number(t.diffDel ?? record?.deletedLines ?? 0),
+        diffText: String(diffText),
+      };
+    })
+    .filter(Boolean);
+
+  return h(
+    "div",
+    { className: "sciauto-worked-block" },
+    h(
+      "button",
+      {
+        type: "button",
+        "data-worked-steps": "true",
+        "aria-expanded": open,
+        onClick: () => setOpen((v) => !v),
+        className: "sciauto-steps-toggle",
+      },
+      h(SparklesSvg, { className: "size-3.5 shrink-0" }),
+      h("span", null, `已执行 ${tools.length} 步`),
+      open ? h(ChevronDownSvg, { className: "size-3 shrink-0" }) : h(ChevronRightSvg, { className: "size-3 shrink-0" }),
+    ),
+    open &&
+      h(
+        "ul",
+        { className: "sciauto-worked-list" },
+        tools.map((t, ti) => {
+          const { rawVal, record } = parseToolRecord(t);
+          const cli = ["sciauto_cli_factory", "bound_scientific_cli"].includes(t.name) || record?.tool === "typst.compile";
+          const verified = cli && record?.status === "verified" && record.actionId && record.output && record.producer?.container;
+          const StepIcon = pickStepGlyph(t);
+          const addLines = Number(t.diffAdd ?? record?.addedLines ?? 0);
+          const delLines = Number(t.diffDel ?? record?.deletedLines ?? 0);
+          const duration = t.duration || record?.duration || "";
+          const rowOpen = expandedRow === ti;
+          const summary = humanizeToolName(t.name, t.summary || record?.summary || t.label || record?.label || "");
+          return h(
+            "li",
+            { key: t.id || ti, className: "sciauto-worked-item" },
+            h(
+              "div",
+              { className: "sciauto-worked-row" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  "aria-expanded": rowOpen,
+                  onClick: () => setExpandedRow(rowOpen ? -1 : ti),
+                  className: "sciauto-worked-hit",
+                },
+                h(StepIcon, { className: "size-3.5 shrink-0 text-muted-foreground" }),
+                h("span", { className: "truncate sciauto-worked-label" }, summary),
+              ),
+              h(
+                "span",
+                { className: "sciauto-worked-metrics" },
+                addLines > 0 && h("span", { className: "sciauto-diff-add" }, `+${addLines}`),
+                delLines > 0 && h("span", { className: "sciauto-diff-del" }, `-${delLines}`),
+                cli && !verified && h("span", { className: "sciauto-step-duration" }, "包装器预览 · 尚无执行回执"),
+                verified &&
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      onClick: () => onDownloadArtifact?.(record.actionId),
+                      className: "sciauto-step-dl-pill",
+                    },
+                    h(DownloadSvg, { className: "size-3" }),
+                    String(record.output || "").toLowerCase().endsWith(".pdf") ? "下载本次 PDF" : "下载产物",
+                  ),
+                duration && h("span", { className: "sciauto-step-duration" }, duration),
+              ),
+            ),
+            rowOpen &&
+              rawVal &&
+              h(
+                "pre",
+                { className: "sciauto-step-raw-drawer" },
+                rawVal,
+              ),
+          );
+        }),
+      ),
+    termCmd &&
+      h(
+        "div",
+        { "data-inline-terminal": "true", className: "sciauto-inline-terminal" },
+        h(
+          "div",
+          { className: "sciauto-inline-term-cmd" },
+          h("span", { className: "sciauto-inline-term-prompt" }, "$"),
+          h("code", { className: "truncate" }, termCmd),
+        ),
+        termStdout && h("pre", { className: "sciauto-inline-term-out" }, termStdout),
+        h(
+          "span",
+          { className: "sciauto-inline-term-pill" },
+          h("span", { className: "sciauto-led sciauto-led-ok" }),
+          "Completed",
+        ),
+      ),
+    diffSamples.map((df, dIdx) =>
+      h(
+        "div",
+        { key: `${df.path}-${dIdx}`, "data-inline-file-diff": "true" },
+        h(PierreSplitDiffReviewer, {
+          project: projectId,
+          chat: chatId,
+          filePath: df.path,
+          hunks: [
+            {
+              id: `inline-hunk-${dIdx}`,
+              header: `@@ ${df.path} @@`,
+              added: df.add,
+              removed: df.del,
+              lines: df.diffText.split(/\r?\n/),
+            },
+          ],
+          writable,
+          request,
+          onInsertPrompt,
+        }),
+      ),
+    ),
+  );
+}
+
+export function ContextInsightPanel({ session, project, watermarks, spotlight = false, request, handoff, onHandoffCreated }) {
+  const [busy, setBusy] = React.useState(false);
+  const [statusMsg, setStatusMsg] = React.useState("");
+  const [statusTone, setStatusTone] = React.useState("ok");
+  const [processMd, setProcessMd] = React.useState(null);
+  const [editingMd, setEditingMd] = React.useState(false);
+  const writable = project?.role !== "reader";
+  const [mdDraft, setMdDraft] = React.useState("");
+  const [relayNote, setRelayNote] = React.useState("");
+  const { utilization, totalTokens, windowTokens, segments } = computeContextBreakdown(session);
+  const pct = Number.isFinite(utilization) ? Math.round(utilization * 1000) / 10 : null;
+  const policy = watermarks || session?.handoffPolicy;
+  const depth = session?.handoffPolicy?.relayDepth ?? policy?.relayDepth;
+  const relayLabels = {
+    pending: "续作待发",
+    accepted: "续作已受理",
+    effect_unknown: "续作效果待核",
+    stopped: "续作已取消",
+    revoked: "授权已改变",
+    conflict: "续作负载冲突",
+    failed: "续作失败",
+    blocked: "续作已阻塞",
+    manual: "手动接续",
+  };
+  const softPct = policy?.softWatermarkPct ?? null;
+  const hardPct = policy?.hardWatermarkPct ?? null;
+
+  const loadProcessMd = React.useCallback(async () => {
+    if (!project?.id || !request) return;
+    try {
+      const pmd = await request("lab-resources", { project: project.id, op: "r18-front", args: { action: "process-md" } });
+      if (pmd) setProcessMd(pmd);
+    } catch (err) {
+      setProcessMd(null);
+      setStatusTone("error");
+      setStatusMsg(err?.message || "读取交接单失败，请重新读取。");
+    }
+  }, [project?.id, request]);
+
+  React.useEffect(() => {
+    loadProcessMd();
+  }, [project?.id, session?.id]);
+
+  async function refreshAutoProcessMd() {
+    if (!project?.id || !request || busy || editingMd || !writable) return;
+    setBusy(true);
+    setStatusMsg("");
+    try {
+      await request("lab-resources", {
+        project: project.id,
+        op: "r16-handoff",
+        args: { action: "maintain", chat: session?.id || "", utilization },
+      });
+      setStatusTone("ok");
+      setStatusMsg("已更新 Process.md");
+      await loadProcessMd();
+    } catch (err) {
+      setStatusTone("error");
+      setStatusMsg(err?.message || "刷新交接单失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveEditedProcessMd() {
+    if (!project?.id || !request || busy || !mdDraft.trim() || !processMd || !writable) return;
+    setBusy(true);
+    setStatusMsg("");
+    try {
+      const res = await request("lab-resources", {
+        project: project.id,
+        op: "r18-front",
+        args: { action: "save-process-md", chat: session?.id || "", content: mdDraft,
+                expectedSha256: processMd.sha256, expectedMirrorSha256: processMd.mirrorSha256 },
+      });
+      setProcessMd(res);
+      setEditingMd(false);
+      setStatusTone("ok");
+      setStatusMsg("已保存 Process.md");
+    } catch (err) {
+      setStatusTone("error");
+      setStatusMsg(err?.message || "保存 Process.md 失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function triggerCleanWindowRelay() {
+    if (!project?.id || !session?.id || !request || busy) return;
+    setBusy(true);
+    setStatusMsg("");
+    try {
+      const next = await handoff(project.id, session.id, relayNote);
+      setRelayNote("");
+      setStatusTone("ok");
+      setStatusMsg("交接已完成");
+      await onHandoffCreated?.(next);
+    } catch (err) {
+      setStatusTone("error");
+      setStatusMsg(err?.message || "切换干净窗口失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const rows = [
+    ["system", "系统与工程规则", "sciauto-ctx-seg-system"],
+    ["instructions", "工程指令", "sciauto-ctx-seg-system"],
+    ["history", "对话历史", "sciauto-ctx-seg-assistant"],
+    ["attachments", "文字附件", "sciauto-ctx-seg-user"],
+    ["images", "图像附件", "sciauto-ctx-seg-user"],
+    ["tools", "工具接口定义", "sciauto-ctx-seg-tools"],
+    ["skills", "激活方法技能", "sciauto-ctx-seg-skills"],
+    ["memory", "已核研究记忆", "sciauto-ctx-seg-memory"],
+    ["user", "提问与附件", "sciauto-ctx-seg-user"],
+    ["assistant", "推理与结论", "sciauto-ctx-seg-assistant"],
+    ["results", "脚本与数据回执", "sciauto-ctx-seg-results"],
+  ].filter(([key]) => key in segments);
+
+  return h(
+    "article",
+    {
+      "data-rail-card": "context-insight",
+      "data-tour-anchor": "context",
+      "data-tour-spotlight": spotlight ? "true" : undefined,
+      className: "sciauto-rail-card space-y-2.5 text-xs",
+    },
+    h(
+      "div",
+      { className: "flex items-center justify-between gap-2" },
+      h(
+        "div",
+        { className: "flex items-center gap-2 min-w-0" },
+        h(RadialContextMeter, { pct, softPct, hardPct, size: 38, strokeWidth: 2.8, showCenter: true }),
+        h(
+          "div",
+          { className: "min-w-0" },
+          h("strong", { className: "block truncate font-semibold text-foreground" }, "上下文用量"),
+          h(
+            "span",
+            { className: "block truncate text-[11px] text-muted-foreground" },
+            pct === null
+              ? "容量未知"
+              : `${pct}%${Number.isFinite(totalTokens) ? ` · ${Number(totalTokens).toLocaleString("en-US")}` : ""} · ${session?.contextSample?.source === "sent-request" ? "已发送请求的估算值" : "估算值"}`,
+          ),
+        ),
+      ),
+    ),
+    policy?.autoHandoff === false && h("p", { role: "status", className: "sciauto-chip" }, "自动接续已关闭"),
+    depth >= policy?.maxRelayDepth && h("p", { role: "status", className: "sciauto-chip" }, "接续深度已达上限"),
+    session?.handoffPublication && h("p", { role: "status", className: "text-[11px] text-muted-foreground" }, "交接单 " + session.handoffPublication),
+    session?.continuationStatus &&
+      h(
+        "p",
+        { role: "status", className: "text-[11px] text-muted-foreground" },
+        (relayLabels[session.continuationStatus] || session.continuationStatus) + " " + (session.continuationJobId || "") + " " + (session.reason || ""),
+      ),
+    session?.handoffTargetChat && h(Button, { size: "sm", onClick: () => onHandoffCreated?.(session.handoffTargetChat) }, "打开交接会话"),
+    session?.continuationStatus === "pending" &&
+      h(
+        Button,
+        {
+          size: "sm",
+          onClick: async () => {
+            try {
+              const out = await request("lab-resources", {
+                project: project.id,
+                op: "r16-handoff",
+                args: { action: "cancel-continuation", chat: session.handoffTargetChat || session.id },
+              });
+              setStatusTone("ok");
+              setStatusMsg(relayLabels[out.continuationStatus] || out.continuationStatus);
+            } catch (err) {
+              setStatusTone("error");
+              setStatusMsg(err.message);
+            }
+          },
+        },
+        "取消待发续作",
+      ),
+    h(
+      "div",
+      { className: "sciauto-ctx-bar-wrap" },
+      h(
+        "div",
+        { className: "sciauto-ctx-bar", role: "progressbar", "aria-valuenow": pct, "aria-valuemin": 0, "aria-valuemax": 100 },
+        rows.map(([key, label, cls]) => {
+          const val = Math.max(0, Number(segments[key]) || 0);
+          const widthPct = windowTokens > 0 ? Math.min(100, (val / windowTokens) * 100) : 0;
+          return widthPct > 0
+            ? h("div", { key, className: cls, title: `${label}: ${val} tokens`, style: { width: `${widthPct.toFixed(2)}%` } })
+            : null;
+        }),
+      ),
+      softPct !== null && h("span", { className: "sciauto-ctx-tick sciauto-ctx-tick-soft", title: `自动维护线 ${softPct}%`, style: { left: `${softPct}%` } }),
+      hardPct !== null && h("span", { className: "sciauto-ctx-tick sciauto-ctx-tick-hard", title: `切换净窗线 ${hardPct}%`, style: { left: `${hardPct}%` } }),
+    ),
+    h(
+      "div",
+      { className: "flex items-center justify-between font-mono text-[10px] text-muted-foreground" },
+      h("span", null, softPct === null ? "交接设置未读取" : `整理 ${softPct}%`),
+      hardPct !== null && h("span", null, `交接 ${hardPct}%`),
+    ),
+    h(
+      "div",
+      { className: "flex flex-wrap gap-1.5" },
+      h(
+        Button,
+        { size: "sm", variant: "outline", disabled: busy || editingMd || !writable || !project?.id, onClick: refreshAutoProcessMd, className: "rounded-full gap-1" },
+        h(RefreshSvg, { className: "size-3" }),
+        "汇总",
+      ),
+      h(
+        Button,
+        {
+          size: "sm",
+          variant: "outline",
+          disabled: busy || !project?.id,
+          onClick: () => {
+            if (!processMd || editingMd) {
+              setEditingMd(false);
+              setProcessMd(null);
+              setStatusMsg("");
+              return loadProcessMd();
+            }
+            setMdDraft(processMd.content || "# Process.md\n\n## 已完成\n- \n\n## 关键决策\n- \n\n## 待办\n- [ ] \n");
+            setEditingMd(true);
+          },
+          className: "rounded-full gap-1",
+        },
+        h(EditPenSvg, { className: "size-3" }),
+        editingMd ? "取消" : processMd ? "Process.md" : "重新读取",
+      ),
+    ),
+    editingMd &&
+      h(
+        "div",
+        { "data-process-md-editor": "true", className: "space-y-1.5 rounded-xl border bg-background p-2" },
+        h("textarea", {
+          "aria-label": "编辑 Process.md 交接文档",
+          rows: 8,
+          value: mdDraft,
+          readOnly: !writable || busy,
+          onChange: (e) => setMdDraft(e.target.value),
+          className: "w-full font-mono text-[11px]",
+        }),
+        h(
+          "div",
+          { className: "flex justify-end gap-1" },
+          writable && h(Button, { size: "sm", variant: "default", disabled: busy || !mdDraft.trim(), onClick: saveEditedProcessMd }, "保存交接单"),
+        ),
+      ),
+    session?.id &&
+      h(
+        "div",
+        { className: "flex items-center gap-1.5 rounded-xl border bg-background/70 p-1.5" },
+        h("input", {
+          "aria-label": "新窗口续跑补充叮嘱",
+          placeholder: "补充说明（选填）…",
+          value: relayNote,
+          onChange: (e) => setRelayNote(e.target.value),
+          className: "min-w-0 flex-1 text-xs",
+        }),
+        h(
+          Button,
+          {
+            size: "sm",
+            variant: "secondary",
+            disabled: busy || editingMd || !handoff || !session?.id,
+            title: "携带 Process.md 在新窗口继续",
+            onClick: triggerCleanWindowRelay,
+            className: "shrink-0 rounded-full gap-1",
+          },
+          h(RelayWindowSvg, { className: "size-3" }),
+          "新窗口继续",
+        ),
+      ),
+    statusMsg &&
+      h(
+        "p",
+        {
+          role: statusTone === "error" ? "alert" : "status",
+          className: `rounded-lg px-2.5 py-1 text-[11px] ${statusTone === "error" ? "sciauto-banner-error" : "sciauto-banner-ok"}`,
+        },
+        statusMsg,
+      ),
+    !editingMd &&
+      processMd?.exists &&
+      h(
+        "details",
+        { open: true, className: "sciauto-disclosure" },
+        h("summary", null, `Process.md 摘要 (${processMd.lineCount} 行)`),
+        h("pre", { className: "mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-muted-foreground" }, processMd.content),
+      ),
+    h(
+      "details",
+      { className: "sciauto-disclosure" },
+      h("summary", null, `占用明细 (${totalTokens?.toLocaleString() ?? "未知"} / ${windowTokens?.toLocaleString() ?? "未知"})`),
+      h(
+        "ul",
+        { className: "mt-1.5 space-y-1" },
+        rows.map(([key, label, cls]) =>
+          h(
+            "li",
+            { key, className: "flex items-center justify-between" },
+            h(
+              "span",
+              { className: "inline-flex items-center gap-1.5" },
+              h("span", { className: `${cls} inline-block rounded-full`, style: { width: "7px", height: "7px" } }),
+              label,
+            ),
+            h("span", { className: "font-mono tabular-nums text-foreground" }, `${(Number(segments[key]) || 0).toLocaleString()}`),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+export { ProjectFilesInspector };
+
+export function ConversationWorkspace({
+  activeProject,
+  session,
+  goals = [],
+  gatedWfCount = 0,
+  handoffBoot = null,
+  pendingTools = [],
+  turnDecision = null,
+  isPlanReady = false,
+  recentToolErrors = 0,
+  writable = true,
+  sending = false,
+  modelSubmitBlocked = false,
+  hideStarterDeck = false,
+  theme = "dark",
+  planSteps = [],
+  request,
+  onSetDraft,
+  onDismissBootstrap,
+  onSubmitPrompt,
+  onForkTurn,
+  onEditResend,
+  onRegenerateTurn,
+  onRewindTurn,
+  onAnswerTool,
+  onRefreshSession,
+  onApprovePlan,
+  onOpenDeliverable,
+  onOpenArtifact,
+}) {
+  const [receiptError, setReceiptError] = React.useState("");
+  const [editingTurnKey, setEditingTurnKey] = React.useState("");
+  const [editingDraft, setEditingDraft] = React.useState("");
+  const [copiedTurnKey, setCopiedTurnKey] = React.useState("");
+  const [continuation, setContinuation] = React.useState(null);
+  const currentContinuation = session?.ownContinuation?.continuationJobId
+    ? session.ownContinuation
+    : continuation?.chat === session?.id
+      ? continuation
+      : session?.ownContinuation;
+  const [showFirst, setShowFirst] = React.useState("");
+
+  async function continueFirst() {
+    const chat = session.id;
+    try {
+      const out = await request("lab-resources", { project: activeProject.id, op: "r16-handoff", args: { action: "continue-first", chat } });
+      setContinuation({ ...out, chat });
+      setShowFirst(chat);
+      await onRefreshSession?.();
+    } catch (err) {
+      setReceiptError(err.message);
+    }
+  }
+
+  async function downloadReceiptArtifact(actionId) {
+    try {
+      const result = await request("lab-resources", {
+        project: activeProject.id,
+        op: "r18-front",
+        args: { action: "mcp-research", tool: "bound_scientific_cli", toolArgs: { action: "artifact", actionId } },
+      });
+      triggerBlobDownload(result.name || `${actionId}.bin`, result.blob || result.base64, result.mime || "");
+      setReceiptError("");
+    } catch (error) {
+      setReceiptError(error.message);
+    }
+  }
+
+  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  const livePreview = session?.active && session?.preview ? session.preview : null;
+  const sessionArtifacts = React.useMemo(() => extractTurnArtifacts(messages), [messages]);
+
+  return h(
+    "div",
+    { "data-surface": "workbench", className: "sciauto-reading-column" },
+    receiptError && h("p", { role: "alert", className: "sciauto-banner-error rounded-lg px-3 py-1.5 text-xs" }, receiptError),
+    handoffBoot?.bootstrapPrompt &&
+      h(
+        "section",
+        { "data-handoff-bootstrap-card": "true", className: "sciauto-rail-card space-y-2 text-xs" },
+        h(
+          "div",
+          { className: "flex flex-wrap items-center justify-between gap-2" },
+          h("strong", { className: "text-foreground" }, `继承自 ${handoffBoot.handoffPath || "Process.md"}`),
+          h(
+            "div",
+            { className: "flex items-center gap-1.5" },
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "outline",
+                onClick: () => {
+                  onDismissBootstrap?.(session.id);
+                  document.querySelector(".sciauto-composer textarea,textarea[placeholder]")?.focus();
+                },
+              },
+              "忽略",
+            ),
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "default",
+                disabled: sending || !writable,
+                onClick: continueFirst,
+              },
+              currentContinuation?.reason === "done"
+                ? "查看结果"
+                : currentContinuation?.continuationJobId
+                  ? "查看状态"
+                  : "继续执行",
+            ),
+          ),
+        ),
+        showFirst === session?.id &&
+          currentContinuation &&
+          h(
+            "article",
+            { role: "status", "aria-label": "首续作结果" },
+            h("p", null, [currentContinuation.continuationJobId, currentContinuation.continuationStatus, currentContinuation.reason].filter(Boolean).join(" · ")),
+            (session?.messages || [])
+              .filter((m) => m.turn === currentContinuation.continuationJobId)
+              .map((m, i) => h("p", { key: i }, typeof m.content === "string" ? m.content : m.text)),
+          ),
+        h("p", { className: "line-clamp-2 text-muted-foreground" }, handoffBoot.bootstrapPrompt.slice(0, 220)),
+      ),
+
+    gatedWfCount > 0 &&
+      h(
+        ErrorBoundary,
+        { fallbackTitle: "实验断点面板加载异常" },
+        h(InlineWorkflowsPanel, { project: activeProject, session, request, writable }),
+      ),
+
+    goals.map((goal) =>
+      h(
+        ErrorBoundary,
+        { key: goal.id, fallbackTitle: `目标工作流 ${goal.id} 渲染异常` },
+        h(
+          "div",
+          { className: "sciauto-rail-card space-y-2" },
+          h(
+            "div",
+            { className: "flex flex-wrap items-center justify-between gap-2 text-xs" },
+            h("strong", { className: "text-foreground" }, `工作流 · ${goal.objective || goal.id}`),
+            h(
+              "div",
+              { className: "flex items-center gap-1" },
+              h("span", { className: "sciauto-host-tag font-mono" }, goal.status || "ready"),
+              goal.status === "running"
+                ? h(
+                    Button,
+                    {
+                      size: "sm",
+                      variant: "outline",
+                      onClick: () => request("stop-goal", { project: activeProject.id, chat: session.id, goal: goal.id }).then(onRefreshSession),
+                    },
+                    "暂停",
+                  )
+                : goal.status !== "complete" &&
+                  h(
+                    Button,
+                    {
+                      size: "sm",
+                      variant: "secondary",
+                      onClick: () => request("resume-goal", { project: activeProject.id, chat: session.id, goal: goal.id }).then(onRefreshSession),
+                    },
+                    "继续执行",
+                  ),
+            ),
+          ),
+          h(DagTopologyGraph, {
+            goal,
+            topology: goal.topology,
+            writable,
+            onNodeAction: (nodeId, action, extra) =>
+              request("goal-node-action", { project: activeProject.id, chat: session.id, goal: goal.id, node: nodeId, action, ...(extra || {}) }).then(
+                onRefreshSession,
+              ),
+          }),
+        ),
+      ),
+    ),
+
+    messages.length === 0 && goals.length === 0 && !livePreview
+      ? h(
+          "section",
+          { "data-hero-greeting": "true", className: "space-y-3 py-1" },
+          h(
+            "div",
+            { className: "sciauto-hero-greeting" },
+            h(AnimatedHeroEmblem),
+            h("h1", { className: "sciauto-hero-title" }, studioTimeGreeting()),
+            activeProject?.title &&
+              h(
+                "span",
+                { className: "sciauto-hero-project-pill", title: activeProject.title },
+                activeProject.title,
+              ),
+          ),
+          !hideStarterDeck && h(IllustratedStarterDeck, { onSelectPrompt: onSetDraft }),
+        )
+      : messages.map((msg, idx) => {
+          const turnKey = msg.turn || `msg-${idx}`;
+          const isUser = msg.role === "user";
+          const copyMessageText = (textToCopy) => {
+            try {
+              navigator?.clipboard?.writeText?.(String(textToCopy || ""));
+            } catch {
+              // ignore sandbox clipboard errors
+            }
+            setCopiedTurnKey(turnKey);
+            setTimeout(() => setCopiedTurnKey((cur) => (cur === turnKey ? "" : cur)), 1400);
+          };
+
+          if (isUser) {
+            const isEditing = editingTurnKey === turnKey;
+            return h(
+              "article",
+              { key: turnKey, className: "sciauto-msg-user space-y-1.5" },
+              isEditing
+                ? h(
+                    "div",
+                    { className: "space-y-1.5" },
+                    h("textarea", {
+                      "aria-label": "编辑并重发提问",
+                      rows: 3,
+                      value: editingDraft,
+                      onChange: (e) => setEditingDraft(e.target.value),
+                      className: "w-full text-xs",
+                    }),
+                    h(
+                      "div",
+                      { className: "flex justify-end gap-1.5" },
+                      h(Button, { size: "sm", variant: "ghost", onClick: () => setEditingTurnKey("") }, "取消"),
+                      h(
+                        Button,
+                        {
+                          size: "sm",
+                          variant: "default",
+                          disabled: sending || !editingDraft.trim(),
+                          onClick: () => {
+                            const nextPrompt = editingDraft.trim();
+                            setEditingTurnKey("");
+                            if (onEditResend) onEditResend(msg.turn || turnKey, nextPrompt);
+                            else onSubmitPrompt?.(nextPrompt);
+                          },
+                          className: "rounded-full",
+                        },
+                        "重新发送",
+                      ),
+                    ),
+                  )
+                : h(ErrorBoundary, { fallbackTitle: "提问渲染异常" }, renderMarkdownBlocks(msg.content)),
+              Array.isArray(msg.files) &&
+                msg.files.length > 0 &&
+                h(
+                  "div",
+                  { className: "flex flex-wrap gap-1 pt-1" },
+                  msg.files.map((f, fi) =>
+                    h("code", { key: f.name || fi, className: "sciauto-host-tag font-mono" }, f.name || "附件"),
+                  ),
+                ),
+              !isEditing &&
+                h(
+                  "div",
+                  { className: "sciauto-msg-actions justify-end" },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      "data-copy-msg": turnKey,
+                      "aria-label": "复制提问内容",
+                      onClick: () => copyMessageText(msg.content),
+                      className: "sciauto-msg-action-btn",
+                    },
+                    h(CopyCloneSvg, { className: "size-3" }),
+                    copiedTurnKey === turnKey ? "已复制" : "复制",
+                  ),
+                  writable &&
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        "data-edit-resend-msg": turnKey,
+                        "aria-label": "编辑并重新发送",
+                        onClick: () => {
+                          setEditingTurnKey(turnKey);
+                          setEditingDraft(String(msg.content || ""));
+                        },
+                        className: "sciauto-msg-action-btn",
+                      },
+                      h(EditPenSvg, { className: "size-3" }),
+                      "编辑重发",
+                    ),
+                ),
+            );
+          }
+
+          const msgTools = Array.isArray(msg.tools) ? msg.tools : msg.tool ? [msg.tool] : [];
+          const deliverables = inferDeliverables(msg);
+          const elapsedText =
+            msg.elapsedLabel ||
+            (Number.isFinite(msg.elapsedMs) && msg.elapsedMs > 0 ? `${(msg.elapsedMs / 1000).toFixed(1)}s` : "");
+          const prevUserPrompt = (() => {
+            for (let k = idx - 1; k >= 0; k--) {
+              if (messages[k]?.role === "user" && messages[k]?.content) return messages[k].content;
+            }
+            return "";
+          })();
+
+          return h(
+            "article",
+            { key: msg.turn || `msg-${idx}`, className: "sciauto-msg-assistant space-y-2.5" },
+            h(
+              "header",
+              { className: "sciauto-turn-byline" },
+              h(
+                "span",
+                { className: "inline-flex items-center gap-1.5 font-medium text-foreground" },
+                h(AgentKnotSvg, { className: "size-3.5 shrink-0" }),
+                h("span", null, session?.label || "SCIAuto"),
+              ),
+              h(
+                "span",
+                { className: "inline-flex items-center gap-2 text-muted-foreground" },
+                elapsedText && h("span", { className: "font-mono text-[11px]" }, elapsedText),
+                msg.turn &&
+                  writable &&
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      "aria-label": "从此条回复创建分支探索",
+                      title: "从此条回复分叉新线程",
+                      onClick: () => onForkTurn?.(msg.turn),
+                      className: "sciauto-turn-fork-btn",
+                    },
+                    h(GitForkSvg, { className: "size-3" }),
+                  ),
+              ),
+            ),
+            msgTools.length > 0 &&
+              h(WorkedStepsTimeline, {
+                tools: msgTools,
+                projectId: activeProject?.id || "",
+                chatId: session?.id || "",
+                writable,
+                request,
+                onInsertPrompt: (p) => onSetDraft?.((d) => (d ? `${d}\n${p}` : p)),
+                onDownloadArtifact: downloadReceiptArtifact,
+              }),
+            msg.thinking &&
+              h(CollapsibleThinkingCard, {
+                thinking: msg.thinking,
+                elapsedMs: msg.elapsedMs,
+                streaming: false,
+              }),
+            h(
+              ErrorBoundary,
+              { fallbackTitle: "消息正文渲染异常" },
+              renderMarkdownBlocks(msg.content, { theme, onOpenArtifact }),
+            ),
+            (() => {
+              const turnTag = msg.turn || `turn_${idx + 1}`;
+              const turnArts = sessionArtifacts.filter((art) => art.versions.some((v) => v.turn === turnTag));
+              if (!turnArts.length) return null;
+              return h(
+                "div",
+                { className: "space-y-1.5" },
+                turnArts.map((art) =>
+                  h(ArtifactInlineCard, {
+                    key: `${turnTag}-${art.id}`,
+                    artifact: art,
+                    onOpen: (picked) => onOpenArtifact?.(picked),
+                  }),
+                ),
+              );
+            })(),
+            Array.isArray(msg.files) &&
+              msg.files.length > 0 &&
+              h(
+                "div",
+                { className: "flex flex-wrap gap-1 pt-1" },
+                msg.files.map((f, fi) =>
+                  h("code", { key: f.name || fi, className: "sciauto-host-tag font-mono" }, f.name || "附件"),
+                ),
+              ),
+            deliverables.length > 0 &&
+              h(
+                "div",
+                { "data-deliverable-cards": "true", className: "sciauto-deliverables" },
+                deliverables.map((d) =>
+                  h(
+                    "div",
+                    { key: d.path, className: "sciauto-deliverable-card" },
+                    h(
+                      "div",
+                      { className: "flex min-w-0 items-center gap-2.5" },
+                      h("span", { className: "sciauto-deliverable-badge" }, d.badge),
+                      h(
+                        "div",
+                        { className: "min-w-0" },
+                        h("strong", { className: "block truncate sciauto-deliverable-title" }, d.title),
+                        h("span", { className: "block truncate sciauto-deliverable-sub" }, d.subtitle),
+                      ),
+                    ),
+                    h(
+                      "div",
+                      { className: "flex items-center gap-1.5 shrink-0" },
+                      d.actionId &&
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            onClick: () => downloadReceiptArtifact(d.actionId),
+                            title: "下载已核验产物",
+                            className: "sciauto-icon-action",
+                          },
+                          h(DownloadSvg, { className: "size-3.5" }),
+                        ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          "data-open-deliverable": d.kind,
+                          onClick: () => onOpenDeliverable?.(d),
+                          className: "sciauto-deliverable-open",
+                        },
+                        "打开",
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            h(
+              "div",
+              { className: "sciauto-msg-actions" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  "data-copy-msg": turnKey,
+                  "aria-label": "复制回复全文",
+                  onClick: () => copyMessageText(msg.content),
+                  className: "sciauto-msg-action-btn",
+                },
+                h(CopyCloneSvg, { className: "size-3" }),
+                copiedTurnKey === turnKey ? "已复制" : "复制全文",
+              ),
+              writable &&
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    "data-regenerate-msg": turnKey,
+                    "aria-label": "重新生成本轮回复",
+                    disabled: sending,
+                    onClick: () => {
+                      if (onRegenerateTurn) onRegenerateTurn(msg.turn || turnKey, prevUserPrompt);
+                      else if (prevUserPrompt) onSubmitPrompt?.(prevUserPrompt);
+                    },
+                    className: "sciauto-msg-action-btn",
+                  },
+                  h(RefreshSvg, { className: "size-3" }),
+                  "重新生成",
+                ),
+              msg.turn &&
+                writable &&
+                onForkTurn &&
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    "aria-label": "从此轮分叉新会话",
+                    onClick: () => onForkTurn(msg.turn),
+                    className: "sciauto-msg-action-btn",
+                  },
+                  h(GitForkSvg, { className: "size-3" }),
+                  "分叉探索",
+                ),
+              writable &&
+                onRewindTurn &&
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    "data-rewind-turn": turnKey,
+                    "aria-label": "回退到此轮快照",
+                    onClick: () => onRewindTurn(msg.turn || turnKey),
+                    className: "sciauto-msg-action-btn",
+                  },
+                  h(RewindSvg, { className: "size-3" }),
+                  "按轮回退",
+                ),
+            ),
+          );
+        }),
+
+    livePreview &&
+      h(
+        "div",
+        { className: "space-y-2" },
+        h(LiveExecutionHud, {
+          preview: livePreview,
+          planSteps,
+          streaming: true,
+        }),
+        livePreview.thinking &&
+          h(CollapsibleThinkingCard, {
+            thinking: livePreview.thinking,
+            elapsedMs: livePreview.elapsedMs,
+            streaming: true,
+          }),
+        livePreview.content && renderMarkdownBlocks(livePreview.content, { theme, onOpenArtifact }),
+      ),
+
+    h(ToolPermissionGateCard, { pendingTools, onAnswer: onAnswerTool }),
+    h(AskQuestionDecisionCard, {
+      turnDecision,
+      sending: sending || modelSubmitBlocked,
+      onSubmitDecision: (prompt, payload) => onSubmitPrompt?.(prompt, payload),
+    }),
+    h(PlanProceedGateCard, {
+      key: turnDecision?.sourceJob,
+      isPlanReady,
+      turnDecision,
+      sending: sending || modelSubmitBlocked,
+      onRevisePlan: (note) => onSubmitPrompt?.(`/plan 请根据我的如下审阅意见修订上述方案，暂不写盘执行：${note}`),
+      onApprovePlan,
+    }),
+    h(CircuitBreakerGateCard, {
+      circuitBreaker: session?.preview?.circuitBreaker || session?.circuitBreaker || null,
+      recentToolErrors,
+      onFallbackToPlan: (prompt) => onSetDraft?.(prompt),
+    }),
+    h(OpenSessionChangesSummaryBar, {
+      project: activeProject?.id || "",
+      chat: session?.id || "",
+      fileChanges: session?.fileChanges || [],
+      writable,
+      request,
+      onInsertPrompt: (p) => onSetDraft?.((d) => (d ? `${d}\n${p}` : p)),
+      onOpenRewind: onRewindTurn ? () => onRewindTurn("") : null,
+      onApplied: onRefreshSession,
+    }),
+  );
+}

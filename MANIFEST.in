@@ -1,0 +1,4 @@
+include LICENSE THIRD_PARTY_NOTICES.md CONTRIBUTING.md docker-compose.yml Dockerfile Dockerfile.science Dockerfile.paper-mcp .dockerignore sciauto.sh
+include release/Dockerfile.candidate release/LOCAL-USE.md release/tests/fixture_workbench.py
+include third_party/hacl/CPython-LICENSE
+include .github/workflows/ci-and-ghcr.yml
