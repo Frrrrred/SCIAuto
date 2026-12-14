@@ -358,17 +358,17 @@ for (const platform of ["win32","darwin"]) test(platform+" Typst offers a previe
   assert.deepEqual(writes,[command]);
 });
 
-function desktopInstallation(t,install) {
+function desktopInstallation(t,install,platform="win32") {
   const prior=globalThis.sciautoDesktop, invoked=[];
   globalThis.sciautoDesktop={
-    platform:"win32",
+    platform,
     configureEnvironment:async id=>{invoked.push("configure:"+id);return "cancelled";},
     installDependency:async id=>{invoked.push(id);return install(id);},
   };
   t.after(()=>{if(prior)globalThis.sciautoDesktop=prior;else delete globalThis.sciautoDesktop;});
-  const sample={...report(false),platform:"win32",safeMode:false};
+  const sample={...report(false),platform,safeMode:false};
   const [xe,typst]=sample.checks[4].components;
-  Object.assign(typst,{ok:false,windowsVenv:"venv"});
+  Object.assign(typst,{ok:false,[platform==="darwin" ? "macVenv" : "windowsVenv"]:"venv"});
   return {sample,invoked,typst,xe};
 }
 
@@ -573,12 +573,14 @@ test("a container observation cannot confirm a Windows installation",async t=>{
   assert.match(v.details().textContent,/无法确认本机/);
 });
 
-test("desktop dependency buttons honor the local runtime, write access and trusted venv",async t=>{
-  const {sample,invoked,typst}=desktopInstallation(t,()=> "installed");
+for (const platform of ["win32","darwin"]) test(platform+" dependency buttons honor the local runtime, write access and trusted venv",async t=>{
+  const {sample,invoked,typst}=desktopInstallation(t,()=> "installed",platform);
   const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
   await v.click(v.card("tex_typst"));
   assert.ok(v.button("安装 Typst"));
-  typst.windowsVenv="arbitrary";
+  const mac=platform==="darwin";
+  typst[mac ? "macVenv" : "windowsVenv"]="arbitrary";
+  typst[mac ? "windowsVenv" : "macVenv"]="venv";
   await v.click(v.button("重新检测"));
   assert.ok(!v.button("安装 Typst") && v.button("安装 XeLaTeX"));
   await v.render({writable:false});
@@ -591,10 +593,88 @@ test("desktop dependency buttons honor the local runtime, write access and trust
     assert.ok(!v.button("安装 R"));
     sample[field]=previous;
   }
-  globalThis.sciautoDesktop.platform="darwin";
+  globalThis.sciautoDesktop.platform=mac ? "win32" : "darwin";
   await v.click(v.button("重新检测"));
   assert.ok(!v.button("安装 R"));
   assert.deepEqual(invoked,[]);
+});
+
+test("Mac installer verifies all three scientific tools on the running workbench and never installs Docker",async t=>{
+  const job=Promise.withResolvers();
+  const {sample,invoked,typst,xe}=desktopInstallation(t,id=>{
+    if (id==="r") return job.promise;
+    if (id==="typst") typst.ok=true;
+    if (id==="xelatex") xe.ok=true;
+    return "installed";
+  },"darwin");
+  globalThis.sciautoDesktop.openRuntimePicker=()=>true;
+  const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
+  const install=id=>v.find("data-install-dependency",id);
+  await v.click(v.card("docker"));
+  assert.ok(!install("docker") && v.details().textContent.includes("下载 Docker Desktop"));
+  await v.click(v.card("r"));
+  assert.deepEqual(invoked,[]);
+  await v.click(install("r"));
+  assert.match(v.card("r").textContent,/正在处理 R/);
+  await v.click(v.card("tex_typst"));
+  assert.ok(install("typst").disabled && install("xelatex").disabled && v.button("切换运行方式…").disabled);
+  assert.match(v.details().textContent,/BasicTeX/);
+  assert.doesNotMatch(v.details().textContent,/Windows|PowerShell|TinyTeX|复制 Typst/);
+  Object.assign(sample.checks[2],{status:"ok",detail:"Rscript 4.6"});
+  job.resolve("installed");await tick();
+  await v.click(v.card("r"));
+  assert.match(v.details().textContent,/R 已就绪/);
+  assert.ok(!install("r"));
+  await v.click(v.card("tex_typst"));
+  await v.click(install("typst"));
+  assert.match(v.details().textContent,/Typst 已就绪/);
+  assert.ok(!install("typst") && install("xelatex"));
+  await v.click(install("xelatex"));
+  assert.match(v.details().textContent,/XeLaTeX 已就绪/);
+  assert.match(v.card("tex_typst").textContent,/2 \/ 2 就绪/);
+  assert.deepEqual(invoked,["r","typst","xelatex"]);
+  assert.deepEqual(v.calls.map(p=>p.args),[{},{refresh:true},{refresh:true},{refresh:true}]);
+});
+
+test("Mac installation cancellation, failed verification and recovery stay specific to each tool",async t=>{
+  const results=["cancelled","error","unavailable","error","installed","restart"];
+  const {sample,invoked}=desktopInstallation(t,()=>results.shift(),"darwin");
+  const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
+  const links=()=>v.details().all().filter(n=>n.tagName==="A").map(n=>n.attrs.href);
+  await v.click(v.card("r"));
+  await v.click(v.button("安装 R"));
+  assert.match(v.details().textContent,/已取消安装/);
+  assert.deepEqual(links(),[]);
+  await v.click(v.button("安装 R"));
+  assert.deepEqual(links(),["https://cran.r-project.org/bin/macosx/"]);
+  await v.click(v.card("tex_typst"));
+  await v.click(v.button("安装 XeLaTeX"));
+  assert.deepEqual(links(),["https://tug.org/mactex/"]);
+  await v.click(v.button("安装 Typst"));
+  assert.ok(v.button("复制 Typst 安装命令"));
+  assert.match(v.details().textContent,/「终端」/);
+  await v.click(v.button("安装 Typst"));
+  assert.match(v.details().textContent,/仍未检测到 Typst/);
+  assert.doesNotMatch(v.details().textContent,/Typst 已就绪/);
+  await v.click(v.button("安装 XeLaTeX"));
+  assert.doesNotMatch(v.details().textContent,/Windows|已就绪/);
+  assert.deepEqual(invoked,["r","r","xelatex","typst","typst","xelatex"]);
+  assert.equal(v.calls.filter(p=>p.args.refresh).length,6);
+});
+
+test("a Windows probe cannot satisfy a pending macOS install receipt",async t=>{
+  const {sample}=desktopInstallation(t,()=> "installed","darwin");
+  const v=await screen(t,Settings,{read:p=>{
+    if (!p.args.refresh) return structuredClone(sample);
+    const other=structuredClone(sample);
+    other.platform="win32";
+    Object.assign(other.checks[2],{status:"ok",detail:"Rscript on Windows"});
+    return other;
+  }});
+  await v.click(v.card("r"));
+  await v.click(v.button("安装 R"));
+  assert.match(v.details().textContent,/无法确认本机/);
+  assert.doesNotMatch(v.details().textContent,/R 已就绪/);
 });
 
 test("installer failures recheck once and keep a manual path for recovery",async t=>{

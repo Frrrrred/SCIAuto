@@ -129,13 +129,15 @@ esac
             source = root / "source"
             exe = source / "bin/python3"
             exe.parent.mkdir(parents=True)
-            exe.touch(mode=0o755)
+            shutil.copyfile("/usr/bin/true", exe)
+            exe.chmod(0o755)
             lib = source / "lib/python3.13"
             lib.mkdir(parents=True)
             (lib / "module.py").touch()
             (source / "bin/python").symlink_to("python3")
             dest = root / "packaged"
-            package_unix._stage_mac_python(source, dest)
+            with patch.object(package_unix.mac_signing, "sign_python", return_value=1):
+                package_unix._stage_mac_python(source, dest)
             self.assertEqual((dest / "bin/python").readlink(), Path("python3"))
             self.assertTrue(os.access(dest / "bin/python", os.X_OK))
             self.assertTrue(os.access(lib, os.W_OK))

@@ -112,6 +112,16 @@ def diagnostic_tail(state):
                     print(line[:240], file=sys.stderr)
 
 
+def check_cc_switch(home, state, env, dist):
+    python = Path(json.loads((state / "setup-profile.json").read_bytes())["venvPython"])
+    run(python, "-IB", Path(__file__).with_name("mac_cc.py"), cwd=home, env=env)
+    report = home / "cc-switch-test.json"
+    result = json.loads(report.read_bytes())
+    require(result["mock"] and result["externalRequests"] == 0 and result["streamed"]
+            and result["restored"] and result["noReplay"], "Incomplete offline CC Switch exercise")
+    shutil.copyfile(report, dist / report.name)
+
+
 def verify(dmg, home, commit):
     apps = home / "Applications"
     apps.mkdir()
@@ -131,7 +141,8 @@ def verify(dmg, home, commit):
         require("SCIAUTO_MAC_UI_OK" in native.stdout.splitlines(), "WebKit did not render the workbench")
         require(not (state / "local-server.json").exists(), "App did not stop service on exit")
         check_profile(state, resources, env, commit)
-        for name in ("mac-workbench.png", "mac-environment.png"):
+        require("Verified Typst click" in native.stdout, "Missing WebKit installation button test")
+        for name in ("mac-workbench.png", "mac-environment.png", "mac-tools.png"):
             capture = state / name
             require(capture.is_file() and capture.stat().st_size > 12000, f"Missing {name}")
             shutil.copyfile(capture, dmg.parent / name)
@@ -147,6 +158,7 @@ def verify(dmg, home, commit):
             check_project(url, project)
         run("codesign", "--verify", "--strict", contents.parent)
         print("Project and conversation created, project recovered after reinstall", flush=True)
+        check_cc_switch(home, state, env, dmg.parent)
         if os.environ.get("SCIAUTO_TEST_MAC_TOOLS") == "true":
             from release.tests.mac_science import test_tools
             with workbench(resources / "launch.sh", env, state) as url:
@@ -158,7 +170,8 @@ def verify(dmg, home, commit):
         raise
     return dict(macOS=platform.mac_ver()[0], architecture=platform.machine(), commit=commit,
                 nativeWindow=True, embeddedPython=True, packageIndexDisabled=True, projectAfterReinstall=True,
-                environmentPage=True, relocation=True, scienceSamples=os.environ.get("SCIAUTO_TEST_MAC_TOOLS") == "true")
+                environmentPage=True, relocation=True, nativeInstallClickCancelled=True, ccSwitch="offline-mock",
+                scienceSamples=os.environ.get("SCIAUTO_TEST_MAC_TOOLS") == "true")
 
 
 def main(dist, commit):

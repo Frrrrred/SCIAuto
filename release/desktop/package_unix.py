@@ -9,6 +9,11 @@ import subprocess
 import sys
 import tempfile
 
+if __package__:
+    from . import mac_signing
+else:
+    import mac_signing
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -169,19 +174,21 @@ def _mac_icon(resources: Path, temp: Path) -> None:
     subprocess.run(["iconutil", "-c", "icns", icons, "-o", resources / "SCIAuto.icns"], check=True)
 
 
-def _stage_mac_python(python_dir: Path, dest: Path) -> None:
+def _stage_mac_python(python_dir: Path, dest: Path, sign=None) -> int:
     if not (python_dir / "bin/python3").is_file():
         raise ValueError("Missing macOS Python executable")
     shutil.copytree(python_dir, dest, symlinks=True)
+    count = mac_signing.sign_python(dest, sign)
     # A child started by ensurepip can lose the launcher's -B flag. Prevent
     # bytecode caches in signed resources even when the user owns the app.
     # The per-user virtual environment remains writable. Never follow symlinks.
     for directory, _, _ in os.walk(dest, followlinks=False):
         path = Path(directory)
         path.chmod(path.stat().st_mode & 0o555)
+    return count
 
 
-def mac(runtime: Path, out: Path, sign: str | None, *, python_dir: Path | None = None) -> None:
+def mac(runtime: Path, out: Path, sign: mac_signing.Distribution | None, *, python_dir: Path | None = None) -> None:
     if sys.platform != "darwin" or os.uname().machine != "arm64":
         raise SystemExit("Build the macOS disk image on an Apple Silicon Mac.")
     with tempfile.TemporaryDirectory() as tmp:
@@ -192,8 +199,9 @@ def mac(runtime: Path, out: Path, sign: str | None, *, python_dir: Path | None =
         exe = contents / "MacOS/SCIAuto"
         exe.parent.mkdir(parents=True, exist_ok=True)
         resources = contents / "Resources"
-        if python_dir is not None:
-            _stage_mac_python(python_dir, resources / "python")
+        shutil.copyfile(HERE / "mac_dependencies.py", resources / "mac_dependencies.py")
+        count = _stage_mac_python(python_dir, resources / "python", sign) if python_dir else 0
+        print(f"Signed and verified {count} Mach-O files in the embedded runtime", flush=True)
         _mac_icon(resources, Path(tmp))
         subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-O", "-target", "arm64-apple-macos13.0",
                         "-framework", "Cocoa", "-framework", "WebKit", HERE / "macos/SCIAuto.swift",
@@ -216,19 +224,19 @@ def mac(runtime: Path, out: Path, sign: str | None, *, python_dir: Path | None =
                 ),
                 f,
             )
-        if sign:
-            subprocess.run(["codesign", "--force", "--options", "runtime", "--timestamp", "--sign", sign, str(app)], check=True)
-        else:
-            # Local integrity signature only. Do not claim Developer ID or notarization.
-            subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
-        subprocess.run(["codesign", "--verify", "--strict", str(app)], check=True)
+        mac_signing.sign_app(app, sign)
         (staging / "Applications").symlink_to("/Applications")
-        dmg = out / ("SCIAuto-" + version + "-macos-arm64.dmg")
+        dmg = Path(tmp) / ("SCIAuto-" + version + "-macos-arm64.dmg")
         subprocess.run(
             ["hdiutil", "create", "-fs", "HFS+", "-format", "UDZO", "-volname", "SCIAuto", "-srcfolder", str(staging), str(dmg)],
             check=True,
         )
+        receipt = mac_signing.finish_image(dmg, app, sign)
         subprocess.run(["hdiutil", "verify", str(dmg)], check=True)
+        if receipt:
+            receipt["nestedMachO"] = count
+            (out / "notarization.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        shutil.copyfile(dmg, out / dmg.name)
 
 
 if __name__ == "__main__":
@@ -242,4 +250,4 @@ if __name__ == "__main__":
     if a.target == "linux":
         linux(a.runtime, a.out)
     else:
-        mac(a.runtime, a.out, a.sign)
+        mac(a.runtime, a.out, mac_signing.configuration(a.sign))

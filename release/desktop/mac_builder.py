@@ -2,7 +2,6 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,6 +12,7 @@ from urllib.request import urlopen
 
 from release.desktop.build_slim_runtime import DESKTOP_TOOLS, ROOT, populate_slim_runtime_dir
 from release.desktop.package_unix import mac
+from release.desktop.mac_signing import configuration
 
 
 def fetch_tools(out):
@@ -58,6 +58,7 @@ def fetch_python(out):
 
 
 def build(out, commit):
+    sign = configuration()
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf8"))["project"]["version"]
     wheel, = (out / "wheels").glob("*.whl")
     runtime = out / "runtime"
@@ -68,7 +69,7 @@ def build(out, commit):
                               desktop_tools=fetch_tools(out))
     dist = out / "dist"
     dist.mkdir()
-    mac(runtime, dist, os.environ.get("SCIAUTO_SIGNING_IDENTITY"), python_dir=fetch_python(out))
+    mac(runtime, dist, sign, python_dir=fetch_python(out))
     image, = dist.glob("*.dmg")
     with image.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()

@@ -240,6 +240,7 @@ function installProgress(action) {
 async function desktopResult(bridge,id,tool) {
   try {
     const result=tool ? await bridge.installDependency(tool) : await bridge.configureEnvironment(id);
+    if (result==="restart" && bridge.platform!=="win32") return "error";
     if (typeof result==="string" && Object.hasOwn(tool ? installOutcomes : outcomes,result)) return result;
   } catch {
     // A disconnected host cannot certify the outcome. Still verify the installation.
@@ -393,10 +394,11 @@ export function createEnvironmentView() {
       if (actionBusy(state.action)) return;
       if (tool && !Object.hasOwn(dependencies,tool)) return;
       const keep=id==="docker" && !tool && !state.image?.pending && !state.image?.startup;
-      publish({image:keep ? state.image : null,recheck:null,probe:null,action:{id,tool,result:"pending"}});
+      const action={id,tool,platform:bridge?.platform};
+      publish({image:keep ? state.image : null,recheck:null,probe:null,action:{...action,result:"pending"}});
       const result=await desktopResult(bridge,id,tool);
       const reset=["saved","configured"].includes(result) ? {image:null} : {};
-      publish({...reset,action:{id,tool,project,result,verify:tool ? "needed" : null}});
+      publish({...reset,action:{...action,project,result,verify:tool ? "needed" : null}});
     },
   };
 }
@@ -407,7 +409,7 @@ function configurationFeedback(action,id) {
   return {message:outcomes[action.result],configuring:action.result==="pending"};
 }
 
-function MacRuntimePicker({id,bridge,disabled}) {
+function MacRuntimePicker({id,bridge,disabled,secondary}) {
   const [unavailable,setUnavailable]=React.useState(false);
   const role={r:"科学计算",tex_typst:"LaTeX 排版",container_sidecars:"论文工具"}[id];
   const hint=role ? "可在「Docker 容器」中勾选「"+role+"」。" : "可切换本机与容器模式。";
@@ -419,7 +421,7 @@ function MacRuntimePicker({id,bridge,disabled}) {
     setUnavailable(true);
   }
   return h(React.Fragment,null,
-    h(Button,{type:"button",size:"sm",disabled,onClick:open,"data-configure-environment":id},"切换运行方式…"),
+    h(Button,{type:"button",size:"sm",variant:secondary?"outline":undefined,disabled,onClick:open,"data-configure-environment":id},"切换运行方式…"),
     role && h("span",null,hint));
 }
 
@@ -429,7 +431,7 @@ function ConfigureAction({id, writable, view, label, secondary, doctor}) {
   if (!Object.hasOwn(controls,id)) return null;
   if (!writable) return h("span", null, "只读模式下无法更改运行环境。");
   if (bridge?.platform==="darwin")
-    return h(MacRuntimePicker,{id,bridge,disabled:actionBusy(action)});
+    return h(MacRuntimePicker,{id,bridge,disabled:actionBusy(action),secondary});
   if (typeof bridge?.configureEnvironment !== "function") {
     if (doctor.platform==="darwin") return null;
     return h("span", null, "在 Windows 桌面端，右键单击托盘图标，选择「运行环境…」。");
@@ -487,22 +489,28 @@ function desktopTypstTarget(doctor,check,writable) {
 }
 
 function nativeTools(doctor,check,writable,typstTarget,missing) {
-  if (!canManageDesktopTools(doctor,writable) || check.status!=="optional") return [];
+  const mac=canManageDesktopTools(doctor,writable,"darwin");
+  if (!mac && !canManageDesktopTools(doctor,writable)) return [];
+  if (check.status!=="optional") return [];
   if (typeof globalThis.sciautoDesktop.installDependency!=="function") return [];
-  return missing.filter(id=>Object.hasOwn(dependencies,id) && (id!=="typst" || typstTarget));
+  return missing.filter(id=>id==="typst" ? !!typstTarget : id==="r" || id==="xelatex" || (!mac && id==="docker"));
+}
+
+function needsManualInstall(action,tool) {
+  return action.tool===tool && ["unavailable","error","installed"].includes(action.result) && !action.verify;
 }
 
 function InstallAction({tool,check,environment}) {
-  const {view,pending,problem}=environment;
+  const {view,pending,problem,doctor}=environment;
   const {action}=view.snapshot();
   const busy=actionBusy(action);
   const label=dependencies[tool];
-  const manual=action.tool===tool && ["unavailable","error"].includes(action.result);
+  const manual=needsManualInstall(action,tool) && !(doctor.platform==="darwin" && tool==="typst");
   return h(React.Fragment,null,
     h(Button,{type:"button",size:"sm","data-install-dependency":tool,disabled:busy || pending || !!problem,
       onClick:()=>view.configure(globalThis.sciautoDesktop,check.id,tool,environment.project)},
       busy && action.tool===tool ? installProgress(action) : "安装 "+label),
-    manual && h(DownloadLink,{id:tool,onClick:()=>view.checkOnReturn(check.id)}));
+    manual && h(DownloadLink,{id:tool,platform:doctor.platform,onClick:()=>view.checkOnReturn(check.id)}));
 }
 
 function installMessage(action,check,{pending,problem,doctor}) {
@@ -511,10 +519,18 @@ function installMessage(action,check,{pending,problem,doctor}) {
   if (result==="pending") return "请在桌面窗口确认安装 "+label+"，结束后自动检测。";
   if (pending) return "正在重新检测 "+label+"…";
   if (problem) return "未能确认 "+label+" 的状态，请重新检测。";
-  if (!windowsHost(doctor)) return "运行环境已切换，无法确认本机 "+label+" 的安装结果。";
-  const ready=check.id==="tex_typst" ? partsOf(check).find(p=>p.id===tool)?.ok : check.status==="ok";
-  if (!ready) return installOutcomes[result] || "仍未检测到 "+label+"，请检查安装结果后重新检测。";
-  return detectedTool(tool,result);
+  if (doctor.containerMode!==false || doctor.platform!==action.platform) return "运行环境已切换，无法确认本机 "+label+" 的安装结果。";
+  if (toolDetected(check,tool)) return detectedTool(tool,result);
+  if (offerMacCommand(doctor,action,check)) return "仍未检测到 Typst，可重试或展开上方说明复制安装命令。";
+  return installOutcomes[result] || "仍未检测到 "+label+"，请检查安装结果后重新检测。";
+}
+
+function offerMacCommand(doctor,action,check) {
+  return doctor.platform==="darwin" && needsManualInstall(action,"typst") && desktopTypstTarget(doctor,check,true);
+}
+
+function toolDetected(check,tool) {
+  return check.id==="tex_typst" ? partsOf(check).find(p=>p.id===tool)?.ok : check.status==="ok";
 }
 
 function detectedTool(tool,result) {
@@ -753,16 +769,17 @@ function EnvironmentActions({check,environment,container,onManageModels,writable
     h(ConfigureAction, {id, writable, doctor:environment.doctor, view:environment.view, secondary:!!tools.length, label:nativePython ? "配置本机 Python" : controls[id]}));
 }
 
-function toolHint(check,tools) {
+function toolHint(check,tools,platform) {
   if (check.id==="r") return "安装 R 后自动检测 Rscript。也可以切换到 Docker 计算沙箱。";
   if (check.id==="docker") return "安装后自动检查本机 Docker 命令、引擎和科学镜像，不启动引擎或下载镜像。";
-  return (tools.includes("xelatex") ? "XeLaTeX 使用 TinyTeX。" : "") +
+  const tex=platform==="darwin" ? "BasicTeX" : "TinyTeX";
+  return (tools.includes("xelatex") ? "XeLaTeX 使用 "+tex+"。" : "") +
     (tools.includes("typst") ? "Typst 安装到工作台专用 Python 环境。" : "") + "安装后自动检测。";
 }
 
 function guidance(check,doctor,view,nativePython,tools) {
   if (check.id==="docker" && view.snapshot().image) return null;
-  return h("p", null, nativePython ? pythonSetup : tools.length ? toolHint(check,tools) : describe(check,doctor));
+  return h("p", null, nativePython ? pythonSetup : tools.length ? toolHint(check,tools,doctor.platform) : describe(check,doctor));
 }
 
 function DockerSteps({check,image}) {
@@ -772,6 +789,12 @@ function DockerSteps({check,image}) {
     h("li",null,h("strong",null,"客户端"),summary(check,false)),
     h("li",null,h("strong",null,"引擎"),progress),
     h("li",null,h("strong",null,"科学镜像"),science));
+}
+
+function TypstFallback({name,platform,view,tools}) {
+  const mac=platform==="darwin";
+  if (tools.includes("typst") && !(mac && needsManualInstall(view.snapshot().action,"typst"))) return null;
+  return h(TypstSetup,{key:platform+name,name,view,mac});
 }
 
 function EnvironmentDetails({check, environment, onManageModels, writable}) {
@@ -789,7 +812,7 @@ function EnvironmentDetails({check, environment, onManageModels, writable}) {
     check.id==="docker" && !container ? h(DockerSteps,{check,image:environment.view.snapshot().image}) : h(Measurements,{check,container}),
     container && h(SandboxStatus, {check}),
     guidance(check,doctor,environment.view,nativePython,tools),
-    typstTarget && !tools.includes("typst") && h(TypstSetup,{key:doctor.platform+typstTarget,name:typstTarget,view:environment.view,mac:doctor.platform==="darwin"}),
+    typstTarget && h(TypstFallback,{name:typstTarget,platform:doctor.platform,view:environment.view,tools}),
     h(EnvironmentActions,{check,environment,container,onManageModels,writable,nativePython,tools,missing}));
 }
 

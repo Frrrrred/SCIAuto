@@ -1,0 +1,210 @@
+"""Offline contracts for Apple Silicon distribution. No real identity is used."""
+from base64 import b64encode
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from release.desktop import mac_signing as signing
+
+
+class MacSigning(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.app = self.root / "Example.app"
+        self.dmg = self.root / "Example.dmg"
+        self.dmg.write_bytes(b"unstapled")
+        self.keychain = self.root / "test keychain"
+        self.keychain.touch()
+        self.identity = "AB" * 20
+        self.team = "F123456789"
+        self.profile = "private-test-profile"
+        self.credentials = dict(SCIAUTO_SIGNING_IDENTITY=self.identity, SCIAUTO_TEAM_ID=self.team,
+                                SCIAUTO_NOTARY_PROFILE=self.profile, SCIAUTO_REQUIRE_NOTARIZATION="1",
+                                SCIAUTO_NOTARY_KEYCHAIN=str(self.keychain))
+        self.enterContext(patch.dict(os.environ, self.credentials, clear=True))
+        self.commands = []
+        self.entitlements = {}
+        self.answer = dict(id="7a81a603-9387-4757-902c-4cbfa2db9520", status="Accepted")
+        self.authority = "Developer ID Application: Example"
+        self.fail = None
+        self.enterContext(patch.object(signing.subprocess, "run", side_effect=self.run_apple_tool))
+
+    def run_apple_tool(self, args, **kwargs):
+        argv = list(map(str, args))
+        self.commands.append(argv)
+        self.assertTrue(kwargs["check"])
+        if self.fail in argv:
+            raise subprocess.CalledProcessError(1, argv)
+        if "--entitlements" in argv:
+            path = Path(argv[argv.index("--entitlements") + 1])
+            self.entitlements[Path(argv[-1])] = plistlib.loads(path.read_bytes())
+        if "staple" in argv:
+            self.dmg.write_bytes(b"stapled")
+        stdout = ""
+        if "find-identity" in argv:
+            stdout = f'  1) {self.identity} "{self.authority} ({self.team})"\n'
+        if "submit" in argv:
+            stdout = json.dumps(self.answer)
+        return subprocess.CompletedProcess(args, 0, stdout, "")
+
+    def test_no_credential_preview_never_uses_apple_services(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(signing.configuration())
+            signing.sign_app(self.app, None)
+            self.assertIsNone(signing.finish_image(self.dmg, self.app, None))
+        self.assertTrue(any("--sign" in c and "-" in c for c in self.commands))
+        self.assertFalse(any("--timestamp" in c or c[0] in {"spctl", "security", "xcrun"} for c in self.commands))
+
+    def test_partial_configuration_cannot_fall_back_to_preview_or_auto_submit(self):
+        for key in set(self.credentials) - {"SCIAUTO_NOTARY_KEYCHAIN"}:
+            with self.subTest(key=key), patch.dict(os.environ, {key: ""}), self.assertRaises(ValueError):
+                signing.configuration()
+        for key, bad in (("SCIAUTO_SIGNING_IDENTITY", "-"), ("SCIAUTO_SIGNING_IDENTITY", "A" * 39),
+                         ("SCIAUTO_TEAM_ID", "a" * 10), ("SCIAUTO_REQUIRE_NOTARIZATION", "yes"),
+                         ("SCIAUTO_NOTARY_PROFILE", "--other"), ("SCIAUTO_NOTARY_KEYCHAIN", "relative")):
+            with self.subTest(key=key), patch.dict(os.environ, {key: bad}), self.assertRaises(ValueError):
+                signing.configuration()
+        self.assertFalse(self.commands)
+
+    def test_wrong_certificate_and_wrong_team_are_rejected_before_signing(self):
+        self.authority = "Apple Development: Example"
+        with self.assertRaises(ValueError):
+            signing.configuration()
+        self.authority = "Developer ID Application: Example"
+        self.team = "Z123456789"
+        with self.assertRaises(ValueError):
+            signing.configuration()
+        self.assertFalse(any("--sign" in c for c in self.commands))
+
+    def test_only_the_interpreter_can_load_third_party_extensions(self):
+        python = self.root / "python"
+        interpreter = python / "bin/python3"
+        files = [interpreter, python / "lib/helper.dylib", python / "lib/plugin.so", python / "bin/helper"]
+        for path, magic in zip(files, ["cffaedfe", "feedfacf", "cafebabe", "cefaedfe"]):
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(bytes.fromhex(magic) + b"\0" * 20)
+        (python / "lib/script.py").write_text("#!/usr/bin/python3")
+        doc = python / "LICENSE"
+        doc.touch()
+        if os.name == "posix":
+            (python / "bin/alias").symlink_to(interpreter)
+            (python / "link").symlink_to(self.root)
+        identity = signing.configuration()
+        self.assertEqual(signing.sign_python(python, identity), len(files))
+        signing.sign_app(self.app, identity)
+        signed = [c for c in self.commands if "--sign" in c]
+        self.assertCountEqual([Path(c[-1]) for c in signed], [*files, self.app])
+        self.assertEqual([Path(c[-1]) for c in signed[-2:]], [interpreter, self.app])
+        self.assertEqual(self.entitlements, {interpreter: {"com.apple.security.cs.disable-library-validation": True}})
+        for c in signed:
+            self.assertNotIn("--deep", c)
+            self.assertIn(self.identity, c)
+            self.assertIn("--timestamp", c)
+            self.assertIn("runtime", c)
+            self.assertIn(str(self.keychain), c)
+
+    def test_missing_mach_o_entrypoint_cannot_be_submitted(self):
+        (self.root / "bin").mkdir()
+        (self.root / "bin/python3").write_bytes(b"#!/bin/sh")
+        with self.assertRaises(ValueError):
+            signing.sign_python(self.root, signing.configuration())
+
+    def test_acceptance_requires_signing_stapling_and_both_gatekeeper_checks(self):
+        receipt = signing.finish_image(self.dmg, self.app, signing.configuration())
+        self.assertEqual(receipt["id"], self.answer["id"])
+        self.assertEqual(receipt["status"], "Accepted")
+        self.assertEqual(receipt["sha256"], hashlib.sha256(b"stapled").hexdigest())
+        self.assertNotIn(self.profile, json.dumps(receipt))
+        submissions = [cmd for cmd in self.commands if "submit" in cmd]
+        self.assertEqual(len(submissions), 1)
+        for item in (str(self.dmg), "--wait", "--keychain-profile", self.profile, str(self.keychain)):
+            self.assertIn(item, submissions[0])
+        self.assertEqual([c[2] for c in self.commands if "stapler" in c], ["staple", "validate"])
+        self.assertEqual({c[-1] for c in self.commands if c[0] == "spctl"}, {str(self.dmg), str(self.app)})
+        signed, = [c for c in self.commands if "--sign" in c]
+        self.assertIn("--timestamp", signed)
+        self.assertNotIn("runtime", signed)
+
+    def test_invalid_or_incomplete_notarization_never_staples(self):
+        for result in ({"status": "Accepted"}, dict(self.answer, status="Invalid"),
+                       dict(self.answer, status="In Progress"), dict(self.answer, id="bogus")):
+            with self.subTest(answer=result), self.assertRaises(ValueError):
+                self.answer = result
+                signing.finish_image(self.dmg, self.app, signing.configuration())
+        self.assertFalse(any("stapler" in c for c in self.commands))
+
+    def test_signing_or_policy_failure_never_returns_a_receipt(self):
+        for arg in ("--sign", "--verify", "submit", "staple", "validate", "open", "execute"):
+            with self.subTest(arg=arg), self.assertRaises(subprocess.CalledProcessError):
+                self.fail = arg
+                signing.finish_image(self.dmg, self.app, signing.configuration())
+
+
+class MacKeychain(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.output = root / "mac-build"
+        self.team = "T123456789"
+        self.settings = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="workflow_dispatch",
+                             GITHUB_REPOSITORY="Frrrrred/SCIAuto", GITHUB_REF="refs/heads/main",
+                             RUNNER_OS="macOS", RUNNER_ARCH="ARM64", RUNNER_TEMP=str(root),
+                             SCIAUTO_RUNNER="github-hosted", SCIAUTO_SIGNING_ENVIRONMENT="production",
+                             APPLE_CERTIFICATE_PASSWORD="secret-password", APPLE_TEAM_ID=self.team,
+                             APPLE_API_ISSUER_ID="8894F563-ABCB-4CD5-8100-81EC4A728A02",
+                             APPLE_API_KEY_ID="P123456789", GITHUB_TOKEN="secret-github",
+                             APPLE_API_KEY_P8_BASE64=b64encode(b"secret-p8").decode(),
+                             APPLE_CERTIFICATE_P12_BASE64=b64encode(b"secret-p12").decode())
+        self.enterContext(patch.dict(os.environ, self.settings, clear=True))
+        self.enterContext(patch.object(signing.sys, "platform", "darwin"))
+        self.commands = []
+        self.failure = None
+        self.enterContext(patch.object(signing.subprocess, "run", side_effect=self.run_mock))
+
+    def run_mock(self, args, **kwargs):
+        argv = [str(arg) for arg in args]
+        self.commands.append(argv[:2])
+        self.assertTrue(kwargs["check"])
+        env = kwargs["env"]
+        self.assertFalse(any(key.startswith(("APPLE_", "GITHUB_")) for key in env))
+        for key, val in self.settings.items():
+            if key.startswith("APPLE_") and key != "APPLE_TEAM_ID":
+                self.assertNotIn(val, env.values())
+        if self.failure in argv:
+            raise subprocess.CalledProcessError(1, argv, output="secret-password")
+        if "mac_build.sh" in Path(argv[1]).name:
+            self.assertEqual(env["SCIAUTO_SIGNING_IDENTITY"], "AB" * 20)
+            self.assertEqual(env["SCIAUTO_REQUIRE_NOTARIZATION"], "1")
+            self.assertFalse(list(self.output.parent.rglob("*.p8")))
+            self.assertFalse(list(self.output.parent.rglob("*.p12")))
+        listing = f'1) {"AB" * 20} "Developer ID Application: Test ({self.team})"'
+        return subprocess.CompletedProcess(args, 0, listing, "")
+
+    def test_wrong_context_or_missing_credentials_never_touches_keychain(self):
+        for key in self.settings.keys() - {"GITHUB_TOKEN"}:
+            with self.subTest(key=key), patch.dict(os.environ, {key: ""}), self.assertRaises(ValueError):
+                signing.build_on_runner(self.output)
+        with self.assertRaises(ValueError):
+            signing.build_on_runner(self.output.parent / "other")
+        self.assertFalse(self.commands)
+
+    def test_only_keychain_references_reach_the_build_and_keychain_is_removed(self):
+        signing.build_on_runner(self.output)
+        self.assertTrue(any(cmd[0] == "sh" for cmd in self.commands))
+        self.assertEqual(self.commands[-1], ["security", "delete-keychain"])
+        self.assertFalse(list(self.output.parent.iterdir()))
+
+    def test_import_or_notary_configuration_failure_is_redacted_and_cleaned(self):
+        for operation in ("import", "store-credentials"):
+            with self.subTest(operation=operation), self.assertRaises(RuntimeError) as caught:
+                self.failure = operation
+                signing.build_on_runner(self.output)
+            self.assertNotIn("secret", str(caught.exception))
+            self.assertEqual(self.commands[-1], ["security", "delete-keychain"])
+            self.assertFalse(list(self.output.parent.iterdir()))
+        self.assertFalse(any(cmd[0] == "sh" for cmd in self.commands))

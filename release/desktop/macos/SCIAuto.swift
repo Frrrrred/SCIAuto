@@ -118,6 +118,46 @@ private final class RuntimePicker: NSObject {
     }
 }
 
+private enum MacTool: String {
+    case r, typst, xelatex
+
+    var title: String {
+        switch self {
+        case .r: return "R 4.6.2"
+        case .typst: return "Typst 0.15.2"
+        case .xelatex: return "BasicTeX 2026（含 XeLaTeX）"
+        }
+    }
+
+    var description: String {
+        if self == .typst {
+            return "从 PyPI 下载并核验约 30 MB 的安装文件。仅在当前工作台的 Python 环境中安装 pip 和 Typst，完成后自动检测。"
+        }
+        let source = self == .r ? "CRAN 下载 R" : "CTAN 下载 BasicTeX"
+        return "从 \(source)，核验文件和签名后安装到这台 Mac。系统会请你输入管理员凭据，安装可能更新现有版本。请先保存工作，完成后会自动检测。"
+    }
+
+    func install() -> String {
+        guard let resources = Bundle.main.resourceURL else { return "unavailable" }
+        let task = Process()
+        let output = Pipe()
+        task.executableURL = resources.appendingPathComponent("python/bin/python3")
+        task.arguments = ["-IB", resources.appendingPathComponent("mac_dependencies.py").path,
+                          rawValue, stateDirectory.path]
+        task.currentDirectoryURL = stateDirectory
+        task.standardInput = FileHandle.nullDevice
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return "error" }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0, let result = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            ["installed", "unavailable", "cancelled", "error"].contains(result) else { return "error" }
+        return result
+    }
+}
+
 private final class Desktop: NSObject, NSApplicationDelegate {
     private let serviceQueue = DispatchQueue(label: "io.github.frrrrred.sciauto.launcher")
     private var window: NSWindow!
@@ -130,6 +170,8 @@ private final class Desktop: NSObject, NSApplicationDelegate {
     private var bootstrap: URL?
     private var launching = false
     private var stopping = false
+    private var installing = false
+    private var checkedInstallClick = false
     private var loaded = false
     private var attempt = 0
 
@@ -307,7 +349,7 @@ private final class Desktop: NSObject, NSApplicationDelegate {
     }
 
     @MainActor @objc private func changeMode() {
-        guard !smoke, !launching, !stopping, NSApp.modalWindow == nil else { return }
+        guard !smoke, !launching, !stopping, !installing, NSApp.modalWindow == nil else { return }
         showWindow()
         let picker = RuntimePicker()
         let arguments = withExtendedLifetime(picker) { picker.configuration() }
@@ -388,6 +430,14 @@ private final class Desktop: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard window != nil else { return .terminateNow }
+        if installing {
+            showWindow()
+            let notice = NSAlert()
+            notice.messageText = "请先等待安装完成"
+            notice.informativeText = "安装完成后工作台会自动复检，再退出可避免中断配置。"
+            notice.runModal()
+            return .terminateCancel
+        }
         if stopping { return .terminateLater }
         guard confirm("停止服务并退出 SCIAuto？", "运行中的任务可能中断。若希望任务继续运行，请取消并关闭窗口，之后可从菜单栏或程序坞重新打开。", "停止并退出") else { return .terminateCancel }
         stop()
@@ -415,7 +465,7 @@ private final class Desktop: NSObject, NSApplicationDelegate {
     }
 }
 
-extension Desktop: WKScriptMessageHandler {
+extension Desktop: WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     private static let runtimeCards = ["python", "docker", "r", "tex_typst", "container_sidecars"]
 
     private func installRuntimeBridge(_ controller: WKUserContentController) {
@@ -425,10 +475,18 @@ extension Desktop: WKScriptMessageHandler {
         let trustedClicks = """
         (() => {
           const cards = \(runtimeIDs);
-          let pending;
+          const tools = ['r', 'xelatex', 'typst'];
+          let pending, dependency;
           window.addEventListener('click', event => {
             pending = null;
+            dependency = null;
             if (!event.isTrusted || event.button !== 0) return;
+            const install = event.target?.closest?.('button[data-install-dependency]');
+            if (install && !install.disabled && install.closest('[data-environment-detail]')) {
+              dependency = {event, tool: install.getAttribute('data-install-dependency')};
+              setTimeout(() => { dependency = null; }, 0);
+              return;
+            }
             const control = event.target?.closest?.('button[data-configure-environment]');
             if (!control || control.disabled) return;
             const id = control.getAttribute('data-configure-environment');
@@ -436,6 +494,15 @@ extension Desktop: WKScriptMessageHandler {
             pending = {event, id};
             setTimeout(() => { if (pending?.event === event) pending = null; }, 0);
           }, true);
+          for (const tool of tools) {
+            window.addEventListener('sciauto:install:' + tool, request => {
+              if (dependency?.tool !== tool || !dependency.event.eventPhase) return;
+              dependency = null;
+              request.preventDefault();
+              const done = detail => window.dispatchEvent(new CustomEvent('sciauto:result:' + tool, {detail}));
+              window.webkit.messageHandlers.installDependency.postMessage(tool).then(done, () => done('error'));
+            }, true);
+          }
           for (const id of cards) {
             window.addEventListener('sciauto:runtime:' + id, request => {
               if (pending?.id !== id || !pending.event.eventPhase) return;
@@ -453,16 +520,65 @@ extension Desktop: WKScriptMessageHandler {
             if (!cards.includes(id)) return false;
             return !window.dispatchEvent(new Event('sciauto:runtime:' + id, {cancelable: true}));
           }
+          function installDependency(tool) {
+            if (!['r', 'xelatex', 'typst'].includes(tool)) return Promise.resolve('unavailable');
+            return new Promise(resolve => {
+              const name = 'sciauto:result:' + tool;
+              const done = event => resolve(event.detail);
+              window.addEventListener(name, done, {once:true});
+              if (window.dispatchEvent(new Event('sciauto:install:' + tool, {cancelable:true}))) {
+                window.removeEventListener(name, done);
+                resolve('unavailable');
+              }
+            });
+          }
           Object.defineProperty(window, 'sciautoDesktop', {
-            value: Object.freeze({platform: 'darwin', openRuntimePicker})
+            value: Object.freeze({platform: 'darwin', openRuntimePicker, installDependency})
           });
         })();
         """
         controller.add(self, contentWorld: .defaultClient, name: "runtimePicker")
+        controller.addScriptMessageHandler(self, contentWorld: .defaultClient, name: "installDependency")
         controller.addUserScript(WKUserScript(source: trustedClicks, injectionTime: .atDocumentStart,
                                                forMainFrameOnly: true, in: .defaultClient))
         controller.addUserScript(WKUserScript(source: publicBridge, injectionTime: .atDocumentStart,
                                                forMainFrameOnly: true))
+    }
+
+    @MainActor
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        let origin = message.frameInfo.securityOrigin
+        guard loaded, !launching, !stopping, window.isKeyWindow, message.webView === browser,
+              message.name == "installDependency", message.frameInfo.isMainFrame, local(browser.url),
+              origin.protocol == "http", origin.host == "127.0.0.1", origin.port == bootstrap?.port,
+              let id = message.body as? String, let tool = MacTool(rawValue: id) else {
+            replyHandler("unavailable", nil)
+            return
+        }
+        // A smoke run can exercise the trusted-click bridge, never authorize a download.
+        if smoke {
+            checkedInstallClick = tool == .typst
+            replyHandler("cancelled", nil)
+            return
+        }
+        guard !installing, NSApp.modalWindow == nil else { replyHandler("busy", nil); return }
+        if tool == .r && ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 14 {
+            replyHandler("unavailable", nil)
+            return
+        }
+        guard confirm("安装 \(tool.title)？", tool.description, "下载并安装") else {
+            replyHandler("cancelled", nil)
+            return
+        }
+        installing = true
+        serviceQueue.async {
+            let result = tool.install()
+            DispatchQueue.main.async {
+                self.installing = false
+                replyHandler(result, nil)
+            }
+        }
     }
 
     @MainActor
@@ -553,6 +669,8 @@ extension Desktop: WKNavigationDelegate {
         let script = """
         const api = window.sciautoDesktop;
         if (api?.platform !== 'darwin' || typeof api.openRuntimePicker !== 'function' ||
+            typeof api.installDependency !== 'function' || window.webkit?.messageHandlers?.installDependency ||
+            (await api.installDependency('typst')) !== 'unavailable' ||
             window.webkit?.messageHandlers?.runtimePicker || api.openRuntimePicker('docker')) return false;
         const key = sessionStorage.getItem('sciauto.window');
         if (!key) return false;
@@ -573,6 +691,7 @@ extension Desktop: WKNavigationDelegate {
     private enum SmokePage: String {
         case home = "mac-workbench.png"
         case environment = "mac-environment.png"
+        case tools = "mac-tools.png"
 
         var ready: String {
             switch self {
@@ -586,6 +705,11 @@ extension Desktop: WKNavigationDelegate {
                 location.pathname === '/settings/environment' &&
                 ['python', 'r', 'docker'].every(id =>
                   visible('[data-surface="settings"] [data-doctor-matrix] button[data-environment-check="' + id + '"]'))
+                """
+            case .tools:
+                return """
+                visible('button[data-install-dependency="typst"]') &&
+                !document.querySelector('button[data-install-dependency="typst"]').disabled
                 """
             }
         }
@@ -641,8 +765,55 @@ extension Desktop: WKNavigationDelegate {
             if page == .home {
                 self.settings()
                 self.awaitSnapshot(.environment)
+            } else if page == .environment {
+                let open = "document.querySelector('button[data-environment-check=\"tex_typst\"]').click()"
+                self.browser.evaluateJavaScript(open) { _, _ in self.awaitSnapshot(.tools) }
             } else {
+                self.exerciseInstallButton()
+            }
+        }
+    }
+
+    private func exerciseInstallButton() {
+        guard smoke, !stopping else { return }
+        let script = """
+        (() => {
+          const r = document.querySelector('button[data-install-dependency="typst"]').getBoundingClientRect();
+          return [r.x + r.width / 2, r.y + r.height / 2];
+        })()
+        """
+        browser.evaluateJavaScript(script) { result, _ in
+            guard let xy = result as? [NSNumber], xy.count == 2 else {
+                self.stop(testFailure: "missing Typst button")
+                return
+            }
+            let view = self.browser!
+            let y = view.isFlipped ? xy[1].doubleValue : view.bounds.height - xy[1].doubleValue
+            let point = view.convert(NSPoint(x: xy[0].doubleValue, y: y), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: self.window.windowNumber,
+                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1) {
+                    self.window.sendEvent(event)
+                }
+            }
+            self.waitForCancellation()
+        }
+    }
+
+    private func waitForCancellation(remaining: Int = 60) {
+        guard smoke, !stopping else { return }
+        let script = "document.querySelector('[data-environment-detail]')?.innerText.includes('已取消')"
+        browser.evaluateJavaScript(script) { result, _ in
+            if self.checkedInstallClick && (result as? Bool) == true {
+                print("Verified Typst click, native cancellation and automatic recheck")
                 self.stop()
+            } else if remaining == 0 {
+                self.stop(testFailure: self.checkedInstallClick ? "missing cancellation" : "native click missed")
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    self.waitForCancellation(remaining: remaining - 1)
+                }
             }
         }
     }
