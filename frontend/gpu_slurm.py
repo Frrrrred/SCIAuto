@@ -208,6 +208,9 @@ def prepare(root,area,proof,req,resources=None):
         pending["resources"] = resources
     if req.get("sessionScope"):
         pending["sessionScope"]=req["sessionScope"]
+    if req.get("batchScript"):
+        pending.update(batchScript=req["batchScript"], batchAttempt=req["batchAttempt"],
+                       resumeJob=req.get("resumeJob"))
     if area.exists():
         _store_inputs(area/pending["jobName"], files)
         pending["assetDirectory"]=pending["jobName"]
@@ -246,9 +249,55 @@ def _prior_receipt(area, req, target, resources):
     return None
 
 
+def _check_batch_replay(saved, req, target):
+    old_target = (saved["idleCheck"]["node"], saved["idleCheck"]["partition"])
+    if (saved.get("resumeJob") != req.get("resumeJob") or old_target != target
+            or saved["resources"] != _normalize_resources(dict(req, script=True))):
+        raise ValueError("已有操作记录与本次请求不符")
+
+
+def _check_batch_terminal(root, saved, req):
+    job = req.get("resumeJob")
+    if not job or saved.get("jobId") != job:
+        raise ValueError("续算必须指定原作业号")
+    live = status(root, {"jobId": job})
+    if (live.get("schedulerVerified") is not True or live.get("jobId") != job
+            or live.get("sessionScope") != req["sessionScope"]
+            or live.get("state") not in {"FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED"}):
+        raise ValueError("仅允许在已核实原作业异常终止后确认续算")
+
+
+def _batch_request(root, area, req, target):
+    import remote_batch
+    remote_batch._validate(req)
+    if not req.get("sessionScope"):
+        raise ValueError("分批作业需要当前会话授权")
+    record = area / "submission.json"
+    previous = None
+    if record.exists():
+        saved = json.loads(regular(record, 65536))
+        if (saved.get("sessionScope"), saved.get("batchScript")) != (req["sessionScope"], req["batchScript"]):
+            raise ValueError("原作业与本次会话或脚本不符")
+        previous = saved["batchAttempt"]
+        if previous == req["batchAttempt"]:
+            _check_batch_replay(saved, req, target)
+            return None, saved
+        _check_batch_terminal(root, saved, req)
+    elif req.get("resumeJob"):
+        raise ValueError("未找到原作业记录")
+    script = remote_batch.slurm_script(root, req, previous)
+    return dict(req, script=script, allowMultiple=bool(previous)), None
+
+
 def submit(root,req,*,mark_replay=False):
     node=slurm_policy.compute_node(req["node"])
     partition=slurm_policy.token(req["partition"])
+    if "batchScript" in req:
+        req, receipt = _batch_request(root, directory(root), req, (node, partition))
+        if receipt is not None:
+            return dict(receipt, replayed=True) if mark_replay else receipt
+    elif "batchAttempt" in req or "resumeJob" in req:
+        raise ValueError("请指定分批作业脚本")
     is_param = any(k in req for k in ("script", "gpus", "cpus", "mem", "walltime", "allowMixed", "allowMultiple"))
     resources = _normalize_resources(req)
     area=directory(root)
