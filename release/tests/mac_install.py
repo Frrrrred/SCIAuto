@@ -122,6 +122,22 @@ def check_cc_switch(home, state, env, dist):
     shutil.copyfile(report, dist / report.name)
 
 
+def check_install_click(exe, home, dist):
+    # Exercise the actual app, NSAlert and CLI against an empty user profile.
+    # R and XeLaTeX are now present on the VM. Typst must be installed per user.
+    root = home / "tool-ui"
+    state = root / "Library/Application Support/SCIAuto"
+    state.parent.mkdir(parents=True)
+    env = fixture_env(root, state)
+    env.update({key: os.environ[key] for key in ("GITHUB_ACTIONS", "SCIAUTO_RUNNER", "RUNNER_TEMP")})
+    env["SCIAUTO_VERIFY_TYPST"] = "1"
+    result = run(exe, "--mac-smoke", cwd=root, env=env, text=True, stdout=subprocess.PIPE)
+    require("native approval and 2/2 typesetters ready" in result.stdout, "Native installation was not verified")
+    require(not (state / "local-server.json").exists(), "Second GUI did not stop")
+    shutil.copyfile(state / "mac-tools-ready.png", dist / "mac-tools-ready.png")
+    print("Confirmed native Typst installation and live WebKit refresh", flush=True)
+
+
 def verify(dmg, home, commit):
     apps = home / "Applications"
     apps.mkdir()
@@ -164,6 +180,7 @@ def verify(dmg, home, commit):
             with workbench(resources / "launch.sh", env, state) as url:
                 test_tools(home, state, env, dmg.parent, url, project)
                 check_project(url, project)
+            check_install_click(exe, home, dmg.parent)
             run("codesign", "--verify", "--strict", "--verbose=2", contents.parent)
     except Exception:
         diagnostic_tail(state)
@@ -200,6 +217,7 @@ def main(dist, commit):
         receipt = verify(image, Path(temp).resolve(), commit)
     receipt["sha256"] = sha
     receipt["distribution"] = distribution
+    receipt["nativeTypstInstalled"] = receipt["scienceSamples"]
     (dist / "macOS-test.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt))
 

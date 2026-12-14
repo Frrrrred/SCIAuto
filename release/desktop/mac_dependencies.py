@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 # Official source packages. The macOS installer hashes are also published in
 # Homebrew's r-app and basictex cask metadata. No installation runs during app startup.
@@ -34,12 +35,17 @@ def run(*args, timeout=180, **kwargs):
 
 def download(directory, name):
     expected, urls = PACKAGES[name]
+    deadline = monotonic() + 300
     for url in urls:
+        remaining = int(deadline - monotonic())
+        if remaining <= 0:
+            break
         target = directory / url.split("/")[-1]
         try:
             run("/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
-                "--proto-redir", "=https", "--connect-timeout", "15", "--max-time", "300",
-                "--max-filesize", "400000000", "-o", target, url, timeout=315)
+                "--proto-redir", "=https", "--connect-timeout", "15", "--max-time", str(remaining),
+                "--speed-limit", "1024", "--speed-time", "30", "--max-filesize", "400000000",
+                "-o", target, url, timeout=remaining + 5)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             continue
         with target.open("rb") as stream:
@@ -66,8 +72,7 @@ def admin_command(pkg, digest):
     ))
 
 
-def admin_install(pkg, digest):
-    applescript = """on run argv
+ADMIN_PROMPT = """on run argv
     try
         do shell script (item 1 of argv) with administrator privileges
         return "installed"
@@ -75,7 +80,10 @@ def admin_install(pkg, digest):
         return "cancelled"
     end try
 end run"""
-    status = run("/usr/bin/osascript", "-e", applescript, admin_command(pkg, digest), timeout=1200,
+
+
+def admin_install(pkg, digest):
+    status = run("/usr/bin/osascript", "-e", ADMIN_PROMPT, admin_command(pkg, digest), timeout=600,
                  text=True).stdout.strip()
     return status if status in ("installed", "cancelled") else "error"
 
@@ -86,11 +94,15 @@ def _target(state):
     profile = json.loads((state / "setup-profile.json").read_bytes())
     if profile.get("mode") != "local-python" or profile.get("managedVenv") is not True:
         return None
+    return _verified_python(state, profile)
+
+
+def _verified_python(state, profile):
     root = Path(profile["venvDir"])
     if root.parent != state or root.is_symlink() or not re.fullmatch(r"venv(?:-[a-f0-9]{16})?", root.name):
         return None
     python = root / "bin/python"
-    if not python.is_file() or str(python) != profile["venvPython"]:
+    if python.parent.is_symlink() or not python.is_file() or str(python) != profile["venvPython"]:
         return None
     if not python.samefile(sys.executable) or Path(profile["basePython"]).resolve() != python.resolve():
         return None

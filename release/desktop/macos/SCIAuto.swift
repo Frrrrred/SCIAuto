@@ -2,6 +2,16 @@ import Cocoa
 import WebKit
 
 private let smoke = CommandLine.arguments.contains("--mac-smoke")
+// Only the second, explicitly requested test in a fresh hosted runner HOME
+// may confirm the private Typst wheel. System installers always require a user.
+private let verifyTypst: Bool = {
+    let env = ProcessInfo.processInfo.environment
+    guard smoke, env["SCIAUTO_VERIFY_TYPST"] == "1", env["GITHUB_ACTIONS"] == "true",
+          env["SCIAUTO_RUNNER"] == "github-hosted", let tmp = env["RUNNER_TEMP"],
+          let home = env["HOME"], home.hasSuffix("/tool-ui") else { return false }
+    let base = URL(fileURLWithPath: tmp).resolvingSymlinksInPath().path
+    return base != "/" && URL(fileURLWithPath: home).resolvingSymlinksInPath().path.hasPrefix(base + "/")
+}()
 private let stateDirectory: URL = {
     if let override = ProcessInfo.processInfo.environment["SCIAUTO_DESKTOP_STATE"], !override.isEmpty {
         return URL(fileURLWithPath: override, isDirectory: true)
@@ -338,13 +348,19 @@ private final class Desktop: NSObject, NSApplicationDelegate {
             """, completionHandler: nil)
     }
 
-    private func confirm(_ title: String, _ info: String, _ action: String) -> Bool {
+    private func confirm(_ title: String, _ info: String, _ action: String, testingTypst: Bool = false) -> Bool {
         showWindow()
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = info
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: action)
+        if smoke && testingTypst {
+            let button = alert.buttons[verifyTypst ? 1 : 0]
+            let click = Timer(timeInterval: 0.25, target: button, selector: #selector(NSButton.performClick(_:)),
+                              userInfo: nil, repeats: false)
+            RunLoop.main.add(click, forMode: .modalPanel)
+        }
         return alert.runModal() == .alertSecondButtonReturn
     }
 
@@ -556,21 +572,18 @@ extension Desktop: WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
             replyHandler("unavailable", nil)
             return
         }
-        // A smoke run can exercise the trusted-click bridge, never authorize a download.
-        if smoke {
-            checkedInstallClick = tool == .typst
-            replyHandler("cancelled", nil)
-            return
-        }
+        if smoke && tool != .typst { replyHandler("unavailable", nil); return }
+        if smoke { checkedInstallClick = true }
         guard !installing, NSApp.modalWindow == nil else { replyHandler("busy", nil); return }
         if tool == .r && ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 14 {
             replyHandler("unavailable", nil)
             return
         }
-        guard confirm("安装 \(tool.title)？", tool.description, "下载并安装") else {
+        guard confirm("安装 \(tool.title)？", tool.description, "下载并安装", testingTypst: tool == .typst) else {
             replyHandler("cancelled", nil)
             return
         }
+        guard !smoke || verifyTypst else { replyHandler("cancelled", nil); return }
         installing = true
         serviceQueue.async {
             let result = tool.install()
@@ -692,6 +705,7 @@ extension Desktop: WKNavigationDelegate {
         case home = "mac-workbench.png"
         case environment = "mac-environment.png"
         case tools = "mac-tools.png"
+        case readyTools = "mac-tools-ready.png"
 
         var ready: String {
             switch self {
@@ -710,6 +724,12 @@ extension Desktop: WKNavigationDelegate {
                 return """
                 visible('button[data-install-dependency="typst"]') &&
                 !document.querySelector('button[data-install-dependency="typst"]').disabled
+                """
+            case .readyTools:
+                return """
+                visible('[data-environment-check="r"] .sciauto-led-ok') &&
+                document.querySelector('[data-environment-check="tex_typst"]')?.innerText.includes('2 / 2') &&
+                !document.querySelector('button[data-install-dependency="typst"]')
                 """
             }
         }
@@ -768,8 +788,11 @@ extension Desktop: WKNavigationDelegate {
             } else if page == .environment {
                 let open = "document.querySelector('button[data-environment-check=\"tex_typst\"]').click()"
                 self.browser.evaluateJavaScript(open) { _, _ in self.awaitSnapshot(.tools) }
-            } else {
+            } else if page == .tools {
                 self.exerciseInstallButton()
+            } else {
+                print("Verified Typst click, native approval and 2/2 typesetters ready")
+                self.stop()
             }
         }
     }
@@ -797,7 +820,11 @@ extension Desktop: WKNavigationDelegate {
                     self.window.sendEvent(event)
                 }
             }
-            self.waitForCancellation()
+            if verifyTypst {
+                self.awaitSnapshot(.readyTools, remaining: 400)
+            } else {
+                self.waitForCancellation()
+            }
         }
     }
 

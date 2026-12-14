@@ -1,6 +1,14 @@
 #!/bin/sh
 # Build a committed source snapshot, independent of the user's runtime data.
+set +x
 set -eu
+case "${2:-}" in ""|--prepare-only) ;; *) echo 'Expected --prepare-only or no mode.' >&2; exit 2;; esac
+[ "$#" -le 2 ] || exit 2
+python3 -IBS - <<'PY'
+import os
+if any(key.startswith(("APPLE_", "SCIAUTO_SIGNING_", "SCIAUTO_NOTARY_", "SCIAUTO_REQUIRE_NOTARIZATION")) for key in os.environ):
+    raise SystemExit("Do not expose Apple credentials to the preparation job.")
+PY
 cd "$(dirname "$0")/../.."
 [ "$(uname -s)/$(uname -m)" = Darwin/arm64 ] || { echo 'An Apple Silicon Mac is required.' >&2; exit 2; }
 out=${1:?Usage: sh release/desktop/mac_build.sh /new/build/directory}
@@ -17,4 +25,5 @@ mkdir "$out/source"
 tar -xf "$out/source.tar" -C "$out/source"
 cd "$out/source"
 python3 -I -B -m pip --disable-pip-version-check wheel --no-deps --wheel-dir "$out/wheels" .
-python3 -B -m release.desktop.mac_builder "$out" "$commit"
+shift
+python3 -B -m release.desktop.mac_builder "$out" "$commit" "$@"

@@ -4,4 +4,4 @@ set +x
 set -eu
 umask 077
 [ "$#" = 1 ] || { echo 'Expected the runner build directory.' >&2; exit 2; }
-exec python3 -IB release/desktop/mac_signing.py "$1"
+exec python3 -IBS release/desktop/mac_signing.py "$1"

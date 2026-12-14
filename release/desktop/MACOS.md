@@ -35,7 +35,7 @@ python3 -B -m release.tests.mac_install "$out/dist" "$(git rev-parse HEAD)"
 
 在 GitHub Actions 中手动运行此工作流，或在推送到指定构建分支的最后一条提交信息中加入 `[mac-tools]`，可追加科研工具验收。仅在临时 Mac 上安装 R、BasicTeX 和 Python Typst，复检工作台环境，将 R 回归结果分别用 XeLaTeX 和 Typst 排版，再读回两份 PDF。产物包括 `science-test.json`、示例 PDF 及工作台截图。这三种工具需要按需另装。本机 Rscript 样例测试与智能体的隔离执行环境相互独立，智能体的 R 任务仍需计算容器。
 
-验收会在原生窗口中触发 Typst 安装按钮并检查取消与复检。安装测试使用应用内的安装程序，临时测试机用非交互授权代替管理员密码框。`cc-switch-test.json` 记录在安装环境中调用本地模拟代理的结果。此过程不会下载或启动 CC Switch，也不使用真实账户或外部模型。测试不模拟互联网下载隔离策略或 Docker Desktop 的虚拟化环境。
+验收会在原生窗口中触发 Typst 安装按钮，分别检查取消、确认下载和复检。R 和 BasicTeX 通过应用内的安装程序实装，临时测试机用非交互授权代替管理员密码框。`cc-switch-test.json` 记录在安装环境中调用本地模拟代理的结果。此过程不会下载或启动 CC Switch，也不使用真实账户或外部模型。测试不模拟互联网下载隔离策略或 Docker Desktop 的虚拟化环境。
 
 ## 为正式分发准备签名
 

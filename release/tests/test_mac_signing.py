@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from release.desktop import mac_signing as signing
+from release.desktop import mac_builder
 
 
 class MacSigning(unittest.TestCase):
@@ -171,10 +172,12 @@ class MacKeychain(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.output = root / "mac-build"
+        (self.output / "prepared").mkdir(parents=True)
         self.team = "T123456789"
         self.settings = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="workflow_dispatch",
                              GITHUB_REPOSITORY="Frrrrred/SCIAuto", GITHUB_REF="refs/heads/main",
                              RUNNER_OS="macOS", RUNNER_ARCH="ARM64", RUNNER_TEMP=str(root),
+                             GITHUB_SHA="1" * 40, SCIAUTO_PREPARED_SHA256="a" * 64,
                              SCIAUTO_RUNNER="github-hosted", SCIAUTO_SIGNING_ENVIRONMENT="production",
                              APPLE_CERTIFICATE_PASSWORD="secret-password", APPLE_TEAM_ID=self.team,
                              APPLE_API_ISSUER_ID="8894F563-ABCB-4CD5-8100-81EC4A728A02",
@@ -191,7 +194,7 @@ class MacKeychain(unittest.TestCase):
         argv = [str(arg) for arg in args]
         self.commands.append(argv[:2])
         self.assertTrue(kwargs["check"])
-        if argv[0] != "sh":
+        if argv[0] != signing.sys.executable:
             self.assertTrue(kwargs["capture_output"])
             self.assertTrue(kwargs["text"])
         env = kwargs["env"]
@@ -201,7 +204,13 @@ class MacKeychain(unittest.TestCase):
                 self.assertNotIn(val, env.values())
         if self.failure in argv:
             raise subprocess.CalledProcessError(1, argv, output="secret-password")
-        if "mac_build.sh" in Path(argv[1]).name:
+        if argv[0] == signing.sys.executable:
+            self.assertEqual(argv[1], "-IBS")
+            self.assertEqual(Path(argv[2]).name, "mac_builder.py")
+            self.assertEqual(argv[4], "1" * 40)
+            self.assertEqual(env["SCIAUTO_PREPARED_SHA256"], "a" * 64)
+            self.commands[-1] = [argv[0], argv[-1]]
+        if argv[-1] == "--package-only":
             self.assertEqual(env["SCIAUTO_SIGNING_IDENTITY"], "AB" * 20)
             self.assertEqual(env["SCIAUTO_REQUIRE_NOTARIZATION"], "1")
             self.assertFalse(list(self.output.parent.rglob("*.p8")))
@@ -219,9 +228,28 @@ class MacKeychain(unittest.TestCase):
 
     def test_only_keychain_references_reach_the_build_and_keychain_is_removed(self):
         signing.build_on_runner(self.output)
-        self.assertTrue(any(cmd[0] == "sh" for cmd in self.commands))
+        self.assertEqual(self.commands[0], [signing.sys.executable, "--verify-only"])
+        self.assertEqual(self.commands[1], ["security", "create-keychain"])
+        self.assertEqual(self.commands[-2], [signing.sys.executable, "--package-only"])
         self.assertEqual(self.commands[-1], ["security", "delete-keychain"])
-        self.assertFalse(list(self.output.parent.iterdir()))
+        self.assertEqual(list(self.output.parent.iterdir()), [self.output])
+
+    def test_damaged_input_never_opens_a_keychain(self):
+        self.failure = "--verify-only"
+        with self.assertRaises(subprocess.CalledProcessError):
+            signing.build_on_runner(self.output)
+        self.assertEqual(len(self.commands), 1)
+        self.assertFalse(any(cmd[0] == "security" for cmd in self.commands))
+
+    def test_signing_refuses_existing_output_or_absent_payload(self):
+        (self.output / "prepared").rmdir()
+        with self.assertRaises(ValueError):
+            signing.build_on_runner(self.output)
+        (self.output / "prepared").mkdir()
+        (self.output / "dist").mkdir()
+        with self.assertRaises(ValueError):
+            signing.build_on_runner(self.output)
+        self.assertFalse(self.commands)
 
     def test_import_or_notary_configuration_failure_is_redacted_and_cleaned(self):
         for operation in ("import", "store-credentials"):
@@ -232,8 +260,8 @@ class MacKeychain(unittest.TestCase):
             stage = "security import" if operation == "import" else "xcrun notarytool"
             self.assertIn(stage, str(caught.exception))
             self.assertEqual(self.commands[-1], ["security", "delete-keychain"])
-            self.assertFalse(list(self.output.parent.iterdir()))
-        self.assertFalse(any(cmd[0] == "sh" for cmd in self.commands))
+            self.assertEqual(list(self.output.parent.iterdir()), [self.output])
+        self.assertFalse(any(cmd[1] == "--package-only" for cmd in self.commands))
 
     def test_malformed_and_cancelled_builds_fail_closed(self):
         with patch.dict(os.environ, APPLE_API_KEY_P8_BASE64=self.settings["APPLE_API_KEY_P8_BASE64"] + "!"):
@@ -244,3 +272,54 @@ class MacKeychain(unittest.TestCase):
         with self.assertRaises(SystemExit) as cancelled:
             signing._stop(15, None)
         self.assertEqual(cancelled.exception.code, 143)
+
+
+class PreparedPayload(unittest.TestCase):
+    def setUp(self):
+        self.out = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.prepared = self.out / "prepared"
+        self.prepared.mkdir()
+        self.commit = "a" * 40
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        self.version = "1.0.0"
+        self.wheel = self.prepared / "sciauto-1.0.0-py3-none-any.whl"
+        self.wheel.write_bytes(b"app")
+        (self.prepared / "python.tar.gz").write_bytes(b"python")
+        (self.prepared / "tool.whl").write_bytes(b"tool")
+        self.enterContext(patch.object(mac_builder, "DESKTOP_TOOLS", {"tool.whl": hashlib.sha256(b"tool").hexdigest()}))
+        self.enterContext(patch.object(mac_builder, "python_lock", return_value={
+            "sha256": hashlib.sha256(b"python").hexdigest(), "bytes": 6}))
+        self.manifest = self.prepared / "manifest.json"
+        self.manifest.write_text(json.dumps(mac_builder.manifest(self.out, self.commit)))
+        os.environ["SCIAUTO_PREPARED_SHA256"] = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
+
+    def test_swapped_commit_modified_files_or_rewritten_manifest_are_rejected(self):
+        mac_builder.verify_prepared(self.out, self.commit)
+        with self.assertRaises(ValueError):
+            mac_builder.verify_prepared(self.out, "c" * 40)
+        for path in self.prepared.iterdir():
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            with self.subTest(path=path.name), self.assertRaises(ValueError):
+                mac_builder.verify_prepared(self.out, self.commit)
+            path.write_bytes(original)
+        (self.prepared / "plugin.py").touch()
+        with self.assertRaises(ValueError):
+            mac_builder.verify_prepared(self.out, self.commit)
+
+    def test_packaging_cannot_run_pip_or_the_unpacked_interpreter(self):
+        def package(runtime, dist, sign, python_dir):
+            (dist / "test.dmg").write_bytes(b"disk")
+
+        with patch.object(mac_builder.subprocess, "run", side_effect=AssertionError("child process")), \
+                patch.object(mac_builder, "urlopen", side_effect=AssertionError("unexpected download")), \
+                patch.object(mac_builder, "unpack_python", return_value=self.out), \
+                patch.object(mac_builder, "populate_slim_runtime_dir"), \
+                patch.object(mac_builder, "mac", side_effect=package):
+            mac_builder.package(self.out, self.commit)
+        self.assertIn(hashlib.sha256(b"disk").hexdigest(), (self.out / "dist/SHA256SUMS").read_text())
+
+    def test_preparation_refuses_apple_credentials_before_any_network_or_build(self):
+        for name in ("APPLE_TEAM_ID", "SCIAUTO_REQUIRE_NOTARIZATION"):
+            with patch.dict(os.environ, {name: "yes"}), self.assertRaises(ValueError):
+                mac_builder.prepare(self.out, self.commit)

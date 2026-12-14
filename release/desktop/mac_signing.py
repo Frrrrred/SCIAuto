@@ -170,13 +170,23 @@ _SECRETS = ("APPLE_CERTIFICATE_P12_BASE64", "APPLE_CERTIFICATE_PASSWORD", "APPLE
             "APPLE_API_KEY_P8_BASE64", "APPLE_API_ISSUER_ID", "APPLE_API_KEY_ID")
 
 
+def _check_payload(output: Path):
+    root = Path(os.getenv("RUNNER_TEMP", ""))
+    if not root.is_absolute() or output != root / "mac-build" or output.is_symlink():
+        raise ValueError("Expected a build directory in RUNNER_TEMP")
+    if not (output / "prepared").is_dir() or (output / "dist").exists():
+        raise ValueError("Expected a prepared payload and no previous package")
+    if not re.fullmatch("[0-9a-f]{40}", os.getenv("GITHUB_SHA", "")):
+        raise ValueError("Missing reviewed commit")
+    if not re.fullmatch("[0-9a-f]{64}", os.getenv("SCIAUTO_PREPARED_SHA256", "")):
+        raise ValueError("Missing digest from the isolated preparation job")
+
+
 def _check_runner(output: Path):
     # GitHub enforces environment approval before the job receives secrets.
     if sys.platform != "darwin" or any(os.getenv(k) != v for k, v in _RUNNER.items()):
         raise ValueError("Expected a manual production build on the main branch and a GitHub-hosted Mac")
-    root = Path(os.getenv("RUNNER_TEMP", ""))
-    if not root.is_absolute() or output != root / "mac-build" or output.exists():
-        raise ValueError("Expected a fresh build directory in RUNNER_TEMP")
+    _check_payload(output)
     if not all(os.getenv(key, "").strip() for key in _SECRETS):
         raise ValueError("Missing Apple production credentials")
     if not re.fullmatch("[A-Z0-9]{10}", os.environ["APPLE_TEAM_ID"]):
@@ -223,8 +233,16 @@ def _import(keychain, password, profile, team):
     return identity
 
 
+def _package_stage(output, mode, **options):
+    # Never import modules from the downloaded payload or a user site directory.
+    env = dict(_clean_environment(), SCIAUTO_PREPARED_SHA256=os.environ["SCIAUTO_PREPARED_SHA256"], **options)
+    subprocess.run([sys.executable, "-IBS", Path(__file__).with_name("mac_builder.py"),
+                    output, os.environ["GITHUB_SHA"], mode], env=env, check=True, umask=0o022)
+
+
 def build_on_runner(output: Path):
     _check_runner(output)
+    _package_stage(output, "--verify-only")
     team = os.environ["APPLE_TEAM_ID"]
     with tempfile.TemporaryDirectory(prefix="sciauto-sign-", dir=output.parent) as folder:
         keychain = Path(folder) / "build.keychain-db"
@@ -235,11 +253,9 @@ def build_on_runner(output: Path):
             _private("security", "set-keychain-settings", "-lut", "3600", keychain)
             _private("security", "unlock-keychain", "-p", password, keychain)
             fingerprint = _import(keychain, password, profile, team)
-            env = dict(_clean_environment(), SCIAUTO_REQUIRE_NOTARIZATION="1",
-                       SCIAUTO_SIGNING_IDENTITY=fingerprint, SCIAUTO_TEAM_ID=team,
-                       SCIAUTO_NOTARY_KEYCHAIN=str(keychain), SCIAUTO_NOTARY_PROFILE=profile)
-            subprocess.run(["sh", Path(__file__).with_name("mac_build.sh"), output],
-                           env=env, check=True, umask=0o022)
+            _package_stage(output, "--package-only", SCIAUTO_REQUIRE_NOTARIZATION="1",
+                           SCIAUTO_SIGNING_IDENTITY=fingerprint, SCIAUTO_TEAM_ID=team,
+                           SCIAUTO_NOTARY_KEYCHAIN=str(keychain), SCIAUTO_NOTARY_PROFILE=profile)
         finally:
             _private("security", "delete-keychain", keychain)
 

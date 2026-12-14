@@ -19,6 +19,8 @@ def run_hosted(home):
     spec = spec_from_file_location("mac_deps", resources / "mac_dependencies.py")
     deps = module_from_spec(spec)
     spec.loader.exec_module(deps)
+    subprocess.run(["/usr/bin/osacompile", "-o", home / "admin-prompt.scpt", "-e", deps.ADMIN_PROMPT],
+                   check=True, timeout=30)
     # macOS authorization sheets require a human. Substitute only the prompt
     # and run the identical checked installer transaction in the ephemeral VM.
     def approve(pkg, digest):

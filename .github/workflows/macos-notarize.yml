@@ -33,9 +33,39 @@ jobs:
             test "$result" = success || { echo "Missing green build for $workflow"; exit 1; }
           done
 
+  prepare:
+    name: Build the wheel and verify locked downloads without signing credentials
+    needs: verify
+    runs-on: macos-15
+    timeout-minutes: 15
+    outputs:
+      prepared_sha256: ${{ steps.manifest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Prepare packages
+        id: manifest
+        run: |
+          sh release/desktop/mac_build.sh "$RUNNER_TEMP/mac-build" --prepare-only
+          digest=$(shasum -a 256 "$RUNNER_TEMP/mac-build/prepared/manifest.json" | cut -d ' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prepared-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/mac-build/prepared/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
   sign:
     name: Sign, notarize and verify the Apple Silicon disk image
-    needs: verify
+    needs: prepare
     environment: production
     runs-on: macos-15
     timeout-minutes: 65
@@ -52,8 +82,13 @@ jobs:
         with:
           python-version: '3.12'
           architecture: arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepared-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/mac-build/prepared/
       - name: Build and submit using a temporary keychain
         env:
+          SCIAUTO_PREPARED_SHA256: ${{ needs.prepare.outputs.prepared_sha256 }}
           SCIAUTO_RUNNER: ${{ runner.environment }}
           SCIAUTO_SIGNING_ENVIRONMENT: production
           APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}

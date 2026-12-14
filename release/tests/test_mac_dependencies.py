@@ -46,6 +46,36 @@ class MacDependencies(TestCase):
             self.assertEqual(deps.install("r", self.state), "unavailable")
         self.exec.assert_not_called()
 
+    def test_arm_and_compatibility_boundary(self):
+        with mock.patch.object(deps.platform, "machine", return_value="x86_64"):
+            self.assertFalse(deps.supported("r"))
+        with mock.patch.object(deps.sys, "platform", "linux"):
+            self.assertFalse(deps.supported("typst"))
+        with mock.patch.object(deps.platform, "mac_ver", return_value=("14.0", (), "")):
+            self.assertTrue(deps.supported("r"))
+
+    def test_untrusted_venv_name_or_wrong_parent_refused_even_if_interpreter_matches(self):
+        for root in (self.home / "venv", self.state / "somewhere"):
+            python = root / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.touch()
+            self.save(venvDir=str(root), venvPython=str(python), basePython=str(python))
+            with mock.patch.object(deps.sys, "executable", str(python)):
+                self.assertEqual(deps.install("typst", self.state), "unavailable")
+        self.exec.assert_not_called()
+
+    def test_total_download_deadline_applies_to_all_mirrors(self):
+        with mock.patch.object(deps, "monotonic", side_effect=[0, 299, 300]):
+            self.exec.side_effect = subprocess.TimeoutExpired("curl", 300)
+            self.assertEqual(deps.install("xelatex", self.state), "error")
+        self.exec.assert_called_once()
+        self.assertGreater(self.exec.call_args.kwargs["timeout"], 1)
+
+    def test_rejects_redirected_venv_bin(self):
+        with mock.patch.object(Path, "is_symlink", side_effect=[False, True]):
+            self.assertEqual(deps.install("typst", self.state), "unavailable")
+        self.exec.assert_not_called()
+
     def test_checksum_failure_never_reaches_installation(self):
         for tool in deps.PACKAGES:
             self.assertEqual(deps.install(tool, self.state), "error")
@@ -83,6 +113,7 @@ class MacDependencies(TestCase):
             self.assertEqual(deps.install("xelatex", self.state), "cancelled")
             self.assertEqual(self.exec.call_args_list[-1].args[0], "/usr/sbin/pkgutil")
             self.assertTrue(prompt.call_args.args[0].name.endswith(".pkg"))
+            self.assertEqual(prompt.call_args.args[1], sha256(b"test-payload").hexdigest())
 
     def test_staging_uses_fixed_admin_program_and_verifies_copied_pkg(self):
         command = deps.admin_command(Path("/tmp/验收 路径'a/R.pkg"), "b"*64)
@@ -101,3 +132,15 @@ class MacDependencies(TestCase):
         with self.stub_downloads(), mock.patch.object(deps, "admin_install", return_value="installed"):
             self.assertEqual(deps.install("r", self.state), "installed")
         self.assertIn("cran.r-project.org", self.exec.call_args_list[1].args[-1])
+
+
+class AdminPrompt(TestCase):
+    def test_prompt_reports_cancellation_and_rejects_unknown_output(self):
+        with mock.patch.object(subprocess, "run") as invoked:
+            for output, expected in (("installed", "installed"), ("cancelled", "cancelled"), ("", "error")):
+                invoked.return_value.stdout = output + "\n"
+                self.assertEqual(deps.admin_install(Path("/tmp/test.pkg"), "e"*64), expected)
+                args, options = invoked.call_args
+                self.assertEqual(args[0][0], "/usr/bin/osascript")
+                for key in ("text", "check", "capture_output"):
+                    self.assertIs(options[key], True)
