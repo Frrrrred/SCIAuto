@@ -8,14 +8,27 @@ import secrets
 _DOCTOR_CACHE: dict = {}
 
 
+def _doctor_snapshot(lib, refresh, runtime):
+    from workbench import process_monitor
+    from local_storage_check import preflight
+
+    report = process_monitor.doctor_check(lib, refresh=refresh, runtime=runtime)
+    if getattr(lib, "personal_path", None) is None:
+        return report
+    storage = preflight(lib)
+    lib.storage_preflight = storage
+    return {**report, "ok": report["ok"] and storage["status"] == "ok",
+            "checks": [*report["checks"], storage]}
+
+
 def _cached_doctor_check(lib, *, refresh) -> dict:
     from workbench import process_monitor
 
     runtime = process_monitor.diagnostic_runtime()
     key = (os.environ.get("PATH", ""), process_monitor.is_safe_mode(lib), id(lib.endpoint),
-           process_monitor.gateway_observations(), runtime)
+           process_monitor.gateway_observations(), runtime, getattr(lib, "personal_path", None))
     report = process_monitor.cached_probe(
-        _DOCTOR_CACHE, key, lambda: process_monitor.doctor_check(lib, refresh=refresh, runtime=runtime),
+        _DOCTOR_CACHE, key, lambda: _doctor_snapshot(lib, refresh, runtime),
         ttl=20, capacity=16, refresh=refresh)
     if refresh:
         import local_laboratory

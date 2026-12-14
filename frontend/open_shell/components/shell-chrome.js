@@ -272,7 +272,24 @@ function banner(tone, text, label, onClick) {
     h("span", null, text), h(Button, {size:"sm", variant:"ghost", onClick}, label));
 }
 
-export function WorkbenchNotices({store, request, onOpenChat, draftStore, sending, loadSession}) {
+function StorageNotice({request,view,jumpSurface}) {
+  const [warning,setWarning]=React.useState("");
+  React.useEffect(()=>{
+    let active=true;
+    // This reads the startup result only. A previous server may not offer it.
+    request("storage-preflight",{}).then(check=>{
+      if (active && check?.status==="error" && typeof check.detail==="string") setWarning(check.detail);
+    }).catch(()=>{});
+    return ()=>{active=false;};
+  },[request]);
+  return warning && banner("warn",warning,"检查个人设置",()=>{
+    setWarning("");
+    view.select("personal_storage");
+    jumpSurface("/settings/environment");
+  });
+}
+
+export function WorkbenchNotices({store, request, onOpenChat, storageView, jumpSurface, draftStore, sending, loadSession}) {
   const {activeProject, session, noticeBanner, errorBanner} = store.getSnapshot();
   const pending = activeProject?.pendingHome;
   const item = pending?.find(p => p.id === session?.id) || pending?.[0];
@@ -283,6 +300,7 @@ export function WorkbenchNotices({store, request, onOpenChat, draftStore, sendin
     item && banner("warn", `有 ${pending.length} 条首发回执待核对，请先查看原任务，避免重复发送。`,
       selected ? "核对首发状态" : "查看原任务",
       selected ? () => checkPendingHome(store, request, item) : () => onOpenChat(item.id)),
+    storageView && h(StorageNotice,{request,view:storageView,jumpSurface}),
     noticeBanner && banner(noticeBanner.tone, noticeBanner.text, "知道了", () => store.patch({noticeBanner:null})),
     errorBanner && banner("error", errorBanner, "关闭", () => store.patch({errorBanner:""})));
 }

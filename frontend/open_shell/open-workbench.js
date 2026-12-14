@@ -376,7 +376,9 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
         onOpenProcessMonitor: () => store.patch({ procModalOpen: true }),
         onOpenTour: guide.open,
       }),
-      h(WorkbenchNotices, {store, request:req, draftStore, sending, loadSession, onOpenChat:cid => { jumpSurface("/"); navigateProject(curPid,cid,true); }}),
+      h(WorkbenchNotices, {store, request:req, draftStore, sending, loadSession,
+        storageView:opening || initialSnapshot ? null : settingsView.environment, jumpSurface,
+        onOpenChat:cid => { jumpSurface("/"); navigateProject(curPid,cid,true); }}),
       softPct !== null && utilPct !== null && utilization >= softPct / 100 && h("div", { "data-handoff-banner": "true", className: "flex flex-wrap items-center justify-between gap-2 border-b bg-muted px-4 py-2 text-xs" },
         h("span", { className: "font-medium text-foreground" }, `上下文已用 ${utilPct}%${hardPct !== null && utilization >= hardPct / 100 ? `（已达 ${hardPct}%）` : ""} · 可使用 Process.md 将当前任务交接到新窗口。`),
         curCid && h(Button, { size: "sm", variant: "default", disabled: !writable, onClick: async () => {

@@ -179,6 +179,7 @@ function macDescription(check) {
 }
 
 function describe(check, doctor) {
+  if (check.id==="personal_storage") return check.guidance || "核对个人设置的格式和读写权限。";
   if (check.service) return check.service.ok
     ? "服务在线仅表示可以连接。上方工具检测结果来自工作台容器。"
     : "请在宿主机检查对应容器是否正在运行，恢复后点击「重新检测」。";
