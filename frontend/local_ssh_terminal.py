@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 import local_remote_project as copies
 import local_ssh
 import local_ssh_transport as ssh
+import gui_askpass
 from local_terminal import Session, Terminals, dimensions
 from workbench.project import Busy
 
@@ -189,7 +190,8 @@ def login_shell(row, password, cols, rows):
     argv, environment = ssh.arguments(row, password)
     i = argv.index("-T")
     argv[i:i+1] = ["-tt", "-o", "EscapeChar=none"]
-    return Session(cols, rows, argv, environment=environment)
+    # The SSH process can outlive this window. Hand over the secret only at the prompt.
+    return Session(cols, rows, argv, environment=gui_askpass.once(environment))
 
 
 def login_action(space, row, op, args):
@@ -210,7 +212,12 @@ def login_action(space, row, op, args):
 def login_terminal(library, alias, version, project, op, args):
     # A login shell belongs to the saved profile. It never prepares or uploads a project.
     scope = "login:" + (ident(project) if project else "")
-    with library.profile_scope(None) as (profile, owner), library.remote_terminals.lock:
+    with ExitStack() as stack:
+        profile, owner = stack.enter_context(library.profile_scope(None))
+        if project and project != profile.id:
+            source, user = stack.enter_context(library.remote_source(project))
+            source.authorize(stack.enter_context(source.transaction()), user, "manage")
+        stack.enter_context(library.remote_terminals.lock)
         with profile.transaction() as db:
             profile.authorize(db, owner, "manage")
             row = local_ssh.selected(db, alias, version)

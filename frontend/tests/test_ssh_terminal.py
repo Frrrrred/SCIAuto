@@ -1,4 +1,5 @@
 import sqlite3
+import socket
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
@@ -61,10 +62,17 @@ class RemoteTerminals(TestCase):
             self.assertEqual(auth.call_args.args[1],"fixture")
             self.assertIn("-tt",create.call_args.args[2])
             self.assertNotIn("fixture",str(create.call_args.args[2]))
-            self.assertEqual(create.call_args.kwargs["environment"]["SCIAUTO_SSH_ONCE"],"fixture")
+            env=create.call_args.kwargs["environment"]
+            self.assertNotIn("SCIAUTO_SSH_ONCE",env)
+            self.assertIn("SCIAUTO_PROMPT_NONCE",env)
+            with socket.create_connection(("127.0.0.1",int(env["SCIAUTO_PROMPT_PORT"])),timeout=3) as handoff:
+                handoff.sendall(env["SCIAUTO_PROMPT_NONCE"].encode()+b"\n")
+                self.assertEqual(handoff.recv(1024),b"fixture")
             self.assertEqual(invoke("workspace")["sessions"][0]["id"],item["session"])
             self.assertTrue(invoke("close",session=item["session"])["closed"])
             self.assertEqual(invoke("workspace")["sessions"],[])
+            with self.assertRaises((KeyError,FileNotFoundError)):
+                lib.ssh_terminal("sample",profile["version"],self.b,"workspace",{"direct":True})
 
     def test_workspace_lifecycle_using_owned_pty(self):
         row=dict(alias="sample",hostName="example.invalid",user="user",port=22)
