@@ -196,6 +196,75 @@ internal static partial class Desktop {
         return Task.Run(() => RunningSession(previous, () => ExistingLauncherEntry(previous.Port)));
     }
 
+    // A brief successful start must not reset the crash-loop limit.
+    sealed class CrashBudget {
+        int attempts;
+        long next, healthySince = -1;
+        internal bool TryStart(long now) {
+            healthySince = -1;
+            if (attempts >= 3 || now < next) return false;
+            next = now + (8000L << attempts++);
+            return true;
+        }
+        internal void Healthy(long now) {
+            if (healthySince < 0) healthySince = now;
+            if (now - healthySince >= 60000) {
+                attempts = 0;
+                next = 0;
+            }
+        }
+    }
+
+    // Pin the interpreter and launcher while their original service is still alive.
+    // A changed or removed record (including an explicit stop) cancels the ticket.
+    sealed class LocalRecovery {
+        string profileHash, recordHash, python, pythonHash, setupHash;
+        int pid, port;
+        static string Profile { get { return Path.Combine(stateDir, "setup-profile.json"); } }
+        static string Record { get { return Path.Combine(stateDir, "local-server.json"); } }
+        static string Setup { get { return Path.Combine(root, "local_setup.py"); } }
+
+        internal static LocalRecovery Capture(Uri session) {
+            try {
+                if (!File.Exists(Record)) return null;
+                var profileHash = Digest(Profile);
+                var profile = ReadJson(Profile);
+                if ((string)profile["mode"] != "local-python" ||
+                    File.ReadAllText(Path.Combine(stateDir,"browser-url")).Trim() != session.AbsoluteUri) return null;
+                var recordHash = Digest(Record);
+                var record = ReadJson(Record);
+                int pid = Convert.ToInt32(record["pid"]);
+                string python = (string)profile["venvPython"];
+                if ((string)record["venvPython"] != python || Convert.ToInt32(record["port"]) != session.Port ||
+                    recordHash != Digest(Record) || profileHash != Digest(Profile)) return null;
+                using (var process = Process.GetProcessById(pid)) {
+                    if (process.StartTime.ToFileTimeUtc().ToString() != (string)record["started"] ||
+                        !String.Equals(process.MainModule.FileName, python, StringComparison.OrdinalIgnoreCase)) return null;
+                }
+                return new LocalRecovery { pid = pid, port = session.Port, profileHash = profileHash,
+                    recordHash = recordHash, python = python, pythonHash = Digest(python), setupHash = Digest(Setup) };
+            } catch (Exception ex) {
+                LogStartup("Service recovery unavailable: " + ex.GetType().Name);
+                return null;
+            }
+        }
+
+        internal Uri Recover(Uri previous, CrashBudget budget, long now) {
+            if (!File.Exists(Record) || Digest(Record) != recordHash || Digest(Profile) != profileHash) return null;
+            try {
+                using (var process = Process.GetProcessById(pid)) {
+                    if (!process.HasExited) return null;
+                }
+            } catch (ArgumentException) { /* PID is gone. Python checks it again under the service lock. */ }
+            if (IsLoopbackPortListening(port) || Digest(Setup) != setupHash || Digest(python) != pythonHash ||
+                !budget.TryStart(now)) return null;
+            LogStartup("Local service exited unexpectedly. Attempting recovery.");
+            string entry = RunPythonSetup(python, "recover-python", "未能自动恢复工作台",
+                new[] { "--runtime", root, "--profile-hash", profileHash, "--record-hash", recordHash }, port);
+            return RunningSession(previous, () => entry);
+        }
+    }
+
     static readonly string[] CanonicalRoles = new[] { "workbench", "paper", "science", "typesetter" };
     static readonly Dictionary<string, string> RoleSuffix = new Dictionary<string, string> {
         { "workbench", "workbench" },
@@ -672,7 +741,92 @@ internal static partial class Desktop {
         }
     }
 
-    static void ConfigureLocalDocker(List<string> roles, string mirror, int port, string projectsDir, bool buildNow, Action<string> log) {
+    static string DockerTag(string role, string version) {
+        return "local/sciauto-" + RoleSuffix[role] + ":" + version;
+    }
+
+    static string RoleDigest(Dictionary<string, object> manifest, string role, string key) {
+        if (!manifest.ContainsKey("roles")) return "";
+        var entries = (Dictionary<string, object>)manifest["roles"];
+        if (!entries.ContainsKey(role)) return "";
+        var spec = (Dictionary<string, object>)entries[role];
+        if (!spec.ContainsKey(key)) return "";
+        string digest = Convert.ToString(spec[key]);
+        if (!Regex.IsMatch(digest, @"\A[a-f0-9]{64}\z"))
+            throw new InvalidDataException("组件摘要无效，请重新安装工作台。");
+        return digest;
+    }
+
+    static string DockerLabels(string dockerBin, string endpoint, string tag) {
+        return RunDocker(dockerBin, endpoint, null, null, true, null, "image", "inspect", "--format",
+            "{{index .Config.Labels \"org.opencontainers.image.revision\"}}|{{index .Config.Labels \"io.sciauto.role-input\"}}", tag);
+    }
+
+    static List<string> DockerBuildPlan(Dictionary<string, object> profile, Dictionary<string, object> manifest,
+                                         IEnumerable<string> roles, Func<string, string> inspect) {
+        bool legacyDrift = ProfileNeedsDockerRebuild(profile, manifest);
+        var pending = new List<string>();
+        foreach (string role in roles) {
+            string tag = DockerTag(role, Convert.ToString(manifest["version"]));
+            string[] labels = inspect(tag).Trim().Split('|');
+            string expected = RoleDigest(manifest, role, "inputSHA256");
+            bool stale = expected.Length > 0 ? labels.Length != 2 || labels[1] != expected
+                : legacyDrift || labels[0].Length == 0 || labels[0] != Convert.ToString(manifest["applicationCommit"]);
+            if (stale) pending.Add(role);
+        }
+        return pending;
+    }
+
+    static string BackupDockerTag(Func<string[], string> docker, string tag, string candidate) {
+        string id;
+        try {
+            id = docker(new[] { "image", "inspect", "--format", "{{.Id}}", tag });
+        } catch (IOException ex) {
+            if (ex.Message.IndexOf("no such image", StringComparison.OrdinalIgnoreCase) < 0 &&
+                ex.Message.IndexOf("no such object", StringComparison.OrdinalIgnoreCase) < 0) throw;
+            return null;
+        }
+        string previous = candidate + "-previous";
+        docker(new[] { "image", "tag", id.Trim(), previous });
+        return previous;
+    }
+
+    static void CommitDockerTags(Dictionary<string, string> staged, Func<string[], string> docker, Action save) {
+        var backups = new Dictionary<string, string>();
+        var changed = new Stack<string>();
+        try {
+            foreach (var item in staged) {
+                backups[item.Key] = BackupDockerTag(docker, item.Key, item.Value);
+                docker(new[] { "image", "tag", item.Value, item.Key });
+                changed.Push(item.Key);
+            }
+            save();
+        } catch (Exception ex) {
+            var failed = new List<string>();
+            foreach (string tag in changed) {
+                string old = backups[tag];
+                try {
+                    docker(old == null ? new[] { "image", "rm", tag } : new[] { "image", "tag", old, tag });
+                } catch (Exception) {
+                    failed.Add(old ?? tag);
+                    backups.Remove(tag); // A failed restoration must retain its backup.
+                }
+            }
+            if (failed.Count != 0)
+                throw new IOException("Docker 未能完整恢复原镜像，请检查以下标签：" + String.Join(", ", failed), ex);
+            throw;
+        } finally {
+            var saved = backups.Values.Where(value => value != null).ToArray();
+            if (saved.Length > 0) {
+                // Only untag this transaction's private backups. A running service may still use the old ID.
+                try { docker(new[] { "image", "rm", "--no-prune", "--force" }.Concat(saved).ToArray()); }
+                catch (IOException) { LogStartup("Unable to remove temporary Docker backup tags."); }
+            }
+        }
+    }
+
+    static void ConfigureLocalDocker(List<string> roles, string mirror, int port, string projectsDir, bool buildNow, Action<string> log,
+                                     List<string> pending = null) {
         GuardRunningConfiguration("local-docker", port, IsLoopbackPortListening);
         var manifest = ReadJson(Path.Combine(root, "components.json"));
         string version = Convert.ToString(manifest["version"]);
@@ -690,59 +844,75 @@ internal static partial class Desktop {
 
         string projectRoot = Path.GetFullPath(String.IsNullOrWhiteSpace(projectsDir) ? DefaultProjectsDir() : projectsDir);
 
+        Action save = () => {
+            Directory.CreateDirectory(stateDir);
+            string localDistDir = buildNow ? ResolveStaticDist() : null;
+            string hostPairDir = buildNow ? TryEnsureHostPairMount(log) : null;
+            string composePath = Path.Combine(stateDir, "compose.active.json");
+            var composeObj = BuildLocalComposeObject(roles, version, port, localDistDir, hostPairDir);
+            var imageTags = new Dictionary<string, string>();
+            foreach (string r in roles) imageTags[r] = DockerTag(r, version);
+
+            var profile = new Dictionary<string, object> {
+                { "schemaVersion", 1 },
+                { "mode", "local-docker" },
+                { "version", version },
+                { "applicationCommit", commit },
+                { "wheelSHA256", expectedWheelSha },
+                { "roles", roles },
+                { "mirror", mKey },
+                { "port", port },
+                { "composeFile", composePath },
+                { "projectsDir", projectRoot },
+                { "imagesBuilt", buildNow },
+                { "pendingCompose", buildNow },
+                { "imageTags", imageTags },
+                { "localDistDir", localDistDir ?? "" },
+                { "hostPairDir", hostPairDir ?? "" },
+                { "configuredAt", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") }
+            };
+            CommitDockerConfiguration(composePath, composeObj, profile);
+        };
         if (buildNow) {
             string dockerBin = FindDocker(true);
             string endpoint = VerifyLocalDockerEngine(dockerBin);
-            foreach (string role in roles) {
-                string tag = "local/sciauto-" + RoleSuffix[role] + ":" + version;
-                string df = Path.Combine(root, RoleDockerfile[role].Replace('/', Path.DirectorySeparatorChar));
-                if (log != null) log("正在本机构建隔离角色镜像: " + tag + " ...");
-                try {
-                    RunDocker(dockerBin, endpoint, null, null, false, log,
-                        "build", "--pull=false",
-                        "--build-arg", "APT_MIRROR=" + aptMirror,
-                        "--build-arg", "PYPI_MIRROR=" + pypiMirror,
-                        "--build-arg", "SOURCE_COMMIT=" + commit,
-                        "--build-arg", "VERSION=" + version,
-                        "-f", df, "-t", tag, root);
-                } catch {
-                    RunDocker(dockerBin, endpoint, null, null, false, log,
-                        "build",
-                        "--build-arg", "APT_MIRROR=" + aptMirror,
-                        "--build-arg", "PYPI_MIRROR=" + pypiMirror,
-                        "--build-arg", "SOURCE_COMMIT=" + commit,
-                        "--build-arg", "VERSION=" + version,
-                        "-f", df, "-t", tag, root);
-                }
+            if (pending == null) {
+                string path = Path.Combine(stateDir, "setup-profile.json");
+                pending = DockerBuildPlan(File.Exists(path) ? ReadJson(path) : null, manifest, roles,
+                    tag => DockerLabels(dockerBin, endpoint, tag));
             }
+            if (log != null) log("已复用 " + (roles.Count - pending.Count) + " 个镜像，需要构建 " + pending.Count + " 个。");
+            var staged = new Dictionary<string, string>();
+            try {
+                foreach (string role in pending) {
+                    string tag = DockerTag(role, version);
+                    string df = Path.Combine(root, RoleDockerfile[role].Replace('/', Path.DirectorySeparatorChar));
+                    string recipeSha = RoleDigest(manifest, role, "dockerfileSHA256");
+                    if (recipeSha.Length > 0 && Digest(df) != recipeSha)
+                        throw new InvalidDataException("镜像构建文件校验失败，请重新安装工作台。");
+                    string digest = RoleDigest(manifest, role, "inputSHA256");
+                    if (digest.Length == 0) digest = expectedWheelSha;
+                    string candidate = tag + "-build-" + Guid.NewGuid().ToString("N");
+                    if (log != null) log("正在构建 " + tag + "，完成后再切换镜像。");
+                    RunDocker(dockerBin, endpoint, null, null, false, log,
+                        "build", "--pull=false", "--label", "io.sciauto.role-input=" + digest,
+                        "--build-arg", "APT_MIRROR=" + aptMirror,
+                        "--build-arg", "PYPI_MIRROR=" + pypiMirror,
+                        "--build-arg", "SOURCE_COMMIT=" + commit,
+                        "--build-arg", "VERSION=" + version,
+                        "-f", df, "-t", candidate, root);
+                    staged.Add(tag, candidate);
+                    if (!DockerLabels(dockerBin, endpoint, candidate).EndsWith("|" + digest, StringComparison.Ordinal))
+                        throw new IOException("新镜像校验失败，已保留原有配置。");
+                }
+                CommitDockerTags(staged, cmd => RunDocker(dockerBin, endpoint, null, null, false, null, cmd), save);
+            } finally {
+                if (staged.Count != 0)
+                    RunDocker(dockerBin, endpoint, null, null, true, null, new[] { "image", "rm" }.Concat(staged.Values).ToArray());
+            }
+        } else {
+            save();
         }
-
-        Directory.CreateDirectory(stateDir);
-        string localDistDir = buildNow ? ResolveStaticDist() : null;
-        string hostPairDir = buildNow ? TryEnsureHostPairMount(log) : null;
-        string composePath = Path.Combine(stateDir, "compose.active.json");
-        var composeObj = BuildLocalComposeObject(roles, version, port, localDistDir, hostPairDir);
-        var imageTags = new Dictionary<string, string>();
-        foreach (string r in roles) imageTags[r] = "local/sciauto-" + RoleSuffix[r] + ":" + version;
-
-        var profile = new Dictionary<string, object> {
-            { "schemaVersion", 1 },
-            { "mode", "local-docker" },
-            { "version", version },
-            { "applicationCommit", commit },
-            { "wheelSHA256", expectedWheelSha },
-            { "roles", roles },
-            { "mirror", mKey },
-            { "port", port },
-            { "composeFile", composePath },
-            { "projectsDir", projectRoot },
-            { "imagesBuilt", buildNow },
-            { "imageTags", imageTags },
-            { "localDistDir", localDistDir ?? "" },
-            { "hostPairDir", hostPairDir ?? "" },
-            { "configuredAt", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") }
-        };
-        CommitDockerConfiguration(composePath, composeObj, profile);
     }
 
     static void ConfigureLocalPython(string pythonExe, int port, string projectsDir, Action<string> log) {
@@ -1682,6 +1852,9 @@ internal static partial class Desktop {
         internal Func<string, SetupResult> InstallDependency { get; set; }
         internal Action<Uri, Uri> SessionChanged { get; set; }
         Task<Uri> sessionCheck;
+        readonly Stopwatch sessionClock = Stopwatch.StartNew();
+        readonly CrashBudget crashBudget = new CrashBudget();
+        LocalRecovery recovery;
         bool environmentPending;
         int documentGeneration;
         Task initTask;
@@ -1718,7 +1891,7 @@ internal static partial class Desktop {
             activeWebViewDataDir = ResolveWebViewDataDir(isSelfTest);
             var heartbeat = new System.Windows.Forms.Timer { Interval = 8000 };
             heartbeat.Tick += async (s,e) => {
-                if (Visible && WindowState != FormWindowState.Minimized && !environmentPending &&
+                if ((recovery != null || (Visible && WindowState != FormWindowState.Minimized)) && !environmentPending &&
                     currentBaseUrl != null && currentBaseUrl.Fragment.Length > 1 && CoreWebView2Initialized)
                     await RefreshSessionAsync();
             };
@@ -2252,7 +2425,11 @@ internal static partial class Desktop {
             try {
                 if (previous == null || !CurrentDocument(previous, page)) return null;
                 var fresh = await CheckRunningSession(previous);
+                var ticket = recovery;
+                if (fresh == null && ticket != null && !environmentPending && CurrentDocument(previous, page))
+                    fresh = await Task.Run(() => ticket.Recover(previous, crashBudget, sessionClock.ElapsedMilliseconds));
                 if (fresh == null || !CurrentDocument(previous, page)) return null;
+                crashBudget.Healthy(sessionClock.ElapsedMilliseconds);
                 if (Object.ReferenceEquals(previous, fresh)) return previous;
                 // Replace the bootstrap identity in this document only, leaving its route and unsaved inputs intact.
                 var json = new JavaScriptSerializer();
@@ -2262,6 +2439,7 @@ internal static partial class Desktop {
                     "); return true;})()";
                 if (await webView.CoreWebView2.ExecuteScriptAsync(script) != "true" || !CurrentDocument(previous,page)) return null;
                 currentBaseUrl = fresh;
+                recovery = LocalRecovery.Capture(fresh);
                 LogStartup("Workbench session refreshed in place.");
                 if (SessionChanged != null) SessionChanged(previous,fresh);
                 return fresh;
@@ -2485,6 +2663,7 @@ internal static partial class Desktop {
                 && currentBaseUrl.Scheme == baseUrl.Scheme
                 && String.Equals(currentBaseUrl.Host, baseUrl.Host, StringComparison.OrdinalIgnoreCase)
                 && currentBaseUrl.Port == baseUrl.Port;
+            if (!sameSession) recovery = LocalRecovery.Capture(baseUrl);
             currentBaseUrl = baseUrl;
             currentRoute = routePath;
 
@@ -2777,12 +2956,10 @@ internal static partial class Desktop {
         if (profile == null || manifest == null) return true;
         bool built = profile.ContainsKey("imagesBuilt") && Convert.ToBoolean(profile["imagesBuilt"]);
         if (!built) return true;
-        string expCommit = manifest.ContainsKey("applicationCommit") ? Convert.ToString(manifest["applicationCommit"]) : "";
-        string profCommit = profile.ContainsKey("applicationCommit") ? Convert.ToString(profile["applicationCommit"]) : "";
-        if (!String.IsNullOrEmpty(expCommit) && profCommit != expCommit) return true;
-        string expWheel = manifest.ContainsKey("wheelSHA256") ? Convert.ToString(manifest["wheelSHA256"]) : "";
-        string profWheel = profile.ContainsKey("wheelSHA256") ? Convert.ToString(profile["wheelSHA256"]) : "";
-        if (!String.IsNullOrEmpty(expWheel) && profWheel != expWheel) return true;
+        foreach (string key in new[] { "version", "applicationCommit", "wheelSHA256" }) {
+            string expected = manifest.ContainsKey(key) ? Convert.ToString(manifest[key]) : "";
+            if (expected.Length != 0 && (!profile.ContainsKey(key) || Convert.ToString(profile[key]) != expected)) return true;
+        }
         return false;
     }
 
@@ -3251,29 +3428,16 @@ internal static partial class Desktop {
         if (profile.ContainsKey("roles") && profile["roles"] is System.Collections.IEnumerable) {
             foreach (object r in (System.Collections.IEnumerable)profile["roles"]) roles.Add(Convert.ToString(r));
         }
-        if (roles.Count == 0) roles = NormalizeRoles(null);
+        roles = NormalizeRoles(String.Join(",", roles));
 
         string mirror = profile.ContainsKey("mirror") ? Convert.ToString(profile["mirror"]) : "official";
         var manifest = ReadJson(Path.Combine(root, "components.json"));
         string version = Convert.ToString(manifest["version"]);
-        string expectedCommit = manifest.ContainsKey("applicationCommit") ? Convert.ToString(manifest["applicationCommit"]) : "";
-
-        bool needBuild = ProfileNeedsDockerRebuild(profile, manifest);
-        if (!needBuild) {
-            foreach (string role in roles) {
-                string tag = "local/sciauto-" + RoleSuffix[role] + ":" + version;
-                string revInfo = RunDocker(dockerBin, endpoint, null, null, true, null,
-                    "image", "inspect", "--format", "{{.Id}}|{{index .Config.Labels \"org.opencontainers.image.revision\"}}", tag);
-                if (String.IsNullOrEmpty(revInfo)) { needBuild = true; break; }
-                string[] parts = revInfo.Split(new[] { '|' }, 2);
-                if (String.IsNullOrEmpty(parts[0]) || (!String.IsNullOrEmpty(expectedCommit) && (parts.Length < 2 || parts[1].Trim() != expectedCommit))) {
-                    needBuild = true;
-                    break;
-                }
-            }
-        }
+        var pending = DockerBuildPlan(profile, manifest, roles, tag => DockerLabels(dockerBin, endpoint, tag));
+        bool needBuild = pending.Count > 0 || ProfileNeedsDockerRebuild(profile, manifest);
         if (needBuild) {
-            ConfigureLocalDocker(roles, mirror, port, profile.ContainsKey("projectsDir") ? Convert.ToString(profile["projectsDir"]) : null, true, null);
+            ConfigureLocalDocker(roles, mirror, port, profile.ContainsKey("projectsDir") ? Convert.ToString(profile["projectsDir"]) : null,
+                true, null, pending);
         }
 
         string composeFile = Path.Combine(stateDir, "compose.active.json");
@@ -3293,13 +3457,17 @@ internal static partial class Desktop {
             WriteJson(composeFile, BuildLocalComposeObject(roles, version, port, latestDist, latestPair));
         }
         var compose = new[] { "compose", "--env-file", Path.Combine(root,"desktop.env"), "-f", composeFile, "-p", project };
-        if (!composeChanged) {
+        bool pendingCompose = profile.ContainsKey("pendingCompose") && Convert.ToBoolean(profile["pendingCompose"]);
+        if (!composeChanged && !pendingCompose) {
             Uri existing = DockerEntry(dockerBin,endpoint,volumes,port,roles,compose, String.IsNullOrWhiteSpace(latestDist));
             if (existing != null) return existing;
         }
         var up = new List<string>(compose) { "up", "-d", "--no-build", "--pull", "never" };
-        if (needBuild) up.Add("--force-recreate");
         RunDocker(dockerBin, endpoint, volumes, port.ToString(), false, null, up.ToArray());
+        if (pendingCompose) {
+            profile.Remove("pendingCompose");
+            WriteJson(profilePath, profile);
+        }
         var wait = Stopwatch.StartNew();
         while (wait.Elapsed.TotalSeconds < 90) {
             Uri url = DockerEntry(dockerBin,endpoint,volumes,port,roles,compose);

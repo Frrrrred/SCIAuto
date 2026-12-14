@@ -142,6 +142,7 @@ internal static partial class Desktop {
         VerifyWizardLayout();
         VerifyPythonCommands();
         VerifyConfigurationCommit();
+        VerifyDockerUpgrade();
         VerifyRendererSelection();
     }
 
@@ -270,6 +271,46 @@ internal static partial class Desktop {
         } finally {
             File.Delete(profile);
             if (Directory.Exists(stateDir)) Directory.Delete(stateDir);
+        }
+    }
+
+    static void VerifyDockerUpgrade() {
+        string current = new string('a', 64);
+        var profile = new Dictionary<string, object> { { "imagesBuilt", true }, { "applicationCommit", "old" } };
+        var manifest = new Dictionary<string, object> {
+            { "applicationCommit", "new" }, { "version", "1.0.0" },
+            { "roles", CanonicalRoles.ToDictionary(role => role, role => (object)
+                new Dictionary<string, object> { { "inputSHA256", current } }) }
+        };
+        var pending = DockerBuildPlan(profile, manifest, CanonicalRoles, tag =>
+            tag.Contains("science") ? "" : tag.Contains("workbench") ? "new|" + new string('b', 64) : "old|" + current);
+        if (!pending.SequenceEqual(new[] { "workbench", "science" }))
+            throw new Exception("Docker role identity or missing-image check failed");
+        manifest.Remove("roles");
+        if (!DockerBuildPlan(profile, manifest, CanonicalRoles, tag => "new|").SequenceEqual(CanonicalRoles))
+            throw new Exception("Docker legacy drift was ignored");
+        profile["applicationCommit"] = "new";
+        profile["version"] = "1.1.0";
+        if (!ProfileNeedsDockerRebuild(profile, manifest))
+            throw new Exception("Cached downgrade ignored");
+        foreach (string failure in new[] { "second", "save" }) {
+            var staged = new Dictionary<string, string> { { "first", "new1" }, { "second", "new2" } };
+            var tags = new Dictionary<string, string> {
+                { "first", "before1" }, { "second", "before2" }, { "new1", "after1" }, { "new2", "after2" }
+            };
+            try {
+                CommitDockerTags(staged, cmd => {
+                    string target = cmd.Last();
+                    if (cmd[1] == "inspect") return tags[target];
+                    if (cmd[1] == "rm") { foreach (string name in cmd.Skip(2)) tags.Remove(name); return ""; }
+                    if (target == failure) throw new IOException("injected");
+                    tags[target] = tags.ContainsKey(cmd[2]) ? tags[cmd[2]] : cmd[2];
+                    return "";
+                }, () => { if (failure == "save") throw new IOException("injected"); });
+                throw new Exception("Docker update error was lost");
+            } catch (IOException) { }
+            if (tags["first"] != "before1" || tags["second"] != "before2")
+                throw new Exception("Docker image rollback failed");
         }
     }
 

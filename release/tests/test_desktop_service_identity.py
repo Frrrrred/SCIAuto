@@ -5,7 +5,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from release.desktop import local_setup as setup
@@ -67,6 +67,99 @@ class ServiceIdentity(TestCase):
 
     def start(self):
         return setup.start_local_python_workbench(self.root, self.root)
+
+    def recovery_fixture(self):
+        self.wheel = self.root / "runtime.whl"
+        self.wheel.write_bytes(b"unchanged")
+        self.config.update(mode="local-python", applicationCommit="fixture",
+                           wheelSHA256=setup.sha256_file(self.wheel))
+        self.profile.write_text(json.dumps(self.config), "utf8")
+        self.manifest.write_text(json.dumps(dict(self.config, wheel=self.wheel.name)), "utf8")
+        self.start()
+        hashes = setup.sha256_file(self.profile), setup.sha256_file(self.record)
+        self.started = None
+        self.port = self.enterContext(patch.object(setup, "_is_port_reachable", return_value=False))
+        return lambda: setup.recover_local_python_workbench(self.root, self.root, *hashes)
+
+    def test_recover_crash_reuses_environment_and_discards_old_bootstrap(self):
+        recover = self.recovery_fixture()
+        self.address = "http://127.0.0.1:56543/#new"
+        def crash_restart(*args, **kwargs):
+            self.assertFalse(self.url.exists())
+            self.started = "recovered"
+            return self.launch(*args, **kwargs)
+        self.popen.side_effect = crash_restart
+        self.assertEqual(recover(), self.address)
+        self.assertEqual(json.loads(self.record.read_bytes())["started"], "recovered")
+        self.assertEqual(self.popen.call_count, 2)
+        self.install.assert_not_called()
+
+    def test_recovery_aborts_after_explicit_stop_or_ownership_change(self):
+        recover = self.recovery_fixture()
+        for file in (self.profile, self.record, self.wheel, self.python):
+            with self.subTest(file=file.name), self.assertRaises(RuntimeError):
+                saved = file.read_bytes()
+                file.unlink()
+                try:
+                    recover()
+                finally:
+                    file.write_bytes(saved)
+        for stamp, occupied in [(None, True), ("test-process", False), ("foreign", False)]:
+            self.started, self.port.return_value = stamp, occupied
+            with self.subTest(stamp=stamp), self.assertRaises(RuntimeError):
+                recover()
+        self.started = None
+        self.profile.write_bytes(self.profile.read_bytes() + b"\n")
+        with self.assertRaises(RuntimeError):
+            recover()
+        self.profile.write_bytes(self.profile.read_bytes().rstrip())
+        setup.stop_local_python_workbench(self.root)
+        with self.assertRaises(RuntimeError):
+            recover()
+        self.assertEqual(self.popen.call_count, 1)
+        self.install.assert_not_called()
+        self.signal.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_failed_restart_preserves_only_the_unchanged_crash_record_for_retry(self):
+        recover = self.recovery_fixture()
+        original = self.record.read_bytes()
+        def fail_to_start(*args, **kwargs):
+            self.started = "failed-restart"
+            def exited():
+                self.started = None
+                return 3
+            return SimpleNamespace(pid=43211, poll=exited, returncode=3)
+        self.popen.side_effect = fail_to_start
+        for attempt in (1, 2):
+            with self.assertRaisesRegex(RuntimeError, "code=3"):
+                recover()
+            self.assertEqual(self.record.read_bytes(), original)
+            self.assertEqual(self.popen.call_count, 1 + attempt)
+
+    def test_recovery_rejects_changed_runtime_or_port(self):
+        recover = self.recovery_fixture()
+        original = self.manifest.read_bytes()
+        for key in ("wheelSHA256", "wheel", "applicationCommit"):
+            self.manifest.write_text(json.dumps(dict(json.loads(original), **{key: "changed"})), "utf8")
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                recover()
+        self.manifest.write_bytes(original)
+        with patch.dict(os.environ, SCIAUTO_WEB_PORT="55555"), self.assertRaises(RuntimeError):
+            recover()
+        self.wheel.write_bytes(b"changed")
+        with self.assertRaises(RuntimeError):
+            recover()
+        self.assertEqual(self.popen.call_count, 1)
+
+    @skipUnless(os.name == "nt", "Windows service lock")
+    def test_stop_and_start_cannot_enter_one_anothers_critical_section(self):
+        with setup._local_service_lock(self.root):
+            with patch.object(setup.time, "monotonic", side_effect=[0, 46]), self.assertRaises(RuntimeError):
+                with setup._local_service_lock(self.root):
+                    self.fail("Second launcher acquired an active lock")
+        with setup._local_service_lock(self.root):
+            self.assertTrue(self.profile.is_file())
 
     def test_desktop_only_upgrade_preserves_the_existing_interpreter_and_configuration(self):
         wheel = self.root / "runtime.whl"

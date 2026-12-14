@@ -283,6 +283,25 @@ def _render_local_dockerfiles(wheel_name: str) -> dict[str, str]:
     }
 
 
+def _docker_inputs(runtime: Path, manifest: dict) -> None:
+    # Each recipe installs the same wheel, but the workers only execute a subset.
+    # Hash its members, not ZIP timestamps, RECORD or the source revision.
+    common = {path: sha256_file(runtime / path) for path in (
+        "install_runtime.py", "LICENSE", "THIRD_PARTY_NOTICES.md", "third_party/hacl/CPython-LICENSE")}
+    with zipfile.ZipFile(runtime / manifest["wheel"]) as wheel:
+        files = {name: (wheel.getinfo(name).external_attr >> 16, hashlib.sha256(wheel.read(name)).hexdigest())
+                 for name in wheel.namelist()
+                 if not name.endswith(".dist-info/RECORD")
+                 and (not name.startswith("release/") or name in ("release/images.json", "release/SCIAutoTray.ico"))}
+    paper = {k: v for k, v in files.items() if k.startswith(("workbench/", "sciauto/"))
+             or k in ("docker/__init__.py", "docker/rpc_http.py")}
+    sandbox = {k: v for k, v in files.items() if k.startswith("docker/") or k == "workbench/manuscript_driver.py"}
+    members = {"workbench": files, "paper": paper, "science": sandbox, "typesetter": sandbox}
+    for role, spec in manifest["roles"].items():
+        inputs = [role, manifest["platform"], manifest["version"], spec["dockerfileSHA256"], common, members[role]]
+        spec["inputSHA256"] = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
 def populate_slim_runtime_dir(
     *,
     repo_root: Path,
@@ -412,6 +431,7 @@ def populate_slim_runtime_dir(
             for k, v in MIRROR_PROFILES.items()
         },
     }
+    _docker_inputs(out_dir, manifest)
     (out_dir / "components.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", "utf-8")
     return manifest
 

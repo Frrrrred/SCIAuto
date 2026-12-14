@@ -14,6 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -233,6 +234,131 @@ class LocalSetupInstallerTest(unittest.TestCase):
         self.assertIn("tsinghua", tuna["PYPI_MIRROR"])
         with self.assertRaises(ValueError):
             resolve_mirror_args("unknown-mirror")
+
+    def test_docker_incremental_inputs_and_upgrade(self):
+        from release.desktop import build_slim_runtime as build, local_setup as setup
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = root / "runtime"
+            state = root / "state"
+            wheel = self._make_synthetic_wheel(root)
+
+            def bundle(revision, new_file):
+                with zipfile.ZipFile(wheel, "a") as packed:
+                    packed.writestr(new_file, revision)
+                return build.populate_slim_runtime_dir(
+                    repo_root=_REPO, raw_wheel=wheel, out_dir=runtime, version="1.0.0",
+                    application_commit=revision, distribution_commit=revision, platform="linux/amd64")
+
+            images, builds = {}, []
+            fail = None
+
+            def docker(cmd, **kwargs):
+                self.assertEqual(cmd[:3], ["docker", "--host", "test"])
+                if cmd[3:5] == ["image", "inspect"]:
+                    value = images.get(cmd[-1], "")
+                    if cmd[-2] == "{{.Id}}" and value:
+                        value = "sha256:" + value
+                    return subprocess.CompletedProcess(cmd, int(cmd[-1] not in images), value, "No such image")
+                if cmd[3:5] == ["image", "tag"]:
+                    if fail == "switch" and cmd[-1] == profile["imageTags"]["science"]:
+                        raise subprocess.CalledProcessError(1, cmd)
+                    source = cmd[-2]
+                    images[cmd[-1]] = source[7:] if source.startswith("sha256:") else images[source]
+                    return subprocess.CompletedProcess(cmd, 0)
+                if cmd[3:5] == ["image", "rm"]:
+                    for name in (arg for arg in cmd[5:] if not arg.startswith("--")):
+                        self.assertIn("-build-", name)
+                        self.assertEqual(name.endswith("-previous"), "--force" in cmd)
+                        images.pop(name)
+                    return subprocess.CompletedProcess(cmd, 0)
+                self.assertEqual(cmd[3], "build")
+                role = Path(cmd[cmd.index("-f") + 1]).suffix[1:]
+                builds.append(role)
+                if role == fail:
+                    raise subprocess.CalledProcessError(1, cmd)
+                label = cmd[cmd.index("--label") + 1]
+                self.assertEqual(label, "io.sciauto.role-input=" + manifest["roles"][role]["inputSHA256"])
+                images[cmd[cmd.index("-t") + 1]] = manifest["applicationCommit"] + "|" + label.split("=")[1]
+                return subprocess.CompletedProcess(cmd, 0)
+
+            args = dict(runtime_dir=runtime, state_dir=state, docker_host="test")
+            manifest = bundle("one", "workbench/manuscript_driver.py")
+            with mock.patch.object(setup, "ensure_host_pair_daemon", return_value=None), \
+                    mock.patch.object(setup, "ensure_local_renderer_dist", return_value=None), \
+                    mock.patch.object(setup.subprocess, "run", side_effect=docker):
+                profile = setup.provision_local_docker_env(**args, roles=setup.CANONICAL_ROLES)
+                self.assertEqual(builds, list(setup.CANONICAL_ROLES))
+                self.assertEqual(set(images), set(profile["imageTags"].values()))
+                builds.clear()
+                compose = state / "compose.active.json"
+                original = compose.read_bytes()
+                manifest = bundle("two", "frontend/open_shell/style.css")
+                update = setup.ensure_local_docker_ready(**args)
+                self.assertEqual(builds, ["workbench"])
+                self.assertEqual(update["rebuiltRoles"], builds)
+                self.assertEqual(update["reusedRoles"], ["paper", "science", "typesetter"])
+                self.assertFalse(setup.ensure_local_docker_ready(**args)["rebuilt"])
+                builds.clear()
+                del images[profile["imageTags"]["paper"]]
+                self.assertEqual(setup.ensure_local_docker_ready(**args)["rebuiltRoles"], ["paper"])
+                self.assertEqual(builds, ["paper"])
+                builds.clear()
+                newer = dict(update["profile"], version="1.1.0")
+                (state / "setup-profile.json").write_text(json.dumps(newer))
+                compose.write_text(original.decode().replace(":1.0.0", ":1.1.0"))
+                cached = setup.ensure_local_docker_ready(**args)
+                self.assertEqual(cached["profile"]["version"], "1.0.0")
+                self.assertEqual(compose.read_bytes(), original)
+                self.assertEqual(builds, [])
+                manifest = bundle("three", "docker/benchmark_case.py")
+                fail = "typesetter"
+                before = (state / "setup-profile.json").read_bytes()
+                active = {tag: images[tag] for tag in profile["imageTags"].values()}
+                with self.assertRaises(subprocess.CalledProcessError):
+                    setup.provision_local_docker_env(**args, roles=setup.CANONICAL_ROLES, port=56655)
+                self.assertEqual((state / "setup-profile.json").read_bytes(), before)
+                self.assertEqual(compose.read_bytes(), original)
+                self.assertEqual({tag: images[tag] for tag in active}, active)
+                self.assertIn("science", builds)
+                self.assertNotIn("paper", builds)
+                self.assertEqual(images, active)
+
+                fail = "switch"
+                with self.assertRaises(subprocess.CalledProcessError):
+                    setup.provision_local_docker_env(**args, roles=setup.CANONICAL_ROLES, port=56655)
+                self.assertEqual(images, active)
+                fail = None
+                write = setup._write_if_changed
+                def disk_full(path, content):
+                    if path.name == "setup-profile.json":
+                        raise OSError("disk full")
+                    write(path, content)
+                with mock.patch.object(setup, "_write_if_changed", side_effect=disk_full), self.assertRaises(OSError):
+                    setup.provision_local_docker_env(**args, roles=setup.CANONICAL_ROLES, port=56655)
+                self.assertEqual(images, active)
+                self.assertEqual(compose.read_bytes(), original)
+                self.assertEqual((state / "setup-profile.json").read_bytes(), before)
+
+                # Old manifests have no per-role digests. A matching version
+                # alone is insufficient, as it was reused for several builds.
+                manifest.pop("roles")
+                manifest["applicationCommit"] = "two"
+                legacy = dict(manifest, imagesBuilt=True)
+                def plan():
+                    return setup._docker_build_plan(["docker", "--host", "test"], ["workbench"], legacy, manifest)
+                web = profile["imageTags"]["workbench"]
+                images[web] = "two|"
+                self.assertEqual(plan(), [])
+                legacy["wheelSHA256"] = "old-wheel"
+                self.assertEqual(plan(), ["workbench"])
+                legacy.update(manifest)
+                images[web] = "one|"
+                self.assertEqual(plan(), ["workbench"])
+                images[web] = ""
+                legacy["applicationCommit"] = manifest["applicationCommit"] = ""
+                self.assertEqual(plan(), ["workbench"])
 
     def test_local_docker_same_version_upgrade_detects_commit_wheel_and_label_drift(self):
         from release.desktop.build_slim_runtime import populate_slim_runtime_dir

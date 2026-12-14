@@ -260,12 +260,10 @@ fi
 # local-docker launch path (builds/upgrades locally on commit or wheel drift, zero ghcr.io pulls)
 resolve_docker_endpoint
 dock() { "$docker_bin" --host "$endpoint" "$@"; }
-recreate_flag=""
 ui_override=""
 if py_bin=$(find_python311 2>/dev/null); then
   guard_new_pair
-  ens_out=$("$py_bin" -B "$root/local_setup.py" ensure-docker --runtime "$root" --state "$state" --docker-bin "$docker_bin" --docker-host "$endpoint" 2>>"$log") || fail "本地容器镜像构建或升级失败，详见 $log"
-  case "$ens_out" in *'"rebuilt": true'*) recreate_flag="--force-recreate" ;; esac
+  "$py_bin" -B "$root/local_setup.py" ensure-docker --runtime "$root" --state "$state" --docker-bin "$docker_bin" --docker-host "$endpoint" >>"$log" 2>&1 || fail "本地容器镜像构建或升级失败，详见 $log"
 elif [ ! -f "$state/compose.active.json" ] || grep -q '"imagesBuilt": false' "$profile" 2>/dev/null; then
   fail '首次生成本地容器镜像需要 Python >= 3.11 执行配置脚本。'
 elif grep -Eq 'SCIAUTO_DIST_DIR|/opt/sciauto-dist' "$state/compose.active.json"; then
@@ -309,11 +307,8 @@ compose() {
     dock compose --env-file /dev/null -f "$state/compose.active.json" -p "$project" "$@"
   fi
 }
-if [ -n "$recreate_flag" ]; then
-  compose up -d --force-recreate --no-build --pull never >> "$log" 2>&1 || fail "工作台容器热更新启动失败，详见 $log"
-else
-  compose up -d --no-build --pull never >> "$log" 2>&1 || fail "工作台容器启动失败，详见 $log"
-fi
+# Compose reconciles changed image IDs while keeping healthy, unchanged workers.
+compose up -d --no-build --pull never >> "$log" 2>&1 || fail "工作台容器启动失败，详见 $log"
 
 trap - EXIT
 n=0

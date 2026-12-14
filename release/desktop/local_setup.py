@@ -634,6 +634,120 @@ def provision_local_python_env(
     return profile
 
 
+def _image_labels(base_cmd, tag):
+    fmt = '{{index .Config.Labels "org.opencontainers.image.revision"}}|{{index .Config.Labels "io.sciauto.role-input"}}'
+    proc = subprocess.run([*base_cmd, "image", "inspect", "--format", fmt, tag],
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=10)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _role_input(manifest, role):
+    digest = manifest.get("roles", {}).get(role, {}).get("inputSHA256", "")
+    if digest and (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
+        raise ValueError(f"Invalid Docker input digest for {role}")
+    return digest
+
+
+def _docker_build_plan(base_cmd, roles, profile, manifest):
+    pending = []
+    legacy_drift = docker_profile_needs_rebuild(profile, manifest)
+    for role in roles:
+        tag = local_image_tag(role, manifest["version"])
+        revision, _, observed = _image_labels(base_cmd, tag).partition("|")
+        expected = _role_input(manifest, role)
+        if expected:
+            stale = observed != expected
+        else:
+            stale = legacy_drift or not revision or revision != manifest["applicationCommit"]
+        if stale:
+            pending.append(role)
+    return pending
+
+
+def _backup_tag(base_cmd, tag, candidate):
+    result = subprocess.run([*base_cmd, "image", "inspect", "--format", "{{.Id}}", tag],
+                            capture_output=True, encoding="utf-8", errors="replace", timeout=10)
+    if result.returncode:
+        if "no such image" in result.stderr.lower() or "no such object" in result.stderr.lower():
+            return None
+        result.check_returncode()
+    backup = candidate + "-previous"
+    subprocess.run([*base_cmd, "image", "tag", result.stdout.strip(), backup], check=True)
+    return backup
+
+
+def _commit_docker_tags(base_cmd, staged, save):
+    # Keep old images reachable even when the active tag was their last reference.
+    backups, changed = {}, []
+    try:
+        for tag, candidate in staged.items():
+            backups[tag] = _backup_tag(base_cmd, tag, candidate)
+            subprocess.run([*base_cmd, "image", "tag", candidate, tag], check=True)
+            changed.append(tag)
+        save()
+    except BaseException:
+        errors = []
+        for tag in reversed(changed):
+            backup = backups[tag]
+            action = ["tag", backup, tag] if backup else ["rm", tag]
+            try:
+                subprocess.run([*base_cmd, "image", *action], check=True)
+            except (OSError, subprocess.SubprocessError):
+                errors.append(backups.pop(tag) or tag)
+        if errors:
+            raise RuntimeError("Docker 未能完整恢复原镜像，请检查以下标签：" + ", ".join(errors))
+        raise
+    finally:
+        saved = [backup for backup in backups.values() if backup]
+        if saved:
+            # The running container still references the old image. Remove only
+            # our temporary names, never image IDs, active tags or parent layers.
+            subprocess.run([*base_cmd, "image", "rm", "--no-prune", "--force", *saved], capture_output=True)
+
+
+def _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, pending, save):
+    # Keep active tags untouched until all builds have succeeded, including the
+    # last worker. Interrupted runs can safely reuse the builder's layer cache.
+    staged = {}
+    try:
+        for role in pending:
+            tag = local_image_tag(role, manifest["version"])
+            recipe = runtime_dir / ROLE_DOCKERFILE[role]
+            recipe_sha = manifest.get("roles", {}).get(role, {}).get("dockerfileSHA256")
+            if recipe_sha and sha256_file(recipe) != recipe_sha:
+                raise ValueError(f"Bundled Docker recipe verification failed for {role}")
+            digest = _role_input(manifest, role) or manifest["wheelSHA256"]
+            candidate = f"{tag}-build-{os.urandom(8).hex()}"
+            subprocess.run([
+                *base_cmd, "build", "--pull=false", "--label", f"io.sciauto.role-input={digest}",
+                "--build-arg", f"APT_MIRROR={mirror_args['APT_MIRROR']}",
+                "--build-arg", f"PYPI_MIRROR={mirror_args['PYPI_MIRROR']}",
+                "--build-arg", f"SOURCE_COMMIT={manifest['applicationCommit']}",
+                "--build-arg", f"VERSION={manifest['version']}",
+                "-f", str(recipe), "-t", candidate, str(runtime_dir),
+            ], cwd=str(runtime_dir), check=True)
+            staged[tag] = candidate
+            if _image_labels(base_cmd, candidate).partition("|")[2] != digest:
+                raise ValueError(f"Built Docker image verification failed for {role}")
+        _commit_docker_tags(base_cmd, staged, save)
+    finally:
+        if staged:
+            subprocess.run([*base_cmd, "image", "rm", *staged.values()], capture_output=True)
+
+
+def _save_docker_config(compose_path, compose, profile_path, profile):
+    before = compose_path.read_bytes() if compose_path.is_file() else None
+    _write_if_changed(compose_path, (json.dumps(compose, ensure_ascii=False, indent=2) + "\n").encode())
+    try:
+        _write_if_changed(profile_path, (json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode())
+    except BaseException:
+        if before is None:
+            compose_path.unlink(missing_ok=True)
+        else:
+            _write_if_changed(compose_path, before)
+        raise
+
+
 def provision_local_docker_env(
     *,
     runtime_dir: Path,
@@ -646,6 +760,7 @@ def provision_local_docker_env(
     docker_bin: str = "docker",
     docker_host: str | None = None,
     dist_dir: Path | None = None,
+    _pending: list[str] | None = None,
 ) -> dict:
     """Generate active local Compose config and optionally build selected local Docker role images on the user's host."""
     manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
@@ -675,41 +790,7 @@ def provision_local_docker_env(
         host_pair_dir=host_pair_dir,
     )
     compose_path = state_dir / "compose.active.json"
-    compose_path.write_text(json.dumps(compose_obj, ensure_ascii=False, indent=2) + "\n", "utf-8")
-
-    built_images: dict[str, str] = {}
-    if build_now:
-        base_cmd = [docker_bin]
-        if docker_host:
-            base_cmd.extend(["--host", docker_host])
-        for role in norm_roles:
-            tag = local_image_tag(role, version)
-            dockerfile = runtime_dir / ROLE_DOCKERFILE[role]
-            cmd = [
-                *base_cmd,
-                "build",
-                "--pull=false",
-                "--build-arg",
-                f"APT_MIRROR={mirror_args['APT_MIRROR']}",
-                "--build-arg",
-                f"PYPI_MIRROR={mirror_args['PYPI_MIRROR']}",
-                "--build-arg",
-                f"SOURCE_COMMIT={commit}",
-                "--build-arg",
-                f"VERSION={version}",
-                "-f",
-                str(dockerfile),
-                "-t",
-                tag,
-                str(runtime_dir),
-            ]
-            proc = subprocess.run(cmd, cwd=str(runtime_dir))
-            if proc.returncode != 0:
-                # Retry allowing base image pull from public Docker Hub if python:3.12-slim is not cached locally yet
-                cmd_pull = [c for c in cmd if c != "--pull=false"]
-                subprocess.run(cmd_pull, cwd=str(runtime_dir), check=True)
-            built_images[role] = tag
-
+    profile_path = state_dir / "setup-profile.json"
     profile = {
         "schemaVersion": 1,
         "mode": "local-docker",
@@ -727,7 +808,17 @@ def provision_local_docker_env(
         "hostPairDir": str(host_pair_dir) if host_pair_dir is not None else "",
         "configuredAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    (state_dir / "setup-profile.json").write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    def save():
+        _save_docker_config(compose_path, compose_obj, profile_path, profile)
+
+    if build_now:
+        base_cmd = [docker_bin, "--host", docker_host] if docker_host else [docker_bin]
+        if _pending is None:
+            prior = json.loads(profile_path.read_bytes()) if profile_path.is_file() else {}
+            _pending = _docker_build_plan(base_cmd, norm_roles, prior, manifest)
+        _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, _pending, save)
+    else:
+        save()
     return profile
 
 
@@ -741,13 +832,11 @@ def docker_profile_needs_rebuild(
         return True
     if not bool(profile.get("imagesBuilt")):
         return True
-    exp_commit = str(manifest.get("applicationCommit") or "")
-    exp_wheel = str(manifest.get("wheelSHA256") or "")
-    if exp_commit and str(profile.get("applicationCommit") or "") != exp_commit:
-        return True
-    if exp_wheel and str(profile.get("wheelSHA256") or "") != exp_wheel:
-        return True
+    for key in ("version", "applicationCommit", "wheelSHA256"):
+        if manifest.get(key) and profile.get(key) != manifest[key]:
+            return True
     if image_revisions is not None:
+        exp_commit = manifest.get("applicationCommit")
         for role in normalize_roles(profile.get("roles")):
             obs_rev = str(image_revisions.get(role) or "").strip()
             if not obs_rev or (exp_commit and obs_rev != exp_commit):
@@ -762,7 +851,7 @@ def ensure_local_docker_ready(
     docker_bin: str = "docker",
     docker_host: str | None = None,
 ) -> dict:
-    """Inspect local-docker profile and OCI revision labels, rebuilding role images automatically when upgraded."""
+    """Rebuild changed or missing Docker roles and refresh the saved configuration."""
     manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
     profile_path = state_dir / "setup-profile.json"
     profile = json.loads(profile_path.read_text("utf-8")) if profile_path.is_file() else {}
@@ -773,23 +862,12 @@ def ensure_local_docker_ready(
     if docker_host:
         base_cmd.extend(["--host", docker_host])
 
-    image_revisions: dict[str, str] = {}
-    for role in roles:
-        tag = local_image_tag(role, version)
-        proc = subprocess.run(
-            [*base_cmd, "image", "inspect", "--format", '{{index .Config.Labels "org.opencontainers.image.revision"}}', tag],
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if proc.returncode == 0:
-            image_revisions[role] = proc.stdout.strip()
-
+    pending = _docker_build_plan(base_cmd, roles, profile, manifest)
+    report = {"rebuilt": bool(pending), "rebuiltRoles": pending,
+              "reusedRoles": [role for role in roles if role not in pending]}
     compose_path = state_dir / "compose.active.json"
     latest_dist = ensure_local_renderer_dist()
-    latest_pair = ensure_host_pair_daemon(runtime_dir=runtime_dir, state_dir=state_dir)
-    needs_rebuild = (not compose_path.is_file()) or docker_profile_needs_rebuild(profile, manifest, image_revisions)
-    if needs_rebuild:
+    if pending or not compose_path.is_file() or docker_profile_needs_rebuild(profile, manifest):
         updated = provision_local_docker_env(
             runtime_dir=runtime_dir,
             state_dir=state_dir,
@@ -801,8 +879,10 @@ def ensure_local_docker_ready(
             docker_bin=docker_bin,
             docker_host=docker_host,
             dist_dir=latest_dist,
+            _pending=pending,
         )
-        return {"rebuilt": True, "profile": updated}
+        return {**report, "profile": updated}
+    latest_pair = ensure_host_pair_daemon(runtime_dir=runtime_dir, state_dir=state_dir)
     desired_dist_str = str(latest_dist) if latest_dist is not None else ""
     desired_pair_str = str(latest_pair) if latest_pair is not None else ""
     if (str(profile.get("localDistDir") or "") != desired_dist_str
@@ -818,8 +898,8 @@ def ensure_local_docker_ready(
         compose_path.write_text(json.dumps(compose_obj, ensure_ascii=False, indent=2) + "\n", "utf-8")
         profile = {**profile, "localDistDir": desired_dist_str, "hostPairDir": desired_pair_str}
         profile_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", "utf-8")
-        return {"rebuilt": False, "composeUpdated": True, "profile": profile}
-    return {"rebuilt": False, "profile": profile}
+        return {**report, "composeUpdated": True, "profile": profile}
+    return {**report, "profile": profile}
 
 
 _STOP_BEFORE_CHANGE = "本机工作台仍在运行。请等待任务完成，在托盘选择「停止服务并退出」，再打开新版本或更改配置。"
@@ -980,6 +1060,65 @@ def _python_profile(runtime_dir: Path, state_dir: Path, running: dict | None) ->
     )
 
 
+@contextmanager
+def _local_service_lock(state_dir: Path):
+    """Serialize Windows launcher operations, including stops from a second process."""
+    if os.name != "nt":
+        yield
+        return
+    import msvcrt
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with (state_dir / "local-server.lock").open("a+b") as handle:
+        handle.seek(0)
+        deadline = time.monotonic() + 45
+        while True:
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("本机工作台正在启动或停止，请稍后再试。") from None
+                time.sleep(0.1)
+        yield  # Closing the handle releases the lock, even if this launcher crashes.
+
+
+def _recovery_runtime_matches(runtime_dir: Path, profile: dict) -> bool:
+    manifest = json.loads((runtime_dir / "components.json").read_bytes())
+    wheel = manifest["wheel"]
+    return (Path(profile["venvPython"]).is_file() and Path(profile["projectsDir"]).is_dir()
+            and profile["applicationCommit"] == manifest["applicationCommit"]
+            and profile["wheelSHA256"] == manifest["wheelSHA256"]
+            and Path(wheel).name == wheel and wheel.endswith(".whl")
+            and sha256_file(runtime_dir / wheel) == profile["wheelSHA256"])
+
+
+def _recovery_record_matches(state_dir: Path, profile: dict, record: dict, port: int) -> bool:
+    return (profile["mode"] == "local-python" and bool(record["started"])
+            and all(record[k] == v for k, v in _local_settings(profile, port).items())
+            and _live_record(state_dir / "local-server.json") is None)
+
+
+def recover_local_python_workbench(runtime_dir: Path, state_dir: Path,
+                                   profile_hash: str, record_hash: str) -> str:
+    """Restart only the exact, previously observed service. Never provision on a heartbeat."""
+    try:
+        profile_bytes = (state_dir / "setup-profile.json").read_bytes()
+        record_bytes = (state_dir / "local-server.json").read_bytes()
+        if (hashlib.sha256(profile_bytes).hexdigest() != profile_hash or
+                hashlib.sha256(record_bytes).hexdigest() != record_hash):
+            raise RuntimeError(_UNKNOWN_PROCESS)
+        profile, record = json.loads(profile_bytes), json.loads(record_bytes)
+        port = int(os.environ.get("SCIAUTO_WEB_PORT") or profile["port"])
+        if (not _recovery_record_matches(state_dir, profile, record, port)
+                or not _recovery_runtime_matches(runtime_dir, profile)
+                or _is_port_reachable(port)):
+            raise RuntimeError(_UNKNOWN_PROCESS)
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        raise RuntimeError(_UNKNOWN_PROCESS) from error
+    (state_dir / "browser-url").unlink(missing_ok=True)
+    return _launch_local_python_workbench(state_dir, profile, port, 15, retry_record=record_bytes)
+
+
 def start_local_python_workbench(runtime_dir: Path, state_dir: Path, timeout_sec: int = 35) -> str:
     """Ensure local-python venv matches current runtime wheel, start background server if needed, and return bootstrap URL."""
     url_file = state_dir / "browser-url"
@@ -991,9 +1130,16 @@ def start_local_python_workbench(runtime_dir: Path, state_dir: Path, timeout_sec
         return _running_url(running, profile, url_file)
     port = int(os.environ.get("SCIAUTO_WEB_PORT") or profile.get("port") or 56543)
     stop_local_python_workbench(state_dir, only_if_inactive=True)
+    Path(profile["projectsDir"]).mkdir(parents=True, exist_ok=True)
+    return _launch_local_python_workbench(state_dir, profile, port, timeout_sec)
+
+
+def _launch_local_python_workbench(state_dir: Path, profile: dict, port: int, timeout_sec: int,
+                                   *, retry_record: bytes | None = None) -> str:
+    url_file = state_dir / "browser-url"
+    pid_file = state_dir / "local-server.json"
     venv_py = Path(profile["venvPython"])
     projects_dir = Path(profile["projectsDir"])
-    projects_dir.mkdir(parents=True, exist_ok=True)
     log_path = state_dir / "workbench.log"
 
     env = dict(os.environ)
@@ -1037,7 +1183,18 @@ def start_local_python_workbench(runtime_dir: Path, state_dir: Path, timeout_sec
     )
     log_handle.close()
     _record_process(pid_file, proc.pid, **_local_settings(profile, port))
+    launched = pid_file.read_bytes() if retry_record else None
+    try:
+        return _await_local_launch(proc, url_file, log_path, port, timeout_sec)
+    except RuntimeError:
+        # The new process exited before readiness. Keep the original ticket valid
+        # for a bounded retry, but never recreate a stopped or replaced record.
+        if retry_record and pid_file.is_file() and pid_file.read_bytes() == launched:
+            pid_file.write_bytes(retry_record)
+        raise
 
+
+def _await_local_launch(proc, url_file: Path, log_path: Path, port: int, timeout_sec: int) -> str:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -1280,6 +1437,12 @@ def _cli() -> int:
     p_start.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, required=True)
     p_start.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
 
+    p_recover = sub.add_parser("recover-python")
+    p_recover.add_argument("--runtime", type=Path, required=True)
+    p_recover.add_argument("--state", type=Path, required=True)
+    p_recover.add_argument("--profile-hash", required=True)
+    p_recover.add_argument("--record-hash", required=True)
+
     p_stop = sub.add_parser("stop-python")
     p_stop.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
 
@@ -1375,12 +1538,15 @@ def _cli() -> int:
             )
         print(json.dumps(res, ensure_ascii=False))
         return 0
-    if args.cmd == "start-python":
-        url = start_local_python_workbench(args.runtime.resolve(), state_dir)
-        print(url)
-        return 0
-    if args.cmd == "stop-python":
-        stop_local_python_workbench(state_dir)
+    if args.cmd in ("start-python", "recover-python", "stop-python"):
+        with _local_service_lock(state_dir):
+            if args.cmd == "stop-python":
+                stop_local_python_workbench(state_dir)
+            elif args.cmd == "recover-python":
+                print(recover_local_python_workbench(args.runtime.resolve(), state_dir,
+                                                   args.profile_hash, args.record_hash))
+            else:
+                print(start_local_python_workbench(args.runtime.resolve(), state_dir))
         return 0
     return 1
 

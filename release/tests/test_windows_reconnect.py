@@ -1,13 +1,14 @@
 """Real WebView2 with a rotating, test-only loopback launcher identity."""
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import threading
+import socket
+import sys
 import unittest
+import venv
 
 from release.desktop.windows_package import desktop_dependencies
 from release.tests.test_local_setup_installer import _InstallerTempDir
@@ -30,53 +31,43 @@ class WindowReconnect(unittest.TestCase):
                 "/out:" + str(exe), *desktop_dependencies(), repo / "release/desktop/Desktop.cs",
                 Path(__file__).with_name("WindowReconnect.cs"),
             ], check=True, timeout=30)
-            reads = []
-
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, *args):
-                    pass
-
-                def respond(self, body, mime="application/json", status=200):
-                    self.send_response(status)
-                    self.send_header("Content-Type", mime)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def key(self):
-                    return (root / "state-py/browser-url").read_text().split("#")[-1]
-
-                def do_GET(self):
-                    if self.path == "/hosts?draft=1":
-                        self.respond(b"""<input><script type="module">
-                            import {bootstrapWindowAuth,rpcRequest} from '/rpc.js';
-                            bootstrapWindowAuth();window.readHosts=()=>rpcRequest('ssh-hosts');
-                            </script>""", "text/html")
-                    elif self.path == "/rpc.js":
-                        self.respond((repo / "frontend/open_shell/api/rpc-client.js").read_bytes(), "text/javascript")
-                    elif self.path == "/local/instance" and not self.headers.get("Authorization"):
-                        digest = hashlib.sha256(self.key().encode()).hexdigest()
-                        self.respond(json.dumps({"instance": digest}).encode())
-                    else:
-                        self.respond(b"", status=404)
-
-                def do_POST(self):
-                    self.rfile.read(int(self.headers["Content-Length"]))
-                    ok = self.headers.get("Authorization") == "Bearer " + self.key()
-                    reads.append((self.path, ok))
-                    if ok:
-                        self.respond(b'{"ok":true}')
-                    else:
-                        self.respond(b'{"code":"window_session_expired"}', status=403)
-
-            with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-                thread = threading.Thread(target=server.serve_forever)
-                thread.start()
-                try:
-                    result = subprocess.run([exe, f"http://127.0.0.1:{server.server_port}/"], capture_output=True, timeout=32)
-                finally:
-                    server.shutdown()
-                    thread.join()
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn(b"PASS heartbeat", result.stdout)
-            self.assertEqual(reads, [("/local/ssh-hosts", False), ("/local/ssh-hosts", True)])
+            state = root / "state-py"
+            state.mkdir()
+            app = root / "frontend"
+            app.mkdir()
+            (app / "__init__.py").touch()
+            shutil.copyfile(Path(__file__).with_name("reconnect_server.py"), app / "local_server.py")
+            shutil.copyfile(repo / "frontend/open_shell/api/rpc-client.js", root / "rpc.js")
+            launcher = root / "local_setup.py"
+            shutil.copyfile(repo / "release/desktop/local_setup.py", launcher)
+            venv.EnvBuilder(with_pip=False).create(root / "venv")
+            python = root / "venv/Scripts/python.exe"
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            wheel = root / "fixture.whl"
+            wheel.touch()
+            components = dict(wheel=wheel.name, wheelSHA256=hashlib.sha256(b"").hexdigest(),
+                              applicationCommit="fixture")
+            profile = dict(components, mode="local-python", port=port, venvPython=str(python),
+                           projectsDir=str(root / "projects"), basePython=sys.executable)
+            (root / "components.json").write_text(json.dumps(components))
+            (state / "setup-profile.json").write_text(json.dumps(profile))
+            env = dict(os.environ, SCIAUTO_WEB_PORT=str(port), PYTHONPATH="")
+            args = [python, "-IB", "-X", "utf8", launcher]
+            try:
+                subprocess.run([*args, "start-python", "--runtime", root, "--state", state],
+                               check=True, cwd=root, env=env, capture_output=True, timeout=40)
+                result = subprocess.run([exe, f"http://127.0.0.1:{port}/"],
+                                        cwd=root, env=env, capture_output=True, timeout=32)
+                trace = (state / "desktop-startup.log").read_bytes()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr + trace)
+                self.assertIn(b"PASS heartbeat", result.stdout)
+                self.assertIn(b"Attempting recovery", trace)
+                self.assertEqual(len(set((root / "launches").read_text().splitlines())), 2)
+                self.assertEqual((root / "reads").read_text().splitlines(),
+                                 ["/local/ssh-hosts False", "/local/ssh-hosts True"])
+            finally:
+                if (state / "local-server.json").exists():
+                    subprocess.run([*args, "stop-python", "--state", state],
+                                   check=True, cwd=root, env=env, capture_output=True, timeout=15)
