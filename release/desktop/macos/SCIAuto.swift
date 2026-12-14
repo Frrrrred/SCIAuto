@@ -1,0 +1,556 @@
+import Cocoa
+import WebKit
+
+private let smoke = CommandLine.arguments.contains("--mac-smoke")
+private let stateDirectory: URL = {
+    if let override = ProcessInfo.processInfo.environment["SCIAUTO_DESKTOP_STATE"], !override.isEmpty {
+        return URL(fileURLWithPath: override, isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/SCIAuto", isDirectory: true)
+}()
+
+private func finishTest(_ error: String? = nil) -> Never {
+    if let reason = error {
+        FileHandle.standardError.write(Data("SCIAuto macOS test failed: \(reason)\n".utf8))
+        exit(EXIT_FAILURE)
+    }
+    print("SCIAUTO_MAC_UI_OK")
+    fflush(stdout)
+    exit(EXIT_SUCCESS)
+}
+
+// The launcher's stdout carries a private bootstrap URL. Never log it or pass it as a shell argument.
+private func runLauncher(_ arguments: [String]) -> String? {
+    guard let resources = Bundle.main.resourceURL else { return nil }
+    let task = Process()
+    let output = Pipe()
+    task.executableURL = URL(fileURLWithPath: "/bin/sh")
+    task.arguments = [resources.appendingPathComponent("launch.sh").path] + arguments
+    task.currentDirectoryURL = resources
+    task.standardInput = FileHandle.nullDevice
+    task.standardOutput = output
+    task.standardError = FileHandle.nullDevice
+    do { try task.run() } catch { return nil }
+    let bytes = output.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    guard task.terminationStatus == 0 else { return nil }
+    return String(data: bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private func bootstrapAddress(_ output: String?) -> URL? {
+    guard let text = output, let url = URL(string: text),
+          url.scheme == "http", url.host == "127.0.0.1", let port = url.port,
+          (1...65535).contains(port), url.user == nil, url.password == nil,
+          url.path == "/", let key = url.fragment, !key.isEmpty else { return nil }
+    return url
+}
+
+@MainActor
+private final class RuntimePicker: NSObject {
+    private let selector = NSPopUpButton(frame: NSRect(x: 0, y: 35, width: 300, height: 28), pullsDown: false)
+    private let checks = [("paper", "论文工具"), ("science", "科学计算"), ("typesetter", "LaTeX 排版")].map {
+        ($0.0, NSButton(checkboxWithTitle: $0.1, target: nil, action: nil))
+    }
+
+    @objc private func updateRoles() {
+        for (_, button) in checks { button.isEnabled = selector.indexOfSelectedItem == 1 }
+    }
+
+    private func showChoices(docker: Bool, roles: [String]) -> Bool {
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: 66))
+        selector.addItems(withTitles: ["本机 Python", "Docker 容器"])
+        selector.selectItem(at: docker ? 1 : 0)
+        selector.target = self
+        selector.action = #selector(updateRoles)
+        accessory.addSubview(selector)
+        for (i, choice) in checks.enumerated() {
+            let (role, button) = choice
+            button.frame = NSRect(x: CGFloat(96 * i), y: 2, width: i == 2 ? 116 : 94, height: 25)
+            button.state = roles.contains(role) ? .on : .off
+            accessory.addSubview(button)
+        }
+        updateRoles()
+        let alert = NSAlert()
+        alert.messageText = "切换运行方式"
+        alert.informativeText = "应用设置会停止服务并中断运行中的任务，请先保存工作。\n\nDocker 需先启动 Docker Desktop。首次构建会联网下载所选工具。容器数据卷与本机项目分开存储，切换时不会迁移项目。"
+        alert.accessoryView = accessory
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "应用并重启")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    private func currentProfile() -> [String: Any] {
+        let url = stateDirectory.appendingPathComponent("setup-profile.json")
+        guard let data = try? Data(contentsOf: url),
+              let profile = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return profile
+    }
+
+    func configuration() -> [String]? {
+        let profile = currentProfile()
+        let roles = profile["roles"] as? [String] ?? ["workbench", "paper", "science"]
+        let docker = profile["mode"] as? String == "local-docker"
+        guard showChoices(docker: docker, roles: roles) else { return nil }
+        let selected = ["workbench"] + checks.compactMap { $0.1.state == .on ? $0.0 : nil }
+        let useDocker = selector.indexOfSelectedItem == 1
+        if useDocker == docker && (!useDocker || selected == roles) { return nil }
+        var arguments = useDocker ? ["--mode=local-docker", "--roles=" + selected.joined(separator: ",")]
+                                  : ["--mode=local-python"]
+        if let path = profile["projectsDir"] as? String, !path.isEmpty { arguments.append("--library=" + path) }
+        return arguments
+    }
+}
+
+private final class Desktop: NSObject, NSApplicationDelegate {
+    private let serviceQueue = DispatchQueue(label: "io.github.frrrrred.sciauto.launcher")
+    private var window: NSWindow!
+    private var browser: WKWebView!
+    private var statusItem: NSStatusItem!
+    private let progress = NSProgressIndicator()
+    private let label = NSTextField(labelWithString: "")
+    private let actions = NSStackView()
+    private var overlay: NSView!
+    private var bootstrap: URL?
+    private var launching = false
+    private var stopping = false
+    private var loaded = false
+    private var attempt = 0
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let values = try? Bundle.main.bundleURL.resourceValues(forKeys: [.volumeIsReadOnlyKey])
+        if values?.volumeIsReadOnly == true {
+            if smoke { finishTest("read-only application volume") }
+            let alert = NSAlert()
+            alert.messageText = "请先安装 SCIAuto"
+            alert.informativeText = "请将 SCIAuto 拖到「应用程序」文件夹，推出磁盘映像后再打开。"
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
+        buildWindow()
+        buildMenus()
+        showWindow()
+        if smoke {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 140) { finishTest("application timeout") }
+        }
+        start()
+    }
+
+    private func buildWindow() {
+        let frame = NSRect(x: 0, y: 0, width: 1180, height: 780)
+        window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                          backing: .buffered, defer: false)
+        window.title = "SCIAuto"
+        window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 720, height: 530)
+        window.center()
+        window.setFrameAutosaveName("SCIAutoWorkbench")
+        let config = WKWebViewConfiguration()
+        let marker = "Object.defineProperty(window,'sciautoDesktop',{value:Object.freeze({platform:'darwin'})});"
+        config.userContentController.addUserScript(WKUserScript(
+            source: marker, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        browser = WKWebView(frame: frame, configuration: config)
+        browser.navigationDelegate = self
+        browser.uiDelegate = self
+        browser.allowsBackForwardNavigationGestures = true
+        browser.autoresizingMask = [.width, .height]
+        let content = NSView(frame: frame)
+        content.addSubview(browser)
+        window.contentView = content
+
+        let cover = NSVisualEffectView(frame: browser.bounds)
+        cover.material = .windowBackground
+        cover.blendingMode = .withinWindow
+        cover.autoresizingMask = [.width, .height]
+        overlay = cover
+        content.addSubview(cover)
+        let icon = NSImageView(image: NSApp.applicationIconImage)
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        let title = NSTextField(labelWithString: "SCIAuto")
+        title.font = .systemFont(ofSize: 23, weight: .semibold)
+        progress.style = .spinning
+        progress.controlSize = .small
+        progress.isDisplayedWhenStopped = false
+        label.textColor = .secondaryLabelColor
+        label.alignment = .center
+        label.maximumNumberOfLines = 3
+        label.lineBreakMode = .byWordWrapping
+        let line = NSStackView(views: [progress, label])
+        line.orientation = .horizontal
+        actions.orientation = .horizontal
+        actions.addArrangedSubview(NSButton(title: "重试", target: self, action: #selector(retry)))
+        actions.addArrangedSubview(NSButton(title: "查看启动记录", target: self, action: #selector(showLogs)))
+        let panel = NSStackView(views: [icon, title, line, actions])
+        panel.orientation = .vertical
+        panel.alignment = .centerX
+        panel.spacing = 14
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        cover.addSubview(panel)
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 72), icon.heightAnchor.constraint(equalToConstant: 72),
+            label.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
+            panel.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+            panel.centerYAnchor.constraint(equalTo: cover.centerYAnchor)
+        ])
+    }
+
+    private func command(_ title: String, _ action: Selector, _ shortcut: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: shortcut)
+        item.target = self
+        return item
+    }
+
+    private func appMenu() -> NSMenu {
+        let menu = NSMenu(title: "SCIAuto")
+        menu.addItem(command("打开工作台", #selector(showWindow)))
+        menu.addItem(command("在浏览器中打开", #selector(showBrowser)))
+        menu.addItem(.separator())
+        menu.addItem(command("环境管理…", #selector(settings), ","))
+        menu.addItem(command("切换运行方式…", #selector(changeMode)))
+        menu.addItem(command("显示本机数据目录", #selector(showData)))
+        menu.addItem(.separator())
+        menu.addItem(command("停止服务并退出…", #selector(quit), "q"))
+        return menu
+    }
+
+    private func buildMenus() {
+        let bar = NSMenu()
+        let edit = NSMenu(title: "编辑")
+        for (title, action, key) in [("撤销", "undo:", "z"), ("重做", "redo:", "Z"),
+                                    ("剪切", "cut:", "x"), ("复制", "copy:", "c"),
+                                    ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")] {
+            edit.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
+        }
+        let windows = NSMenu(title: "窗口")
+        windows.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windows.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windows.addItem(command("打开工作台", #selector(showWindow), "1"))
+        for menu in [appMenu(), edit, windows] {
+            let item = NSMenuItem()
+            item.submenu = menu
+            bar.addItem(item)
+        }
+        NSApp.mainMenu = bar
+        NSApp.windowsMenu = windows
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.image = NSImage(systemSymbolName: "atom", accessibilityDescription: "SCIAuto")
+        statusItem.button?.toolTip = "SCIAuto"
+        statusItem.menu = appMenu()
+    }
+
+    @objc private func showWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.deminiaturize(nil)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow()
+        return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if loaded && !stopping {
+            browser.evaluateJavaScript("window.dispatchEvent(new Event('focus'))", completionHandler: nil)
+        }
+    }
+
+    @objc private func showData() { NSWorkspace.shared.open(stateDirectory) }
+    @objc private func showLogs() {
+        let file = stateDirectory.appendingPathComponent("startup.log")
+        if !NSWorkspace.shared.open(file) { showData() }
+    }
+    @objc private func showBrowser() {
+        if let url = bootstrap { NSWorkspace.shared.open(url) } else { showWindow() }
+    }
+    @objc private func settings() {
+        showWindow()
+        guard loaded else { return }
+        browser.evaluateJavaScript("""
+            history.pushState(history.state, "", "/settings/environment");
+            window.dispatchEvent(new PopStateEvent("popstate", {state: history.state}));
+            """, completionHandler: nil)
+    }
+
+    private func confirm(_ title: String, _ info: String, _ action: String) -> Bool {
+        showWindow()
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = info
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: action)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    @objc private func changeMode() {
+        guard !launching, !stopping else { return }
+        showWindow()
+        if let arguments = RuntimePicker().configuration() { start(configuration: arguments) }
+    }
+
+    private func stage(_ text: String) {
+        overlay.isHidden = false
+        actions.isHidden = true
+        progress.startAnimation(nil)
+        label.stringValue = text
+    }
+
+    @objc private func retry() { start() }
+
+    private func start(configuration: [String]? = nil) {
+        guard !launching, !stopping else { return }
+        attempt += 1
+        launching = true
+        loaded = false
+        bootstrap = nil
+        stage(configuration?.contains("--mode=local-docker") == true ? "正在构建 Docker 环境…" : "正在准备本机工作台…")
+        serviceQueue.async {
+            if let options = configuration {
+                guard runLauncher(["--quiet", "--stop"]) != nil,
+                      runLauncher(["--quiet", "--configure"] + options) != nil else {
+                    DispatchQueue.main.async { self.failed("切换失败，请检查运行环境后重试。") }
+                    return
+                }
+            }
+            let url = bootstrapAddress(runLauncher(["--native-url"]))
+            DispatchQueue.main.async { self.connect(url) }
+        }
+    }
+
+    private func connect(_ url: URL?) {
+        guard !stopping else { return }
+        guard let url = url else {
+            failed("工作台未能启动。请查看启动记录，或从菜单切换运行方式。")
+            return
+        }
+        bootstrap = url
+        stage("正在载入工作台…")
+        browser.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+    }
+
+    private func failed(_ message: String) {
+        if stopping { return }
+        if smoke { stop(testFailure: message); return }
+        attempt += 1
+        launching = false
+        loaded = false
+        progress.stopAnimation(nil)
+        label.stringValue = message
+        overlay.isHidden = false
+        actions.isHidden = false
+    }
+
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard window != nil else { return .terminateNow }
+        if stopping { return .terminateLater }
+        guard confirm("停止服务并退出 SCIAuto？", "运行中的任务可能中断。若希望任务继续运行，请取消并关闭窗口，之后可从菜单栏或程序坞重新打开。", "停止并退出") else { return .terminateCancel }
+        stop()
+        return .terminateLater
+    }
+
+    private func stop(testFailure: String? = nil) {
+        guard !stopping else { return }
+        stopping = true
+        stage("正在停止本机服务…")
+        serviceQueue.async {
+            let success = runLauncher(["--quiet", "--stop"]) != nil
+            DispatchQueue.main.async {
+                if smoke { finishTest(testFailure ?? (success ? nil : "service did not stop")) }
+                if !success {
+                    self.stopping = false
+                    self.failed("停止服务失败，请查看启动记录。")
+                }
+                NSApp.reply(toApplicationShouldTerminate: success)
+            }
+        }
+    }
+}
+
+extension Desktop: WKNavigationDelegate {
+    private func local(_ url: URL?) -> Bool {
+        guard let target = url, let base = bootstrap else { return false }
+        return target.scheme == base.scheme && target.host == base.host && target.port == base.port
+            && target.user == nil && target.password == nil
+    }
+
+    private func navigationPolicy(_ action: WKNavigationAction, _ url: URL,
+                                  trusted: Bool) -> WKNavigationActionPolicy {
+        let scheme = url.scheme ?? ""
+        let inline = ["blob", "data"].contains(scheme)
+        if action.shouldPerformDownload {
+            return trusted && (local(url) || inline) ? .download : .cancel
+        }
+        if local(url) { return .allow }
+        if action.targetFrame?.isMainFrame == false && ["blob", "data", "about"].contains(scheme) { return .allow }
+        return .cancel
+    }
+
+    private func openExternalLink(_ url: URL) {
+        guard ["https", "http"].contains(url.scheme ?? ""), url.user == nil, url.password == nil else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = action.request.url else { decisionHandler(.cancel); return }
+        let trusted = action.sourceFrame.isMainFrame && local(webView.url)
+        let policy = navigationPolicy(action, url, trusted: trusted)
+        decisionHandler(policy)
+        if policy == .cancel, trusted, action.navigationType == .linkActivated {
+            openExternalLink(url)
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        guard response.isForMainFrame else { decisionHandler(.allow); return }
+        guard local(response.response.url) else { decisionHandler(.cancel); return }
+        let http = response.response as? HTTPURLResponse
+        let disposition = http?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased()
+        decisionHandler(response.canShowMIMEType && disposition?.hasPrefix("attachment") != true ? .allow : .download)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard launching, local(webView.url) else { return }
+        checkPage(attempt, remaining: 100)
+    }
+
+    private func checkPage(_ generation: Int, remaining: Int) {
+        guard generation == attempt, launching, !stopping else { return }
+        guard remaining > 0 else { failed("工作台载入超时，请检查本机服务后重试。"); return }
+        let script = """
+        !!sessionStorage.getItem('sciauto.window') && !location.hash &&
+        !document.getElementById('sciauto-startup') &&
+        [...document.querySelectorAll('#root button')].some(b => b.getClientRects().length > 0)
+        """
+        browser.evaluateJavaScript(script) { result, _ in
+            guard generation == self.attempt, self.launching, !self.stopping else { return }
+            if (result as? Bool) == true {
+                self.progress.stopAnimation(nil)
+                self.overlay.isHidden = true
+                self.launching = false
+                self.loaded = true
+                if smoke { self.checkProjectAccess() }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    self.checkPage(generation, remaining: remaining - 1)
+                }
+            }
+        }
+    }
+
+    private func checkProjectAccess() {
+        let script = """
+        const key = sessionStorage.getItem('sciauto.window');
+        if (!key) return false;
+        const response = await fetch('/local/projects', {
+          method: 'POST', headers: {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'},
+          body: '{}', cache: 'no-store'
+        });
+        return response.ok && (await response.json()) !== null;
+        """
+        browser.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { result in
+            if case .success(let valid) = result, (valid as? Bool) == true { self.stop() }
+            else { self.stop(testFailure: "project request failed") }
+        }
+    }
+
+    private func navigationFailed(_ error: Error) {
+        let failure = error as NSError
+        if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+        failed("无法连接本机工作台，请重试。")
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        navigationFailed(error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        navigationFailed(error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        failed("页面进程已停止。重新载入工作台不会重启计算服务。")
+    }
+}
+
+extension Desktop: WKUIDelegate, WKDownloadDelegate {
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if action.targetFrame == nil && local(action.request.url) { webView.load(action.request) }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        guard frame.isMainFrame, local(webView.url) else { completionHandler(nil); return }
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.canChooseFiles = !parameters.allowsDirectories
+        panel.beginSheetModal(for: window) { result in completionHandler(result == .OK ? panel.urls : nil) }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        if frame.isMainFrame && local(webView.url) && !smoke {
+            let alert = NSAlert()
+            alert.messageText = "SCIAuto"
+            alert.informativeText = message
+            alert.runModal()
+        }
+        completionHandler()
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(!smoke && frame.isMainFrame && local(webView.url) && confirm("SCIAuto", message, "确定"))
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        guard frame.isMainFrame, local(webView.url), !smoke else { completionHandler(nil); return }
+        let panel = NSAlert()
+        panel.messageText = prompt
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 330, height: 24))
+        field.stringValue = defaultText ?? ""
+        panel.accessoryView = field
+        panel.window.initialFirstResponder = field
+        panel.addButton(withTitle: "确定")
+        panel.addButton(withTitle: "取消")
+        completionHandler(panel.runModal() == .alertFirstButtonReturn ? field.stringValue : nil)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        guard !smoke else { completionHandler(nil); return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = (suggestedFilename as NSString).lastPathComponent
+        panel.beginSheetModal(for: window) { result in completionHandler(result == .OK ? panel.url : nil) }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        guard !smoke, (error as NSError).code != NSURLErrorCancelled else { return }
+        let alert = NSAlert()
+        alert.messageText = "文件未保存"
+        alert.informativeText = "请检查目标文件夹权限，或换一个文件名再试。"
+        alert.runModal()
+    }
+}
+
+private let application = NSApplication.shared
+private let desktop = Desktop()
+application.setActivationPolicy(.regular)
+application.delegate = desktop
+application.run()

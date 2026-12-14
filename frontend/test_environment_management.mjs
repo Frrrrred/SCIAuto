@@ -1409,3 +1409,64 @@ test("a running desktop wizard and its receipt follow the original target across
   assert.doesNotMatch(v.details().textContent,/配置已完成/);
   assert.deepEqual(calls,["python"]);
 });
+
+test("macOS environment offers Mac downloads, rechecks after returning and keeps container advice separate", async t=>{
+  const focus=focusEvents(t);
+  const previous=globalThis.sciautoDesktop;
+  globalThis.sciautoDesktop={platform:"darwin"};
+  t.after(()=>{if(previous)globalThis.sciautoDesktop=previous;else delete globalThis.sciautoDesktop;});
+  let container=false;
+  const v=await screen(t,Settings,{read:payload=>{
+    const sample={...report(container),platform:container ? "linux" : "darwin",safeMode:false};
+    if (!container && payload.args.refresh) Object.assign(sample.checks[2],{status:"ok",detail:"Rscript 4.5"});
+    return sample;
+  }});
+  const link=()=>v.details().all().find(n=>n.tagName==="A");
+  await v.click(v.card("r"));
+  assert.equal(link().attrs.href,"https://cran.r-project.org/bin/macosx/");
+  assert.match(v.details().textContent,/Apple Silicon/);
+  link().fire("click");
+  focus(); focus(); await tick();
+  assert.equal(v.calls.length,2);
+  assert.equal(link(),undefined);
+  assert.match(v.details().textContent,/Rscript 4\.5/);
+  await v.click(v.card("tex_typst"));
+  assert.equal(link().attrs.href,"https://tug.org/mactex/");
+  assert.match(v.details().textContent,/MacTeX/);
+  await v.click(v.card("docker"));
+  assert.match(link().attrs.href,/docker\.com/);
+  assert.match(v.details().textContent,/Docker.app|应用程序/);
+  await v.click(v.card("python"));
+  assert.doesNotMatch(v.details().textContent,/Windows|开始菜单|托盘/);
+  assert.match(v.details().textContent,/切换运行方式/);
+  container=true;
+  await v.click(v.button("重新检测"));
+  await v.click(v.card("tex_typst"));
+  assert.equal(link(),undefined);
+  assert.match(v.details().textContent,/沙箱/);
+  assert.doesNotMatch(v.details().textContent,/Windows|MacTeX|开始菜单|托盘/);
+});
+
+test("Mac menu guidance matches the native Docker role selector even with a Linux container",async t=>{
+  const previous=globalThis.sciautoDesktop;
+  globalThis.sciautoDesktop={platform:"darwin"};
+  t.after(()=>{if(previous)globalThis.sciautoDesktop=previous;else delete globalThis.sciautoDesktop;});
+  let container=false;
+  const v=await screen(t,Settings,{read:payload=>{
+    if (payload.args.action) return {state:"missing",detail:"缺少科学镜像"};
+    const sample={...report(container),platform:container?"linux":"darwin",safeMode:false};
+    if (!container) Object.assign(sample.checks[3],{status:"ok",detail:"Docker 29"});
+    return sample;
+  }});
+  await v.click(v.card("docker"));
+  await v.click(v.button("检查科学镜像"));
+  assert.match(v.details().textContent,/科学计算/);
+  assert.doesNotMatch(v.details().textContent,/配置 Docker|开始菜单|Windows/);
+  container=true;
+  await v.click(v.button("重新检测"));
+  await v.click(v.card("tex_typst"));
+  assert.match(v.details().textContent,/LaTeX 排版/);
+  await v.click(v.card("r"));
+  assert.match(v.details().textContent,/科学计算/);
+  assert.equal(v.details().all().filter(n=>n.tagName==="A").length,0);
+});

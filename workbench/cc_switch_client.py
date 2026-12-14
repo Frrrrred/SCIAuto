@@ -21,6 +21,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import sys
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -29,6 +30,7 @@ from sciauto.catalog import MAX_CATALOG_BYTES, CatalogError, PublishedModel
 
 DEFAULT_CC_SWITCH_HOST = "127.0.0.1"
 DEFAULT_CC_SWITCH_PORT = 15721
+_MACOS_APPLICATIONS = Path("/Applications")
 
 _QUOTA_TIER_LABELS = {
     "agy_gemini_five_hour": "Antigravity · Gemini (5h)",
@@ -126,6 +128,30 @@ def _table_columns(db: sqlite3.Connection, name: str) -> set[str]:
     return {str(r[1]) for r in db.execute(f"PRAGMA table_info({name})").fetchall()}
 
 
+def _bundle_executable(contents: Path) -> str:
+    import plistlib
+    from xml.parsers.expat import ExpatError
+
+    try:
+        with (contents / "Info.plist").open("rb") as source:
+            info = plistlib.load(source)
+        name = info.get("CFBundleExecutable") if isinstance(info, dict) else None
+        if not isinstance(name, str) or not name or Path(name).name != name:
+            return ""
+        binary = contents / "MacOS" / name
+        return str(binary) if binary.is_file() and os.access(binary, os.X_OK) else ""
+    except (OSError, ValueError, ExpatError, plistlib.InvalidFileException):
+        return ""
+
+
+def _macos_cc_switch_binary() -> str:
+    """Use the bundle's declared executable without launching or modifying CC Switch."""
+    if os.environ.get("SCIAUTO_CONTAINER_MODE", "").strip() == "1":
+        return ""
+    app = "CC Switch.app/Contents"
+    return _bundle_executable(Path.home() / "Applications" / app) or _bundle_executable(_MACOS_APPLICATIONS / app)
+
+
 def detect_cc_switch_binary() -> str:
     env_exe = os.environ.get("SCIAUTO_CC_SWITCH_EXE", "").strip()
     if env_exe and Path(env_exe).is_file():
@@ -133,6 +159,8 @@ def detect_cc_switch_binary() -> str:
     found = shutil.which("cc-switch")
     if found and Path(found).is_file():
         return str(Path(found).resolve())
+    if sys.platform == "darwin":
+        return _macos_cc_switch_binary()
     if os.name == "nt":
         try:
             from . import discovery

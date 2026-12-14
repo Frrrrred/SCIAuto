@@ -22,7 +22,8 @@ class ProcessIdentity(TestCase):
                                      environ=dict(LOCALAPPDATA=str(root), XDG_DATA_HOME=str(root)))
             with patch.object(setup, "os", system), patch.object(setup.sys, "platform", platform):
                 self.assertEqual(setup.default_venv_dir(), app / "venv")
-                self.assertEqual(setup.default_venv_dir(root / "custom/state"), root / "custom/venv")
+                expected = "custom/state/venv" if platform == "darwin" else "custom/venv"
+                self.assertEqual(setup.default_venv_dir(root / "custom/state"), root / expected)
                 self.assertEqual(setup.default_projects_dir(), projects / "projects")
 
     def test_current_process_has_stable_birth_time(self):

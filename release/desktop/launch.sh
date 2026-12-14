@@ -13,6 +13,15 @@ log="$state/startup.log"
 profile="$state/setup-profile.json"
 
 PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin"
+if [ "$(uname -s)" = Darwin ]; then
+  PATH="$PATH:/Library/TeX/texbin:/Library/Frameworks/R.framework/Resources/bin"
+fi
+if [ -x "$root/python/bin/python3" ]; then
+  unset PYTHONHOME PYTHONPATH
+  SCIAUTO_PYTHON="$root/python/bin/python3"
+  PYTHONDONTWRITEBYTECODE=1
+  export SCIAUTO_PYTHON PYTHONDONTWRITEBYTECODE
+fi
 export PATH
 
 action=""
@@ -29,6 +38,7 @@ defer_build=0
 for arg in "$@"; do
   case "$arg" in
     --check) action="check" ;;
+    --native-url) action="native"; quiet=1 ;;
     --stop) action="stop" ;;
     --configure|--setup) action="configure" ;;
     --quiet) quiet=1 ;;
@@ -65,6 +75,7 @@ APPLESCRIPT
 
 find_python311() {
   if [ -n "$cfg_python" ] && [ -x "$cfg_python" ]; then printf '%s\n' "$cfg_python"; return 0; fi
+  if [ -x "$root/python/bin/python3" ]; then printf '%s\n' "$root/python/bin/python3"; return 0; fi
   for cand in "${SCIAUTO_PYTHON:-}" python3 python3.13 python3.12 python3.11; do
     [ -n "$cand" ] || continue
     bin=$(command -v "$cand" 2>/dev/null || :)
@@ -149,7 +160,7 @@ run_configure() {
   fi
   set -- -B "$root/local_setup.py" configure --runtime "$root" --state "$state" --mode "$cfg_mode" --roles "$cfg_roles" --mirror "$cfg_mirror" --port "$cfg_port"
   [ -z "$cfg_library" ] || set -- "$@" --projects-dir "$cfg_library"
-  [ -z "$cfg_python" ] || set -- "$@" --python "$cfg_python"
+  if [ "$cfg_mode" = "local-python" ]; then set -- "$@" --python "$py_bin"; fi
   [ "$defer_build" -eq 0 ] || set -- "$@" --defer-build
   if [ "$cfg_mode" = "local-docker" ] && [ "$defer_build" -eq 0 ]; then
     resolve_docker_endpoint
@@ -168,8 +179,9 @@ project="sciauto-desktop-$(id -u)"
 if [ "$action" = "stop" ]; then
   if [ -f "$profile" ]; then
     py_bin=$(find_python311 || :)
-    if [ -n "$py_bin" ] && grep -q '"local-python"' "$profile" 2>/dev/null; then
-      "$py_bin" -B "$root/local_setup.py" stop-python --state "$state" >> "$log" 2>&1 || :
+    if grep -q '"local-python"' "$profile" 2>/dev/null; then
+      [ -n "$py_bin" ] || fail '请先恢复 Python 运行环境再停止服务。'
+      "$py_bin" -B "$root/local_setup.py" stop-python --state "$state" >> "$log" 2>&1 || fail "未能停止本机工作台，详见 $log"
       exit 0
     fi
   fi
@@ -187,6 +199,12 @@ fi
 
 open_desktop_window() {
   target_url="$1"
+  if [ "$action" = "native" ]; then
+    # Only the app's private pipe may receive the bootstrap fragment.
+    [ -p /dev/stdout ] || fail '请从 SCIAuto 应用打开工作台。'
+    printf '%s\n' "$target_url"
+    return 0
+  fi
   if [ "$open_browser" -eq 0 ]; then
     if [ "$(uname -s)" = Darwin ]; then
       for mac_bin in \

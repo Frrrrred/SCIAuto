@@ -1,0 +1,62 @@
+name: macOS Apple Silicon desktop
+on:
+  push:
+    branches: [main, codex/macos-apple-silicon]
+  pull_request:
+    paths:
+      - '.github/workflows/macos-desktop.yml'
+      - 'release/**'
+      - 'frontend/**'
+      - 'workbench/**'
+      - 'sciauto/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    name: Build DMG and verify native install
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+      NO_PROXY: 127.0.0.1,localhost
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify Apple Silicon and compile desktop entry point
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcrun swiftc -swift-version 5 -target arm64-apple-macos13.0 -typecheck release/desktop/macos/SCIAuto.swift
+      - name: Check setup, environment detection and frontend
+        run: |
+          python3 -B -m unittest -v release.tests.test_macos_desktop release.tests.test_desktop_service_identity release.tests.test_cold_start release.tests.test_slim_workbench_assets
+          python3 -B -m unittest -v workbench.tests.test_macos_environment workbench.tests.test_proxy_onboarding workbench.tests.test_cc_published_channels
+          node --test frontend/test_environment_management.mjs frontend/test_ccswitch_entry.mjs
+      - name: Build the self-contained app and disk image
+        run: sh release/desktop/mac_build.sh "$RUNNER_TEMP/mac-build"
+      - name: Mount, install, open WebKit, stop and reinstall
+        run: python3 -B -m release.tests.mac_install "$RUNNER_TEMP/mac-build/dist" "$GITHUB_SHA"
+      - name: Upload only verified builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: SCIAuto-macOS-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/mac-build/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

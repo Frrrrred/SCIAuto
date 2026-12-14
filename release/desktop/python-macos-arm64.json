@@ -1,0 +1,7 @@
+{
+  "project": "Astral python-build-standalone",
+  "version": "3.13.18",
+  "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-aarch64-apple-darwin-install_only.tar.gz",
+  "bytes": 23069637,
+  "sha256": "137a78fae17e63f1e099bb4efb721bcdd71325ad56bb2d548611a641e794f26f"
+}

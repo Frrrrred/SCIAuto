@@ -100,6 +100,11 @@ const downloads = {
   xelatex: ["下载 MiKTeX", "https://miktex.org/download"],
   typst: ["获取 Python Typst", "https://pypi.org/project/typst/" + typstVersion + "/"],
 };
+const macDownloads = {
+  ...downloads,
+  r: ["下载 Mac 版 R", "https://cran.r-project.org/bin/macosx/"],
+  xelatex: ["下载 MacTeX", "https://tug.org/mactex/"],
+};
 const outcomes = {
   saved: "设置已保存，下次打开工作台时构建容器。当前服务仍沿用原配置。",
   configured: "配置已完成。请等任务结束后，从托盘重启服务，再重新检测。",
@@ -160,11 +165,26 @@ function hostDescription(check) {
   return Object.hasOwn(hostGuidance,check.id) ? hostGuidance[check.id] : "";
 }
 
-function describe(check, container) {
+function macDescription(check) {
+  if (check.id==="python") return "当前工作台使用本机 Python。更换运行方式前，请先保存工作并等待任务结束。";
+  if (check.id==="r" && check.status!=="ok")
+    return "在 R 官网选择与你的 Mac 匹配的安装包。M 系列芯片请选择 Apple Silicon（arm64），安装后返回这里检测 Rscript。";
+  if (check.id==="docker" && check.status!=="ok")
+    return "将 Docker 拖入「应用程序」，打开 Docker Desktop 并完成首次设置，再返回这里检测。";
+  const missing=missingDownloads(check,false);
+  if (missing.includes("xelatex"))
+    return "MacTeX 包含 XeLaTeX，安装后返回这里复检。" +
+      (missing.includes("typst") ? "Python Typst 需安装到工作台所用的 Python 环境。" : "");
+  return hostDescription(check);
+}
+
+function describe(check, doctor) {
   if (check.service) return check.service.ok
     ? "服务在线仅表示可以连接。上方工具检测结果来自工作台容器。"
     : "请在宿主机检查对应容器是否正在运行，恢复后点击「重新检测」。";
-  if (!container) return hostDescription(check);
+  if (!doctor.containerMode) return doctor.platform==="darwin" ? macDescription(check) : hostDescription(check);
+  if (check.id==="python" && globalThis.sciautoDesktop?.platform==="darwin")
+    return "当前解释器位于工作台容器。请等待任务结束后再切换到本机 Python。";
   return Object.hasOwn(containerGuidance,check.id) ? containerGuidance[check.id] : "";
 }
 
@@ -387,12 +407,18 @@ function configurationFeedback(action,id) {
   return {message:outcomes[action.result],configuring:action.result==="pending"};
 }
 
-function ConfigureAction({id, writable, view, label, secondary}) {
+function ConfigureAction({id, writable, view, label, secondary, doctor}) {
   const {action} = view.snapshot();
   const bridge = globalThis.sciautoDesktop;
   if (!Object.hasOwn(controls,id)) return null;
   if (!writable) return h("span", null, "只读模式下无法更改运行环境。");
   if (typeof bridge?.configureEnvironment !== "function") {
+    if (bridge?.platform==="darwin") {
+      const role = {r:"科学计算",tex_typst:"LaTeX 排版",container_sidecars:"论文工具"}[id];
+      return h("span", null, "在菜单栏选择「SCIAuto → 切换运行方式…」，",
+        role ? "可在「Docker 容器」中勾选「"+role+"」。" : "可切换本机与容器模式。");
+    }
+    if (doctor.platform==="darwin") return null;
     return h("span", null, "在 Windows 桌面端，右键单击托盘图标，选择「运行环境…」。");
   }
   const {message,configuring}=configurationFeedback(action,id);
@@ -425,8 +451,8 @@ function configureTarget(check) {
   return offline.length===1 ? services[offline[0].id]?.target || check.id : check.id;
 }
 
-function DownloadLink({id, onClick}) {
-  const [label, href] = downloads[id];
+function DownloadLink({id, onClick, platform}) {
+  const [label, href] = (platform==="darwin" ? macDownloads : downloads)[id];
   return h("a", {href, onClick, target:"_blank", rel:"noopener noreferrer"}, label,
     icons.ExternalSvg && h(icons.ExternalSvg,{className:"size-3"}));
 }
@@ -654,6 +680,9 @@ function imageCheckDisabled(image,action,pending,problem) {
 }
 
 function imageFeedback(image,installed,showGuide,bridge) {
+  if (image?.state==="missing" && globalThis.sciautoDesktop?.platform==="darwin") {
+    return inspectionFeedback({...image,hint:"请在「Docker 容器」中勾选「科学计算」。首次构建需要联网。"},installed);
+  }
   if (bridge && image?.state==="missing") {
     const hint="请先在「配置 Docker」中核对镜像。切换到容器模式前，等任务结束，从托盘选择「停止服务并退出」。在开始菜单打开「配置 SCIAuto 环境」，选择「Docker 容器」，勾选「离线计算沙箱」并点击「保存并配置」。首次构建需要联网。";
     return inspectionFeedback({...image,hint},installed);
@@ -693,7 +722,7 @@ function DependencyActions({check,environment,tools,missing}) {
   return h(React.Fragment,null,
     missing.map(id => tools.includes(id)
       ? h(InstallAction,{key:id,tool:id,check,environment})
-      : h(DownloadLink, {key:id, id, onClick:()=>environment.view.checkOnReturn(check.id)})),
+      : h(DownloadLink, {key:id, id, platform:environment.doctor.platform, onClick:()=>environment.view.checkOnReturn(check.id)})),
     action.tool && action.id===check.id && h("p",{role:"status"},installMessage(action,check,environment)),
     recheck === check.id &&
       h("p",{role:"status"},"返回工作台时会自动检测一次。若更新了 PATH，请在任务结束后重启工作台服务。"));
@@ -706,7 +735,7 @@ function EnvironmentActions({check,environment,container,onManageModels,writable
       h(Button, {type:"button", size:"sm", onClick:onManageModels}, "管理模型连接"),
     h(DependencyActions,{check,environment,tools,missing}),
     !container && check.id === "docker" && check.status==="ok" && h(ScienceImageAction,{check,environment,writable}),
-    h(ConfigureAction, {id, writable, view:environment.view, secondary:!!tools.length, label:nativePython ? "配置本机 Python" : controls[id]}));
+    h(ConfigureAction, {id, writable, doctor:environment.doctor, view:environment.view, secondary:!!tools.length, label:nativePython ? "配置本机 Python" : controls[id]}));
 }
 
 function toolHint(check,tools) {
@@ -716,9 +745,9 @@ function toolHint(check,tools) {
     (tools.includes("typst") ? "Typst 安装到工作台专用 Python 环境。" : "") + "安装后自动检测。";
 }
 
-function guidance(check,container,view,nativePython,tools) {
+function guidance(check,doctor,view,nativePython,tools) {
   if (check.id==="docker" && view.snapshot().image) return null;
-  return h("p", null, nativePython ? pythonSetup : tools.length ? toolHint(check,tools) : describe(check,container));
+  return h("p", null, nativePython ? pythonSetup : tools.length ? toolHint(check,tools) : describe(check,doctor));
 }
 
 function DockerSteps({check,image}) {
@@ -744,7 +773,7 @@ function EnvironmentDetails({check, environment, onManageModels, writable}) {
     h("strong", null, check.label),
     check.id==="docker" && !container ? h(DockerSteps,{check,image:environment.view.snapshot().image}) : h(Measurements,{check,container}),
     container && h(SandboxStatus, {check}),
-    guidance(check,container,environment.view,nativePython,tools),
+    guidance(check,doctor,environment.view,nativePython,tools),
     typstTarget && !tools.includes("typst") && h(TypstSetup,{key:typstTarget,name:typstTarget,view:environment.view}),
     h(EnvironmentActions,{check,environment,container,onManageModels,writable,nativePython,tools,missing}));
 }

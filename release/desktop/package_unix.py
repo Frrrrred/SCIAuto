@@ -149,7 +149,27 @@ def linux(runtime: Path, out: Path) -> None:
         )
 
 
-def mac(runtime: Path, out: Path, sign: str | None) -> None:
+def _mac_icon(resources: Path, temp: Path) -> None:
+    """Use the same embedded PNG artwork as the desktop and the web app."""
+    import struct
+
+    ico = (HERE.parent / "SCIAutoTray.ico").read_bytes()
+    count = struct.unpack_from("<H", ico, 4)[0]
+    size, offset = struct.unpack_from("<II", ico, 6 + 16 * (count - 1) + 8)
+    artwork = temp / "SCIAuto.png"
+    artwork.write_bytes(ico[offset:offset + size])
+    icons = temp / "SCIAuto.iconset"
+    icons.mkdir()
+    for points in (16, 32, 128, 256, 512):
+        for scale in (1, 2):
+            suffix = "@2x" if scale == 2 else ""
+            target = icons / f"icon_{points}x{points}{suffix}.png"
+            subprocess.run(["sips", "-Z", str(points * scale), artwork, "--out", target],
+                           stdout=subprocess.DEVNULL, check=True)
+    subprocess.run(["iconutil", "-c", "icns", icons, "-o", resources / "SCIAuto.icns"], check=True)
+
+
+def mac(runtime: Path, out: Path, sign: str | None, *, python_dir: Path | None = None) -> None:
     if sys.platform != "darwin" or os.uname().machine != "arm64":
         raise SystemExit("Build the macOS disk image on an Apple Silicon Mac.")
     with tempfile.TemporaryDirectory() as tmp:
@@ -159,11 +179,15 @@ def mac(runtime: Path, out: Path, sign: str | None) -> None:
         version = stage(runtime, contents / "Resources", "arm64")
         exe = contents / "MacOS/SCIAuto"
         exe.parent.mkdir(parents=True, exist_ok=True)
-        exe.write_text(
-            '#!/bin/sh\nroot=$(CDPATH= cd -- "$(dirname -- "$0")/../Resources" && pwd)\nexec "$root/launch.sh" "$@"\n',
-            "utf8",
-        )
-        exe.chmod(0o755)
+        resources = contents / "Resources"
+        if python_dir is not None:
+            if not (python_dir / "bin/python3").is_file():
+                raise ValueError("Missing macOS Python executable")
+            shutil.copytree(python_dir, resources / "python", symlinks=True)
+        _mac_icon(resources, Path(tmp))
+        subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-O", "-target", "arm64-apple-macos13.0",
+                        "-framework", "Cocoa", "-framework", "WebKit", HERE / "macos/SCIAuto.swift",
+                        "-o", exe], check=True)
         with (contents / "Info.plist").open("wb") as f:
             plistlib.dump(
                 dict(
@@ -171,6 +195,10 @@ def mac(runtime: Path, out: Path, sign: str | None) -> None:
                     CFBundleName="SCIAuto",
                     CFBundleDisplayName="SCIAuto",
                     CFBundleExecutable="SCIAuto",
+                    CFBundleIconFile="SCIAuto.icns",
+                    CFBundleDevelopmentRegion="zh-Hans",
+                    NSHighResolutionCapable=True,
+                    NSAppTransportSecurity={"NSAllowsLocalNetworking": True},
                     CFBundlePackageType="APPL",
                     CFBundleShortVersionString=version,
                     CFBundleVersion=version,
@@ -180,7 +208,10 @@ def mac(runtime: Path, out: Path, sign: str | None) -> None:
             )
         if sign:
             subprocess.run(["codesign", "--force", "--options", "runtime", "--timestamp", "--sign", sign, str(app)], check=True)
-            subprocess.run(["codesign", "--verify", "--strict", str(app)], check=True)
+        else:
+            # Local integrity signature only. Do not claim Developer ID or notarization.
+            subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
+        subprocess.run(["codesign", "--verify", "--strict", str(app)], check=True)
         (staging / "Applications").symlink_to("/Applications")
         dmg = out / ("SCIAuto-" + version + "-macos-arm64.dmg")
         subprocess.run(

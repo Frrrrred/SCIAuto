@@ -259,21 +259,53 @@ def _installed_windows_tool(name: str) -> str | None:
     return None
 
 
+_MACOS_ROOT = Path("/")
+_MACOS_BINS = {
+    "Rscript": "Library/Frameworks/R.framework/Resources/bin",
+    "R": "Library/Frameworks/R.framework/Resources/bin",
+    "xelatex": "Library/TeX/texbin",
+    "docker": "Applications/Docker.app/Contents/Resources/bin",
+}
+
+
+def _macos_tool_dirs(name: str):
+    """Finder does not source the user's terminal profile. Keep package-manager symlinks intact."""
+    yield _MACOS_ROOT / _MACOS_BINS[name]
+    if name == "docker":
+        yield Path.home() / _MACOS_BINS[name]
+    elif name == "xelatex":
+        yield Path.home() / "Library/TinyTeX/bin/universal-darwin"
+    yield _MACOS_ROOT / "opt/homebrew/bin"
+    yield _MACOS_ROOT / "usr/local/bin"
+
+
+def _installed_desktop_tool(name: str) -> str | None:
+    if sys.platform != "darwin":
+        return _installed_windows_tool(name)
+    if name not in _MACOS_BINS or os.environ.get("SCIAUTO_CONTAINER_MODE", "").strip() == "1":
+        return None
+    for directory in _macos_tool_dirs(name):
+        path = directory / name
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
+
+
 def find_tool(name: str) -> str | None:
     """A newly installed desktop tool may be absent from the running process's PATH."""
-    return shutil.which(name) or _installed_windows_tool(name)
+    return shutil.which(name) or _installed_desktop_tool(name)
 
 
 def docker_command() -> str:
-    if sys.platform == "win32" and not shutil.which("docker"):
-        return _installed_windows_tool("docker") or "docker"
+    if sys.platform in {"win32", "darwin"} and not shutil.which("docker"):
+        return _installed_desktop_tool("docker") or "docker"
     return "docker"
 
 
 def extend_typesetter_path(env: dict[str, str]) -> None:
-    if sys.platform == "win32" and not shutil.which("xelatex"):
-        tex = _installed_windows_tool("xelatex")
-        if tex:
+    if sys.platform in {"win32", "darwin"} and not shutil.which("xelatex"):
+        tex = _installed_desktop_tool("xelatex")
+        if tex and str(Path(tex).parent) not in env.get("PATH", "").split(os.pathsep):
             env["PATH"] = os.pathsep.join(filter(None, (env.get("PATH"), str(Path(tex).parent))))
 
 
@@ -317,7 +349,8 @@ def resolve_container_cli(
             }
         return {"cli": tokens, "binary": tokens[0], "endpoint": None, "source": "env:SCIAUTO_CONTAINER_CLI"}
 
-    if which_fn is None and eff_os == "nt":
+    desktop = (eff_env.get("SCIAUTO_CONTAINER_MODE") or "").strip() != "1"
+    if which_fn is None and desktop and (eff_os == "nt" or sys.platform == "darwin"):
         which = find_tool
     for bin_name in ("docker", "podman"):
         found = which(bin_name)

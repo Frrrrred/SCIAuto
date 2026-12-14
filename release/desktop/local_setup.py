@@ -311,11 +311,15 @@ def _desktop_data_dir(*, xdg_name: str) -> Path:
 
 
 def default_venv_dir(state_dir: Path | None = None) -> Path:
+    if sys.platform == "darwin" and state_dir is not None:
+        return state_dir / "venv"
     root = state_dir.parent if state_dir is not None else _desktop_data_dir(xdg_name="sciauto")
     return root / "venv"
 
 
 def default_projects_dir(state_dir: Path | None = None) -> Path:
+    if sys.platform == "darwin" and state_dir is not None:
+        return state_dir / "projects"
     return _desktop_data_dir(xdg_name="SCIAuto") / "projects"
 
 

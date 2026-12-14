@@ -1,0 +1,144 @@
+"""Validate a downloaded DMG on a real Apple Silicon runner without touching the user's library."""
+from contextlib import contextmanager
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+from urllib.request import Request
+
+from release.smoke_installed import HTTP, project_roundtrip
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def run(*args, **options):
+    return subprocess.run(args, check=True, timeout=180, **options)
+
+
+def install(dmg, mount, applications):
+    run("hdiutil", "verify", dmg, stdout=subprocess.DEVNULL)
+    run("hdiutil", "attach", dmg, "-readonly", "-nobrowse", "-mountpoint", mount)
+    try:
+        require((mount / "Applications").readlink() == Path("/Applications"), "Missing Applications shortcut")
+        app = applications / "SCIAuto.app"
+        run("ditto", mount / "SCIAuto.app", app)
+    finally:
+        run("hdiutil", "detach", mount)
+    run("codesign", "--verify", "--strict", app)
+    return app / "Contents"
+
+
+def fixture_env(home, state):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = str(sock.getsockname()[1])
+    # The hosted runner has development tools installed; exclude their Python from the launcher.
+    return dict(HOME=str(home), TMPDIR=str(home) + "/", PATH="/usr/bin:/bin:/usr/sbin:/sbin",
+                LANG="en_US.UTF-8", SCIAUTO_DESKTOP_STATE=str(state), SCIAUTO_WEB_PORT=port,
+                SCIAUTO_BUILD_CACHE=str(home / "cache"), SCIAUTO_RENDERER_DIR=str(home / "obsolete"),
+                PIP_NO_INDEX="1")
+
+
+@contextmanager
+def workbench(launcher, env, state):
+    try:
+        run(launcher, "--check", env=env, cwd=state.parent, stdout=subprocess.DEVNULL)
+        url = (state / "browser-url").read_text().strip()
+        parsed = urlsplit(url)
+        require(parsed.hostname == "127.0.0.1" and parsed.fragment and
+                parsed.port == int(env["SCIAUTO_WEB_PORT"]), "Invalid private workbench address")
+        yield url
+    finally:
+        run(launcher, "--stop", env=env, cwd=state.parent)
+        require(not (state / "browser-url").exists() and not (state / "local-server.json").exists(),
+                "Shutdown left an active service record")
+
+
+def check_project(url, project):
+    parsed = urlsplit(url)
+    origin = f"http://127.0.0.1:{parsed.port}"
+    request = Request(origin + "/local/projects", b"{}", {"Origin": origin,
+                      "Authorization": "Bearer " + parsed.fragment, "Content-Type": "application/json"})
+    with HTTP.open(request, timeout=30) as response:
+        projects = json.load(response)
+    require(any(row["id"] == project for row in projects), "Project not found after reinstall")
+
+
+def check_profile(state, resources, env, commit):
+    profile = json.loads((state / "setup-profile.json").read_bytes())
+    base = Path(profile["basePython"]).resolve()
+    require(base.is_relative_to(resources.resolve() / "python"), "Used an external Python")
+    require(profile["applicationCommit"] == commit, "Unexpected build identity")
+    for field in ("venvDir", "projectsDir"):
+        require(Path(profile[field]).resolve().is_relative_to(state.resolve()), "Data outside app state")
+    probe = "import platform,pypdf,sqlite3,tzdata;print(platform.machine(),pypdf.__version__,tzdata.__version__)"
+    result = run(profile["venvPython"], "-IBc", probe, cwd=state, env=env, capture_output=True, text=True)
+    require(result.stdout.strip() == "arm64 5.9.0 2026.6", "Bundled desktop tools unavailable")
+
+
+def verify(dmg, home, commit):
+    apps = home / "Applications"
+    apps.mkdir()
+    state = home / "Library/Application Support/SCIAuto"
+    state.parent.mkdir(parents=True)
+    env = fixture_env(home, state)
+    contents = install(dmg, home / "mounted", apps)
+    resources = contents / "Resources"
+    exe = contents / "MacOS/SCIAuto"
+    meta = plistlib.loads((contents / "Info.plist").read_bytes())
+    require(meta["CFBundleShortVersionString"] == "1.0.0", "Incorrect version")
+    require(run("lipo", "-archs", exe, capture_output=True, text=True).stdout.strip() == "arm64",
+            "Incorrect native architecture")
+    print("Mounted DMG, copied to Applications, detached and verified arm64 app", flush=True)
+    try:
+        native = run(exe, "--mac-smoke", cwd=home, env=env, text=True, stdout=subprocess.PIPE)
+        require("SCIAUTO_MAC_UI_OK" in native.stdout.splitlines(), "WebKit did not render the workbench")
+        require(not (state / "local-server.json").exists(), "App did not stop service on exit")
+        check_profile(state, resources, env, commit)
+        print("Native WebKit, authenticated RPC, bundled Python and shutdown passed", flush=True)
+        with workbench(resources / "launch.sh", env, state) as url:
+            project = project_roundtrip(url)
+        # Replace only this temporary copy of the app. The user library must be retained.
+        contents.parent.rename(home / "first copy.app")
+        install(dmg, home / "mounted", apps)
+        with workbench(resources / "launch.sh", env, state) as url:
+            check_project(url, project)
+        run("codesign", "--verify", "--strict", contents.parent)
+        print("Project and conversation created, project recovered after reinstall", flush=True)
+    except Exception:
+        for name in ("startup.log", "workbench.log"):
+            path = state / name
+            if path.is_file():
+                for line in path.read_text(errors="replace").splitlines()[-22:]:
+                    if "http" not in line and "Traceback" not in line and "{" not in line and "#" not in line:
+                        print(line[:240], file=sys.stderr)
+        raise
+    return dict(macOS=platform.mac_ver()[0], architecture=platform.machine(), commit=commit,
+                nativeWindow=True, embeddedPython=True, offlineInstall=True, projectAfterReinstall=True)
+
+
+def main(dist, commit):
+    require(sys.platform == "darwin" and platform.machine() == "arm64", "Apple Silicon required")
+    image, = dist.glob("*.dmg")
+    with image.open("rb") as stream:
+        sha = file_digest(stream, "sha256").hexdigest()
+    require((dist / "SHA256SUMS").read_text().strip() == f"{sha}  {image.name}", "DMG hash mismatch")
+    with TemporaryDirectory(prefix="SCIAuto 验收 ") as temp:
+        receipt = verify(image, Path(temp).resolve(), commit)
+    receipt["sha256"] = sha
+    (dist / "macOS-test.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps(receipt))
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]).resolve(), sys.argv[2])
