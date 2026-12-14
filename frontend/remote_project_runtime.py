@@ -447,7 +447,7 @@ def main():
     except GrantDenied as exc:
         reply = {"error": "access-denied", "generation": exc.generation, "intent": req["intent"], "host": socket.gethostname(),
                  "credentialTag": digest(req["credential"].encode("ascii"))[:16]}
-    except (ValueError, OSError, KeyError, sqlite3.Error, TypeError) as exc:
+    except (ValueError, OSError, KeyError, sqlite3.Error, TypeError, subprocess.TimeoutExpired) as exc:
         reply = {"error": "invalid-project-or-task", "kind": type(exc).__name__}
         if isinstance(exc,ValueError) and isinstance(req,dict) and str(req.get("op","")).startswith("gpu-"):
             reply["detail"]=str(exc)[:400]

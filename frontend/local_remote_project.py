@@ -20,7 +20,7 @@ from workbench.project import Busy
 from workbench.turns import exists
 from workbench import slurm_observations
 
-LIMIT=64*1024*1024
+LIMIT=16*1024*1024
 SCHEMA="""CREATE TABLE IF NOT EXISTS remote_copies(
     source TEXT NOT NULL, profile TEXT NOT NULL, intent TEXT NOT NULL UNIQUE,
     owner_key TEXT NOT NULL, reader_key TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0,
@@ -64,9 +64,21 @@ def pack(source, db, root, instructions):
     return bundle
 
 
+def endpoint_key(row):
+    return json.dumps([row["user"],row["hostName"].lower(),row["port"]],separators=(",",":"))
+
+
+def copy_history(db,project,row):
+    # Keep interrupted transfers discoverable. Opening an entry always checks the peer.
+    db.execute(SCHEMA)
+    rows=db.execute("""SELECT source,intent FROM remote_copies WHERE profile=? AND source LIKE ?
+                       ORDER BY rowid DESC""",(endpoint_key(row),project+":%"))
+    return {"items":[{"snapshot":source.split(":",1)[1],"remoteId":intent} for source,intent in rows]}
+
+
 def binding(db, project, row, operation):
     db.execute(SCHEMA)
-    endpoint=json.dumps([row["user"],row["hostName"].lower(),row["port"]],separators=(",",":"))
+    endpoint=endpoint_key(row)
     db.execute("UPDATE remote_copies SET profile=? WHERE source=? AND profile=?", (endpoint,project,row["version"]))
     args=(project,endpoint)
     row=db.execute("SELECT * FROM remote_copies WHERE source=? AND profile=?",args).fetchone()
@@ -104,6 +116,10 @@ def check_reply(op,args,reply):
 
 
 def check_download(op,args,reply):
+    if op.endswith("download-artifact"):
+        path=args.get("artifact")
+        if not path or reply.get("path")!=path or reply.get("name")!=path.split("/")[-1]:
+            raise ValueError("远端返回的文件路径与所选结果不一致")
     if op.endswith("gpu-read") and reply.get("name")!=DOWNLOADS[op]:
         raise ValueError("远端返回的 GPU 产物名称不符")
     role="reader" if op.startswith("reader-") else "owner"
@@ -119,7 +135,7 @@ def check_scope(profile, lease, config, row, source, source_lease, db, record, o
     profile.authorize(config,lease,"manage")
     local_ssh.selected(config,row["alias"],row["version"])
     source.authorize(db,source_lease,"manage")
-    current=binding(config,source.id,row,op)
+    current=binding(config,record["source"],row,op)
     if current!=record:
         raise Busy("工程授权已变化，请刷新")
 
@@ -272,14 +288,26 @@ def slurm_action(library,alias,version,project,chat,op,node,partition,job,passwo
     return remote_action(library,alias,version,project,"gpu-"+op,password,target,chat)
 
 
+def snapshot_target(project,op,target):
+    if not isinstance(target,dict) or "snapshot" not in target:
+        return project,target
+    if op not in ("migrate","list-artifacts","run-command","download-artifact"):
+        raise ValueError("该操作不支持工程快照")
+    options=dict(target)
+    snapshot=options.pop("snapshot")
+    token(snapshot)
+    return project+":"+snapshot,options
+
+
 def remote_action(library,alias,version,project,op,password,target=None,chat=None):
     permitted=(
         op in DOWNLOADS
-        or op in ("migrate","run","run-command","list-artifacts","download-artifact","reader-download-artifact","grant","revoke","gpu-status")
+        or op in ("copy-history","migrate","run","run-command","list-artifacts","download-artifact","reader-download-artifact","grant","revoke","gpu-status")
     )
     if not (permitted or (op=="gpu-submit" and target) or (chat and op in ("gpu-preflight","gpu-cancel"))):
         raise ValueError("未知远端工程操作")
     token(project)
+    source_key,target=snapshot_target(project,op,target)
     if target is not None:
         allowed={
             "run-command":{"command","timeoutSec"}, "download-artifact":{"artifact","path"}, "reader-download-artifact":{"artifact","path"},
@@ -303,7 +331,9 @@ def remote_action(library,alias,version,project,op,password,target=None,chat=Non
         with profile.transaction(write=True) as db:
             profile.authorize(db,lease,"manage")
             row=local_ssh.selected(db,alias,version)
-            record=binding(db,source.id,row,op)
+            if op=="copy-history":
+                return copy_history(db,source.id,row)
+            record=binding(db,source_key,row,op)
         attempt=None
         legacy=op=="gpu-submit" and chat is None
         if legacy:

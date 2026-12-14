@@ -45,6 +45,38 @@ test("verified host opens a login terminal without project upload or local shell
   assert.equal(actions[1].args.password,"fixture");
   assert.ok(!v.calls.some(([k])=>k.startsWith("terminal-")||k==="ssh-project"));
 });
+test("explicit sync, one submission and a verified export use a single snapshot",async t=>{
+  let calls=[],resolve;
+  const queue={enqueueExport:(...a)=>{calls.push(a);return true;},getSnapshot:()=>({rows:[]}),subscribe:()=>()=>{}};
+  const handler=({op,target})=>{
+    const remoteId="b".repeat(32);
+    if(op==="migrate")return {source:"p",remoteId,files:{"a.py":"a".repeat(64),"x.csv":"b".repeat(64)}};
+    if(op==="run-command")return new Promise(done=>{resolve=()=>done({remoteId,command:target.command,exitCode:0,stdout:"ok"});});
+    if(op==="list-artifacts")return {remoteId,artifacts:[{path:"files/x.csv"},{path:"files/mean.csv"},{path:"files/a.py"}]};
+    if(op==="download-artifact")return {remoteId,path:target.artifact,name:"mean.csv",bytes:1,data:"NA==",sha256:"f".repeat(64)};
+  };
+  const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":handler},Hosts,{initialSection:"ssh",downloads:queue});
+  await v.click("认证测试");await v.submit();await v.click("关闭");
+  const actions=()=>v.calls.filter(([k])=>k==="ssh-project").map(([,p])=>p);
+  assert.equal(actions().length,0);
+  await v.click("同步工程");
+  const run=v.btn("提交计算");
+  run.fire("click");run.fire("click");await settle();
+  assert.equal(actions().length,2);
+  assert.deepEqual(actions()[1].target.command,["python3","./a.py"]);
+  resolve();await settle();
+  assert.match(v.box.textContent,/计算完成/);
+  await v.click("取回结果");
+  assert.deepEqual(actions().map(p=>p.op),["migrate","run-command","list-artifacts","download-artifact"]);
+  assert.ok(actions().every(p=>p.target.snapshot===actions()[0].target.snapshot));
+  assert.equal(actions().at(-1).target.artifact,"files/mean.csv");
+  assert.equal(calls[0][0],"mean.csv");
+  v.api["ssh-project"]=()=>({...handler(actions().at(-1)),remoteId:"a".repeat(32)});
+  await v.click("取回结果");
+  assert.equal(calls.length,1);
+  assert.match(v.box.textContent,/副本不符/);
+});
+
 async function screen(t,handlers={},View=Hosts,init={}) {
   const {root,box,find}=mount(t), calls=[];
   const api={

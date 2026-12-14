@@ -10,6 +10,16 @@ import local_ssh_transport as transport
 import remote_project_runtime as peer
 
 
+class ProjectTransport(TestCase):
+    def test_runner_transport_waits_for_the_bounded_command(self):
+        req=dict(op="run-command",intent="a"*32,command=["python3","./analysis.py"],timeoutSec=120)
+        with patch.object(transport,"exchange",return_value=b'{"ok":{"intent":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","exitCode":0}}') as send:
+            transport.project_request({},"",req)
+            self.assertEqual(send.call_args.args[4],150)
+            transport.project_request({},"",dict(req,timeoutSec=100000))
+            self.assertEqual(send.call_args.args[4],3630)
+
+
 class RemoteBridge(TestCase):
     def setUp(self):
         self.root=Path(self.enterContext(TemporaryDirectory()))
@@ -101,6 +111,34 @@ class RemoteBridge(TestCase):
             with self.subTest(key=key),self.assertRaises(ValueError):self.action("gpu-read")
         artifact.write_bytes(b" "*65537)
         with self.assertRaises(ValueError):self.action("gpu-read")
+
+    def test_repeated_sync_keeps_older_results_and_scopes_history(self):
+        def call(op,snapshot=None,**target):
+            if snapshot:
+                target["snapshot"]=snapshot
+            return self.lib.ssh_project("sample",self.profile["version"],self.src["id"],op,"",target)
+        old,new="a"*32,"b"*32
+        first=call("migrate",old)
+        (Path(first["directory"])/"files/summary.csv").write_bytes(b"first")
+        (Path(self.src["workdir"])/"counts.csv").write_bytes(b"new")
+        second=call("migrate",new)
+        self.assertNotEqual(first["remoteId"],second["remoteId"])
+        self.assertEqual([r["snapshot"] for r in call("copy-history")["items"]],[new,old])
+        self.assertNotIn("owner_key",str(call("copy-history")))
+        self.assertEqual(call("download-artifact",old,artifact="files/summary.csv")["sha256"],hashlib.sha256(b"first").hexdigest())
+        self.assertEqual([r["path"] for r in call("list-artifacts",new)["artifacts"]],["files/counts.csv"])
+        with self.assertRaises(ValueError):
+            call("list-artifacts","../invalid")
+        with self.assertRaises(ValueError):
+            call("grant",old)
+
+    def test_integrity_alone_cannot_substitute_a_different_result(self):
+        key="a"*64
+        args=dict(credential=key,expected=0,artifact="files/expected.csv")
+        reply=dict(role="owner",credentialTag=hashlib.sha256(key.encode()).hexdigest()[:16],generation=0,
+                   path="files/other.csv",name="other.csv",bytes=0,data="",sha256=hashlib.sha256(b"").hexdigest())
+        with self.assertRaisesRegex(ValueError,"路径"):
+            bridge.check_download("download-artifact",args,reply)
 
     def test_replay_detects_missing_remote_files(self):
         first=self.action("migrate")

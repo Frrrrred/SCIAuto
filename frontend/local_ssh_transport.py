@@ -171,15 +171,22 @@ def project_request(row,password,request):
         request=dict(request,worker=worker,kernelSha256=hashlib.sha256(KERNEL).hexdigest())
     loader="import sys; r=sys.stdin.buffer; exec(compile(r.read(int(r.readline())), '<SCIAuto>', 'exec'))"
     frame=str(len(program)).encode("ascii")+b"\n"+program+json.dumps(request).encode("ascii")
-    raw=exchange(row,password,"python3 -I -c "+shlex.quote(loader),frame,45)
+    timeout=45
+    if request["op"]=="run-command":
+        timeout=max(45,min(3600,int(request.get("timeoutSec") or 120))+30)
+    raw=exchange(row,password,"python3 -I -c "+shlex.quote(loader),frame,timeout)
     return project_reply(request,raw)
 
 
 def project_error(request,reply):
+    if reply.get("kind")=="TimeoutExpired":
+        return "计算超时，进程已停止。请检查已有文件，长任务建议使用 Slurm。"
+    if request.get("op")=="run-command" and reply.get("kind")=="FileNotFoundError":
+        return "未找到远程运行环境或工程文件，请检查服务器上的解释器和所选副本。"
     if request.get("op")=="gpu-read" and reply.get("kind")=="FileNotFoundError":
         return "未找到远端 GPU 产物或其 Slurm 登记"
     if reply.get("detail"):return "远端工程："+str(reply["detail"])
-    return "远端工程或计数任务未成功："+str(reply.get("kind","unknown"))
+    return "远程工程操作未完成（"+str(reply.get("kind","unknown"))+"）"
 
 
 def project_reply(request,raw):

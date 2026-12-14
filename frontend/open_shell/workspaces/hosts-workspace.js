@@ -23,6 +23,7 @@ import { DownloadPanel, useProjectDownloads } from "../components/project-downlo
 import { ModalDialog } from "../components/modal-dialog.js";
 import { isScientificPreviewFile, ScientificFileViewer } from "../components/science-viewers-open.js";
 import { HostScheduler } from "./host-scheduler.js";
+import { RemoteWorkflow } from "./remote-workflow.js";
 import { SshHostForm, dropSshHost, emptyHost, putSshHost, validHost } from "./connection-fields.js";
 
 const React = react(),
@@ -605,7 +606,7 @@ function HostSession({ project, session, writable = true, request, onNavigateSur
         banner.text,
       ),
 
-    !managing && pid && h(DownloadPanel,{queue}),
+    pid && (!managing || sshHosts.some(sh=>view.auth[sh.version])) && h(DownloadPanel,{queue}),
     !managing && h(
       "section",
       { className: "sciauto-rail-card sciauto-finder-card space-y-2.5" },
@@ -834,6 +835,8 @@ function HostSession({ project, session, writable = true, request, onNavigateSur
         h("strong",{className:"block text-foreground"},"Slurm 作业与队列"),
         h(HostScheduler,{pid,chat:cid,request,writable,busy,hosts:sshHosts,auth:view.auth}))),
 
+    writable && pid && !project.personal && !project.title?.startsWith(".personal-") &&
+      h(RemoteWorkflow,{key:profileScope,hosts:sshHosts,auth:view.auth,project,request,queue}),
     // Reading the terminal inventory may start a local shell. SSH management alone doesn't need it.
     managing && !terminal ? h(Button,{size:"sm",variant:"outline",onClick:()=>view.openTerminal(sshHosts.find(sh=>view.auth[sh.version]))},"打开终端") : h(
       "section",
