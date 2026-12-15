@@ -4,6 +4,7 @@ _SCIAUTO_REPO_ROOT = _sciauto_pathlib.Path(__file__).resolve().parents[2]
 if str(_SCIAUTO_REPO_ROOT) not in _sciauto_sys.path:
     _sciauto_sys.path.insert(0, str(_SCIAUTO_REPO_ROOT))
 from frontend.tests._paths import FRONTEND_DIR as _FE_PATH, REPO_ROOT as _REPO_PATH  # noqa: E402
+from base64 import b64encode
 import json
 from pathlib import Path
 import sys
@@ -25,6 +26,8 @@ from local_backend import Library
 import local_goals
 import local_goal_store
 import local_research_terminal
+
+SYNTHETIC_PDF = b"%PDF-1.7\nSynthetic compilation\n%%EOF\n"
 
 
 class R7AgentEngineTests(unittest.TestCase):
@@ -278,9 +281,9 @@ class R7AgentEngineTests(unittest.TestCase):
         self.assertTrue(passage["ok"])
         self.assertIn("33.7%", json.dumps(passage, ensure_ascii=False))
 
-        with patch(
+        with patch("workbench.container_rpc.can_use_project_sandbox", return_value=False), patch(
             "workbench.research_engine.run",
-            return_value={"ok": True, "pdf": "JVBERi0xLjQK", "synctex": ""},
+            return_value={"ok": True, "pdf": b64encode(SYNTHETIC_PDF).decode(), "synctex": ""},
         ):
             compiled = json.loads(
                 agent_tools.execute_tool(
@@ -290,7 +293,7 @@ class R7AgentEngineTests(unittest.TestCase):
                 )
             )
         self.assertTrue(compiled["ok"])
-        self.assertTrue((self.workdir / "paper.pdf").is_file())
+        self.assertEqual((self.workdir / "paper.pdf").read_bytes(), SYNTHETIC_PDF)
         self.assertEqual(1, len(ctx.manuscripts))
 
     def test_general_goal_runs_open_ended_dag_without_csv_or_secret_prefix(self):
@@ -383,9 +386,11 @@ class R7AgentEngineTests(unittest.TestCase):
 
         def fake_engine_run(method, args):
             captured_pkg.update(args.get("package") or {})
-            return {"ok": True, "pdf": "JVBERi0xLjQK", "sync": ""}
+            return {"ok": True, "pdf": b64encode(SYNTHETIC_PDF).decode(), "sync": ""}
 
-        with patch("workbench.research_engine.run", side_effect=fake_engine_run):
+        with patch("workbench.container_rpc.can_use_project_sandbox", return_value=False), patch(
+            "workbench.research_engine.run", side_effect=fake_engine_run
+        ):
             comp = json.loads(
                 agent_tools.execute_tool(
                     ctx,
