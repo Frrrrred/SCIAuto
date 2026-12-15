@@ -526,45 +526,89 @@ export function agentControls(ctx, state) {
       model,project:curPid,chat:curCid,version:catalog.version,
     } : null, agentMode:model && agentMode==="single" ? "dual" : agentMode});
   }
-  function onSelectTeam(analyst, review) {
+  function selectTeam(choice) {
     if (!writable || !ownsSelection() || !canUseCatalog()) return;
     const primary = sendModel(session, catalog, homeModel);
-    store.patch({teamSelection:analyst ? {
-      analyst,review,primary,project:curPid,chat:curCid,version:catalog.version,
-    } : null});
+    store.patch({teamSelection:choice ? {
+      ...choice,primary,project:curPid,chat:curCid,version:catalog.version,
+    } : null,reviewerSelection:null});
+  }
+  function onSelectTeam(analyst, review) {
+    selectTeam(analyst ? {analyst,review} : null);
+  }
+  function onSelectAdaptive(choice) {
+    selectTeam(choice ? {mode:"adaptive",maxAgents:choice.maxAgents,models:[...choice.models]} : null);
   }
   function onChangeAgentMode(nextMode) {
     const mode = nextMode==="plan" ? "plan" : "research";
-    return saveSessionOptions(ctx,{mode},{agentMode:nextMode,
-      reviewerSelection:nextMode==="dual" ? reviewerSelection : null,
-      teamSelection:nextMode==="multi" ? teamSelection : null});
+    return saveSessionOptions(ctx,{mode},current=>({agentMode:nextMode,
+      reviewerSelection:nextMode==="dual" ? scoped(current.reviewerSelection) : null,
+      teamSelection:nextMode==="multi" ? scoped(current.teamSelection) : null}));
   }
-  return {teamSelection,reviewerSelection,onSelectTeam,onChangeAgentMode,onChangeReviewer,
+  return {teamSelection,reviewerSelection,onSelectTeam,onSelectAdaptive,onChangeAgentMode,onChangeReviewer,
     reviewerModel:agentMode==="multi" ? teamSelection?.review||"" : reviewerSelection?.model||""};
 }
 
+export const ADAPTIVE_LIMITS = [2,3,4];
+export const MAX_EXTRA_MODELS = 8;
+function validTeamScope(team,project,chat,catalog,primary) {
+  return team.project===project && team.chat===chat && team.version===catalog?.version && team.primary===primary;
+}
+
+export function adaptiveWarning(team,project,chat,catalog,primary) {
+  if (!validTeamScope(team,project,chat,catalog,primary))
+    return "会话、主模型或目录有变化，请重新选择本轮组队范围。";
+  const {maxAgents,models}=team;
+  if (!ADAPTIVE_LIMITS.includes(maxAgents) || !Array.isArray(models) || models.length>MAX_EXTRA_MODELS)
+    return "组队上限无效，请重新选择。";
+  const allowed=new Set(catalog?.items?.map(m=>m.id));
+  if (!allowed.delete(primary) || !models.every(id=>allowed.delete(id)))
+    return "候选模型重复或不可用，请重新选择。";
+}
+
+function consumeAdaptive(input,primary,mode,liveTeam) {
+  const {teamSelection:team,store,curPid,curCid,catalog}=input;
+  if (liveTeam!==team || !input.ownsSelection())
+    throw Error("本轮组队授权已失效，请重新选择。");
+  if (mode!=="multi") {
+    store.patch({teamSelection:null});
+    throw Error("自动组队仅适用于多智能体目标，本轮授权已取消。请核对草稿后重新发送。");
+  }
+  const warning=adaptiveWarning(team,curPid,curCid,catalog,primary);
+  if (warning) throw Error(warning);
+  // Consume before the request. Even a lost acknowledgement may mean work has started.
+  store.patch({teamSelection:null});
+  return {mode:"adaptive",maxAgents:team.maxAgents,models:[...team.models]};
+}
+
 function selectedTeam({teamSelection: team, curPid, curCid, catalog}, primary, reviewer) {
-  if (!team) return null;
-  if (team.project !== curPid || team.chat !== curCid || team.version !== catalog.version ||
-      team.primary !== primary || !catalog.items.some(m => m.id === team.analyst))
+  if (!validTeamScope(team,curPid,curCid,catalog,primary) || !catalog.items.some(m => m.id === team.analyst))
     throw Error("会话或模型渠道已改变，请重新选择分析与审校模型。");
   if (!reviewer || reviewer === team.analyst)
     throw Error("请为审校选择不同于主模型和分析模型的独立渠道。");
   return {mode:"team",analyst:team.analyst,model:reviewer};
 }
 
-function turnBody(input, model, prompt, mode) {
-  const {curPid, catalog, decisionPayload, stagedFiles, reviewerModel, agentMode} = input;
+function turnReviewer(input, model, mode) {
+  const {catalog,reviewerModel,agentMode,teamSelection}=input;
   // A dual-mode suggestion is scoped to that turn. A /goal needs an explicit choice
   // before its automatic analysis may send the objective to another model.
   const reviewer = resolveReviewerModel(model, catalog, reviewerModel, mode === "multi" ? mode : agentMode,
     input.reviewerSelection);
-  const team = mode === "multi" && selectedTeam(input, model, reviewer);
+  if (mode==="multi" && teamSelection) return selectedTeam(input,model,reviewer);
   if (reviewerModel && !reviewer) throw Error(REVIEWER_UNAVAILABLE);
+  return reviewer ? {mode:"model",model:reviewer} : null;
+}
+
+function turnBody(input, model, prompt, mode) {
+  const {curPid,catalog,decisionPayload,stagedFiles}=input;
+  const liveTeam=input.store.getSnapshot?.().teamSelection;
+  const adaptive=input.teamSelection?.mode==="adaptive" || liveTeam?.mode==="adaptive";
+  const reviewer=!decisionPayload && adaptive ? consumeAdaptive(input,model,mode,liveTeam) : turnReviewer(input,model,mode);
   return {
     project: curPid, version: catalog.version, model, prompt,
     files: decisionPayload ? [] : stagedFiles.map(file => file.ref),
-    ...(reviewer && { reviewer: team || { mode: "model", model: reviewer } }),
+    ...(reviewer && {reviewer}),
   };
 }
 

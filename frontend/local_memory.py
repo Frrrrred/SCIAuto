@@ -3,7 +3,8 @@ import json
 import time
 from uuid import uuid4
 
-from workbench import turns
+from workbench import knowledge_history, memory_policy, turns
+from workbench.project import Busy
 import local_subagents as profiles
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS project_memory(
@@ -28,23 +29,22 @@ def record(row):
                                        "mtimeMs":row["modified"], "hasFrontmatter":True}
 
 
-def listing(project, lease, *, db=None, approved_fabric_entries=None, versions_for=None):
-    """With versions_for, recheck visible versions without reloading note bodies."""
-    def read_notes(tx):
-        if not turns.exists(tx, "project_memory"):
-            return []
-        if versions_for is not None:
-            return [dict(row) for row in tx.execute("SELECT filename,version FROM project_memory")
-                    if row["filename"] in versions_for]
-        return [record(row) for row in tx.execute("SELECT * FROM project_memory ORDER BY modified DESC, filename")]
-
-    if db is not None:
-        entries = read_notes(db)
+def _read_notes(tx, versions_for):
+    entries = []
+    if turns.exists(tx, "project_memory"):
+        if versions_for is None:
+            entries = [record(row) for row in tx.execute("SELECT * FROM project_memory ORDER BY modified DESC, filename")]
+        else:
+            entries = [dict(row) for row in tx.execute("SELECT filename,version FROM project_memory")
+                       if row["filename"] in versions_for]
+    if versions_for is None:
+        entries.extend(record(memory_policy.synthesis_row(card)) for card in knowledge_history.active(tx))
     else:
-        with project.transaction() as tx:
-            project.authorize(tx, lease)
-            entries = read_notes(tx)
-    from workbench import memory_policy
+        entries.extend(knowledge_history.active_versions(tx, versions_for))
+    return entries
+
+
+def _approved_fabric(project, lease, approved_fabric_entries, recheck):
     if lease.role in ("owner","editor") and (project.control/"on_demand_memory.jsonl").is_file():
         from workbench.memory_fabric import MemoryFabric
         from workbench.event_log import get_workspace_guard_lock
@@ -52,21 +52,39 @@ def listing(project, lease, *, db=None, approved_fabric_entries=None, versions_f
             project.check(lease,"write")
             MemoryFabric(project.path).migrate_legacy_memories()
             approved_fabric_entries = None
-    fabric = None
-    if approved_fabric_entries is None:
-        fabric = memory_policy.workspace_fabric(project.path)
-        approved_fabric_entries = fabric.list_entries(review_state="approved", auto_refresh=True) if fabric else ()
+    if approved_fabric_entries is not None:
+        return approved_fabric_entries
+    fabric = memory_policy.workspace_fabric(project.path)
+    if not fabric:
+        return ()
+    rows = fabric.list_entries(review_state="approved", auto_refresh=True)
+    if recheck:
+        project.check(lease)
+    return rows
+
+
+def _fabric_entries(approved_fabric_entries, versions_for):
     for item in approved_fabric_entries:
         if (item.get("provenance") or {}).get("_legacyFilename"):
             continue
         if versions_for is None:
-            entries.append(record(memory_policy.fabric_row(item)))
+            yield record(memory_policy.fabric_row(item))
         else:
             version = memory_policy.fabric_version(item)
             if version["filename"] in versions_for:
-                entries.append(version)
-    if fabric and db is None:
-        project.check(lease)
+                yield version
+
+
+def listing(project, lease, *, db=None, approved_fabric_entries=None, versions_for=None):
+    """With versions_for, recheck visible versions without reloading note bodies."""
+    if db is not None:
+        entries = _read_notes(db, versions_for)
+    else:
+        with project.transaction() as tx:
+            project.authorize(tx, lease)
+            entries = _read_notes(tx, versions_for)
+    approved = _approved_fabric(project, lease, approved_fabric_entries, recheck=db is None)
+    entries.extend(_fabric_entries(approved, versions_for))
     return {"entries":entries,"canWrite":lease.role in ("owner","editor")}
 
 
@@ -80,6 +98,8 @@ def save(project,lease,filename,version,fields):
         db.execute(SCHEMA)
         if filename is None and version is None:
             filename=uuid4().hex
+            if knowledge_history.exists(db, filename):
+                raise Busy("记忆标识已占用，请重试")
             db.execute("INSERT INTO project_memory VALUES(?,?,?,?)",(filename,fresh,now,encoded))
         else:
             profiles.token(filename)

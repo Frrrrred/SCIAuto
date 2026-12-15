@@ -1,11 +1,29 @@
-"""One read-only first wave for explicit teams or unambiguous parallel research goals."""
-import re
+"""One read-only first wave, bound to this goal's model selection and grant."""
 
-from workbench import goal_plan, models
+from workbench import goal_plan, model_catalog, models
 from workbench.parallel_subagents import reviewer_policy
 
 
+def _adaptive_selection(value, primary):
+    if set(value) != {"mode", "models", "maxAgents"}:
+        raise ValueError("请指定本轮候选模型与并行上限")
+    pool, limit = value["models"], value["maxAgents"]
+    if type(limit) is not int or not 2 <= limit <= 4:
+        raise ValueError("并行上限应为 2 至 4")
+    if not isinstance(pool,list) or len(pool) > 8:
+        raise ValueError("最多可指定八个额外候选模型")
+    seen = {primary}
+    for model in pool:
+        reviewer_policy({"mode":"model", "model":model})
+        if model != model.strip() or model in seen:
+            raise ValueError("请移除重复模型、主模型或无效的模型名称")
+        seen.add(model)
+    return {"mode":"adaptive", "models":list(pool), "maxAgents":limit}
+
+
 def selection(value, primary):
+    if isinstance(value, dict) and value.get("mode") == "adaptive":
+        return _adaptive_selection(value, primary)
     if not isinstance(value, dict) or value.get("mode") != "team":
         return reviewer_policy(value)
     if set(value) != {"mode", "analyst", "model"}:
@@ -27,105 +45,130 @@ REQUEST_LIMIT = 80
 
 
 def routes_match(state, catalogue, requested):
-    saved = state.get("teamRoutes")
-    return saved is None or (requested in saved and saved == _routes(catalogue, saved))
+    saved = state.get("teamRoutes", state.get("adaptiveRoutes"))
+    if saved is None:
+        return not (state.get("adaptive") or state.get("teamMembers"))
+    return requested in saved and saved == _routes(catalogue, saved)
 
 
 def dispatch_error(state, step, catalogue, model):
     if not routes_match(state, catalogue, model):
         return CHANGED
     if "teamRoutes" in state and step["id"] == "team":
-        if state.get("reviewRequests", 0) + 2 > REQUEST_LIMIT:
-            return "独立分析与审校需要两次请求，剩余额度不足"
+        tasks = step["args"].get("tasks", [])
+        if step["tool"] != "sciauto_delegate_parallel" or not goal_plan.team_matches(state, tasks):
+            return "协作角色与已确认的计划不符"
+        if state.get("reviewRequests", 0) + len(tasks) > REQUEST_LIMIT:
+            return f"并行任务需要 {len(tasks)} 次请求，剩余额度不足"
         if state["requests"] >= state["spec"]["maxRequests"]:
             return "主模型综合请求额度不足"
     return ""
 
 
-def incomplete(state):
-    return "teamRoutes" in state and ("team" not in state["done"] or len(state.get("teamOpinions", [])) != 2)
+incomplete = goal_plan.team_incomplete
 
 
-_PARALLEL = re.compile(
-    r"(?:并行|分头|两路|多智能体|专家组).{0,16}(?:核查|核对|检查|审查|审阅|复核|分析|评估|比较|验证|审校)"
-    r"|\b(?:review|check|assess|audit|analyze)\b.{0,100}\bin parallel\b"
-    r"|\bparallel(?:ly)?\s+(?:reviews?|checks?|assessments?|audits?|analyses)\b", re.I)
-_HOLD = re.compile(
-    r"(?:不|别|禁止|无需|勿|拒绝|避免).{0,16}(?:并行|同时|分头|两路|分别|智能体|专家组|委派|分派|调用|模型|子任务)"
-    r"|(?:单|一个)(?:智能体|模型)|只用主|仅由主|串行|依次|顺序|先.{0,100}再|然后|之后|根据.{0,20}结果|如何|怎么|翻译|解释|[?？]"
-    r"|预算|费用|花费|收费|付费|免费|额外|成本|开销|限次|额度|限额|计费|次请求|次调用"
-    r"|(?:仅|只|限|至多|最多|不超过|控制).{0,14}(?:次|请求|调用|轮|条|模型)"
-    r"|\b(?:no|not|don't|never|without|sequentially|single.agent|then|how|explain|translate)\b"
-    r"|\b(?:budgets?|costs?|expenses?|charges?|fees?|spend|paid|free|quota|tokens?|requests?|calls?|once)\b"
-    r"|\b(?:one|single|1)[ -](?:model|agent|round|turn|pass)\b", re.I)
-_TOPICS = (
-    (r"实验设计|实验方法|研究设计|方法学|\bmethods?\b|study design", "实验设计", "比较对照条件、混杂因素和抽样偏差"),
-    (r"统计|效应量|显著性|\bstatistic\w*\b", "定量分析", "检查统计假设、效应量和不确定性"),
-    (r"数据质量|缺失值|异常值|数据完整性|data quality|missing values", "数据质量", "检查缺失、异常及样本排除条件"),
-    (r"图表|图件|绘图|作图|可视化|\b(?:figures?|plots?|charts?)\b", "图件", "核对图例、坐标单位、样本量和误差展示"),
-    (r"文献|引用|引文|\b(?:citations?|references?|literature)\b", "文献证据", "核对主张、来源与可能的反证"),
-    (r"复现|可重复|reproducib", "可复现性", "检查数据版本、参数、随机种子和运行环境"),
-    (r"论文(?!的|中)|行文|写作|\bmanuscript\b", "论文结构", "核对论证层次、结论边界与证据衔接"),
-)
-
-
-def _topics(objective):
-    # Ignore quoted text or pasted material after the opening instruction.
-    first = re.match(r'[^\n。！？!?"“「]*', objective).group()
-    if _HOLD.search(objective) or not _PARALLEL.search(first):
-        return None
-    matches = [(hit, (title, focus)) for pattern, title, focus in _TOPICS
-               if (hit := re.search(pattern, first, re.I))]
-    if len(matches) != 2:
-        return None
-    (left, analysis), (right, review) = sorted(matches, key=lambda match: match[0].start())
-    if re.search(r"[和与及、，,；;]|\band\b", first[left.end():right.start()], re.I):
-        return analysis, review
-    return None
-
-
-def _first_wave(state, roles, reason, catalogue):
+def _first_wave(state, members, reason, catalogue):
     tasks = []
-    for role, model, instruction in roles:
-        reviewer_policy({"mode":"model", "model":model}, catalogue)
-        tasks.append({"role":role, "model":model, "data_access_level":"none", "max_rounds":1,
+    for member in members:
+        reviewer_policy({"mode":"model", "model":member["model"]}, catalogue)
+        tasks.append({"role":member["role"], "model":member["model"], "data_access_level":"none", "max_rounds":1,
                       "system_prompt":"仅根据本次目标独立作答。没有工程文件访问权，不能假设已核查数据。",
-                      "objective":f"{instruction}\n{state['objective']}"})
-    routes = _routes(catalogue, {state["model"], *(t["model"] for t in tasks)})
+                      "objective":f"{member['instruction']}\n{state['objective']}"})
+    channels = {m["model"] for m in members}
+    routes = _routes(catalogue, channels | {state["model"]})
     state["teamRoutes"] = routes
-    state["teamMembers"] = [{"role":t["role"], "model":t["model"], "label":routes[t["model"]][0]} for t in tasks]
+    state["teamMembers"] = [{"role":m["role"], "model":m["model"], "label":routes[m["model"]][0],
+                             "reason":m.get("reason","")} for m in members]
     state["teamReason"] = reason
-    state["teamSameModel"] = tasks[0]["model"] == tasks[1]["model"]
+    state["teamSameModel"] = len({model_catalog.normalize_model_identity(mid) for mid in channels}) == 1
     title = "与".join(t["role"] for t in tasks) if reason else "独立分析与审校"
     state["tasks"]["team"] = {"title":title, "after":[]}
     state["pending"] = [{"id":"team", "tool":"sciauto_delegate_parallel", "args":{"tasks":tasks}}]
-    return {"mode":"model", "model":tasks[1]["model"]}
 
 
 def _general_agent(state):
     return goal_plan.agent_mode(state) and not (state["spec"].get("contract") or state["spec"].get("researchAction"))
 
 
+def _planned(state, catalogue, pool, limit, *, explicit_only):
+    from workbench import team_planner
+    primary = state["model"]
+    plan = team_planner.plan(state["objective"], primary, catalogue, list(pool), limit, explicit_only=explicit_only)
+    if plan is None:
+        return None
+    members = plan["members"]
+    if not 2 <= len(members) <= limit or len({m["role"] for m in members}) != len(members):
+        raise ValueError("协作计划超出人数上限或角色重复")
+    if any(m["model"] not in {primary,*pool} for m in members):
+        raise models.ChoiceError("协作计划使用了本轮未选择的模型")
+    _first_wave(state, members, plan["reason"], catalogue)
+    return plan
+
+
+def _adaptive(state, policy, catalogue, reviewer_explicit):
+    if not reviewer_explicit:
+        raise ValueError("请为本次目标重新确认自适应候选模型")
+    pool, limit = policy["models"], policy["maxAgents"]
+    primary = {"mode":"model", "model":state["model"]}
+    for model in pool:
+        reviewer_policy({"mode":"model", "model":model}, catalogue)
+    general = _general_agent(state)
+    plan = _planned(state, catalogue, pool, limit, explicit_only=False) if general else None
+    if plan:
+        detail = {"complexity":plan["complexity"], "reason":plan["reason"]}
+    else:
+        state["adaptiveRoutes"] = _routes(catalogue, {state["model"]})
+        detail = ({"complexity":"单项任务", "reason":"未识别出适合独立并行的任务，保留主模型处理。"} if general else
+                  {"complexity":"专项流程", "reason":"按专项流程执行已有核验，不增加并行分工。"})
+    state["adaptive"] = {**detail, "maxAgents":limit}
+    return primary
+
+
 def configure(state, policy, catalogue, *, reviewer_explicit):
-    """An automatic wave never acquires another account from a previous turn."""
-    generic = _general_agent(state)
+    """A goal can only spend another channel's quota with a choice made this turn."""
+    if policy["mode"] == "adaptive":
+        return _adaptive(state, policy, catalogue, reviewer_explicit)
     if policy["mode"] == "team":
-        if not generic:
+        if not _general_agent(state):
             raise ValueError("专项工作流自带核验流程，请关闭指定并行分析后再发送")
-        return _first_wave(state, (
-            ("独立分析", policy["analyst"], "提出可实施的解决方案，区分已知事实与假设。"),
-            ("独立审校", policy["model"], "独立检查前提、反例、证据缺口和可验证条件。"),
-        ), "", catalogue)
-    policy = reviewer_policy(policy)
-    topics = _topics(state["objective"]) if generic and policy["mode"] != "off" else None
-    if not topics:
-        return reviewer_policy(policy, catalogue)
-    (first, analysis), (second, review) = topics
-    reviewer = policy["model"] if reviewer_explicit and policy["mode"] == "model" else state["model"]
-    return _first_wave(state, (
-        (f"{first}研判", state["model"], f"仅处理{first}，{analysis}。说明仍需哪些证据。"),
-        (f"{second}核验", reviewer, f"仅处理{second}，{review}。列出局限和待验证事项。"),
-    ), f"目标明确要求并行核对{first}与{second}，两路仅读取目标描述。", catalogue)
+        _first_wave(state, [
+            dict(role="独立分析", model=policy["analyst"], instruction="提出可实施的解决方案，区分已知事实与假设。"),
+            dict(role="独立审校", model=policy["model"], instruction="独立检查前提、反例、证据缺口和可验证条件。"),
+        ], "", catalogue)
+        return {"mode":"model", "model":policy["model"]}
+    return _optional_pair(state, reviewer_policy(policy), catalogue, reviewer_explicit)
+
+
+def _optional_pair(state, policy, catalogue, reviewer_explicit):
+    if _general_agent(state) and policy["mode"] != "off":
+        pool = [policy["model"]] if reviewer_explicit and policy["mode"] == "model" else []
+        plan = _planned(state, catalogue, pool, 2, explicit_only=True)
+        if plan:
+            return {"mode":"model", "model":plan["members"][1]["model"]}
+    return reviewer_policy(policy, catalogue)
+
+
+def reserve_child(state, step, model, call_id):
+    used = state.get("reviewRequests",0)
+    if used >= REQUEST_LIMIT:
+        raise ValueError("独立评审请求额度已用尽")
+    if state.get("adaptive") and _general_agent(state):
+        from workbench.parallel_subagents import current_lane
+        lane = current_lane.get()
+        members = {m["role"]:m["model"] for m in state.get("teamMembers",[])}
+        if step["id"] != "team" or not lane or members.get(lane[2]) != model:
+            raise PermissionError("本轮只允许已确认的首批协作任务")
+        submitted = state.setdefault("teamSubmitted", {})
+        if submitted.get(lane[2]) == call_id:
+            raise PermissionError("该角色已发起过本次请求")
+        submitted[lane[2]] = call_id
+    state["reviewRequests"] = used + 1
+
+
+def _completed(row, target):
+    return (row.get("ok") and isinstance(row.get("summary"),str) and row["summary"].strip()
+            and row.get("model") == target["model"] and row.get("role") == target["role"])
 
 
 def collect(state, step, result):
@@ -134,9 +177,8 @@ def collect(state, step, result):
     rows = result.get("results", [])
     expected = state["teamRoutes"]
     targets = step["args"]["tasks"]
-    if (len(rows) != 2 or any(not row.get("ok") or not row.get("summary")
-                              or row.get("model") != target["model"] or row.get("role") != target["role"]
-                              for row, target in zip(rows, targets))):
+    if (not goal_plan.team_matches(state, rows) or len(rows) != len(targets)
+            or not all(_completed(row,target) for row,target in zip(rows,targets))):
         result.update(ok=False, error="并行分析或审校未按指定模型完成")
         return
     state["teamOpinions"] = [

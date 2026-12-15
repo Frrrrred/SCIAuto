@@ -50,24 +50,38 @@ def propose(library, choice, program, annotation, guard):
     return response(stop,blocks,model,receipt)
 
 
-def side_answer(library,project,lease,jobs,chat,model_id,label,messages,system):
+def side_answer(library,project,lease,jobs,chat,model_id,label,messages,system,*,memory_sources=()):
     from uuid import uuid4
-    from workbench import request_scope
+    from workbench import memory_policy, request_scope
+    from workbench.event_log import get_workspace_guard_lock
     cat=library.manager.catalogue(library.endpoint)
     model=next((m for m in cat.items if m.id==model_id and (label is None or m.display_name==label)),None)
     if model is None:
         raise ValueError("旁路模型不可用，请刷新已发布模型")
-    def guard():
+    def check(db):
         library.live.check()
+        project.authorize(db,lease,"read")
+        if chat:
+            row=jobs._chat(db,lease,chat)
+            if row["model"] and (row["model"],row["label"])!=(model.id,model.display_name):
+                raise Busy("会话模型已改变")
+    def guard():
         with project.transaction() as db:
-            project.authorize(db,lease,"read")
-            if chat:
-                row=jobs._chat(db,lease,chat)
-                if row["model"] and (row["model"],row["label"])!=(model.id,model.display_name):
-                    raise Busy("会话模型已改变")
+            check(db)
     def send(write):
-        guard()
-        write()
+        if not memory_sources:
+            guard()
+            return write()
+        # Revalidate after obtaining the connection, before bytes leave the host.
+        with get_workspace_guard_lock(project.path), project.transaction(write=True) as db:
+            check(db)
+            memory_policy.context(db, lease, memory_sources)
+            write()
+    if memory_sources:
+        with get_workspace_guard_lock(project.path), project.transaction() as db:
+            check(db)
+            text = memory_policy.context(db, lease, memory_sources)
+        messages = [*messages[:-1], dict(messages[-1], content=messages[-1]["content"] + text)]
     key="btw-"+uuid4().hex
     body=dict(model=model.id,stream=True,max_tokens=2048,system=system,messages=messages)
     with library.manager.connect(cat.endpoint) as owner, request_scope.scope(project,lease,chat,key,model,child=key):

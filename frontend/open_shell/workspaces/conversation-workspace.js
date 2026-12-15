@@ -756,22 +756,43 @@ function HandoffCard({ session, project, handoffBoot, onDismissBootstrap, onRefr
       );
 }
 
+function AssignmentNote({team,adaptive}) {
+  const info=team || adaptive;
+  const parts=[];
+  if (!team) parts.push("按任务自动组队",info.complexity,"本轮由主模型处理");
+  else if (team.adaptive) {
+    parts.push("按任务自动组队",info.complexity);
+    if (team.members?.length) parts.push(team.members.length+" 个角色");
+  }
+  else parts.push("自动分派");
+  if (team?.sameModel) parts.push("同一模型，使用不同上下文");
+  if (info.reason) parts.push(info.reason);
+  return h("p",{className:"text-xs text-muted-foreground"},parts.filter(Boolean).join(" · "));
+}
+
+function TeamBudget({requests,reviewRequests}) {
+  if (!Number.isInteger(reviewRequests)) return null;
+  return h("p",{className:"text-xs text-muted-foreground",role:"status"},
+    Number.isInteger(requests) && "主任务已占用 "+requests+" 次请求 · ",
+    "子任务已占用 "+reviewRequests+" 次请求");
+}
+
 function TeamResults({goal}) {
-  const {team, requests, reviewRequests}=goal;
+  const {team,adaptive}=goal;
+  if (!team) return h(AssignmentNote,{adaptive});
   const opinions=team.opinions || [];
-  const planned=opinions.length ? [] : team.members || [];
+  const members=team.members || [];
+  const planned=members.filter(m=>!opinions.some(o=>o.role===m.role));
   return h("section",{"aria-label":"协作分派与结果",className:"space-y-2 text-sm"},
-    team.automatic && h("p",{className:"text-xs text-muted-foreground"},
-      "自动分派", team.sameModel && " · 同一模型，使用不同上下文", team.reason && " · "+team.reason),
-    planned.length>0 && h("p",{className:"break-words text-xs"},
-      "计划分工 · ",planned.map(m=>m.role+" · "+m.label).join("　")),
-    Number.isInteger(reviewRequests) && h("p",{className:"text-xs text-muted-foreground",role:"status"},
-      Number.isInteger(requests) && "主任务已占用 "+requests+" 次请求 · ",
-      "子任务已占用 "+reviewRequests+" 次请求"),
+    (team.automatic || team.adaptive) && h(AssignmentNote,{team}),
+    planned.length>0 && h("div",{className:"break-words text-xs"},
+      "计划分工",planned.map(m=>h("p",{key:m.role,title:m.model},[m.role,m.label,m.reason].filter(Boolean).join(" · ")))),
+    h(TeamBudget,{requests:goal.requests,reviewRequests:goal.reviewRequests}),
     team.summary && h("div",{className:"whitespace-pre-wrap break-words"},
       h("strong",null,"综合意见",team.lead?" · "+team.lead:""),"\n",team.summary),
     opinions.map(o=>h("details",{key:o.role,className:"break-words"},
-      h("summary",{className:"cursor-pointer text-xs",title:o.model},o.role+" · "+o.label),
+      h("summary",{className:"cursor-pointer text-xs",title:o.model},
+        [o.role,o.label,members.find(m=>m.role===o.role)?.reason].filter(Boolean).join(" · ")),
       h("div",{className:"whitespace-pre-wrap"},o.summary))));
 }
 
@@ -866,7 +887,7 @@ export function ConversationWorkspace({
             h("strong", { className: "text-foreground" }, `工作流 · ${goal.objective || goal.id}`),
             h(GoalControls, { goal, session, project:activeProject?.id, writable, request, onRefreshSession }),
           ),
-          goal.team && h(TeamResults,{goal}),
+          (goal.team || goal.adaptive) && h(TeamResults,{goal}),
           h(DagTopologyGraph, {
             goal,
             topology: goal.topology,

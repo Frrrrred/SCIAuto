@@ -87,7 +87,7 @@ function sections(trigger,tasks,skills,fuzzyMentions=[]){
     items:fuzzyMentions.slice(0,12).map(m=>({
       id:`${m.kind}:${m.value}`,
       kind:"fuzzy-mention",
-      mentionToken:"@"+m.kind+":"+encodeURIComponent(m.value),
+      mentionToken:"@"+m.kind+":"+encodeURIComponent(m.value)+(m.kind==="memory" && m.version ? "#"+encodeURIComponent(m.version) : ""),
       label:m.label,
       primary:m.label,
       secondary:m.detail||m.kind,

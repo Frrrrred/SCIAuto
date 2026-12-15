@@ -1,7 +1,7 @@
 """Per-member, revision-specific consent for implicit project memory."""
 import json
 from pathlib import Path
-from . import turns
+from . import knowledge_history, turns
 from .project import AccessDenied, Busy
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS memory_consent(
@@ -64,6 +64,14 @@ def fabric_row(item):
                 modified=item["updated_ms"],fields=json.dumps(fields,ensure_ascii=False))
 
 
+def synthesis_row(card):
+    """Share the adopted text only. Queries and underlying sources stay in history."""
+    fields = dict(title=card["title"], body=card["body"], description="综合记忆",
+                  type="reference", sourceKind="synthesis")
+    return dict(filename=card["filename"], version=card["version"], modified=card["modified"],
+                fields=json.dumps(fields, ensure_ascii=False))
+
+
 def current(db,filename):
     if filename.startswith("fabric:"):
         fabric = active_fabric(db)
@@ -73,9 +81,12 @@ def current(db,filename):
             if item and item["review_state"]=="approved" and not item["needsClassification"]:
                 return fabric_row(item)
         return None
-    if not turns.exists(db,"project_memory"):
-        return None
-    return db.execute("SELECT * FROM project_memory WHERE filename=?",(filename,)).fetchone()
+    if turns.exists(db, "project_memory"):
+        note = db.execute("SELECT * FROM project_memory WHERE filename=?", (filename,)).fetchone()
+        if note:
+            return note
+    cards = knowledge_history.active(db, {filename})
+    return synthesis_row(cards[0]) if cards else None
 
 
 def check_input(db,filename,version):

@@ -57,6 +57,18 @@ test("a disabled session reviewer suppresses automatic dispatch warnings unless 
   assert.match(await dock(t,{...props,agentMode:"dual",reviewerModel:"b"}),/Reviewer.*额外.*2 次/);
 });
 
+test("adaptive previews disclose only authorized routes, cost ceiling, and expired selection",async t=>{
+  const teamSelection={mode:"adaptive",project:"demo",chat:"one",version:"v",primary:"a",models:[],maxAgents:4};
+  const props={agentMode:"multi",teamSelection,catalog:{version:"v",items:[{id:"a",label:"Primary"},{id:"b",label:"Reviewer"}]}};
+  const same=await dock(t,props);
+  assert.match(same,/本轮.*仅主模型.*额外.*4 次/);
+  assert.doesNotMatch(same,/Reviewer|待选择/);
+  teamSelection.models=["b"];
+  assert.match(await dock(t,props),/本轮.*Reviewer.*额外.*4 次/);
+  teamSelection.version="old";
+  assert.match(await dock(t,props),/重新选择/);
+});
+
 test("official attachment preview names only the content to be sent and never includes filenames",async t=>{
   const id="ccs-via-official--gpt-demo";
   const model={sessionModel:id,catalog:{items:[{id}]}};

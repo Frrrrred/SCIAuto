@@ -129,7 +129,10 @@ export function createWorkbenchStore(initialSnapshot = null, initialRoute = null
     patch(partialOrUpdater) {
       const input = typeof partialOrUpdater === "function" ? partialOrUpdater(state) : partialOrUpdater;
       if (!input || typeof input !== "object") return;
-      const nextPatch = drawerPatch(state,input);
+      let nextPatch = drawerPatch(state,input);
+      const route=nextPatch.routeState, team=state.teamSelection;
+      if (route && team?.mode==="adaptive" && (route.projectId!==team.project || (route.chatId||"")!==team.chat))
+        nextPatch={...nextPatch,teamSelection:null};
       let changed = false;
       let layoutTouched = false;
       for (const [k, v] of Object.entries(nextPatch)) {

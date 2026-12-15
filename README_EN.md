@@ -84,6 +84,12 @@ Try `/goal Review statistics and citations in parallel` in a general agent workf
 
 In research conversations, repeated tool failures, stalled operations or high context use may prompt a one-time diagnostic if enough turns remain. You must approve it separately even in automatic mode. The current model receives the diagnostic category and tool labels, with no access to files, tools or chat history.
 
+**Adaptive research teams**
+
+Enter `/goal Review study design, statistics, figures and reproducibility` and enable adaptive teams in conversation options. Set a limit of two to four roles and optionally select up to eight additional models for this submission. Leaving the pool empty restricts all roles to the lead model. Check the routes again before resubmitting.
+
+Independent topics determine the team size. Related topics are combined to stay within the limit. A single topic stays with the lead. Assignment uses research stage preferences, model identity and reasoning settings, then distributes roles across the approved pool. These rules do not estimate prices or benchmark performance. Allow one initial call per role plus lead synthesis. Workers only receive the objective. Keep sensitive material out of it and check file evidence independently.
+
 **Project memory and Hindsight**
 
 Project owners can enable a running [local Hindsight service](https://github.com/hindsightai/hindsight) under Research memory → Hindsight. This integration is off by default and uses loopback only. The default port is 8888. Set `SCIAUTO_HINDSIGHT_PORT` and optionally `SCIAUTO_HINDSIGHT_API_KEY` before launching SCIAuto. Installation and startup remain under your control.
@@ -96,6 +102,13 @@ Docker Desktop installations use the paired host with management permission to r
 - **Read-only agent sharing** allows new agents with full read access in ordinary research chats to use up to two automatically selected notes matching their role and objective. Explicit mentions, sandbox copies, resumed agents and formal input reviews are excluded. Re-enabling sharing does not restore old grants.
 
 Explicit long-term preferences can become local memory candidates. Negative findings with verifiable file sources require human review. Candidates never trigger automatic writes to Hindsight.
+
+**Deep reflection and long-term knowledge**
+
+1. In Research memory → Hindsight, preview and approve individual notes for indexing. Open deep reflection and ask a specific question about evidence, conflicting observations or follow-up checks.
+2. Review the complete question and bank before confirming. Reflect may incur external model charges and draw on older records. Treat the answer as a hypothesis. Missing references, unsupported evidence or mismatched local versions prevent adoption.
+3. Verify and edit the proposal before saving a new local knowledge card or updating an existing one. Each revision retains its question, reviewed text and source versions. Cards are excluded from indexing to prevent circular evidence. Automatic use requires a separate grant for each revision.
+4. Open long-term knowledge to inspect history, archive or restore. A changed source invalidates its dependent card. Update the indexed note, repeat the question and compare revisions. Restoring appends a new revision. Local history remains available with Hindsight disabled.
 
 </details>
 

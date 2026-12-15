@@ -1,5 +1,6 @@
 """User-initiated, project-owned goal execution in the original conversation."""
 import base64
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -129,6 +130,23 @@ def _choose_goal_inputs(project, lease, secret, prompt, selected, *, staged_inpu
     return refs, spec
 
 
+def _bind_team_files(state, project, lease, secret, selected):
+    """Keep file bindings on the host. The initial team receives only the objective."""
+    from local_official_inputs import IMAGES
+    choices = {item["path"]:item for item in selected if "ticket" in item and "path" in item}
+    for ref in state["inputs"]:
+        path = ref["path"]
+        staged = path in state["stagedInputs"]
+        if not staged:
+            if path not in choices:
+                raise ValueError("请先将附件暂存或选择工程文件，再发起自动协作。")
+            binding, _ = files.binding(project,lease,secret,choices[path])
+            ref.update(binding)
+        if Path(path).suffix.lower() in IMAGES | {".doc"} and not (
+                staged and state["model"].startswith("ccs-via-official--")):
+            raise ValueError("当前主模型的只读工具无法核查该附件，请改用支持附件的官方渠道或提供可读取的文字版本。")
+
+
 def create(library, scope, chat, identity, prompt, selected, model, version, reviewer=None, *, open_chat=None):
     project, lease, jobs = scope
     supplied=team.selection(reviewer, model)
@@ -164,6 +182,8 @@ def create(library, scope, chat, identity, prompt, selected, model, version, rev
         from workbench import turns
         policy=team.configure(state, supplied if reviewer is not None else turns.reviewer_choice(db,chat),
                               catalogue, reviewer_explicit=reviewer is not None)
+        if state.get("teamReason") and state["inputs"]:
+            _bind_team_files(state,project,lease,library.member_key,selected)
         state["reviewerPolicy"]=policy
         state["requestHash"] = request_hash
         if action := spec.get("researchAction"):
@@ -188,7 +208,7 @@ def create(library, scope, chat, identity, prompt, selected, model, version, rev
                 raise Busy("会话所选模型已改变")
             from workbench.models import check_routing_choice
             check_routing_choice(catalogue, project.path, choice.id, turns.routing_stage(db, chat, choice.id))
-        if reviewer is not None and supplied["mode"] != "team":
+        if reviewer is not None and supplied["mode"] not in ("team","adaptive"):
             db.execute("CREATE TABLE IF NOT EXISTS chat_review_choice (chat TEXT PRIMARY KEY, policy TEXT)")
             db.execute("INSERT OR REPLACE INTO chat_review_choice VALUES (?, ?)", (chat, json.dumps(supplied)))
         db.execute("INSERT INTO research_goals VALUES(?,?,?,?,?)",
@@ -449,10 +469,7 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
         child = uuid4().hex
         child_run = model_runner.DelegatedRun(guarded, call_id)
         with child_run.edit(owned=True) as state:
-            used = state.get("reviewRequests",0)
-            if used >= team.REQUEST_LIMIT:
-                raise ValueError("独立评审请求额度已用尽")
-            state["reviewRequests"] = used + 1
+            team.reserve_child(state,step,payload.get("model"),call_id)
         def settled():
             with run.edit(owned=True) as state:
                 state["subInflight"] = [key for key in state.get("subInflight",[]) if key != child]
@@ -489,6 +506,8 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
             ctx.read_staged = _staged_reader(run, state)
             bound = state["spec"].get("contract") or state["spec"].get("researchAction")
             ctx.reviewer_policy=state.get("reviewerPolicy",pairing)
+            if step["id"] == "team" and state.get("teamReason"):
+                ctx.approved_team_models = {m["role"]:m["model"] for m in state["teamMembers"]}
             dispatch_error = team.dispatch_error(state, step, ctx.catalogue, model_id)
             if bound and step["tool"] in ("sciauto_idea_challenger","sciauto_specialist_review"):
                 ctx.review_versions = flow.versions(state)
@@ -620,6 +639,70 @@ def _is_agent_run(run):
         return bool(row and goal_plan.agent_mode(json.loads(row[0])))
 
 
+class MissingTeamInput(ValueError):
+    """The proposed completion lacks current evidence for a selected file."""
+
+
+def _read_receipts(state, evidence):
+    receipts = dict(state.get("leadInputReceipts", {}))
+    for event in state["events"]:
+        detail = event["detail"]
+        if event["kind"] != "工具" or detail.get("tool") != "sciauto_read_file" or detail["id"] not in evidence:
+            continue
+        result = detail["result"]
+        if result.get("ok") and not result.get("error"):
+            receipts[result.get("path")] = result.get("sourceSha256")
+    return receipts
+
+
+def _input_hashes(run, ref, read):
+    raw = read(ref["path"]) if read else None
+    if raw is not None:
+        return {hashlib.sha256(raw).hexdigest()}
+    if "key" in ref:
+        # Selection binds normalized UTF-8 text. The read receipt hashes the bytes, including any BOM.
+        text = files.reread(run.project,ref)
+        return {ref["sha"], hashlib.sha256(text.encode("utf-8-sig")).hexdigest()}
+    return set()
+
+
+def _require_team_inputs(run, state, evidence):
+    if not state.get("teamReason") or not state["inputs"]:
+        return
+    receipts = _read_receipts(state,evidence)
+    read = _staged_reader(run,state)
+    for ref in state["inputs"]:
+        if receipts.get(ref["path"]) not in _input_hashes(run,ref,read):
+            raise MissingTeamInput("缺少与当前附件版本匹配的读取回执。请先让主模型读取附件并引用读取步骤，或改用可读取的文件格式。")
+
+
+def _team_report(state):
+    lines = ["## 协作意见（仅基于目标描述）", "子模型未获附件或工程文件，意见需另行核实。", ""]
+    if state.get("teamSameModel"):
+        lines.extend(["各路使用同一模型型号，不能视为跨模型复核。", ""])
+    for opinion in state["teamOpinions"]:
+        lines.extend([f"### {opinion['role']} · {opinion['label']} (`{opinion['model']}`)", opinion["summary"], ""])
+    if state.get("leadInputReceipts"):
+        lines.extend(["## 主模型附件投递回执", "投递记录仅说明材料已随请求发送，内容仍需核查。"])
+        lines.extend(f"- {path} · SHA-256 {sha}" for path,sha in state["leadInputReceipts"].items())
+    return lines
+
+
+def _evidence_lines(state,evidence):
+    grouped = bool(state.get("teamOpinions"))
+    cited = set(evidence) - ({"team"} if grouped else set())
+    if cited:
+        yield "## 工具执行回执" if grouped else "## 已验证子任务与证据链"
+    for event in state["events"]:
+        detail = event["detail"]
+        if event["kind"] != "工具" or detail.get("id") not in cited:
+            continue
+        result = detail["result"]
+        if grouped and detail["tool"] == "sciauto_read_file":
+            result = {k:result[k] for k in ("ok","path","sourceSha256","startLine","endLine","contentTruncated") if k in result}
+        yield f"- **{detail['id']}** (`{detail['tool']}`): `{json.dumps(result,ensure_ascii=False)[:600]}`"
+
+
 class ContractExportError(OSError):
     """The completed model turn has no publishable, verified bundle."""
 
@@ -630,6 +713,7 @@ def _finish_agent_goal(run, state, item):
         raise ValueError("终稿缺少有效的已执行子任务依据")
     if team.incomplete(state) or ("teamRoutes" in state and "team" not in evidence):
         raise ValueError("独立分析与审校必须均成功，并在终稿中引用 team")
+    _require_team_inputs(run,state,evidence)
     summary = str(item.get("summary") or "").strip()[:2000]
     if not summary:
         raise ValueError("请提供目标完成总结")
@@ -694,15 +778,10 @@ def _finish_agent_goal(run, state, item):
         "## 核心结论",
         summary,
         "",
-        "## 已验证子任务与证据链",
     ]
-    if state.get("teamSameModel"):
-        lines.extend(["两路意见由同一模型分别生成，仅供参考，仍需独立核验。", ""])
-    for opinion in state.get("teamOpinions", ()):
-        lines.extend([f"### {opinion['role']} · {opinion['label']} (`{opinion['model']}`)", opinion["summary"], ""])
-    for ev in state["events"]:
-        if ev["kind"] == "工具" and ev["detail"].get("id") in evidence:
-            lines.append(f"- **{ev['detail']['id']}** (`{ev['detail']['tool']}`): `{json.dumps(ev['detail']['result'], ensure_ascii=False)[:600]}`")
+    if state.get("teamOpinions"):
+        lines.extend(_team_report(state))
+    lines.extend(_evidence_lines(state,evidence))
     if contract_id:
         lines.extend(["","## 独立评审意见（模型输出）"])
         for opinion in review["reviews"]:
@@ -736,9 +815,11 @@ def _planner_inputs(body, state, read_staged, root):
     """Only the selected lead may receive staged attachments. Delegates remain objective-only."""
     from local_official_inputs import official_blocks
     remaining = set(state["stagedInputs"])
+    delivered = {}
 
     def checked(path):
         data = read_staged(path)
+        delivered[path] = hashlib.sha256(data).hexdigest()
         remaining.discard(path)
         return data
 
@@ -749,6 +830,7 @@ def _planner_inputs(body, state, read_staged, root):
     # Keep receipt checks for every attachment, including formats consumed only by tools.
     for path in remaining:
         read_staged(path)
+    return delivered if blocks else {}
 
 
 def _reserve_decision(state, body):
@@ -757,6 +839,7 @@ def _reserve_decision(state, body):
 
 
 def _prepare_decision(run):
+    delivered = {}
     with run.edit(owned=True) as state:
         limit = int(state["spec"].get("maxRequests", 16))
         if state["requests"] >= limit:
@@ -773,18 +856,19 @@ def _prepare_decision(run):
             _reserve_decision(state, body)
     if extract:
         # Do not hold a SQLite write lock while parsing papers. Re-check before dispatch.
-        _planner_inputs(body, state, read_staged, run.project.path)
+        delivered = _planner_inputs(body, state, read_staged, run.project.path)
         with run.edit(owned=True) as current:
             if current != state:
                 raise Busy("附件解析期间目标已变更，请核对后重试")
             _reserve_decision(current, body)
-    return body
+    return body, delivered
 
 
 def decide_agent(library, run):
-    body = _prepare_decision(run)
-    if body is None:
+    prepared = _prepare_decision(run)
+    if prepared is None:
         return "budget"
+    body, delivered = prepared
     receipt = Round()
     receipt.usage = {}
     try:
@@ -799,6 +883,12 @@ def decide_agent(library, run):
     with run.edit(owned=True) as state:
         state["inflight"] = False
         store.event(state, "模型返回", {"stop": reason, "usage": receipt.usage})
+        if reason != "end_turn" or any(b["type"]=="tool_use" for b in blocks):
+            state["status"] = "blocked"
+            store.event(state, "无法继续", {"reason":"主模型未返回完整决策，请缩小目标或调整输出上限后重试。"})
+            return "blocked"
+        if state.get("teamOpinions"):
+            state["leadInputReceipts"] = delivered
         try:
             item = goal_plan.response_object(text)
             if item.get("complete") is True:
@@ -810,6 +900,9 @@ def decide_agent(library, run):
                 tasks, actions = goal_plan.decode(item, state)
                 state["tasks"], state["pending"] = tasks, actions
                 store.event(state, "计划", {"tasks": tasks, "run": actions})
+        except MissingTeamInput as err:
+            state["status"] = "blocked"
+            store.event(state,"无法继续",{"reason":str(err)})
         except ContractExportError as err:
             state["pendingExport"] = {"summary":item["summary"],"evidence":item["evidence"]}
             state["status"] = "failed"

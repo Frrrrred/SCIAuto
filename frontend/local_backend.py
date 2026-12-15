@@ -698,7 +698,9 @@ class Library(DesktopApi):
             return _mod("local_lab_rpc").handle_r15_resource(self, key, op, safe_args)
         if isinstance(op, str) and op.startswith(("r12-", "r14-")):
             res = _mod("local_lab_rpc").handle_r12_resource(self, key, op, safe_args)
-            if op == "r14-context-rail" and safe_args.get("action") not in ("snapshot", "subagent-transcript", None):
+            if op == "r12-memory-hindsight" and safe_args.get("action") in ("adopt", "archive", "restore"):
+                self._publish_event("rail", project=str(key or ""))
+            elif op == "r14-context-rail" and safe_args.get("action") not in ("snapshot", "subagent-transcript", None):
                 self._publish_event("rail", project=str(key or ""), chat=str(safe_args.get("chat") or ""))
             elif op in ("r12-memory-proposal", "r12-hunk-apply", "r12-comment-manage", "r12-rewind-checkpoint", "r12-rewind-apply"):
                 self._publish_event("supervision", project=str(key or ""), chat=str(safe_args.get("chat") or ""))

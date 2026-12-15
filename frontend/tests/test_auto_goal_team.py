@@ -136,7 +136,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(sorted(r[0] for r in f.received[:2]), ["lead","review"])
         self.assertEqual([r[0] for r in f.received[2:]], ["lead"])
         view=f.lib.conversation(f.pid,f.chat)["goals"][0]
-        self.assertFalse(view["team"]["sameModel"])
+        self.assertTrue(view["team"]["sameModel"])  # Both channels publish the same "demo" model.
         self.assertEqual([op["model"] for op in view["team"]["opinions"]],[f.model,f.team["model"]])
         self.assertEqual(view["status"],"complete")
 

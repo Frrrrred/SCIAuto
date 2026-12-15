@@ -73,8 +73,10 @@ class GoalTeam(unittest.TestCase):
                 role = stack[data["model"]] if stack else name
                 prompt = data["input" if stack else "messages"]
                 fixture.received.append((role, data["model"], self.headers["Authorization"], str(prompt)))
-                if role == "lead" and "【只读子智能体角色：" not in str(prompt):
-                    text = json.dumps({"complete":True,"summary":"综合意见","evidence":["team"]})
+                synthesis = role == "lead" and "【只读子智能体角色：" not in str(prompt)
+                if synthesis:
+                    default = {"complete":True,"summary":"综合意见","evidence":["team"]}
+                    text = json.dumps(next(getattr(fixture,"decisions",iter(())),default))
                 else:
                     fixture.both.wait()
                     if role in fixture.offline:
@@ -87,7 +89,8 @@ class GoalTeam(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                frame = {"model":data["model"],"choices":[{"delta":{"content":text},"finish_reason":"stop"}]}
+                finish = getattr(fixture,"finish_reasons",{}).get("synthesis" if synthesis else role,"stop")
+                frame = {"model":data["model"],"choices":[{"delta":{"content":text},"finish_reason":finish}]}
                 self.wfile.write(("data: "+json.dumps(frame)+"\n\ndata: [DONE]\n\n").encode())
 
         provider = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Provider))

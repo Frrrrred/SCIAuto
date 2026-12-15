@@ -188,54 +188,75 @@ def _collect_skills(root: Path | None) -> list[dict[str, str]]:
     return out
 
 
+def _memory_mention(filename, version, fields, *, value=None, prefix=""):
+    title = str(fields["title"]).strip()
+    body = str(fields.get("body") or "")
+    return dict(kind="memory", value=value or filename, filename=filename, version=version,
+                label=f"@memory:{title}", detail=prefix + body[:80], title=title, body=body)
+
+
+def _project_mentions(db):
+    from . import knowledge_history, turns
+
+    if turns.exists(db, "project_memory"):
+        for name, version, raw in db.execute("SELECT filename, version, fields FROM project_memory ORDER BY modified DESC"):
+            fields = json.loads(raw)
+            if str(fields.get("title") or "").strip():
+                yield _memory_mention(name, version, fields)
+    for card in knowledge_history.active(db):
+        yield _memory_mention(card["filename"], card["version"], card)
+
+
+def _fabric_mentions(root):
+    from . import knowledge_history
+
+    fab = memory_fabric.MemoryFabric(root, read_only=True)
+    if not fab.db_path.is_file() or is_reparse_or_link(fab.db_path):
+        return
+    cache = {}
+    for row in fab.list_entries(review_state="approved"):
+        if knowledge_history.fabric_current(root, row, cache):
+            yield _memory_mention("fabric:" + row["id"], str(row["revision"]), row,
+                                  value=row["id"], prefix=f"[{row.get('claim_type','fact')}] ")
+
+
 def _collect_memories(root: Path | None) -> list[dict[str, str]]:
-    if root is None or not root.is_dir():
+    if root is None or not root.is_dir() or is_reparse_or_link(root / ".sciauto"):
         return []
     items: list[dict[str, str]] = []
-    fab_db = root / ".sciauto" / "memory_fabric.sqlite3"
-    if fab_db.is_file():
-        try:
-            fab = memory_fabric.MemoryFabric(root)
-            for row in fab.list_entries(review_state="approved", auto_refresh=False):
-                title = str(row.get("title") or "")
-                if (row.get("provenance") or {}).get("_legacyFilename"):
-                    continue
-                items.append(
-                    {
-                        "kind": "memory",
-                        "value": row["id"], "filename":"fabric:"+row["id"], "version":str(row["revision"]),
-                        "label": f"@memory:{title}",
-                        "detail": f"[{row.get('claim_type','fact')}] {str(row.get('body',''))[:80]}",
-                        "body": str(row.get("body") or ""),
-                        "title": title,
-                    }
-                )
-        except (OSError, ValueError):
-            pass
+    try:
+        items.extend(_fabric_mentions(root))
+    except (OSError, ValueError, sqlite3.Error):
+        pass
     proj_db = root / ".sciauto" / "project.sqlite3"
-    if proj_db.is_file():
+    if proj_db.is_file() and not is_reparse_or_link(proj_db):
         try:
             with closing(sqlite3.connect(proj_db.as_uri() + "?mode=ro", uri=True, timeout=2.0)) as db:
-                has_pm = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_memory'").fetchone()
-                if has_pm:
-                    for fname, ver, raw_f in db.execute("SELECT filename, version, fields FROM project_memory ORDER BY modified DESC"):
-                        data = json.loads(raw_f)
-                        title = str(data.get("title") or "").strip()
-                        if not title:
-                            continue
-                        items.append(
-                            {
-                                "kind": "memory",
-                                "value": fname, "filename":fname, "version":ver,
-                                "label": f"@memory:{title}",
-                                "detail": str(data.get("body") or "")[:80],
-                                "body": str(data.get("body") or ""),
-                                "title": title,
-                            }
-                        )
-        except (OSError, ValueError):
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("BEGIN")
+                items.extend(_project_mentions(db))
+        except (OSError, ValueError, sqlite3.Error):
             pass
     return items
+
+
+def _memory_match(rows, token):
+    # Only stored identities introduce a revision. Older drafts may contain a literal '#' in a title.
+    name, separator, version = token.partition("#")
+    if separator and re.fullmatch(r"[a-f0-9]{32}|(?:fabric:)?mem_[a-z0-9_]{1,64}", name):
+        hit = next((r for r in rows if name in (r["value"], r["filename"])), None)
+        if not hit or hit["version"] != version:
+            raise ValueError("点名的记忆版本已变更或不可用，请重新选择")
+        return hit
+    return _legacy_memory_match(rows, token)
+
+
+def _legacy_memory_match(rows, token):
+    hits = ([r for r in rows if token in (r["value"], r["filename"])]
+            or [r for r in rows if r["title"].casefold() == token.casefold()])
+    if len(hits) > 1:
+        raise ValueError("同名记忆，请选择具体条目")
+    return hits[0] if hits else None
 
 
 def _collect_turns(root: Path | None, chat_id: str = "",lease=None) -> list[dict[str, str]]:
@@ -304,7 +325,7 @@ def search_fuzzy_mentions(
 
     if "memory" in wanted:
         for m in _collect_memories(root):
-            pool.append({k: v for k, v in m.items() if k in ("kind", "value", "label", "detail")})
+            pool.append({k: v for k, v in m.items() if k in ("kind", "value", "version", "label", "detail")})
 
     if "turn" in wanted:
         for t in _collect_turns(root, chat_id=chat_id,lease=lease):
@@ -386,9 +407,7 @@ def expand_mention_tokens(workspace_path: str | Path | None, text: str, *, chat_
         elif mkind == "memory":
             if memories_cache is None:
                 memories_cache = _collect_memories(root)
-            hits=[m for m in memories_cache if m["value"]==mval] or [m for m in memories_cache if m.get("title","").casefold()==mval.casefold()]
-            if len(hits)>1: raise ValueError("同名记忆，请选择具体条目")
-            hit=hits[0] if hits else None
+            hit = _memory_match(memories_cache, mval)
             if hit and memory_sources is not None:
                 source=dict(filename=hit["filename"],version=hit["version"],title=hit["title"],mode="explicit")
                 if source not in memory_sources:
@@ -471,6 +490,7 @@ def run_side_chat(
     requester=None,
     lease=None,
     skill_resolver=None,
+    memory_sources=None,
 ) -> dict:
     """Execute an ephemeral `/btw` Side Chat query WITHOUT mutating `jobs`, `messages`, or main KV cache."""
     q_text = str(question or "").strip()
@@ -494,7 +514,8 @@ def run_side_chat(
         if inst["exists"]:
             ctx_parts.append(f"【工程规范摘要】\n{inst['content'][:1500]}")
 
-    expanded = expand_mention_tokens(root, q_text, chat_id=chat_id,lease=lease,skill_resolver=skill_resolver,strict=True)
+    expanded = expand_mention_tokens(root, q_text, chat_id=chat_id, lease=lease,
+                                     skill_resolver=skill_resolver, strict=True, memory_sources=memory_sources)
     user_payload = expanded["augmentedPrompt"]
     if ctx_parts:
         user_payload = "\n\n".join(ctx_parts) + "\n\n【旁路问题】\n" + user_payload

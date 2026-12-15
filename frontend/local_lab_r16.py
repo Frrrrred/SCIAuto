@@ -239,8 +239,12 @@ def _r16_interactive(lib, target_key, op, args):
         expected_label = row["label"] if (row and bound_model) else None
         if not model_id:
             return {"ephemeral": True, "available": False, "answer": "当前没有选中的可用模型"}
+        memory_sources = []
         return interactive_controls.run_side_chat(
-            requester=lambda messages, system: local_panel_model.side_answer(lib, project, lease, jobs, chat_id, model_id, expected_label, messages, system),
+            memory_sources=memory_sources,
+            requester=lambda messages, system: local_panel_model.side_answer(
+                lib, project, lease, jobs, chat_id, model_id, expected_label, messages, system,
+                memory_sources=memory_sources),
             lease=lease, skill_resolver=lambda slug: local_host_skills.resolved(lib, project, lease, slug),
             workspace_path=ws, chat_id=chat_id or "ephemeral", question=_text_arg(args, "question"),
             context_file=_text_arg(args, "contextFile"), selection=_text_arg(args, "selection"), turn_id=_text_arg(args, "turnId"),

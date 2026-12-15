@@ -767,9 +767,52 @@ def _workspace_overview(ctx):
     return "\n当前工程文件概览：" + json.dumps(items,ensure_ascii=False)
 
 
+def _check_team_scope(spec):
+    if not isinstance(spec.get("objective"), str) or not spec["objective"].strip():
+        raise PermissionError("协作目标为空")
+    if spec.get("data_access_level") != "none" or type(spec.get("max_rounds")) is not int or spec["max_rounds"] != 1:
+        raise PermissionError("自动协作只允许一次目标文本核查")
+    if any(spec.get(k) for k in ("resume_id", "review_inputs", "two_stage_review", "review_stage", "profile")):
+        raise PermissionError("自动协作不能加载其他会话、评审材料或追加复核")
+    if spec.get("sandbox_mode", "readonly") != "readonly":
+        raise PermissionError("自动协作不能复制工作区")
+
+
+def _approved_team_model(ctx, spec):
+    """Only a host-bound team can override reviewer routing, never a model argument."""
+    approved = getattr(ctx, "approved_team_models", None)
+    if approved is None:
+        return None
+    if not isinstance(approved, dict) or not isinstance(spec, dict):
+        raise PermissionError("缺少协作授权")
+    role = spec.get("role")
+    model = approved.get(role) if isinstance(role, str) else None
+    if not model or spec.get("model") != model:
+        raise PermissionError("协作角色或模型与批准内容不符")
+    _check_team_scope(spec)
+    catalogue = getattr(ctx, "catalogue", None)
+    if sum(item.id == model for item in getattr(catalogue, "items", ())) != 1 or _is_paid_in_catalog(model, catalogue):
+        raise PermissionError("协作模型未获准或目录已变化")
+    return model
+
+
+def _check_approved_team(ctx, specs):
+    approved = getattr(ctx, "approved_team_models", None)
+    if approved is None:
+        return
+    if reviewer_policy(getattr(ctx, "reviewer_policy", None))["mode"] == "off":
+        raise PermissionError("已关闭自动协作")
+    # Validate the complete wave before starting any worker or reading any input.
+    for spec in specs:
+        _approved_team_model(ctx, spec)
+    if len(specs) != len(approved) or {s["role"] for s in specs} != set(approved):
+        raise PermissionError("协作角色缺失或重复，请重新审阅任务分配")
+
+
 def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None, profiles=None, is_parallel_batch=False):
     from . import agent_tools
 
+    team_model = _approved_team_model(ctx, spec)
     role = str(spec.get("role") or "").strip()[:80]
     objective = str(spec.get("objective") or "").strip()[:3000]
     if not role or not objective:
@@ -782,7 +825,9 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
     if not callable(ctx.request_fn):
         raise RuntimeError("当前执行上下文未绑定模型连接，无法委派子智能体")
 
-    if profiles is None:
+    if team_model:
+        profiles = {}
+    elif profiles is None:
         profiles = subagent_profiles.load_profiles(ctx.project_path)
     matched_prof = _resolve_profile_for_spec(profiles,spec)
     sys_prompt = str(spec.get("system_prompt") or (matched_prof.system_prompt if matched_prof else "")).strip()[:2000]
@@ -799,7 +844,9 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
     if reviewing and policy["mode"]=="off":
         if "review_inputs" in spec: raise PermissionError("正式科研交付需要独立评审，请启用评审配对后重试")
         return None,dict(ok=True,status="skipped",reason="用户关闭可选评审",role=role,reviewerPolicy=policy,summary="",rejectedWriteAttempts=0)
-    if reviewing and policy["mode"]=="model":
+    if team_model:
+        chosen_model = team_model
+    elif reviewing and policy["mode"]=="model":
         chosen_model=reviewer_policy(policy,ctx.catalogue)["model"]
     else:
         chosen_model = select_subagent_model(
@@ -960,6 +1007,10 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
                 current_memory_focus.reset(scope)
                 current_lane.reset(token)
             calls = [b for b in (blocks or []) if isinstance(b, dict) and b.get("type") == "tool_use"]
+            if team_model and (reason != "end_turn" or calls or not any(
+                    isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+                    and b["text"].strip() for b in (blocks or []))):
+                raise RuntimeError("协作分支未返回完整终稿")
             if reason == "end_turn" or not calls or is_last:
                 summary = "\n\n".join(b.get("text", "") for b in (blocks or []) if isinstance(b, dict) and b.get("type") == "text").strip()
                 later = _consume_steers_for(ctx.job_id,child_id,role)
@@ -1150,10 +1201,11 @@ def run_parallel_subagents(ctx, specs, *, max_workers=None):
     if not isinstance(specs, list) or not 1 <= len(specs) <= 8:
         raise ValueError("并行子智能体任务列表须包含 1 至 8 个独立只读子任务")
     ctx.guard()
+    _check_approved_team(ctx, specs)
     folded=evaluate_host_multiagent_gate(ctx,specs,is_parallel_call=True)
     if folded:return dict(folded,results=[],consensusMatrix={},totalRejectedWrites=0)
     overview = "" if all(s.get("review_inputs") or resolve_data_access_level(s) == "none" for s in specs) else _workspace_overview(ctx)
-    profiles = subagent_profiles.load_profiles(ctx.project_path)
+    profiles = {} if getattr(ctx, "approved_team_models", None) is not None else subagent_profiles.load_profiles(ctx.project_path)
     base_index = len(ctx.delegations)
     workers = len(specs) if max_workers is None else min(int(max_workers), len(specs))
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sciauto-ro-sub") as pool:

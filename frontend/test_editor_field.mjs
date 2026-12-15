@@ -89,6 +89,23 @@ test("search waits for typing to settle and drops old references before the next
   assert.equal(f.box.textContent,"");
 });
 
+test("autocomplete binds the selected memory revision and leaves legacy and file references unchanged", async t=>{
+  const f=field(t);
+  for (const item of [
+    {kind:"memory",value:"a#1",version:"v1/x",label:"核准版"},
+    {kind:"memory",value:"old",label:"旧记录"},
+    {kind:"file",value:"raw.csv",version:"ignore",label:"文件"},
+  ]) {
+    await f.trigger(item.label);
+    f.fire();
+    f.requests.at(-1).resolve({items:[item]});
+    await tick();
+    f.pick(item.label);
+    await tick();
+  }
+  assert.deepEqual(f.picks,["@memory:a%231#v1%2Fx","@memory:old","@file:raw.csv"]);
+});
+
 test("project or chat changes immediately remove previously selectable references", async t=>{
   const f=field(t);
   await f.trigger("");

@@ -23,6 +23,126 @@ function composer(cid = "c") {
   return { data, draft, send: req => submit({ ...data, rawText: draft(), req }) };
 }
 
+function adaptiveComposer(cid="c",maxAgents=3,models=["b"]) {
+  const flow=composer(cid),{data}=flow;
+  data.agentMode="multi";
+  data.store.patch({agentMode:"multi",routeState:{projectId:"p",chatId:cid}});
+  const controls=(extra={})=>agentControls({...data,writable:true,ownsSelection:()=>true,canUseCatalog:()=>true,...extra},
+    data.store.getSnapshot());
+  controls().onSelectAdaptive({maxAgents,models});
+  Object.assign(data,controls());
+  data.setDraft("/goal 请核查实验、统计、图件及结论");
+  return {...flow,controls};
+}
+
+test("adaptive goals transmit exactly this turn's grant once, never transferring it into the new chat",async()=>{
+  for(const cid of ["","c"]) for(const maxAgents of [2,3,4]){
+    const models=maxAgents===2?[]:["b"];
+    const {data,controls,send}=adaptiveComposer(cid,maxAgents,models);
+    assert.equal(controls({curPid:"other"}).teamSelection,null);
+    assert.equal(controls({curCid:"other"}).teamSelection,null);
+    const calls=[];
+    await send(async(action,body)=>{
+      calls.push(body.reviewer);
+      assert.equal(data.store.getSnapshot().teamSelection,null);
+      return {project:"p",id:"new",status:cid?"accepted":"running"};
+    });
+    assert.deepEqual(calls,[{mode:"adaptive",models,maxAgents}]);
+    assert.equal(controls({curCid:cid||"new"}).teamSelection,null);
+    data.setDraft("/goal 第二轮");
+    Object.assign(data,controls());
+    await send(async(action,body)=>{calls.push(body.reviewer);return {project:"p",id:"new",status:cid?"accepted":"running"};});
+    assert.deepEqual(calls[1],undefined);
+  }
+});
+
+test("a failed attempt cannot reuse a previous adaptive grant or overwrite a newer one",async()=>{
+  const {data,controls,draft,send}=adaptiveComposer();
+  let attempts=0;
+  const request=async()=>{attempts++;throw Error("回执中断");};
+  await send(request);
+  assert.equal(controls().teamSelection,null);
+  assert.match(draft(),/核查实验/);
+  controls().onSelectAdaptive({maxAgents:2,models:[]});
+  await send(request); // stale submit callback
+  assert.equal(attempts,1);
+  assert.equal(controls().teamSelection.maxAgents,2);
+  assert.match(data.store.getSnapshot().errorBanner,/重新/);
+});
+
+test("enter before the next render cannot send via an old reviewer after a fresh adaptive selection",async()=>{
+  const {data,send}=composer("c");
+  data.store.patch({agentMode:"dual"});
+  const controls=()=>agentControls({...data,writable:true,ownsSelection:()=>true,canUseCatalog:()=>true},data.store.getSnapshot());
+  controls().onChangeReviewer("b");
+  Object.assign(data,controls());
+  data.setDraft("/goal 分析图件");
+  controls().onSelectAdaptive({maxAgents:2,models:[]});
+  let calls=0;
+  await send(async()=>{calls++;});
+  assert.equal(calls,0);
+  assert.equal(controls().teamSelection.mode,"adaptive");
+  assert.equal(controls().reviewerModel,"");
+  Object.assign(data,controls());
+  const sent=[];
+  await send(async(action,body)=>{sent.push(body.reviewer);return {status:"accepted",id:"g"};});
+  assert.deepEqual(sent,[{mode:"adaptive",maxAgents:2,models:[]}]);
+});
+
+test("a delayed mode-save acknowledgement cannot restore a consumed adaptive grant",async()=>{
+  const {data,send,controls}=adaptiveComposer();
+  const deferred=Promise.withResolvers();
+  const before=controls({lock:{current:false},session:{...data.session,options:{mode:"plan"}},req:()=>deferred.promise});
+  const saving=before.onChangeAgentMode("multi");
+  await send(async()=>({status:"accepted",id:"g"}));
+  assert.equal(controls().teamSelection,null);
+  deferred.resolve({options:{mode:"research"}});
+  await saving;
+  assert.equal(controls().teamSelection,null);
+});
+
+test("editing a slash goal into a normal dual turn cannot leak its grant or prompt to another provider",async()=>{
+  const {data,controls,send,draft}=adaptiveComposer();
+  data.agentMode="dual";
+  data.setDraft("已改为普通会话");
+  let calls=0;
+  await send(async()=>{calls++;});
+  assert.equal(calls,0);
+  assert.equal(controls().teamSelection,null);
+  assert.equal(draft(),"已改为普通会话");
+  assert.match(data.store.getSnapshot().errorBanner,/组队.*取消/);
+});
+
+test("adaptive grants do not survive navigation out and back, or stale model catalogues",async()=>{
+  for(const change of ["version","retired","primary","navigate"]){
+    const {data,send,draft,controls}=adaptiveComposer();
+    if(change==="version") data.catalog.version="other";
+    if(change==="retired") data.catalog.items=[{id:"a"},{id:"different"}];
+    if(change==="primary") data.session.model="b";
+    if(change==="navigate"){
+      data.store.patch({routeState:{projectId:"p",chatId:"different"}});
+      data.store.patch({routeState:{projectId:"p",chatId:"c"}});
+      assert.equal(controls().teamSelection,null);
+    }
+    let calls=0;
+    await send(async()=>{calls++;});
+    assert.equal(calls,0,change);
+    assert.match(draft(),/核查实验/);
+    assert.match(data.store.getSnapshot().errorBanner,/重新/);
+  }
+});
+
+test("adaptive role and model limits are enforced before submission, with no substitution",async()=>{
+  for(const [count,models] of [[1,[]],[5,[]],[2.5,[]],[3,["a"]],[2,["b","b"]],[3,["unknown"]],[3,Array.from({length:9},(_,i)=>"opt"+i)]]){
+    const {data,send}=adaptiveComposer("c",count,models);
+    data.catalog.items.push(...Array.from({length:9},(_,i)=>({id:"opt"+i})));
+    let sent=false;
+    await send(async()=>{sent=true;});
+    assert.equal(sent,false);
+    assert.match(data.store.getSnapshot().errorBanner,/重新/);
+  }
+});
+
 test("a multi-agent goal binds the selected analyst and reviewer on home and in chat",async()=>{
   for(const cid of ["","c"]){
     const {data,send}=composer(cid);

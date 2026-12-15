@@ -1103,6 +1103,21 @@ async function mentionDesk(t,lookup,conversation) {
   return {...ui,calls,async type(value){ui.input().value=value;ui.input().fire("input");await tick();}};
 }
 
+test("the live composer pins selected memory versions without rewriting typed or legacy references",async t=>{
+  const ui=await mentionDesk(t,(_project,{query})=>({items:[query==="new"
+    ? {kind:"memory",value:"a#1",version:"v1/a",label:"核准记忆",mentionToken:"@memory:a%231"}
+    : {kind:"memory",value:"old",label:"旧记忆"}]}));
+  const typed="参考 @memory:原始记录 和 ";
+  await ui.type(typed+"@memory:new");
+  await t.waitFor(()=>assert.match(ui.box.textContent,/@memory:核准记忆/));
+  ui.input().fire("keydown",{key:"Tab"});await tick();
+  assert.equal(ui.input().value,typed+"@memory:a%231#v1%2Fa ");
+  await ui.type(typed+"@memory:old");
+  await t.waitFor(()=>assert.match(ui.box.textContent,/@memory:旧记忆/));
+  ui.input().fire("keydown",{key:"Tab"});await tick();
+  assert.equal(ui.input().value,typed+"@memory:old ");
+});
+
 test("mention suggestions never cross pending chat or project boundaries, even for identical drafts",async t=>{
   const opening=Promise.withResolvers(),hits=Promise.withResolvers();
   let returning=false;

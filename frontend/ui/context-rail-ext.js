@@ -127,6 +127,15 @@ function HindsightPermissions({ panel, busy, change }) {
       "仅在普通研究会话中，具备完整读取权限的只读子智能体可使用本轮已授权且自动引用的本地记忆。/goal 的独立分析与审校不共享。"));
 }
 
+const hindsightInput = "w-full min-w-0 rounded-lg border bg-background px-2 py-1 text-xs";
+const reviewText = "max-h-40 overflow-auto whitespace-pre-wrap break-words";
+const actionRow = "flex flex-wrap items-center gap-1";
+
+function memoryCitation(row) {
+  const value = row.filename.replace(/^fabric:/, "");
+  return "@memory:"+encodeURIComponent(value)+"#"+encodeURIComponent(row.version)+" ";
+}
+
 function HindsightActions({ rows, busy, call, button, onInsertPrompt, invalidateReport }) {
   const [selection, select] = React.useState("");
   const [preview, review] = React.useState(null);
@@ -151,10 +160,9 @@ function HindsightActions({ rows, busy, call, button, onInsertPrompt, invalidate
     setHits(null); say("");
     return call("recall", { query: query.trim() }, res => setHits(res.hits));
   }
-  const inputClass = "w-full min-w-0 rounded-lg border bg-background px-2 py-1 text-xs";
   return h("div", { className: "space-y-2" },
     h("div", { className: "flex items-center gap-1" },
-      h("input", { className: inputClass, "aria-label": "发送至 Hindsight 的查询", "data-hindsight": "query",
+      h("input", { className: hindsightInput, "aria-label": "发送至 Hindsight 的查询", "data-hindsight": "query",
         maxLength: 512, disabled: busy, value: query, placeholder: "搜索已索引的记忆",
         onInput: e => { setQuery(e.target.value); setHits(null); } }),
       button("recall", "查询", recall, !query.trim())),
@@ -162,18 +170,215 @@ function HindsightActions({ rows, busy, call, button, onInsertPrompt, invalidate
     matches.map(row => h("div", { key: row.filename, className: "space-y-1 rounded-lg bg-muted/30 p-2" },
       h("strong", null, row.title),
       h("p", { className: "max-h-28 overflow-auto whitespace-pre-wrap break-words" }, row.body),
-      onInsertPrompt && button("insert", "引用到输入框", () =>
-        onInsertPrompt("@memory:" + encodeURIComponent(row.filename.replace(/^fabric:/, "")) + " ")))),
+      onInsertPrompt && button("insert", "引用到输入框", () => onInsertPrompt(memoryCitation(row))))),
     chosen && h("div", { className: "flex items-center gap-1" },
-      h("select", { className: inputClass, "aria-label": "选择要索引的本地记忆",
+      h("select", { className: hindsightInput, "aria-label": "选择要索引的本地记忆",
         value: chosen.filename, disabled: busy, onChange: e => { select(e.target.value); review(null); say(""); } },
         rows.map(row => h("option", { key: row.filename, value: row.filename }, row.title))),
       button("preview", "预览写入", prepare)),
     activeReview && h("div", { className: "space-y-1" },
       h("p", null, "将发送以下标题、正文及版本摘要，替换 Hindsight 中同条记忆的旧文档及其记忆单元。确认在两分钟内有效。"),
-      h("pre", { className: "max-h-40 overflow-auto whitespace-pre-wrap break-words" }, preview.content),
+      h("pre", { className: reviewText }, preview.content),
       button("retain", "确认写入这一条", retain), button("cancel", "取消", () => review(null))),
     notice && h("p", { role: "status" }, notice));
+}
+
+function sourceList(label, sources) {
+  if (!sources.length) return null;
+  return h("div", { className:"text-muted-foreground break-words" }, label,
+    sources.map(s=>h("div", { key:s.filename, title:s.filename+" · "+s.version }, s.title+" · "+s.version.slice(0,10))));
+}
+
+function sourceChanges(before, after) {
+  const missing = (from, to) => from.filter(s=>!to.some(t=>t.filename===s.filename && t.version===s.version));
+  const added = missing(after, before), removed = missing(before, after);
+  if (!added.length && !removed.length) return h("p", null, "来源版本未变");
+  return h("div", { className:"space-y-1" }, sourceList("新增来源", added), sourceList("移除来源", removed));
+}
+
+function cardContent(label, card) {
+  return h("div", { className:"space-y-1 break-words rounded-lg bg-muted/30 p-2" },
+    h("strong", null, label+" · "+card.title),
+    card.query && h("p", { className:"text-muted-foreground" }, "提问 · "+card.query),
+    h("p", { className:reviewText }, card.body), sourceList("来源", card.sources));
+}
+
+function AdoptionPreview({ before, fields, sources, button, busy, sent, back, adopt }) {
+  return h("div", { className:"space-y-2" },
+    before && cardContent("更新前", before),
+    cardContent(before ? "更新后" : "新建", { ...fields, sources }),
+    before && sourceChanges(before.sources, sources),
+    sent ? !busy && h("p", null, "请刷新长期知识核对结果。再次采用需重新反思。")
+      : h("div", { className:actionRow }, button("back","返回修改",back),
+        button("adopt",before ? "确认更新并保留旧版" : "确认保存到本地",adopt)));
+}
+
+function AdoptReview({ result, cards, busy, button, call, saved }) {
+  const [filename, choose] = React.useState("");
+  const [title, setTitle] = React.useState("");
+  const [body, setBody] = React.useState(result.text);
+  const [stage, setStage] = React.useState("edit");
+  const targets = cards.filter(c=>c.status !== "archived");
+  const before = targets.find(c=>c.filename===filename);
+  const fields = { title:title.trim(), body:body.trim() };
+  function adopt() {
+    setStage("sent");
+    return call("adopt", { ...fields, approval:result.approval, confirmed:true,
+      filename:before?.filename ?? null, version:before?.version ?? null },
+    ({ card })=>saved(card, "已保存", cards));
+  }
+  if (stage !== "edit") return h(AdoptionPreview,{ before, fields, sources:result.sources,
+    button, busy, sent:stage==="sent", back:()=>setStage("edit"), adopt });
+  const field = (id, label) => ({ "data-hindsight":id, "aria-label":label, className:hindsightInput, disabled:busy });
+  return h("div", { className:"space-y-1" },
+    h("select", { ...field("target","采用到长期知识"), value:filename, onChange:e=>choose(e.target.value) },
+      h("option",{ value:"" },"新建本地知识卡"),
+      targets.map(c=>h("option", { key:c.filename, value:c.filename }, "更新 · "+cardLabel(c)))),
+    h("input", { ...field("title","知识卡标题"), placeholder:"标题", value:title, maxLength:120, onInput:e=>setTitle(e.target.value) }),
+    h("textarea", { ...field("body","核对并修改正文"), rows:5, value:body, maxLength:8000, onInput:e=>setBody(e.target.value) }),
+    button("adopt_review","预览采用",()=>setStage("review"),!fields.title || !fields.body || fields.body.length>8000));
+}
+
+function ReflectionResult({ result, tools }) {
+  const { button, call } = tools;
+  const [cards, setCards] = React.useState(null);
+  return h("div", { className:"space-y-2" },
+    h("strong", null, "待核假设 · 不会自动引用"),
+    h("p", { className:reviewText }, result.text),
+    result.usage && h("p", { className:"text-muted-foreground" }, "本次用量 · "+result.usage.total_tokens+" tokens"),
+    sourceList("已核对的来源版本", result.sources),
+    result.unmatched>0 && h("p", null, result.unmatched+" 条来源未匹配本地版本。"),
+    !result.canAdopt || !result.approval ? h("p", null, "缺少完整有效的来源，不可采用。")
+      : cards ? h(AdoptReview, { ...tools, result, cards })
+        : button("edit","核对并编辑",()=>call("knowledge",{},res=>setCards(res.cards))));
+}
+
+function Reflection({ seed, tools }) {
+  const { call, busy, button } = tools;
+  const [query, setQuery] = React.useState(seed);
+  const [preview, setPreview] = React.useState(null);
+  const [result, setResult] = React.useState(null);
+  function edit(text) {
+    setQuery(text); setPreview(null); setResult(null);
+  }
+  function reflect() {
+    setPreview(null);
+    return call("reflect", { approval:preview.approval, confirmed:true }, setResult);
+  }
+  return h("div", { className:"space-y-2" },
+    h("textarea", { className:hindsightInput, "aria-label":"反思问题", "data-hindsight":"question",
+      placeholder:"希望从工程记忆中复核什么？", rows:3, maxLength:512, value:query, disabled:busy,
+      onInput:e=>edit(e.target.value) }),
+    preview ? h("div", { className:"space-y-1 break-words" },
+      h("p", null, "检索范围 · 工程 Bank "+preview.bank+"，可能包含旧版本。服务可能调用外部模型并计费。将发送以下完整问题"),
+      h("p", { className:reviewText }, preview.content),
+      h("div", { className:actionRow }, button("reflect","确认发送并反思",reflect), button("cancel_reflect","取消",()=>setPreview(null))))
+      : button("reflect_preview","预览问题",()=>{
+        setResult(null);
+        return call("reflect_preview",{ query:query.trim() },setPreview);
+      },!query.trim()),
+    result && h(ReflectionResult,{ result, tools }));
+}
+
+function cardLabel(card) {
+  const state = { current:"有效", stale:"来源失效", archived:"已归档" }[card.status];
+  return card.title+" · v"+card.revision+" · "+state;
+}
+
+function VersionAction({ tools, action, card, target }) {
+  const { button, call, saved } = tools;
+  const [review, confirm] = React.useState(false);
+  const restore = action === "restore";
+  const label = restore ? "恢复此版本" : "归档";
+  function commit() {
+    confirm(false);
+    return call(action, { filename:card.filename, version:card.version, confirmed:true,
+      ...(restore && { target:target.version }) }, res=>saved(res.card, restore ? "已恢复" : "已归档"));
+  }
+  if (!review) return button(action+"_review",label,()=>confirm(true));
+  return h("div", { className:"space-y-1" },
+    h("p", null, restore ? "将用此版本生成新版本，保留原记录。" : "归档后不可引用，仍可查看历史版本。"),
+    h("div", { className:actionRow }, button("cancel_"+action,"取消",()=>confirm(false)), button(action,"确认"+label,commit)));
+}
+
+function CardHistory({ tools, card, prior }) {
+  const [selected, select] = React.useState("");
+  if (!prior.length) return h("p", null, "暂无更早版本。");
+  const target = prior.find(c=>c.version===selected) || prior[0];
+  return h("div", { className:"space-y-2 border-t py-2" },
+    h("select", { className:hindsightInput, "aria-label":"查看历史版本", "data-hindsight":"prior",
+      value:target.version, disabled:tools.busy, onChange:e=>select(e.target.value) },
+      prior.map(c=>h("option",{ key:c.version, value:c.version },cardLabel(c)))),
+    cardContent("历史版本 v"+target.revision,target),
+    sourceChanges(card.sources,target.sources),
+    target.status === "current" ? h(VersionAction,{ key:target.version, tools, card, target, action:"restore" })
+      : h("p", null, "此版本已归档或来源失效，仅可查阅。"));
+}
+
+function KnowledgeCard({ tools, current, history, showHistory }) {
+  const { button, call, onInsertPrompt, rethink } = tools;
+  function versions() {
+    if (history) return showHistory(null);
+    return call("history",{ filename:current.filename },res=>showHistory(res.cards));
+  }
+  return h("div", { className:"space-y-2" },
+    cardContent("v"+current.revision+" · "+new Date(current.modified).toLocaleString(),current),
+    current.status==="stale" && h("p", null, "来源已变更或失效，请重新核查后再采用。"),
+    h("div", { className:actionRow },
+      current.status==="current" && onInsertPrompt && button("cite","引用到输入框",()=>onInsertPrompt(memoryCitation(current))),
+      rethink && button("rethink","重新反思",()=>rethink(current.query)),
+      button("history",history ? "收起历史" : "历史版本",versions),
+      current.status!=="archived" && h(VersionAction, { key:current.version, tools, card:current, action:"archive" })),
+    history && h(CardHistory,{ tools, card:current, prior:history }));
+}
+
+function KnowledgeLibrary({ tools, library, show, refresh }) {
+  const { cards, filename, history } = library;
+  const card = cards.find(c=>c.filename===filename) || cards[0];
+  function showHistory(versions) {
+    if (!versions) return show({cards,filename});
+    const [head, ...prior] = versions;
+    const updated = cards.map(c=>c===card ? head : c).filter(Boolean);
+    show({cards:updated,filename,history:head ? prior : null});
+  }
+  return h("div", { className:"space-y-2" },
+    h("div", { className:actionRow }, h("span",null,"本地知识卡 · "+cards.length),tools.button("refresh","刷新列表",refresh)),
+    card ? h("div", { className:"space-y-2" },
+      h("select", { className:hindsightInput, "aria-label":"选择长期知识", "data-hindsight":"card",
+        value:card.filename, disabled:tools.busy, onChange:e=>show({cards,filename:e.target.value}) },
+        cards.map(c=>h("option",{ key:c.filename, value:c.filename },cardLabel(c)))),
+      h(KnowledgeCard, { key:card.filename+card.version, current:card, tools, history, showHistory }))
+      : h("p",null,"暂无知识卡。可在深度反思后核查并采用。"));
+}
+
+function knowledgeTabs({ button, online, seed, setSeed, library, show, refresh }) {
+  const reflecting = seed!==null;
+  return h("div", { className:actionRow },
+    online && button("reflection",reflecting ? "收起反思" : "深度反思",()=>setSeed(reflecting ? null : ""),false,reflecting),
+    button("knowledge",library ? "收起长期知识" : "长期知识",()=>library ? show(null) : refresh(),false,Boolean(library)));
+}
+
+function KnowledgeWorkbench({ online, bank, onMutated, ...props }) {
+  const { button, call } = props;
+  const [seed, setSeed] = React.useState(null);
+  const [library, show] = React.useState(null);
+  const [notice, say] = React.useState("");
+  function refresh() {
+    say(""); show(null);
+    return call("knowledge",{},res=>show({cards:res.cards}));
+  }
+  function saved(card, message, snapshot) {
+    if (snapshot) setSeed(null);
+    show({cards:[card,...(library?.cards || snapshot).filter(c=>c.filename!==card.filename)]});
+    say(message+" · "+card.title+" v"+card.revision);
+    if (onMutated) onMutated(); else emitContextUpdated();
+  }
+  const tools = { ...props, saved, rethink:online ? setSeed : null };
+  return h("div", { className:"space-y-2 border-t pt-2" },
+    knowledgeTabs({ button, online, seed, setSeed, library, show, refresh }),
+    notice && h("p", { role:"status" }, notice),
+    online && seed!==null && h(Reflection,{ key:JSON.stringify([bank,seed]), seed, tools }),
+    library && h(KnowledgeLibrary,{ tools, library, show, refresh }));
 }
 
 function useHindsight(pid, request) {
@@ -187,7 +392,7 @@ function useHindsight(pid, request) {
           project: pid, op: "r12-memory-hindsight", args: { action, ...args },
         });
       } catch (err) {
-        if (["monitor","recall","retain"].includes(action)) reset({ ...panel, connected:null, notice:"" });
+        if (["monitor","recall","retain","reflect"].includes(action)) reset({ ...panel, connected:null, notice:"" });
         throw err;
       }
     }, "Hindsight 服务不可用，本地记忆仍可用", after, false);
@@ -208,11 +413,11 @@ function useHindsight(pid, request) {
   return { panel, report, busy, error, call, change, close:()=>reset(null), invalidateReport:()=>setReport(null) };
 }
 
-function HindsightPanel({ pid, rows, request, onInsertPrompt }) {
+function HindsightPanel({ pid, rows, request, onInsertPrompt, onMutated }) {
   const { panel, report, busy, error, call, change, close, invalidateReport } = useHindsight(pid, request);
-  function button(action, label, onClick, disabled = false) {
+  function button(action, label, onClick, disabled = false, expanded) {
     return h("button", { type: "button", "data-hindsight": action, disabled: busy || disabled,
-      className: hindsightButtonClass(busy || disabled), onClick }, label);
+      className: hindsightButtonClass(busy || disabled), "aria-expanded":expanded, onClick }, label);
   }
   return h("section", { className: "mt-2 space-y-2 rounded-xl border border-border/60 p-2 text-xs", "aria-label": "Hindsight 记忆管理" },
     h("div", { className: "flex flex-wrap items-center justify-between gap-1" },
@@ -232,8 +437,9 @@ function HindsightPanel({ pid, rows, request, onInsertPrompt }) {
         h(HindsightPermissions, { panel, busy, change }),
         h("code", { className: "block break-all text-[10px] text-muted-foreground" }, panel.bank),
         panel.connected === true && h(HindsightActions, {
-          key:panel.bank, rows, busy, call, button, onInsertPrompt, invalidateReport,
-        }))));
+          key:panel.bank, rows:rows.filter(row=>row.sourceKind!=="synthesis"), busy, call, button, onInsertPrompt, invalidateReport,
+        })),
+      h(KnowledgeWorkbench,{ online:panel.enabled && panel.connected===true, bank:panel.bank, busy, call, button, onInsertPrompt, onMutated })));
 }
 
 export function LiveMemoryCard({ memory, evolution, project, session, request, writable, onMutated, onInsertPrompt }) {
@@ -332,7 +538,7 @@ export function LiveMemoryCard({ memory, evolution, project, session, request, w
     }, `偏好自动采用 · ${autoPref ? "开" : "关"}`),
     error && h("p", { role: "alert", className: "mt-2 text-xs" }, error),
     canWriteMem && project?.id && memory?.canManageHindsight &&
-      h(HindsightPanel, { key: project.id, pid: project.id, rows: dirEntries, request, onInsertPrompt }),
+      h(HindsightPanel, { key: JSON.stringify([project.id,session?.id]), pid: project.id, rows: dirEntries, request, onInsertPrompt, onMutated }),
     stale.length > 0 && h("div", { className: "mt-2 space-y-1.5" },
       stale.map((item) => h("div", { key: item.id, role: "alert", className: "space-y-1 text-xs" },
         h("strong", { className: "block font-medium" }, `来源变动待复核 · ${item.title}`),
@@ -452,7 +658,8 @@ export function LiveMemoryCard({ memory, evolution, project, session, request, w
                           row.sourceKind !== "fabric"
                             ? h("button", { type: "button", "aria-label": `自动注入记忆 ${row.title}`, onClick: () => mutateMem(Boolean(project?.id), "set-memory-policy", { project: project.id, filename: row.filename, version: row.version, revision: grant?.revision ?? 0, enabled: !noteAuto }, "更新单条记忆授权失败"), className: noteAuto ? "font-medium text-emerald-600 dark:text-emerald-400" : "hover:text-foreground" }, noteAuto ? "自动注入：已启用" : "自动注入：按需")
                             : h("span", { className: "text-[10px] text-muted-foreground" }, "织体已批准 · @memory 引用"),
-                          h("div", { className: "flex items-center gap-0.5" },
+                          row.sourceKind === "synthesis" ? h("span",null,"长期知识 · 版本管理")
+                          : h("div", { className: "flex items-center gap-0.5" },
                             h("button", { type: "button", "aria-label": `编辑记忆 ${row.title}`, title: "编辑记忆", onClick: () => setNoteForm({ filename: row.filename, version: row.version, title: row.title, description: row.description || "", type: row.type || "reference", body: row.body || "" }), className: "sciauto-icon-action" }, h(EditPenSvg, { className: "size-3" })),
                             h("button", { type: "button", "aria-label": `删除记忆 ${row.title}`, title: row.sourceKind === "fabric" ? "归档记忆" : "删除记忆", onClick: () => mutateMem(Boolean(project?.id), "drop-memory", { project: project.id, filename: row.filename, version: row.version }, "删除工程记忆失败"), className: "sciauto-icon-action sciauto-icon-action-danger" }, h(row.sourceKind === "fabric" ? ArchiveBoxSvg : TrashSvg, { className: "size-3" })))));
                     })),

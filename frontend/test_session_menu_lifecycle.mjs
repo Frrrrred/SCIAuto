@@ -144,6 +144,108 @@ test("automatic dispatch distinguishes roles, separate contexts and permission c
   assert.match(note.textContent,/次数.*费用.*不自动分派/);
 });
 
+test("adaptive teaming is opt-in, starts with no extra models and distinguishes duplicate labels",async t=>{
+  const changes=[];
+  const props={agentMode:"multi",catalogReady:true,sessionModel:"a",catalog:{version:"v",items:[
+    {id:"a",label:"Primary"},{id:"b",label:"Other"},{id:"c",label:"Other"}]},
+    onSelectTeam(){},onSelectAdaptive:value=>changes.push(value)};
+  const ui=await dock(t,props);
+  const toggle=()=>ui.find("aria-label","按任务自动组队");
+  assert.equal(toggle().attrs["aria-checked"],"false");
+  assert.equal(ui.find("data-adaptive-model","b"),undefined);
+  toggle().fire("click");
+  assert.deepEqual(changes,[{maxAgents:2,models:[]}]);
+  const refresh=async()=>{
+    props.teamSelection={mode:"adaptive",primary:"a",project:"p",chat:"chat",version:"v",...changes.at(-1)};
+    await ui.draw();
+  };
+  await refresh();
+  assert.equal(ui.find("aria-label","分析模型"),undefined);
+  assert.equal(ui.find("data-adaptive-model","a"),undefined);
+  const limit=ui.find("aria-label","本轮最多角色数");
+  assert.match(limit.textContent,/2.*3.*4/);
+  limit.fire("change",{target:{value:"4"}});
+  await refresh();
+  const option=ui.find("data-adaptive-model","b");
+  assert.equal(option.attrs["aria-checked"],"false");
+  assert.match(option.textContent,/Other · b/);
+  option.fire("click");
+  await refresh();
+  assert.equal(ui.find("data-adaptive-model","b").attrs["aria-checked"],"true");
+  assert.equal(ui.find("data-adaptive-model","c").attrs["aria-checked"],"false");
+  assert.deepEqual(changes.at(-1),{maxAgents:4,models:["b"]});
+  const note=ui.find("data-team-policy","adaptive").textContent;
+  assert.match(note,/仅本轮.*主模型/);
+  assert.match(note,/目标文字.*工程文件/);
+  assert.match(note,/额外.*4 次/);
+  toggle().fire("click");
+  assert.equal(changes.at(-1),null);
+});
+
+test("typing /goal exposes a one-turn choice without switching mode or hiding a user's reviewer",async t=>{
+  for(const agentMode of ["single","dual"]){
+    const props={agentMode,draft:"/goal 分析图像",catalogReady:true,onSelectAdaptive(){}};
+    const ui=await dock(t,props);
+    assert.equal(ui.find("aria-label","按任务自动组队").attrs["aria-checked"],"false");
+    assert.equal(ui.find("aria-label","分析模型"),undefined);
+    if(agentMode==="dual") assert.ok(ui.find("data-session-opt-reviewer","b"));
+    props.draft="普通消息";
+    await ui.draw();
+    assert.equal(ui.find("aria-label","按任务自动组队"),undefined);
+  }
+});
+
+test("adaptive options respect read-only mode, the extra model cap and expired catalogues",async t=>{
+  const items=["a",...Array.from({length:9},(_,i)=>"m"+i)].map(id=>({id}));
+  const props={agentMode:"multi",catalogReady:true,sessionModel:"a",catalog:{version:"v",items},
+    onSelectTeam(){},onSelectAdaptive(){},writable:false};
+  const ui=await dock(t,props);
+  assert.ok("disabled" in ui.find("aria-label","按任务自动组队").attrs);
+  props.writable=true;
+  props.teamSelection={mode:"adaptive",primary:"a",project:"p",chat:"chat",version:"v",
+    maxAgents:3,models:items.slice(1,9).map(m=>m.id)};
+  await ui.draw();
+  assert.ok("disabled" in ui.find("data-adaptive-model","m8").attrs);
+  assert.equal("disabled" in ui.find("data-adaptive-model","m0").attrs,false);
+  props.catalog.version="changed";
+  await ui.draw();
+  assert.equal(ui.find("data-adaptive-model","m0"),undefined);
+  assert.equal(ui.find("aria-label","本轮最多角色数"),undefined);
+});
+
+test("adaptive proposals show complexity, every role's rationale, synthesis and the single-model fallback",async t=>{
+  const [{ConversationWorkspace}]=await loadShell("workspaces/conversation-workspace.js");
+  const {root,box}=mount(t);
+  const members=Array.from({length:4},(_,i)=>({role:"角色"+i,label:"渠道"+i,model:"m"+i,reason:"分派依据"+i}));
+  const goal={id:"g",objective:"实验分析",requests:0,reviewRequests:0,status:"running",team:{
+    adaptive:true,automatic:true,sameModel:false,complexity:"综合研究",reason:"需要分头复核",members}};
+  async function draw(){
+    root.render(h(ConversationWorkspace,{activeProject:{id:"p"},session:{project:"p",id:"chat",messages:[]},goals:[goal]}));
+    await tick();
+    return box.textContent;
+  }
+  const waiting=await draw();
+  assert.match(waiting,/按任务自动组队.*综合研究.*4 个角色.*需要分头复核/);
+  for(const m of members) assert.ok(waiting.includes(m.reason));
+  assert.doesNotMatch(waiting,/已完成|已调用|综合意见/);
+  goal.team.opinions=members.map((m,i)=>({role:m.role,label:m.label,model:m.model,summary:"意见"+i}));
+  goal.team.summary="汇总结果";
+  goal.status="complete";goal.requests=1;goal.reviewRequests=4;
+  const complete=await draw();
+  assert.match(complete,/子任务已占用 4 次请求.*综合意见\s*汇总结果/);
+  for(const [i,m] of members.entries()){
+    assert.ok(complete.includes(m.reason));
+    assert.ok(complete.includes("意见"+i));
+    assert.equal(complete.split(m.role).length,2);
+  }
+  delete goal.team;
+  goal.reviewRequests=0;
+  goal.adaptive={reason:"一个问题即可回答",complexity:"单项任务",maxAgents:4};
+  const single=await draw();
+  assert.match(single,/按任务自动组队.*单项任务.*主模型.*一个问题即可回答/);
+  assert.doesNotMatch(single,/4 个角色|综合意见/);
+});
+
 test("restored goal cards show both budgets even when only a child has run",async t=>{
   const {root,box}=mount(t);
   const goal={id:"g",objective:"核查",requests:0,status:"failed",events:[],outputs:{},tasks:{}};

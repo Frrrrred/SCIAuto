@@ -14,6 +14,7 @@ from workbench import hindsight_transport as transport
 from workbench import hooks, memory_policy, process_monitor, provenance
 from workbench.event_log import get_workspace_guard_lock
 import local_memory
+import local_reflection
 
 
 def _blocked(message):
@@ -45,6 +46,7 @@ class _Session:
     share: str = ""
     last_recall: dict | None = None
     host: bool = False
+    reflection: local_reflection.Review | None = None
 
 
 def _identity(note):
@@ -74,6 +76,8 @@ def _note(project, lease, filename, version):
 
 def _issue(session, project, lease, bank, args):
     note = _note(project, lease, args.get("filename"), args.get("version"))
+    if note.get("sourceKind") == "synthesis":
+        raise _blocked("反思形成的知识不能作为原始证据重新索引")
     item = _item(bank, note)
     nonce = secrets.token_urlsafe(24)
     session.review = (nonce, time.monotonic() + 120, _identity(note), item["metadata"])
@@ -149,7 +153,12 @@ def _exchange(lib, session, op, bank, data, send_scope):
         raise transport.Upstream("Hindsight 宿主桥不可用，请检查配对和服务，原生记忆仍可用") from None
 
 
-def _request(lib, project, lease, session, op, payload=None):
+def _check_preview(review, data, project, lease, bank):
+    if time.monotonic() > review[1] or _item(bank, _note(project, lease, *review[2])) != data:
+        raise _blocked("记忆预览已失效，请重新确认")
+
+
+def _request(lib, project, lease, session, op, payload=None, *, ticket=None):
     bank = _bank(project, lease)
     with get_workspace_guard_lock(project.path):
         _current(lib, project, lease, bank, session)
@@ -162,10 +171,11 @@ def _request(lib, project, lease, session, op, payload=None):
         with get_workspace_guard_lock(project.path):
             _current(lib, project, lease, bank, session)
             if review:
-                if time.monotonic() > review[1] or _item(bank, _note(project, lease, *review[2])) != data:
-                    raise _blocked("记忆预览已失效，请重新确认")
+                _check_preview(review, data, project, lease, bank)
             if op == "auto":
                 payload()
+            if ticket:
+                local_reflection.check(session, ticket)
             yield
 
     try:
@@ -183,19 +193,29 @@ def _request(lib, project, lease, session, op, payload=None):
         return result
 
 
-def _recall(project, lease, bank, results):
-    if not isinstance(results, list):
-        raise transport.Upstream("Hindsight 未返回有效的召回列表")
+def _evidence(project, lease):
     fabric = memory_policy.workspace_fabric(project.path)
     approved = fabric.list_entries(review_state="approved", auto_refresh=True) if fabric else []
     rows = local_memory.listing(project, lease, approved_fabric_entries=[
         r for r in approved if not r["needsClassification"]
     ])["entries"]
-    return {"hits": _rank(bank, rows, results)}
+    return [r for r in rows if r.get("sourceKind") != "synthesis"]
+
+
+def _reflect(lib, project, lease, bank, session, ticket):
+    data = _request(lib, project, lease, session, "reflect", lambda: {"query":ticket.query}, ticket=ticket)
+    with get_workspace_guard_lock(project.path):
+        _current(lib, project, lease, bank, session)
+        refs = {}
+        for note in _evidence(project, lease):
+            item = _item(bank, note)
+            refs[item["document_id"]] = (item["metadata"], {k:note[k] for k in ("filename","version","title")})
+        return local_reflection.result(session, ticket, data, refs)
 
 
 _SETTINGS = ("enable", "disable", "status", "auto_on", "auto_off", "share_on", "share_off")
 _FIELDS = {
+    **local_reflection.FIELDS,
     **{name:set() for name in _SETTINGS}, "monitor":set(),
     "preview":{"filename", "version"}, "retain":{"approval", "confirmed"}, "recall":{"query"},
 }
@@ -227,20 +247,13 @@ def _configure(lib, project, lease, bank, action):
                 session.last_recall = None
 
 
-def operate(lib, project, lease, args):
+def _execute(lib, project, lease, session, action, args):
     bank = _bank(project, lease)
-    action = args.get("action")
-    if not isinstance(action, str) or action not in _FIELDS or args.keys() != {"action"} | _FIELDS[action]:
-        raise DomainError("hindsight_input", "请使用已配置的本地服务和当前工程记忆")
-    with get_workspace_guard_lock(project.path):
-        if action in _SETTINGS:
-            _configure(lib, project, lease, bank, action)
-            if action != "enable":
-                return _status(lib, bank)
-        session = lib.hindsight_sessions.get(bank)
-        _current(lib, project, lease, bank, session)
-        if action == "preview":
-            return _issue(session, project, lease, bank, args)
+    if action == "reflect":
+        with get_workspace_guard_lock(project.path):
+            _current(lib, project, lease, bank, session)
+            ticket = local_reflection.claim(session, args)
+        return _reflect(lib, project, lease, bank, session, ticket)
 
     def request(op, payload=None):
         return _request(lib, project, lease, session, op, payload)
@@ -257,7 +270,36 @@ def operate(lib, project, lease, args):
     data = request("recall", lambda: {"query":args["query"]})
     with get_workspace_guard_lock(project.path):
         _current(lib, project, lease, bank, session)
-        return _recall(project, lease, bank, data["results"])
+        return {"hits":_rank(bank, _evidence(project, lease), data["results"])}
+
+
+def _action(args):
+    action = args.get("action")
+    if not isinstance(action, str) or action not in _FIELDS or args.keys() != {"action"} | _FIELDS[action]:
+        raise DomainError("hindsight_input", "请使用已配置的本地服务和当前工程记忆")
+    return action
+
+
+def operate(lib, project, lease, args):
+    bank = _bank(project, lease)
+    action = _action(args)
+    with get_workspace_guard_lock(project.path):
+        if action in local_reflection.LOCAL:
+            _guard(lib, project, lease)
+            return local_reflection.local(project, lease, action, args)
+        if action in _SETTINGS:
+            _configure(lib, project, lease, bank, action)
+            if action != "enable":
+                return _status(lib, bank)
+        session = lib.hindsight_sessions.get(bank)
+        _current(lib, project, lease, bank, session)
+        if action == "preview":
+            return _issue(session, project, lease, bank, args)
+        if action == "reflect_preview":
+            return local_reflection.preview(session, bank, args["query"])
+        if action == "adopt":
+            return local_reflection.adopt(project, lease, session, args)
+    return _execute(lib, project, lease, session, action, args)
 
 
 @dataclass(frozen=True)

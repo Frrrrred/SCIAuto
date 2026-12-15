@@ -53,8 +53,11 @@ BLOCKING_STATUSES = ("running", "ready", "resume", "unknown")
 def public(state):
     item = {k:state[k] for k in ("id","objective","model","status","requests","events","outputs","tasks","done")}
     item["reviewRequests"] = state.get("reviewRequests", 0)
+    if state.get("adaptive"):
+        item["adaptive"] = dict(state["adaptive"])
     if state.get("teamRoutes"):
         item["team"] = {"lead":state["label"], "opinions":state.get("teamOpinions", []),
+                        "adaptive":bool(state.get("adaptive")), "complexity":state.get("adaptive",{}).get("complexity",""),
                         "automatic":bool(state.get("teamReason")), "sameModel":state.get("teamSameModel", False),
                         "reason":state.get("teamReason", ""), "members":state.get("teamMembers", []),
                         "summary":state.get("teamSummary","") if state["status"] == "complete" else ""}

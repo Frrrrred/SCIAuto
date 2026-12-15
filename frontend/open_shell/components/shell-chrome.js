@@ -2,7 +2,8 @@
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { ProcessMonitorTrigger } from "./sciauto-process-monitor.js";
-import { checkPendingHome, checkPendingTurn, supportsModelEffort, resolveReviewerModel, REVIEWER_UNAVAILABLE, taskStatusLabel, promptMode } from "../api/turn-submit.js";
+import { checkPendingHome, checkPendingTurn, supportsModelEffort, resolveReviewerModel, REVIEWER_UNAVAILABLE,
+  taskStatusLabel, promptMode, adaptiveWarning, ADAPTIVE_LIMITS, MAX_EXTRA_MODELS } from "../api/turn-submit.js";
 import { makeIntent } from "../api/rpc-client.js";
 import { StudioModelPicker } from "../../ui/model-picker.js";
 import { isOfficialModel, officialName, officialOptionLabel } from "../../ui/local-proxy.js";
@@ -1524,21 +1525,59 @@ function ReviewerChoices({models,primary,selected,auto,onSelect,disabled}){
       rows.map(m=>h(ReviewerChoice,{key:m.id,id:m.id,title:officialOptionLabel(m)||m.label||m.id,selected,onSelect,disabled}))));
 }
 
+function teamModelLabel(m) {
+  return officialOptionLabel(m) || (m.label && m.label!==m.id ? m.label+" · "+m.id : m.id);
+}
+
 function teamPicker(title, value, choices, disabled, change) {
   return h("label",{className:"sciauto-composer-menu-row"},
     h("span",{className:"shrink-0"},title),
     h("select",{"aria-label":title,value,disabled,onChange:e=>change(e.target.value),
       className:"min-w-0 flex-1 truncate bg-transparent text-xs"},
-      h("option",{value:""},title==="分析模型"?"按任务自动分派":"请选择独立审校模型"),
-      choices.map(m=>h("option",{key:m.id,value:m.id},officialOptionLabel(m) || (m.label && m.label!==m.id ? m.label+" · "+m.id : m.id)))));
+      h("option",{value:""},title==="分析模型"?"使用默认规则":"请选择独立审校模型"),
+      choices.map(m=>h("option",{key:m.id,value:m.id},teamModelLabel(m)))));
 }
 
 const REVIEW_DISABLED = "此会话审校已关闭，不自动分派子任务";
 
+function AdaptiveChoice({label,checked,disabled,onClick,model}) {
+  return h("button",{type:"button",role:"checkbox","aria-label":label,"aria-checked":String(checked),
+    "data-active":String(checked),"data-adaptive-model":model,disabled,onClick,title:label,className:"sciauto-composer-menu-row"},
+    h("span",{className:"truncate"},label),checked && h(CheckSvg,{className:"size-3.5 shrink-0"}));
+}
+
+function AdaptiveOptions({models,primary,team,disabled,onChange,warning}) {
+  if (warning) return h("p",{className:"px-2 text-xs",role:"alert"},warning,"请先取消组队再重新开启。");
+  const {maxAgents,models:extra}=team;
+  const candidates=models.filter(m=>m.id && m.id!==primary);
+  const update=model=>onChange({maxAgents,models:extra.includes(model)?extra.filter(id=>id!==model):[...extra,model]});
+  return h(React.Fragment,null,
+    h("label",{className:"sciauto-composer-menu-row"},"本轮最多角色数",
+      h("select",{"aria-label":"本轮最多角色数",disabled,value:maxAgents,
+        className:"bg-transparent text-xs",onChange:e=>onChange({maxAgents:Number(e.target.value),models:extra})},
+        ADAPTIVE_LIMITS.map(n=>h("option",{key:n,value:n},n)))),
+    h("div",{className:"px-2 text-xs text-muted-foreground","data-team-policy":"adaptive"},
+      "仅本轮授权。主模型始终可用，简单任务由它单独处理。子任务只接收目标文字和分工要求，不能读取工程文件或附件。",
+      "按当前权限执行，首轮最多额外发起 "+maxAgents+" 次模型请求，再由主模型汇总。"),
+    candidates.length>0 && h("div",{className:"sciauto-composer-menu-section"},"允许的其他模型（可选 "+extra.length+"/"+MAX_EXTRA_MODELS+"）"),
+    candidates.length>0 && h("div",{className:"sciauto-session-opt-reviewer-list"},
+      candidates.map(m=>h(AdaptiveChoice,{key:m.id,model:m.id,label:teamModelLabel(m),checked:extra.includes(m.id),
+        disabled:disabled || (extra.length>=MAX_EXTRA_MODELS && !extra.includes(m.id)),onClick:()=>update(m.id)}))));
+}
+
+function TeamSettings({team,warning,onSelectAdaptive,adaptiveOnly,...props}) {
+  const adaptive=team?.mode==="adaptive";
+  return h(React.Fragment,null,
+    h("div",{className:"sciauto-composer-menu-section"},"并行分派"),
+    onSelectAdaptive && h(AdaptiveChoice,{label:"按任务自动组队",checked:adaptive,disabled:props.disabled,
+      onClick:()=>onSelectAdaptive(adaptive?null:{maxAgents:ADAPTIVE_LIMITS[0],models:[]})}),
+    adaptive ? h(AdaptiveOptions,{...props,team,warning,onChange:onSelectAdaptive})
+      : !adaptiveOnly && h(TeamChoices,{...props,selected:team?.analyst||""}));
+}
+
 function TeamChoices({models, primary, selected, reviewer, disabled, reviewDisabled, onSelect}) {
   const inactive=reviewDisabled && !selected;
   return h(React.Fragment,null,
-    h("div",{className:"sciauto-composer-menu-section"},"并行分派"),
     teamPicker("分析模型",selected,models,disabled,id=>onSelect?.(id,id && reviewer!==id ? reviewer : "")),
     teamPicker("审校模型",reviewer,models.filter(m=>m.id!==primary && m.id!==selected),disabled,
       id=>onSelect?.(selected || (id ? primary : ""),id)),
@@ -1548,7 +1587,15 @@ function TeamChoices({models, primary, selected, reviewer, disabled, reviewDisab
       !inactive && "首轮子任务只接收目标文字，不能读取工程文件，按当前权限执行，可能额外发起 2 次模型请求。"));
 }
 
-function goalPreview(team, models, reviewer, reviewDisabled) {
+function adaptivePreview(team, models) {
+  const routes=team.models.map(id=>shortModelDisplay(id,models));
+  return "本轮自动组队 · "+(routes.length?"主模型及 "+routes.join("、"):"仅主模型")
+    +" · 首轮最多额外发起 "+team.maxAgents+" 次请求";
+}
+
+function goalPreview(team, models, reviewer, reviewDisabled, warning) {
+  if (warning) return warning;
+  if (team?.mode==="adaptive") return adaptivePreview(team,models);
   if (reviewDisabled && !team && !reviewer) return REVIEW_DISABLED;
   const route = team ? "并行分析 "+shortModelDisplay(team.analyst,models)+" · 审校 "+(reviewer||"待选择")
     : reviewer ? "按需分派 · 审校 "+reviewer : "按需分派 · 同一主模型分开处理";
@@ -1615,7 +1662,9 @@ function mentionChoices(suffix, hits) {
     token, label: token, desc, keepOpen: true,
   }));
   const items = (Array.isArray(hits) ? hits : []).map(hit => {
-    const token = (hit.mentionToken || "@"+hit.kind+":"+hit.value) + " ";
+    const token = hit.kind === "memory" && hit.value && hit.version
+      ? "@memory:"+encodeURIComponent(hit.value)+"#"+encodeURIComponent(hit.version)+" "
+      : (hit.mentionToken || "@"+hit.kind+":"+hit.value) + " ";
     const label = String(hit.label || "").startsWith("@") ? hit.label : "@"+hit.kind+":"+(hit.label || hit.value);
     return { token, label, desc: hit.subtitle || hit.kind || "工程引用" };
   });
@@ -1694,6 +1743,7 @@ export function ResearchComposerDock({
   reviewerSelection = null,
   teamSelection = null,
   onSelectTeam,
+  onSelectAdaptive,
   sessionId = "",
   sessionModel = "",
   catalog = null,
@@ -1813,18 +1863,22 @@ export function ResearchComposerDock({
     (permPreset === "custom" ? "自定义" : "继承");
   const draftTokens = React.useMemo(() => draftTokenEstimate(draft || ""), [draft]);
   const {mode:submitMode} = promptMode({agentMode:effectiveAgentMode},draft?.trim()||"");
+  const adaptive=teamSelection?.mode==="adaptive";
+  const teamWarning = adaptive && adaptiveWarning(teamSelection,projectId,sessionId,catalog,activeModelId);
+  const teamSettings = effectiveAgentMode==="multi" ? onSelectTeam : (submitMode==="multi" || adaptive) && onSelectAdaptive;
   const extraCalls = ["multi", "dual"].includes(submitMode);
   const nearLimit = Number.isFinite(utilPct) && utilPct >= (softPct ?? 75);
   const preview = [];
   if (draft?.trim() && !sending && !switchingModel && !submitBlocked && writable &&
-      (draftTokens >= 1000 || extraCalls || staleReviewer || stagedFiles.length || nearLimit ||
+      (draftTokens >= 1000 || extraCalls || adaptive || staleReviewer || stagedFiles.length || nearLimit ||
        ["auto_edit", "sandbox_auto", "custom"].includes(permPreset) || /@(skill|mcp)\b/i.test(draft))) {
     preview.push("草稿约 " + draftTokens + " Token（未计入历史、附件和工具）", "权限 " + permShort);
     const attachmentNote = isOfficialModel(activeModelObj) && officialAttachmentPreview(stagedFiles);
     if (attachmentNote) preview.push(attachmentNote);
-    if (staleReviewer) preview.push(REVIEWER_UNAVAILABLE);
+    if (adaptive && submitMode!=="multi") preview.push("请恢复 /goal 或取消本轮自动组队");
+    else if (staleReviewer) preview.push(REVIEWER_UNAVAILABLE);
     else if (submitMode==="multi") {
-      preview.push(goalPreview(teamSelection, allModels, reviewerModel && reviewerShort, reviewDisabled));
+      preview.push(goalPreview(teamSelection, allModels, reviewerModel && reviewerShort, reviewDisabled,teamWarning));
     } else if (extraCalls) preview.push(agentRow[1] + "可能产生额外调用");
     if (nearLimit) preview.push("上下文已用 " + Math.round(utilPct) + "%");
   }
@@ -2039,10 +2093,11 @@ export function ResearchComposerDock({
                     ),
                   ),
                 ),
-                effectiveAgentMode === "multi" && onSelectTeam ?
-                  h(TeamChoices,{models:allModels,primary:activeModelId,reviewDisabled,selected:teamSelection?.analyst||"",
-                    reviewer:teamSelection?reviewerModel:"",disabled:!writable||!catalogReady,onSelect:onSelectTeam}) :
-                (effectiveAgentMode === "dual" || effectiveAgentMode === "multi") &&
+                teamSettings &&
+                  h(TeamSettings,{models:allModels,primary:activeModelId,reviewDisabled,team:teamSelection,warning:teamWarning,onSelectAdaptive,
+                    adaptiveOnly:effectiveAgentMode!=="multi",reviewer:teamSelection?reviewerModel:"",
+                    disabled:!writable||!catalogReady,onSelect:onSelectTeam}),
+                !adaptive && (effectiveAgentMode === "dual" || (effectiveAgentMode === "multi" && !onSelectTeam)) &&
                   h(ReviewerChoices,{models:allModels,primary:activeModelId,selected:staleReviewer?null:reviewerModel,auto:autoPairedId,
                     disabled:!writable,onSelect:onChangeReviewer}),
                 h(
