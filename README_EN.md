@@ -10,11 +10,11 @@ Check sources, run Python or R, and write your paper in LaTeX or Typst in one pr
 
 Keep the original data and scripts alongside each figure so you can redraw it during peer review.
 
-<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r4"><img alt="Windows v1.0.0-r4" src="https://img.shields.io/badge/Windows-v1.0.0--r4-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r5"><img alt="Windows v1.0.0-r5" src="https://img.shields.io/badge/Windows-v1.0.0--r5-2563eb"></a>
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Linux amd64" src="https://img.shields.io/badge/Linux-amd64-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac preview](release/desktop/MACOS.md#apple-silicon-preview) · [All releases](https://github.com/Frrrrred/SCIAuto/releases) · [中文](README.md)
+**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac preview](release/desktop/MACOS.md#apple-silicon-preview) · [All releases](https://github.com/Frrrrred/SCIAuto/releases) · [中文](README.md)
 
 [Quick start](#quick-start) · [Workflow](#research-workflow) · [Models](#models-and-tools) · [Install](#installation)
 
@@ -33,7 +33,7 @@ Keep the original data and scripts alongside each figure so you can redraw it du
 
 ## Quick start
 
-1. **Open the workbench.** Run the [Windows offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline.exe), choose **Local Python** and check the project folder. Use **One-click setup** for the bundled Python, or select an existing Python 3.11+ interpreter and choose **Save and configure**.
+1. **Open the workbench.** Run the [Windows offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SCIAuto-1.0.0-windows-x64-offline.exe), choose **Local Python** and check the project folder. Use **One-click setup** for the bundled Python, or select an existing Python 3.11+ interpreter and choose **Save and configure**.
 2. **Connect a model.** Add a provider in **Settings → Model services**, use a local Ollama model or [connect CC Switch](#models-and-tools).
 3. **Try an analysis.** In your project chat, open **Conversation options**, choose **Single agent** and send the example below.
 
@@ -88,19 +88,19 @@ Suggestions are limited to 12 recent successful request IDs matching the app and
 
 | Download | When to use it |
 | --- | --- |
-| **[Windows x64 offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline.exe)** | Recommended for first use. Includes Python 3.13.17. |
-| [Windows x64 lightweight installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64.exe) | Select an existing Python 3.11+ interpreter. If none is available, choose **Download and configure** to fetch one. |
-| [Windows x64 offline portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | Includes Python. Extract to an empty folder and run `SCIAuto/SCIAuto.exe`. |
-| [Windows x64 lightweight portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-quick.zip) | Use Python 3.11+ or download it during setup. Extract and run `SCIAuto/SCIAuto.exe`. |
+| **[Windows x64 offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SCIAuto-1.0.0-windows-x64-offline.exe)** | Recommended for first use. Includes Python 3.13.17. |
+| [Windows x64 lightweight installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SCIAuto-1.0.0-windows-x64.exe) | Select an existing Python 3.11+ interpreter. If none is available, choose **Download and configure** to fetch one. |
+| [Windows x64 offline portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | Includes Python. Extract to an empty folder and run `SCIAuto/SCIAuto.exe`. |
+| [Windows x64 lightweight portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SCIAuto-1.0.0-windows-x64-quick.zip) | Use Python 3.11+ or download it during setup. Extract and run `SCIAuto/SCIAuto.exe`. |
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | Requires Python 3.11+ and venv. |
 
-**[Windows v1.0.0-r4](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r4)** requires WebView2. The offline installer sets up the local workbench without internet access. Cloud models and online searches still need a connection. [Verify the Windows files](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SHA256SUMS)
+**[Windows v1.0.0-r5](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r5)** requires WebView2. The offline installer sets up the local workbench without internet access. Cloud models and online searches still need a connection. [Verify the Windows files](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SHA256SUMS)
 
 **Connecting over SSH?** Windows local mode supports password sign-in without Git. If OpenSSH is missing, use the offline setup and recheck option in host settings. Confirm the host fingerprint with your administrator before connecting. For interrupted remote batch scripts, [check the last saved batch and confirm resumption](docs/program-checkpoints.md#在远程工作站或-slurm-上续算).
 
 **Using an Apple Silicon Mac?** [Get the preview and installation guide](release/desktop/MACOS.md#apple-silicon-preview). The DMG includes Python. Drag SCIAuto into Applications to install it. Preview builds are available through GitHub Actions and have yet to be notarized by Apple, so macOS may block them.
 
-**Upgrade or roll back.** Back up projects and settings, then stop the service and exit from the system tray before running the new installer. Extract portable builds into a fresh folder. To roll back, keep a separate copy of any new work and use [Windows v1.0.0-r3](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r3) with your pre-upgrade backup.
+**Upgrade or roll back.** Back up projects and settings, then stop the service and exit from the system tray before running the new installer. Extract portable builds into a fresh folder. To roll back, keep a separate copy of any new work and use [Windows v1.0.0-r4](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r4) with your pre-upgrade backup.
 
 **Reinstalling?** Uninstalling preserves projects and any edited Docker settings in `desktop.env`. Choose **Yes** to reuse that file only if you trust its source. **No** stops the installation and keeps the file intact. For an unattended reinstall, independently verify the file’s SHA-256 before passing `--quiet --keep-desktop-env=<64-hex-digit-digest>`.
 

@@ -33,7 +33,7 @@ function maybePortal(vnode, anchorEl) {
   return vnode;
 }
 
-const WINDOWS_TAG = "v1.0.0-r4";
+const WINDOWS_TAG = "v1.0.0-r5";
 const WINDOWS_DOWNLOADS = [
   {"name": "SCIAuto-1.0.0-windows-x64-offline.exe", "zh": "离线安装包（含 Python）", "en": "Offline installer with Python"},
   {"name": "SCIAuto-1.0.0-windows-x64.exe", "zh": "轻量安装包", "en": "Lightweight installer"},
@@ -69,14 +69,14 @@ const OFFLINE_FALLBACK_PAYLOAD = {
       date: "2026-12-15",
       channel: "stable",
       zh: {
-        title: "SCIAuto v1.0.0-r4 — 科研成果追溯与 Windows 重装",
-        tagline: "从变更的数据找到受影响的图件和稿件，核对新旧结果后再决定是否采用。",
-        highlights: ["按样本 ID、分组和时间点核对表格。图件、论文附件与引用链分页显示，可单独重试未完成的核对。", "预览受影响的步骤并确认本机脚本后再重算。可以标记人工修正，采用新结果前备份原件。", "再次安装时，可确认沿用卸载保留的 desktop.env。仅在信任该 Docker 配置的来源时同意。"],
+        title: "SCIAuto v1.0.0-r5 — 普通路由与多渠道模型发现",
+        tagline: "保留当前路由。即使模型目录为空，也能确认近期使用的模型或手动填入已知 ID。",
+        highlights: ["手填本地端口后，仍会分别检测该端口上已启用的应用。可查看各渠道的模型数量和授权状态。", "在本地代理的「连接设置」核对近期候选，或手动补充模型。保存时不发送对话请求。", "支持 Antigravity 的生成与聊天接口，以及手动配置 Grok Build 的 Responses 模型。"],
       },
       en: {
-        title: "SCIAuto v1.0.0-r4 — Research results and Windows reinstallation",
-        tagline: "Trace changed inputs to figures and manuscripts, then compare outputs before adopting them.",
-        highlights: ["Compare tables by sample ID, group and time point. Page through figures and attachments and retry incomplete checks.", "Review the affected steps and approve local scripts before rerunning. Flag manual corrections and back up originals before adoption.", "Reinstallation asks before reusing desktop.env. Accept only if you trust the retained Docker configuration."],
+        title: "SCIAuto v1.0.0-r5 — Local proxy routing and model discovery",
+        tagline: "Keep your current route. Confirm a recent model or enter a known ID even when the catalog is empty.",
+        highlights: ["Entering a local port keeps discovery active for each enabled app on that port. Check model counts and authorization by app.", "Review recent candidates or add a model in the local proxy connection settings. Saving sends no chat requests.", "Use Antigravity generation and chat endpoints, or add Grok Build Responses models manually."],
       },
     },
   ],

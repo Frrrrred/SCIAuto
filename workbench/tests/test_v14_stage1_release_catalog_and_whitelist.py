@@ -21,8 +21,8 @@ class TestV14Stage1ReleaseCatalogAndWhitelist(unittest.TestCase):
 
         payload = catalog.build_release_center_payload()
         self.assertEqual(payload["productVersion"], "1.0.0")
-        self.assertEqual(payload["releases"][0]["tag"], "v1.0.0-r4")
-        self.assertEqual(catalog.get_release("v1.0.0-r4"), payload["releases"][0])
+        self.assertEqual(payload["releases"][0]["tag"], "v1.0.0-r5")
+        self.assertEqual(catalog.get_release("v1.0.0-r5"), payload["releases"][0])
         self.assertNotIn("tag", catalog.get_release("0.9.5"))
         filenames = ["SCIAuto-1.0.0-windows-x64" + suffix for suffix in
                      (".exe", "-offline.exe", "-quick.zip", "-offline-quick.zip")] + ["SHA256SUMS"]
@@ -30,11 +30,16 @@ class TestV14Stage1ReleaseCatalogAndWhitelist(unittest.TestCase):
         notes = catalog.render_github_release_markdown(deliverables=assets)
         log = catalog.render_changelog_markdown()
         self.assertIn("2026-12-09", log)
+        self.assertLess(log.index("## [v1.0.0-r5]"), log.index("## [v1.0.0-r4]"))
+        self.assertEqual(catalog.get_release("v1.0.0-r4")["tag"], "v1.0.0-r4")
+        self.assertIn("/download/v1.0.0-r4/SHA256SUMS", log)
+        self.assertIn("多渠道模型发现", payload["releases"][0]["zh"]["title"])
+        self.assertIn("model discovery", payload["releases"][0]["en"]["title"])
         for text in catalog.parse_bilingual_release_markdown(notes).values():
             self.assertIn("desktop.env", text)
             for name in filenames:
                 self.assertIn("a" * 64 + "  " + name, text)
-                link = "https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/" + name
+                link = "https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/" + name
                 self.assertIn(link, text)
                 self.assertIn(link, log)
 

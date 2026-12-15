@@ -14,8 +14,8 @@ from typing import Any
 
 
 PRODUCT_VERSION = "1.0.0"
-WINDOWS_TAG = f"v{PRODUCT_VERSION}-r4"
-_WINDOWS_BASE = f"https://github.com/Frrrrred/SCIAuto/releases/download/{WINDOWS_TAG}/"
+WINDOWS_TAG = f"v{PRODUCT_VERSION}-r5"
+_WINDOWS_BASE = "https://github.com/Frrrrred/SCIAuto/releases/download/"
 _WINDOWS_ASSETS = (
     (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline.exe", "离线安装包（含 Python）", "Offline installer with Python"),
     (f"SCIAuto-{PRODUCT_VERSION}-windows-x64.exe", "轻量安装包", "Lightweight installer"),
@@ -90,7 +90,75 @@ _WINDOWS_UPDATE = {
     "date": "2026-12-15",
     "channel": "stable",
     "zh": {
-        "title": f"SCIAuto {WINDOWS_TAG} — 科研成果追溯与 Windows 重装",
+        "title": f"SCIAuto {WINDOWS_TAG} — 普通路由与多渠道模型发现",
+        "tagline": "保留当前路由。即使模型目录为空，也能确认近期使用的模型或手动填入已知 ID。",
+        "highlights": [
+            "手填本地端口后，仍会分别检测该端口上已启用的应用。可查看各渠道的模型数量和授权状态。",
+            "在本地代理的「连接设置」核对近期候选，或手动补充模型。保存时不发送对话请求。",
+            "支持 Antigravity 的生成与聊天接口，以及手动配置 Grok Build 的 Responses 模型。",
+        ],
+        "breakthroughs": [
+            dict(title="使用普通路由", pain="代理可以对话，模型目录却为空。",
+                 mechanism="从当前应用和供应商的近期成功记录中查找候选，也允许填写已知模型 ID。",
+                 result="核对协议并保存后可选用，无需开启聚合。", route="settings", routeLabel="打开设置"),
+            dict(title="区分同一端口的多个应用", pain="手动填写端口后，部分渠道的模型消失。",
+                 mechanism="按应用分别读取目录并选择调用协议。", result="可定位空目录或授权失败的渠道。",
+                 route="settings", routeLabel="查看渠道设置"),
+        ],
+        "benchmarks": [
+            dict(scenario="离线模拟，同一端口", before="手填端口后仅显示 1 个模型", after="Claude 和 Codex 各 1 个", change="两个渠道均可选"),
+            dict(scenario="离线模拟，普通路由", before="Claude 目录为空", after="确认候选后收到模拟回复", change="未开启聚合"),
+        ],
+        "securityAndDataSafety": [
+            "代理密钥按地址和应用使用。供应商或端口变更后，请重新核对失效的手动模型。",
+            "升级前请备份项目和设置，停止服务并退出。仅在信任来源时沿用 desktop.env。",
+        ],
+        "limitations": [
+            "目录取决于代理实际发布的模型。手动模型未验证，实际使用可能计费。仅直连且未开启代理时请单独添加模型服务。",
+            "Windows x64 需要 WebView2。安装包未签名，请核对 SHA-256。",
+        ],
+    },
+    "en": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Local proxy routing and model discovery",
+        "tagline": "Keep your current route. Confirm a recent model or enter a known ID even when the catalog is empty.",
+        "highlights": [
+            "Entering a local port keeps discovery active for each enabled app on that port. Check model counts and authorization by app.",
+            "Review recent candidates or add a model in the local proxy connection settings. Saving sends no chat requests.",
+            "Use Antigravity generation and chat endpoints, or add Grok Build Responses models manually.",
+        ],
+        "breakthroughs": [
+            dict(title="Use Routing mode", pain="Chat can work even when a proxy returns an empty list.",
+                 mechanism="Review recent successful requests for the active app and provider or enter a known ID.",
+                 result="Confirm the protocol and save to use the model without Aggregation.",
+                 route="settings", routeLabel="Open settings"),
+            dict(title="Keep apps separate on a shared port", pain="Entering a port could hide other apps.",
+                 mechanism="Query each catalog using the corresponding app protocol.",
+                 result="Identify empty catalogs and authorization errors by app.",
+                 route="settings", routeLabel="Review channels"),
+        ],
+        "benchmarks": [
+            dict(scenario="Shared port, offline simulation", before="1 model after entering the port", after="1 Claude and 1 Codex model", change="Both selectable"),
+            dict(scenario="Routing, offline simulation", before="Empty Claude list", after="Simulated reply after confirmation", change="Aggregation off"),
+        ],
+        "securityAndDataSafety": [
+            "Local credentials are scoped to the app and address. Review manual models after a provider or port change.",
+            "Back up projects and settings, stop the service and exit before upgrading. Only reuse desktop.env if trusted.",
+        ],
+        "limitations": [
+            "Discovery depends on proxy publication. Manual entries are unverified and actual use may incur charges. For Direct mode without a proxy, add a provider separately.",
+            "Windows x64 requires WebView2. Verify SHA-256 before using these unsigned builds.",
+        ],
+    },
+}
+
+
+_WINDOWS_R4 = {
+    "version": "1.0.0",
+    "tag": "v1.0.0-r4",
+    "date": "2026-12-15",
+    "channel": "stable",
+    "zh": {
+        "title": "SCIAuto v1.0.0-r4 — 科研成果追溯与 Windows 重装",
         "tagline": "从变更的数据找到受影响的图件和稿件，核对新旧结果后再决定是否采用。",
         "highlights": [
             "按样本 ID、分组和时间点核对表格。图件、论文附件与引用链分页显示，可单独重试未完成的核对。",
@@ -116,7 +184,7 @@ _WINDOWS_UPDATE = {
         "limitations": ["Windows x64 需要 WebView2。轻量包需要 Python 3.11 或更高版本。图件版本或字节数超过上限时会提示核对不完整。"],
     },
     "en": {
-        "title": f"SCIAuto {WINDOWS_TAG} — Research results and Windows reinstallation",
+        "title": "SCIAuto v1.0.0-r4 — Research results and Windows reinstallation",
         "tagline": "Trace changed inputs to figures and manuscripts, then compare outputs before adopting them.",
         "highlights": [
             "Compare tables by sample ID, group and time point. Page through figures and attachments and retry incomplete checks.",
@@ -144,8 +212,8 @@ _WINDOWS_UPDATE = {
 }
 
 
-def _windows_links(lang: str) -> str:
-    return " · ".join(f"[{zh if lang == 'zh' else en}]({_WINDOWS_BASE}{name})" for name, zh, en in _WINDOWS_ASSETS)
+def _windows_links(lang: str, tag: str) -> str:
+    return " · ".join(f"[{zh if lang == 'zh' else en}]({_WINDOWS_BASE}{tag}/{name})" for name, zh, en in _WINDOWS_ASSETS)
 
 
 _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (
@@ -652,6 +720,8 @@ def get_release(version: str = PRODUCT_VERSION) -> dict[str, Any]:
     target = str(version or PRODUCT_VERSION).strip().lstrip("vV")
     if target in (PRODUCT_VERSION, WINDOWS_TAG[1:]):
         return copy.deepcopy(_WINDOWS_UPDATE)
+    if target == _WINDOWS_R4["tag"][1:]:
+        return copy.deepcopy(_WINDOWS_R4)
     for item in _RELEASE_LEDGER:
         if item["version"] == target:
             return copy.deepcopy(item)
@@ -773,8 +843,8 @@ def _render_single_lang_release(
 
     lines.append(f"## {'下载安装、升级与 SHA-256 校验' if is_zh else 'Download, Upgrade & SHA-256 Verification'}")
     lines.append("")
-    if entry.get("tag") == WINDOWS_TAG:
-        lines.extend([_windows_links(lang), ""])
+    if entry.get("tag") in (WINDOWS_TAG, _WINDOWS_R4["tag"]):
+        lines.extend([_windows_links(lang, entry["tag"]), ""])
     if is_zh:
         lines.append(
             "先备份工程和配置，从托盘停止服务并退出。将下方示例中的文件名换成实际下载的安装包，核对同一版本 SHA256SUMS 中对应的摘要。免安装包请解压到新目录。"
@@ -927,14 +997,14 @@ def render_changelog_markdown() -> str:
         "---",
         "",
     ]
-    for entry in (_WINDOWS_UPDATE, *_RELEASE_LEDGER):
+    for entry in (_WINDOWS_UPDATE, _WINDOWS_R4, *_RELEASE_LEDGER):
         ver = entry["version"]
         dt = entry["date"]
         zh = entry["zh"]
         en = entry["en"]
         lines.append(f"## [{entry.get('tag', ver)}] - {dt}")
-        if entry.get("tag") == WINDOWS_TAG:
-            lines.extend(["", _windows_links("zh")])
+        if entry.get("tag") in (WINDOWS_TAG, _WINDOWS_R4["tag"]):
+            lines.extend(["", _windows_links("zh", entry["tag"])])
         lines.append("")
         lines.append(f"### {_md_escape_inline(zh['title'])}")
         lines.append(f"*{_md_escape_inline(en['title'])}*")

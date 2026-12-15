@@ -6,6 +6,51 @@
 
 ---
 
+## [v1.0.0-r5] - 2026-12-15
+
+[离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r5/SHA256SUMS)
+
+### SCIAuto v1.0.0-r5 — 普通路由与多渠道模型发现
+*SCIAuto v1.0.0-r5 — Local proxy routing and model discovery*
+
+> 保留当前路由。即使模型目录为空，也能确认近期使用的模型或手动填入已知 ID。
+
+#### 核心亮点 (Highlights)
+
+- 手填本地端口后，仍会分别检测该端口上已启用的应用。可查看各渠道的模型数量和授权状态。
+- 在本地代理的「连接设置」核对近期候选，或手动补充模型。保存时不发送对话请求。
+- 支持 Antigravity 的生成与聊天接口，以及手动配置 Grok Build 的 Responses 模型。
+
+#### 关键能力演进（痛点 → 机制 → 可核对收益）
+
+1. **使用普通路由**
+   - **科研痛点**：代理可以对话，模型目录却为空。
+   - **核心机制**：从当前应用和供应商的近期成功记录中查找候选，也允许填写已知模型 ID。
+   - **可核对结果**：核对协议并保存后可选用，无需开启聚合。
+2. **区分同一端口的多个应用**
+   - **科研痛点**：手动填写端口后，部分渠道的模型消失。
+   - **核心机制**：按应用分别读取目录并选择调用协议。
+   - **可核对结果**：可定位空目录或授权失败的渠道。
+
+#### 实测基线 (Measured Baseline)
+
+| 实测场景 | 优化前 / 传统方案 | 当前实测表现 | 关键变化 |
+| :--- | :--- | :--- | :--- |
+| 离线模拟，同一端口 | 手填端口后仅显示 1 个模型 | Claude 和 Codex 各 1 个 | **两个渠道均可选** |
+| 离线模拟，普通路由 | Claude 目录为空 | 确认候选后收到模拟回复 | **未开启聚合** |
+
+#### 安全加固、数据保护与溯源保证 (Security, Data Protection & Provenance)
+
+- 代理密钥按地址和应用使用。供应商或端口变更后，请重新核对失效的手动模型。
+- 升级前请备份项目和设置，停止服务并退出。仅在信任来源时沿用 desktop.env。
+
+#### 适用边界与已知限制 (Scope & Limitations)
+
+- 目录取决于代理实际发布的模型。手动模型未验证，实际使用可能计费。仅直连且未开启代理时请单独添加模型服务。
+- Windows x64 需要 WebView2。安装包未签名，请核对 SHA-256。
+
+---
+
 ## [v1.0.0-r4] - 2026-12-15
 
 [离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SHA256SUMS)
