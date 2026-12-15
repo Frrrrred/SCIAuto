@@ -70,7 +70,15 @@ B 组：6, 8, 7, 9, 10
 <details>
 <summary><strong>连接已有的 CC Switch</strong></summary>
 
-开启 [CC Switch](https://github.com/farion1231/cc-switch/releases/latest) 的本地代理，在「设置 → 模型服务 · 套餐 → CC Switch」点击「检测并同步」。选中模型后点击「在对话中使用」。
+在「设置 → 模型服务 · 套餐 → CC Switch」点击「检测并同步」。先确认 [CC Switch](https://github.com/farion1231/cc-switch/blob/main/README_ZH.md) 中对应应用当前生效的模式。
+
+**当前源码新增，r5 安装包尚未包含**
+
+- **直连或独立客户端**　可保持现有模式。点击「在 SCIAuto 配置直连」，选择服务商支持的 Messages、Chat Completions、Responses、Gemini 或 Ollama，核对地址并按需填写独立的 API 密钥。各账号分开添加。配置中的模型 ID 仅供核对，可能来自其他渠道，点击填入后仍需自行确认。
+- **官方订阅**　登录由原客户端或 CC Switch 管理。只有允许转发的账号才能通过路由使用。切换账号后请重新检测。客户端专用登录无法当作 API 密钥。DeepSeek Harness 等独立客户端自行管理模型。
+- **实时对话**　发送后先显示提问，随后显示已收到的公开文字和工具进度。服务商仅返回完整结果时，正文在返回后显示。回退至旧版前请备份渠道配置，r5 无法识别新增的独立 Responses 渠道。
+
+**使用本地代理**　在 CC Switch 的应用页选择「路由」，点「开始路由」。只切换标签不会启用代理。回到 SCIAuto 检测并同步，选中模型后点击「在对话中使用」。
 
 **普通路由也能用，不必开启聚合。** 各应用独立发布模型。CC Switch 里的供应商列表、调用记录和代理当前发布的目录可能不同。SCIAuto 按应用显示检测结果，只查询目录，不发测试对话。
 

@@ -72,7 +72,15 @@ Switch models in chat and track usage and budgets in Settings. Import research s
 <details>
 <summary><strong>Connect CC Switch</strong></summary>
 
-Start the local proxy in [CC Switch](https://github.com/farion1231/cc-switch/releases/latest). In **Settings → Model services → CC Switch**, choose **Detect and sync**. Pick a model and select **Use in chat**.
+In **Settings → Model services → CC Switch**, choose **Detect and sync**. Check the active mode for the corresponding app in [CC Switch](https://github.com/farion1231/cc-switch).
+
+**Source preview since the r5 installer**
+
+- **Direct and client-managed configurations** can stay in their current mode. Open direct setup in SCIAuto and choose Messages, Chat Completions, Responses, Gemini or Ollama. Check the endpoint, supply an independent API key when required and add each account separately. Review suggested model IDs before adding them. They may belong to a different provider.
+- **Subscriptions** remain under the original client or CC Switch. Use routing only for accounts that support it. Refresh after switching accounts. Client sign-ins do not serve as API keys. Clients such as DeepSeek Harness maintain their own model lists.
+- **Chat** displays the submitted prompt immediately, followed by public text and tool progress as they arrive. Providers that return a single response show the text on completion. Back up provider settings before rolling back. The r5 installer cannot read independent Responses channels.
+
+**Using a local proxy**　Open the Routing tab for the app in CC Switch and start routing. Selecting the tab alone does not enable the proxy. In SCIAuto, detect and sync, pick a model and select **Use in chat**.
 
 **Routing works without Aggregation.** Each application publishes its own catalog. Models shown in a provider's settings or usage history may be absent from that catalog. Detection makes no test chat requests.
 
