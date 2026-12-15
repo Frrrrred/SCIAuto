@@ -1,4 +1,5 @@
 """CC Switch default ChatGPT Official. Codex owns login, route and inference."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import time
 import tomllib
 
 from sciauto.catalog import PublishedModel
-from . import cc_switch_client as cc, codex_stdio, official_inputs, official_tools
+from . import cc_switch_client as cc, codex_stdio, official_context, official_inputs, official_tools
 from .codex_stdio import Unavailable
 
 _ENV = frozenset("LOCALAPPDATA APPDATA PROGRAMDATA USERPROFILE TEMP TMP PATH SYSTEMROOT SYSTEMDRIVE WINDIR "
@@ -59,8 +60,10 @@ def runtime(conn):
     cfg = tomllib.loads(path.read_text(encoding="utf-8-sig"))
     _check_provider(cfg,conn)
     env = {k:v for k,v in os.environ.items() if k.upper() in _ENV}
-    command = _command(cfg)
-    return command, env, (conn.binding, path, stamp, command[0])
+    command = _command(cfg) + ["-c", 'model_provider="openai"', "-c",
+                               "openai_base_url="+json.dumps(conn.base_url+"/v1")]
+    key = None if cfg.get("model_catalog_json") else (conn.binding, path, stamp, command[0])
+    return command, env, key
 
 
 def _visible(row):
@@ -74,19 +77,28 @@ def _visible(row):
     return PublishedModel(slug, slug+" · ChatGPT Official")
 
 
-def _models(client, deadline, *, images=False):
-    found = {}
+def _rows(client, deadline, *, images=False):
+    found = []
     params = {"limit":100, "includeHidden":False, "modelProvider":"openai"}
     for _ in range(10):
         page = client.call("model/list", params, deadline)
         for row in page["data"]:
             model = _visible(row)
             if model and (not images or "image" in row.get("inputModalities", [])):
-                found[model.id] = model
+                found.append(row)
         if not page.get("nextCursor"):
-            return tuple(found.values())
+            return found
         params["cursor"] = page["nextCursor"]
     raise Unavailable()
+
+
+def _models(client, deadline, *, images=False):
+    return tuple({row["model"]:_visible(row) for row in _rows(client,deadline,images=images)}.values())
+
+
+def _select(client, deadline, slug, images):
+    matches = [row for row in _rows(client,deadline,images=images) if row["model"] == slug]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _directory(conn, refresh):
@@ -238,22 +250,46 @@ def _still_current(conn):
                for c in (live, *live.peers))
 
 
+def _check_dispatch(conn, key, deadline, cancelled):
+    if cancelled() or time.monotonic() >= deadline or not _still_current(conn):
+        raise Unavailable("route_mismatch")
+    if key and runtime(conn)[2] != key:
+        raise Unavailable("route_mismatch")
+
+
+def _verified_client(stack, conn, slug, images, deadline, cancelled):
+    settings = runtime(conn)
+    command, env, key = settings
+    url = conn.base_url+"/v1"
+    original_stack = stack.enter_context(ExitStack())
+    standard = original_stack.enter_context(codex_stdio.session(command,env,url,deadline,cancelled))
+    def selected(client, limit):
+        return _select(client, limit, slug, images)
+    original = selected(standard,deadline)
+    if not original:
+        raise Unavailable("image_unavailable" if images else "no_models")
+    _check_dispatch(conn,key,deadline,cancelled)
+    optional = stack.enter_context(ExitStack())
+    client = official_context.choose(optional, standard, settings, original, selected, url, deadline, cancelled)
+    if client is standard:
+        optional.close()
+    else:
+        original_stack.close()
+        _check_dispatch(conn,key,deadline,cancelled)
+    return client, key
+
+
 def stream(route, body, reply, cancelled):
     from . import telemetry
     inputs = official_inputs.turn_input(body)
     images = any(part["type"] == "image" for part in inputs)
     tools = official_tools.Offered(body)
     conn = route.connection
-    command, env, _ = runtime(conn)
     deadline = time.monotonic()+25
-    with codex_stdio.session(command, env, conn.base_url+"/v1", deadline, cancelled) as client:
-        if route.upstream not in {m.id for m in _models(client,deadline,images=images)}:
-            raise Unavailable("image_unavailable" if images else "no_models")
-        if not _still_current(conn):
-            raise Unavailable("route_mismatch")
+    with ExitStack() as stack:
+        client, key = _verified_client(stack,conn,route.upstream,images,deadline,cancelled)
         thread = _start(client, route.upstream, body, deadline, tools)
-        if not _still_current(conn) or cancelled():
-            raise Unavailable("route_mismatch")
+        _check_dispatch(conn,key,deadline,cancelled)
         turn = client.call("turn/start", {
             "threadId":thread, "environments":[], "model":route.upstream,
             "input":inputs,

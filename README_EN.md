@@ -135,6 +135,12 @@ Explicit long-term preferences can become local memory candidates. Negative find
 
 ChatGPT Official uses an ephemeral Codex thread with local global instructions. SCIAuto checks the sign-in type, selected model and aggregate route before dispatch and excludes other Codex conversations. Chat streams progress. Structured planning consumes only final output.
 
+**Official input overhead.** SCIAuto first checks entitlement against the normal Codex catalog. For compatible models it uses a temporary copy of the current route's model definition with a direct tool interface. This removes redundant Codex coding tools, its automatic skills catalog and nested team orchestration. SCIAuto still offers authorized tools, Skills, MCP and attachments. Global instructions, read-only isolation and reasoning settings stay in place. The optional local preflight adds a short process startup. Model definitions can be reused for 30 seconds. Each role gets an independent thread.
+
+Custom catalogs, incompatible capabilities and unavailable optimizations use the standard path before dispatch. Login or route changes abort the request. A turn is never replayed to change modes. To troubleshoot, launch the host with `SCIAUTO_OFFICIAL_CONTEXT=standard`. Unset it and restart to restore automatic selection. SCIAuto leaves Codex and CC Switch configuration files untouched.
+
+Branches receive tools according to their permissions. An Official lead sees matching repeated objectives and opinions by reference when synthesizing a completed read-only wave. Execution records and attachment evidence are preserved. Use provider receipts to compare input, output and cache reads.
+
 - **Images and papers.** Choose an image-capable model for PNG, JPEG or WebP (8 MiB each, 12 MiB per turn). SCIAuto extracts readable text from the first 100 PDF pages, DOCX and manuscript sources, up to 96,000 characters per file and 192,000 per turn. Attach page images separately for figures, scans or layout. Check sensitive content before sending. Automatic masking recognizes only some credential formats.
 - **Research tools and teams.** Select Skills and MCP connectors for the research turn. A Codex version with dynamic tools can request native SCIAuto tools, Skills and selected connectors. The workbench enforces permissions. Each tool result requires another model turn. Assign different models to analysis, review and synthesis in a team goal. Analysis and review run concurrently. Only the lead receives direct file attachments. Other members may receive task descriptions containing excerpts.
 

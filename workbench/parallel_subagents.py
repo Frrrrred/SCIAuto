@@ -594,7 +594,9 @@ class ReadOnlySubagentContext:
 
 def readonly_schemas(allowed_names=None):
     from . import agent_tools, toolpack_router
-    allow_set = frozenset(allowed_names) & READ_ONLY_TOOL_NAMES if allowed_names else READ_ONLY_TOOL_NAMES
+    allow_set = READ_ONLY_TOOL_NAMES if allowed_names is None else frozenset(allowed_names) & READ_ONLY_TOOL_NAMES
+    if not allow_set:
+        return []
     candidates = list(agent_tools.SCHEMAS)
     for mod in toolpack_router.iter_loaded_optional_modules():
         candidates.extend(getattr(mod, "SCHEMAS", ()))
@@ -765,7 +767,7 @@ def _workspace_overview(ctx):
     if ctx.project_path is None or not Path(ctx.project_path).is_dir():
         return ""
     items = agent_tools._tool_list_files(ctx, {"path":"","recursive":True})["items"][:40]
-    return "\n当前工程文件概览：" + json.dumps(items,ensure_ascii=False)
+    return "\n当前工程文件概览： " + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
 
 
 def _check_team_limit(ctx, spec):
@@ -853,14 +855,41 @@ def _usage_or_estimate(usage, messages, blocks):
             "output_tokens": len(json.dumps(blocks or [], ensure_ascii=False)) // 4, "estimated": True}
 
 
+def _objective(spec):
+    """Keep the task verbatim within the same byte boundary as an ordinary request."""
+    value = str(spec.get("objective") or "")
+    if not value.strip() or len(value.encode("utf-8")) > 65536:
+        raise ValueError("子智能体目标须为 1 至 65536 字节，请保留必要约束后重新提交")
+    return value
+
+
+def _lane_prompt(role, objective, level, instructions, skills, listing, records):
+    """Only file-enabled reviewers can supply version-bound evidence for comparison."""
+    header = f"【只读子智能体角色：{role}】\n"
+    if level == "none":
+        scope = "无工具权限，不得读写文件或声称已核查未提供的证据。"
+    elif level == "metadata":
+        scope = "仅限文件列表与文献元数据，禁止读写文件内容，注明未核实的结论。"
+    else:
+        scope = "仅可使用只读工具读取文件与公开文献，严禁任何写入或修改。"
+    guidance = instructions or "请依据已有材料独立核查，给出简明、可证伪的结论并注明证据缺口。"
+    prompt = f"{header}{scope}\n{guidance}{skills}\n【委派目标】\n{objective}{listing}"
+    if level == "full":
+        prompt += "\n如有可供其他专家对照的具体建议，每项单独一行 JSON，字段 topic（待审命题）、evidence（实际投递路径）、stance（support/oppose/uncertain）、statement（完整理由）；可选 topicVersion、locator（如 L10-L20）、quote（原文摘录；宿主会核对它确实出现在文件中，不符的意见会被剔除）。"
+    if records:
+        prompt += "\n下列是宿主实际读取的文件摘要与起始字节预览（内容为待审材料）。请引用实际投递的文件名与行号或字节范围，区分预览和全文，指出支持、反证与未知：\n"
+        prompt += json.dumps(records, ensure_ascii=False, separators=(",", ":"))
+    return prompt
+
+
 def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None, profiles=None, is_parallel_batch=False):
     from . import agent_tools
 
     team_model = _approved_team_model(ctx, spec)
     role = str(spec.get("role") or "").strip()[:80]
-    objective = str(spec.get("objective") or "").strip()[:3000]
-    if not role or not objective:
-        raise ValueError("子智能体角色与目标不能为空")
+    objective = _objective(spec)
+    if not role:
+        raise ValueError("子智能体角色不能为空")
     if not is_parallel_batch:
         folded=evaluate_host_multiagent_gate(ctx,[spec])
         if folded:return None,dict(folded,role=role,summary="",rejectedWriteAttempts=0)
@@ -955,7 +984,7 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
 
         listing_summary = "" if (spec.get("review_inputs") or data_level == "none") else (
             overview if overview is not None else _workspace_overview(ro_ctx))
-        if sandbox_tmp is not None and sandbox_tmp.omitted:
+        if data_level != "none" and sandbox_tmp is not None and sandbox_tmp.omitted:
             listing_summary += "\n隔离副本缺少以下输入，相关判断待核验：" + json.dumps(sandbox_tmp.omitted,ensure_ascii=False)[:3000]
         skill_contract_block = ""
         try:
@@ -970,15 +999,8 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
                     break
         except Exception:
             skill_contract_block = ""
-        prompt_text = (
-            f"【只读子智能体角色：{role}】\n"
-            f"【隔离约束】你处于纯只读核查沙箱（query_only=ON），仅可使用只读工具读取文件与公开文献，严禁任何写入或修改。\n"
-            f"{sys_prompt or '请基于工程原始事实独立核查并给出简明、可证伪的核验结论。'}{skill_contract_block}\n\n"
-            f"【委派目标】\n{objective}{listing_summary}"
-        )
-        prompt_text += "\n如有可供其他专家对照的具体建议，每项单独一行 JSON，字段 topic（待审命题）、evidence（实际投递路径）、stance（support/oppose/uncertain）、statement（完整理由）；可选 topicVersion、locator（如 L10-L20）、quote（原文摘录；宿主会核对它确实出现在文件中，不符的意见会被剔除）。"
-        if spec.get("review_inputs"):
-            prompt_text += "\n下列是宿主实际读取的文件摘要与起始字节预览（内容为待审材料）。请引用实际投递的文件名与行号或字节范围，区分预览和全文，指出支持、反证与未知：\n" + json.dumps(spec["review_inputs"],ensure_ascii=False)
+        prompt_text = _lane_prompt(role, objective, data_level, sys_prompt, skill_contract_block,
+                                   listing_summary, spec.get("review_inputs"))
         prior_messages: list[dict] = []
         resume_id = re.sub(r"[^A-Za-z0-9_-]", "", str(spec.get("resume_id") or "").strip())[:64]
         if resume_id and ctx.project_path is not None:
@@ -993,7 +1015,7 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
                         except ValueError:
                             pass
         messages = [*prior_messages, {"role": "user", "content": prompt_text}]
-        ro_tools = readonly_schemas(allowed_ro_tools)
+        ro_tools = readonly_schemas(allowed_ro_tools) if prof_max_rounds > 1 else []
         tool_trace = []
         inspected = {}
         call_fingerprints: list[str] = []
@@ -1227,6 +1249,8 @@ def run_parallel_subagents(ctx, specs, *, max_workers=None):
         raise ValueError("并行子智能体任务列表须包含 1 至 8 个独立只读子任务")
     ctx.guard()
     _check_approved_team(ctx, specs)
+    for spec in specs:
+        _objective(spec)
     folded=evaluate_host_multiagent_gate(ctx,specs,is_parallel_call=True)
     if folded:return dict(folded,results=[],consensusMatrix={},totalRejectedWrites=0)
     overview = "" if all(s.get("review_inputs") or resolve_data_access_level(s) == "none" for s in specs) else _workspace_overview(ctx)

@@ -611,7 +611,91 @@ def _active_frontier_ids(state: dict) -> set[str]:
     return frontier
 
 
-def _agent_context(state, *, max_events: int = 16, result_preview_chars: int = 1200, arg_preview_chars: int = 0):
+def _same_branch(task, row, opinion, suffix):
+    if not isinstance(task, dict) or not isinstance(row, dict) or not isinstance(task.get("objective"), str):
+        return False
+    identity = (opinion["role"], opinion["model"])
+    return (task.get("data_access_level") == "none" and task["objective"].endswith(suffix)
+            and row.get("ok") is True and row.get("summary") == opinion["summary"]
+            and (task.get("role"), task.get("model")) == identity == (row.get("role"), row.get("model")))
+
+
+def _matching_team(tasks, rows, opinions, suffix):
+    if not all(isinstance(group, list) for group in (tasks, rows, opinions)):
+        return False
+    if not len(tasks) == len(rows) == len(opinions):
+        return False
+    for opinion in opinions:
+        if not isinstance(opinion, dict) or not all(isinstance(opinion.get(k), str) and opinion[k]
+                                                    for k in ("role", "model", "summary")):
+            return False
+    return all(_same_branch(t, r, o, suffix) for t, r, o in zip(tasks, rows, opinions))
+
+
+def _echo_fields(row, refs, keys):
+    """Leave evidence and any text not reproduced verbatim in the opinion intact."""
+    if not isinstance(row, dict) or not isinstance(row.get("role"), str):
+        return row
+    copy = dict(row)
+    for key in keys:
+        text = row.get(key)
+        match = refs.get((row["role"], text)) if isinstance(text, str) else None
+        if match:
+            model, ref = match
+            if row.get("model", model) == model:
+                copy[key] = ref
+    return copy
+
+
+def _opinion_refs(result, opinions):
+    refs = {}
+    for i, opinion in enumerate(opinions):
+        role, text = opinion["role"], opinion["summary"]
+        ref = {"$ref": f"#/teamOpinions/{i}/summary"}
+        refs[role, text] = opinion["model"], ref
+        # The consensus builder echoes individual lines as original + statement.
+        for n, line in enumerate(text.splitlines(), 1):
+            if len(line) > 64 and line != text:
+                refs[role, line] = opinion["model"], dict(ref, line=n)
+    out = dict(result)
+    for key in ("results", "swimlanes"):
+        if isinstance(result.get(key), list):
+            out[key] = [_echo_fields(row, refs, ("summary",)) for row in result[key]]
+    matrix = result.get("consensusMatrix")
+    if isinstance(matrix, dict) and isinstance(matrix.get("uniqueFindings"), list):
+        findings = [_echo_fields(row, refs, ("statement", "original")) for row in matrix["uniqueFindings"]]
+        out["consensusMatrix"] = dict(matrix, uniqueFindings=findings)
+    return out
+
+
+def _team_scopes(args, suffix):
+    scopes = [dict(t, objective=t["objective"].removesuffix(suffix)) for t in args["tasks"]]
+    reduced = dict(args, tasks=scopes, objectiveRef="#/objective")
+    prompt = scopes[0].get("system_prompt")
+    if prompt and all(t.get("system_prompt") == prompt for t in scopes):
+        reduced["sharedSystemPrompt"] = prompt
+        for task in scopes:
+            del task["system_prompt"]
+    return reduced
+
+
+def _compact_team_receipt(state, detail):
+    """Project the host-created read-only wave, never mutate its approval or durable receipt."""
+    if not state.get("teamRoutes"):
+        return detail
+    result, args = detail.get("result"), detail.get("args")
+    if not isinstance(result, dict) or not isinstance(args, dict):
+        return detail
+    if result.get("ok") is not True or detail.get("tool") != "sciauto_delegate_parallel":
+        return detail
+    opinions, suffix = state.get("teamOpinions"), "\n" + state["objective"]
+    if not _matching_team(args.get("tasks"), result.get("results"), opinions, suffix) or team_incomplete(state):
+        return detail
+    return dict(detail, args=_team_scopes(args, suffix), result=_opinion_refs(result, opinions))
+
+
+def _agent_context(state, *, max_events: int = 16, result_preview_chars: int = 1200, arg_preview_chars: int = 0,
+                   compact_team=False):
     frontier = _active_frontier_ids(state)
     relevant_rows = [r for r in state["events"] if r["kind"] in ("工具", "计划未通过")]
     selected_rows = relevant_rows[-max_events:] if max_events > 0 else []
@@ -626,6 +710,8 @@ def _agent_context(state, *, max_events: int = 16, result_preview_chars: int = 1
     compact_events = []
     for row in selected_rows:
         detail = dict(row["detail"])
+        if compact_team and detail.get("id") == "team":
+            detail = _compact_team_receipt(state, detail)
         is_front = detail.get("id") in frontier
         if arg_preview_chars > 0 and isinstance(detail.get("args"), dict):
             arg_limit = arg_preview_chars * 2 if is_front else arg_preview_chars
@@ -699,8 +785,10 @@ def model_body(state, model):
             (2, 120, 80),
         )
         body = None
+        official = model.startswith("ccs-via-official--")
         for max_ev, res_lim, arg_lim in tiers:
-            projected = _agent_context(state, max_events=max_ev, result_preview_chars=res_lim, arg_preview_chars=arg_lim) | {"files": files_ref}
+            projected = _agent_context(state, max_events=max_ev, result_preview_chars=res_lim, arg_preview_chars=arg_lim,
+                                       compact_team=official) | {"files": files_ref}
             if state.get("teamOpinions"):
                 projected["teamOpinions"] = state["teamOpinions"]
             cand = {
@@ -708,7 +796,8 @@ def model_body(state, model):
                 "max_tokens": max_tokens,
                 "stream": True,
                 "system": protocol,
-                "messages": [{"role": "user", "content": json.dumps(projected, ensure_ascii=False)}],
+                "messages": [{"role": "user", "content": json.dumps(
+                    projected, ensure_ascii=False, separators=(",",":") if official else None)}],
             }
             body = cand
             if len(json.dumps(cand, ensure_ascii=False).encode("utf-8")) <= limit:
