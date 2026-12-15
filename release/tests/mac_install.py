@@ -119,6 +119,8 @@ def check_cc_switch(home, state, env, dist):
     result = json.loads(report.read_bytes())
     require(result["mock"] and result["externalRequests"] == 0 and result["streamed"]
             and result["restored"] and result["noReplay"], "Incomplete offline CC Switch exercise")
+    require(result["aggregateApps"] == ["agy", "claude", "claude-desktop", "codex"] and result["syncedModels"] == 4,
+            "Unexpected CC Switch aggregate catalogue")
     shutil.copyfile(report, dist / report.name)
 
 

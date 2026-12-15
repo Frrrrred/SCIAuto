@@ -124,11 +124,11 @@ class ProxyRoute(TestCase):
     @patch.dict(os.environ, {}, clear=True)
     def test_bound_key_preserves_auto_profile_and_exact_post(self):
         for app, row, path in (
-            ("gemini", {"name": "models/study"}, "/gemini/v1beta/models/study:streamGenerateContent?alt=sse"),
+            ("agy", {"name": "models/study"}, "/agy/v1beta/models/study:streamGenerateContent?alt=sse"),
             ("codex", {"slug": "study"}, "/v1/responses"),
         ):
             with self.subTest(app=app):
-                conn = cc.CCSwitchConnection("127.0.0.1", 18282, app_type=app)
+                conn = cc.CCSwitchConnection("127.0.0.1", 18282, stack_enabled=True, app_type=app)
                 bound = cc._apply_proxy_override(conn, {
                     "apiKey": "bound", "apiKeyBaseUrl": conn.base_url, "apiKeyProfile": app,
                 })
@@ -139,16 +139,16 @@ class ProxyRoute(TestCase):
                 actual, headers, payload = cc_routes._request(route, {"messages":[{"role":"user","content":"hi"}]})
                 self.assertEqual(actual, path)
                 self.assertIn("bound", str(headers))
-                self.assertEqual(cc._apply_proxy_override(conn, {"baseUrl": "localhost:17444"}).profile, "claude")
+                self.assertEqual(cc._apply_proxy_override(conn, {"baseUrl": "localhost:17444"}).profile, app)
 
     def test_unknown_codex_wire_is_not_silently_treated_as_chat(self):
-        conn = cc.CCSwitchConnection("127.0.0.1", 18282, app_type="codex")
+        conn = cc.CCSwitchConnection("127.0.0.1", 18282, stack_enabled=True, app_type="codex")
         rows = {"models": [{"slug": "hidden", "wire_api": "other"}, {"id": "allowed"}]}
         with patch.object(cc, "_http_get_models_page", return_value=json.dumps(rows).encode()):
             self.assertEqual(list(cc_routes.discover(conn).routes), ["ccs-via-chat--allowed"])
 
     def test_gemini_cc_switch_version_checked_before_forwarding(self):
-        route = cc_routes.Route(cc.CCSwitchConnection("127.0.0.1", 18282, app_type="gemini"), "gemini",
+        route = cc_routes.Route(cc.CCSwitchConnection("127.0.0.1", 18282, stack_enabled=True, app_type="agy"), "gemini",
                                 "models/study", {"id":"ccs-via-gemini--models/study"})
         doc = {"modelVersion":"other", "candidates":[{"content":{"parts":[{"text":"test"}]},"finishReason":"STOP"}]}
         response = io.BytesIO(json.dumps(doc).encode())

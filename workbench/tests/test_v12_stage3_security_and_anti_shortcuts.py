@@ -163,7 +163,7 @@ class Stage3SecurityAndAntiShortcutTests(unittest.TestCase):
                                 "claude": {
                                     "mode": "proxy",
                                     "contract": {"key": "ccs-contract-secret-token-2026"},
-                                    "stack": {"keys": ["ccs-contract-secret-token-2026"]},
+                                    "stack": {"enabled": True, "keys": ["ccs-contract-secret-token-2026"]},
                                 }
                             }
                         }

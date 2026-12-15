@@ -226,7 +226,7 @@ class ProviderHubAndHostBridgeTests(unittest.TestCase):
                         "claude": {
                             "mode": "proxy",
                             "contract": {"key": "ccs-contract-secret-token-2026"},
-                            "stack": {"keys": ["ccs-contract-secret-token-2026"]},
+                            "stack": {"enabled": True, "keys": ["ccs-contract-secret-token-2026"]},
                         }
                     }
                 }

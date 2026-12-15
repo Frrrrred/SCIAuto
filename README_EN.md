@@ -72,15 +72,9 @@ In this example, group A takes **2 seconds** longer on average. Set aside the 14
 Switch models in chat and track usage and budgets in Settings. Import research skills or connect your own tools via MCP.
 
 <details>
-<summary><strong>Local preview beyond r6 · CC Switch accounts, parallel review and Hindsight</strong></summary>
+<summary><strong>Local preview beyond r6 · CC Switch aggregation, parallel review and Hindsight</strong></summary>
 
-**Use existing API accounts**
-
-1. On the local desktop, open Settings → Model services → CC Switch → Choose provider. Review the destination, protocol and model IDs for each account. Models with identical names have separate channel IDs.
-2. Authorize each trusted destination individually. Enter model IDs or leave the field empty to fetch its catalog. The grant applies to the local service until revoked or the service stops. SCIAuto reads the selected static key at authorization and request time without saving a copy. Reauthorize after endpoint or key changes.
-3. Send a test to make one potentially billable request containing only `Reply with OK.`. Choose the model for chat to send real conversation context to that provider.
-
-Only configurations with a clear endpoint and static API key can be linked. Use supported CC Switch routes for managed sign-ins, or configure a separate API provider for unsupported formats. SCIAuto leaves the global provider unchanged.
+The preview connects to CC Switch through active aggregation catalogs only. Providers configured independently in SCIAuto and local Ollama models remain available.
 
 **Parallel review**
 
@@ -95,25 +89,15 @@ Refresh to see readiness, documents, facts, pending operations and failures. Pre
 </details>
 
 <details>
-<summary><strong>Connect CC Switch</strong></summary>
+<summary><strong>Connect CC Switch in the local preview</strong></summary>
 
-In **Settings → Model services → CC Switch**, choose **Detect and sync**. Check the active mode for the corresponding app in [CC Switch](https://github.com/farion1231/cc-switch).
+1. Open the app in [CC Switch](https://github.com/farion1231/cc-switch/blob/v4.0.55/docs/user-manual/zh/4-proxy/4.6-aggregation.md) and confirm that Aggregation is active. Set the default provider, publish models and keep CC Switch running. Opening the tab, keeping a saved list or enabling regular routing alone does not activate aggregation.
+2. Choose **Settings → Model services → CC Switch → Detect and sync** in SCIAuto. Check Claude Code, Claude Desktop, Codex and Antigravity separately. If the port differs, open **Connection settings**, enter the loopback port and choose **Save and check**. Only enter the local proxy credential for the corresponding app if authentication is required.
+3. Choose **Use in chat**. Sending a chat request may incur charges. SCIAuto checks the catalog again before dispatch. Refresh and select the model again after configuration changes.
 
-**Windows r6 · Direct providers and streaming chat**　SCIAuto recognizes six proxy-capable apps and 13 independent clients. Access depends on forwarding, the provider and account permissions.
+**Missing models**　For an empty catalog, check that the app has published its aggregate models. For a connection failure, check the listener and port. Environments without the host's live state require a catalog with recognizable aggregation IDs. A current paired host is recommended for containers. Legacy manual CC Switch model entries and linked accounts are inactive.
 
-- **Direct and client-managed configurations** can stay in their current mode. Open direct setup in SCIAuto and choose Messages, Chat Completions, Responses, Gemini or Ollama. Check the endpoint, supply an independent API key when required and add each account separately. Review suggested model IDs before adding them. They may belong to a different provider.
-- **Subscriptions** remain under the original client or CC Switch. Use routing only for accounts that support it. Refresh after switching accounts. Client sign-ins do not serve as API keys. Clients such as DeepSeek Harness maintain their own model lists.
-- **Chat** displays the submitted prompt immediately, followed by public text and tool progress as they arrive. Providers that return a single response show the text on completion.
-
-**Using a local proxy**　Open the Routing tab for the app in CC Switch and start routing. Selecting the tab alone does not enable the proxy. In SCIAuto, detect and sync, pick a model and select **Use in chat**.
-
-**Routing works without Aggregation.** Each application publishes its own catalog. Models shown in a provider's settings or usage history may be absent from that catalog. Detection makes no test chat requests.
-
-- **Published models** — Use automatic detection or enter the local port in **Connection settings** and choose **Save and check**. Active apps on that port are checked separately. If authentication is required, select the app and enter its local proxy credential. Keep upstream API keys and account tokens out of this field.
-- **Empty or incomplete list** — In **Connection settings**, fill in a recent candidate or add a proxy model manually. Check the app, protocol and exact request ID, save, then select **Use in chat**. Claude Code uses Messages. For Codex, choose Responses or Chat Completions as supported by the route. Manual entries are unverified. Actual use may incur charges.
-- **Changed provider or port** — Restore the previous route or remove stale entries, save, then add them again after checking the new destination. Older keys with ambiguous scope need to be assigned again. Resetting automatic detection clears manual settings.
-
-Suggestions are limited to 12 recent successful request IDs matching the app and provider of the current local route within 30 days. You can enter an ID without a history. For Direct mode with no local proxy, add a separate provider under **Model services**. SCIAuto does not install CC Switch, change its settings, enable Aggregation or import upstream logins.
+Discovery reads the catalog without sending a test message. SCIAuto does not install CC Switch, change its settings, import provider keys or use login tokens. Failed aggregate requests are never retried on another provider. Existing GitHub r6 installers keep their original setup flow.
 
 </details>
 

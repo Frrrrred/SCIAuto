@@ -182,3 +182,64 @@ test("embedded pickers can refresh a supplied gateway or use a status-only bridg
   }
   assert.equal(syncs,1);
 });
+
+test("a stale supplied snapshot cannot hide newly published aggregate models on reopen",async t=>{
+  const ui=mount(t),calls=[];
+  let result=status("aggregation_required");
+  const request=async(api,{op})=>{calls.push(op);return result;};
+  const show=rows=>ui.root.render(h(Picker,{items:rows,gateway:offline.gateway,request,onManageModels:()=>{},
+    onReloadModels:()=>{calls.push("sync");show(items);}}));
+  show([items[1]]);
+  const toggle=()=>click(ui.find("data-composer-model-trigger","true"));
+  await toggle();
+  await click(ui.find("data-refresh-model-catalog","true"));
+  assert.deepEqual(calls,["status","status_live"]);
+  await toggle();
+  result=ready;
+  await toggle();
+  assert.deepEqual(calls,["status","status_live","status","sync"]);
+  await click(ui.find("data-filter-proxy","true"));
+  assert.ok(ui.find("data-model-choice","proxy"));
+  assert.ok(!ui.find("data-model-choice","direct"));
+});
+
+test("old manually supplied models cannot be selected from the aggregate card or the composer",async t=>{
+  const manual={id:"manual-legacy",label:"Legacy",manual:true};
+  const response=status("ready",[manual,items[0]]);
+  const ui=mount(t),catalog=[...items,{id:manual.id,label:manual.label}];
+  ui.root.render(h(Manager,{request:async()=>response,catalogItems:catalog,onQuickSelectModel:()=>{}}));
+  await tick();await tick();
+  const card=ui.find("data-ccswitch-gateway-card","true");
+  assert.match(card.textContent,/共 1 个模型/);
+  assert.ok(!ui.find("aria-label","搜索代理模型"));
+  ui.root.render(h(Picker,{items:catalog,request:async()=>response}));
+  await click(ui.find("data-composer-model-trigger","true"));
+  assert.ok(!ui.find("data-model-choice",manual.id));
+  assert.ok(ui.find("data-model-choice","direct"));
+  await click(ui.find("data-filter-proxy","true"));
+  assert.ok(ui.find("data-model-choice","proxy"));
+  assert.ok(!ui.find("data-model-choice",manual.id));
+});
+
+test("non-aggregate discovery cannot refresh an old proxy catalog into the session",async t=>{
+  const ui=await manager(t,()=>status("aggregation_required"));
+  await click(ui.find("data-provider-refresh-live","true"));
+  assert.deepEqual(ui.calls,["status","status_live"]);
+  assert.ok(!ui.find("data-ccswitch-use","true"));
+});
+
+test("an added aggregate model triggers sync even if another ID still matches",async t=>{
+  const second={id:"ccs-via-responses--ccs-new/demo",label:"New"};
+  const ui=await picker(t,()=>status("ready",[items[0],second]));
+  assert.deepEqual(ui.calls,[["a","status"],["a","sync"]]);
+});
+
+test("leaving aggregation hides previously published choices but leaves independent models",async t=>{
+  const ui=mount(t);
+  const older=[{id:"ccs-claude-lab--study",label:"Retired"},items[0]];
+  ui.root.render(h(Picker,{items:[...older,items[1]],gateway:status("ready",older).gateway,
+    request:async()=>status("aggregation_required"),onManageModels:()=>{}}));
+  await click(ui.find("data-composer-model-trigger","true"));
+  for (const row of older) assert.ok(!ui.find("data-model-choice",row.id));
+  assert.ok(ui.find("data-model-choice","direct"));
+});

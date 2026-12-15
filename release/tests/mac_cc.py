@@ -70,17 +70,19 @@ def fixture(home, proxy):
         "claude": {"data": [{"type": "model", "id": "lab/orbit:free", "display_name": "Independent"}]},
         "claude-desktop": {"data": [{"type": "model", "id": "lab/orbit:free", "display_name": "Independent"}]},
         "codex": {"models": [{"slug": "custom/solver:trial", "display_name": "Independent"}]},
-        "gemini": {"models": [{"name": "models/custom-ion", "supportedGenerationMethods": ["generateContent"]}]},
+        "agy": {"models": [{"name": "models/custom-ion", "supportedGenerationMethods": ["generateContent"]}]},
     }
     profiles = home / ".cc-switch"
     profiles.mkdir()
-    apps = {name: {"mode": "proxy", "contract": {"key": "local-auth-" + name}} for name in proxy.catalogues}
+    apps = {name: {"mode": "proxy", "stack": {"enabled": True}, "contract": {"key": "local-auth-" + name}}
+            for name in proxy.catalogues}
     (profiles / "live-state.json").write_text(json.dumps({"apps": apps}), encoding="utf8")
     with closing(sqlite3.connect(profiles / "cc-switch.db")) as db, db:
         db.execute("CREATE TABLE proxy_config(app_type,enabled,listen_address,listen_port)")
         db.executemany("INSERT INTO proxy_config VALUES (?,1,'127.0.0.1',?)",
                        [(app, proxy.server_port) for app in apps])
-    require(cc.resolve_cc_switch_connection().port == proxy.server_port, "Proxy auto discovery failed")
+    conn = cc.resolve_cc_switch_connection()
+    require(conn and conn.port == proxy.server_port and conn.stack_enabled, "Aggregate proxy auto discovery failed")
 
 
 def send(endpoint, model):
@@ -121,7 +123,7 @@ def exercise(proxy, hub, endpoint):
     require(len(proxy.sent) == 4 and paths == {
         "/v1/messages": "lab/orbit:free", "/claude-desktop/v1/messages": "lab/orbit:free",
         "/v1/responses": "custom/solver:trial",
-        "/gemini/v1beta/models/custom-ion:streamGenerateContent?alt=sse": None,
+        "/agy/v1beta/models/custom-ion:streamGenerateContent?alt=sse": None,
     }, "Incorrect model or protocol")
     solver = next(item for item in items if "solver" in item.id)
     proxy.offline.add("codex")
@@ -145,6 +147,7 @@ def exercise(proxy, hub, endpoint):
     require(chat in catalogue(hub, endpoint), "Automatic reconnect failed")
     send(endpoint, chat)
     return dict(mock=True, externalRequests=0, bundleDiscovery=True, autoDiscovery=True, syncedModels=len(items),
+                aggregateApps=sorted({app for app, _, _ in proxy.reads}),
                 protocols=["chat", "gemini", "messages", "responses"], streamed=True, restored=True, noReplay=True)
 
 

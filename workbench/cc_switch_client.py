@@ -56,7 +56,6 @@ class CCSwitchConnection:
     source: str = "auto"
     peers: tuple["CCSwitchConnection", ...] = field(default=(), repr=False)
 
-    manual: tuple[tuple[str, str], ...] = ()
     unknown_profiles: bool = False
     provider: str = field(default="", repr=False)
     explicit_key: bool = False
@@ -219,33 +218,40 @@ def normalize_proxy_url(value: str) -> str:
     return f"http://{host}:{parsed.port or DEFAULT_CC_SWITCH_PORT}"
 
 
-def _enabled_endpoints(rows, desktop_active=False):
-    active = [(str(row["app_type"]), int(row["listen_port"])) for row in rows if row["active"] == 1]
-    # Desktop shares the listener on releases without a separate proxy_config row.
-    ports = {port for _, port in active}
-    if not ports and desktop_active:
-        ports = {int(row["listen_port"]) for row in rows}
-    if desktop_active and len(ports) == 1 and not any(row["app_type"] == "claude-desktop" for row in rows):
-        active.append(("claude-desktop", ports.pop()))
-    return active
-
-
-def _proxy_endpoints(home: Path, app: str, desktop_active=False) -> list[tuple[str, int]] | None:
+def _proxy_endpoints(home: Path, active: dict) -> list[tuple[str, int]] | None:
     path = home / "cc-switch.db"
     if not path.is_file():
         return None
     try:
         with _open_ro_sqlite(path) as db:
             columns = _table_columns(db, "proxy_config")
-            enabled = "enabled" if "enabled" in columns else "proxy_enabled" if "proxy_enabled" in columns else "1"
+            global_flag = "proxy_enabled" if "proxy_enabled" in columns else "0"
+            enabled = "enabled" if "enabled" in columns else global_flag if global_flag != "0" else "1"
             rows = db.execute(
-                f"SELECT app_type,listen_port,{enabled} AS active FROM proxy_config "
+                f"SELECT app_type,listen_port,{enabled} AS active,{global_flag} AS shared FROM proxy_config "
                 "WHERE listen_address IN ('localhost','127.0.0.1','0.0.0.0') AND listen_port BETWEEN 1 AND 65535 "
-                "ORDER BY active DESC, (app_type=?) DESC, (app_type='claude') DESC, app_type", (app,)
+                "ORDER BY (app_type='claude') DESC, app_type"
             ).fetchall()
-            return _enabled_endpoints(rows, desktop_active)
+            return _listener_ports(rows, active)
     except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
         return None
+
+
+def _listener_ports(rows, active):
+    # CC Switch 4 reads the global listener from the Claude row. Per-app
+    # enabled flags can lag live-state, and Desktop can share the port.
+    global_port = next((int(r["listen_port"]) for r in rows
+                        if r["app_type"] == "claude" and r["shared"] == 1), None)
+    if active and global_port:
+        return [(app, global_port) for app in cc_profiles.LABELS if app in active]
+    ports = {r["app_type"]: int(r["listen_port"]) for r in rows if r["active"] == 1}
+    represented = {r["app_type"] for r in rows}
+    shared = set(ports.values())
+    if len(shared) == 1:
+        for app in cc_profiles.LABELS:
+            if app in active and app not in represented:
+                ports[app] = next(iter(shared))
+    return list(ports.items())
 
 
 def _app_contract(cfg: dict) -> str:
@@ -276,20 +282,21 @@ def live_apps(home: Path) -> dict:
 def _discovered_proxy(home: Path, apps=None) -> CCSwitchConnection:
     if apps is None:
         apps = live_apps(home)
-    active = {name: cfg for name, cfg in apps.items() if name in cc_profiles.LABELS
-              and cfg.get("mode") == "proxy"}
-    preferred = "claude" if "claude" in active else next(iter(active), "claude")
-    endpoints = _proxy_endpoints(home, preferred, "claude-desktop" in active)
-    if endpoints is None and not apps:
-        return CCSwitchConnection(DEFAULT_CC_SWITCH_HOST, DEFAULT_CC_SWITCH_PORT, mode="direct", unknown_profiles=True)
+    active = cc_profiles.active_apps(apps)
+    has_state = bool(apps) or (home / "live-state.json").is_file()
+    disabled = CCSwitchConnection(DEFAULT_CC_SWITCH_HOST, DEFAULT_CC_SWITCH_PORT, mode="disabled")
+    if has_state and not active:
+        return disabled
+    endpoints = _proxy_endpoints(home, active)
     if endpoints is None:
-        endpoints = [(name, DEFAULT_CC_SWITCH_PORT) for name in active]
-    if not apps:
-        active = {name: {"mode":"proxy"} for name, _ in endpoints if name in cc_profiles.LABELS}
-    sources = [_connection_for_app(app, port, active[app]) for app, port in endpoints if app in active]
-    if sources:
-        return replace(sources[0], peers=tuple(sources[1:]))
-    return CCSwitchConnection(DEFAULT_CC_SWITCH_HOST, DEFAULT_CC_SWITCH_PORT, mode="disabled")
+        if not has_state:
+            return replace(disabled, mode="proxy", unknown_profiles=True)
+        endpoints = [(name, DEFAULT_CC_SWITCH_PORT) for name in cc_profiles.LABELS if name in active]
+    sources = [_connection_for_app(app, port, active.get(app, {"mode":"proxy"}))
+               for app, port in endpoints if app in (active or cc_profiles.LABELS)]
+    if not sources:
+        return disabled
+    return replace(sources[0], peers=tuple(sources[1:]))
 
 
 def _connection_for_app(app: str, port: int, cfg: dict) -> CCSwitchConnection:
@@ -300,40 +307,29 @@ def _connection_for_app(app: str, port: int, cfg: dict) -> CCSwitchConnection:
         host=DEFAULT_CC_SWITCH_HOST, port=port, api_key=_app_contract(cfg),
         app_type=app, mode=str(cfg.get("mode") or "direct"),
         provider=cfg.get("proxy_route") if isinstance(cfg.get("proxy_route"), str) else "",
-        stack_enabled=bool(stack.get("enabled")),
+        stack_enabled=stack.get("enabled") is True,
         stack_members=tuple(m for m in members if isinstance(m, str) and m),
     )
 
 
 def _target_profiles(discovered, custom_url):
     sources = (replace(discovered, peers=()), *discovered.peers)
-    if not custom_url:
+    if not custom_url or discovered.mode == "disabled":
         return sources
     matched = tuple(c for c in sources if c.base_url == custom_url and c.mode != "disabled")
     if matched:
         return matched
     parsed = urlsplit(custom_url)
-    return (CCSwitchConnection(parsed.hostname, parsed.port, mode="direct", unknown_profiles=True),)
+    if discovered.stack_enabled:
+        # A different endpoint has no right to the discovered key or stack status.
+        return tuple(CCSwitchConnection(parsed.hostname, parsed.port, app_type=c.profile) for c in sources)
+    return (CCSwitchConnection(parsed.hostname, parsed.port, unknown_profiles=True),)
 
 
 def proxy_bindings(home, address):
     target = address or normalize_proxy_url(os.environ.get("SCIAUTO_CC_SWITCH_URL", ""))
     sources = _target_profiles(_discovered_proxy(resolve_cc_switch_home(home)), target)
     return {c.profile: c for c in sources}
-
-
-def _manual_bindings(override, sources):
-    by_app = {}
-    bound = override.get("manualBindings") or {}
-    if not isinstance(bound, dict):
-        return by_app
-    entries = cc_profiles.manual_entries(override.get("manualModels", []), override.get("apiKey"))
-    for item in entries:
-        app = item["profile"]
-        conn = next((c for c in sources if c.profile == app), sources[0])
-        if bound.get(app) == binding_id(conn.port, app, conn.provider if app == conn.profile else ""):
-            by_app.setdefault(app, []).append((item["id"], item["protocol"]))
-    return by_app
 
 
 def _apply_proxy_override(discovered: CCSwitchConnection, override: dict) -> CCSwitchConnection:
@@ -346,49 +342,24 @@ def _apply_proxy_override(discovered: CCSwitchConnection, override: dict) -> CCS
     target = next((c.base_url for c in sources if c.profile == primary), first.base_url)
     supplied_key = _proxy_key(override, target, custom_url, supplied_url)
     source = "custom" if custom_url or supplied_key else "auto"
-    manual = _manual_bindings(override, sources)
     if first.unknown_profiles:
-        # A separately named app is an explicit choice. Never fan out a key
-        # or discover extra ports on unrecognized endpoints.
-        extra = set(manual)
-        if supplied_key and primary in cc_profiles.LABELS:
-            extra.add(primary)
-        sources += tuple(replace(first, app_type=p, unknown_profiles=False)
-                         for p in sorted(extra - {first.profile}))
+        # The shared listener serves two different lists, selected by headers.
+        extra = ["codex"]
+        if supplied_key and primary in ("agy", "claude-desktop"):
+            extra.append(primary)
+        sources += tuple(replace(first, app_type=p, unknown_profiles=False) for p in extra)
     resolved = []
     for conn in sources:
         key = _contract_for_endpoint(conn, conn.base_url, supplied_key if primary == conn.profile else "")
         host = "host.docker.internal" if os.environ.get("SCIAUTO_CONTAINER_MODE") == "1" else conn.host
         resolved.append(replace(conn, host=host, source=source, api_key=key,
-                                explicit_key=bool(supplied_key and primary == conn.profile),
-                                manual=tuple(manual.get(conn.profile, ()))))
+                                explicit_key=bool(supplied_key and primary == conn.profile)))
     return replace(resolved[0], peers=tuple(resolved[1:]))
 
 
 def _contract_for_endpoint(discovered: CCSwitchConnection, target: str, supplied_key: str) -> str:
     key = supplied_key or (discovered.api_key if target == discovered.base_url else "")
     return key if re.fullmatch(r"[!-~]{1,4096}", key) else ""
-
-
-def recent_requests(home, sources):
-    """Suggest only successful request IDs from the same app and ordinary route."""
-    path = resolve_cc_switch_home(home) / "cc-switch.db"
-    if not sources or not path.is_file():
-        return []
-    try:
-        with _open_ro_sqlite(path) as db:
-            columns = _table_columns(db, "proxy_request_logs")
-            if not columns:
-                return []
-            mid = "COALESCE(NULLIF(request_model,''),model)" if "request_model" in columns else "model"
-            now = int(time.time())
-            return db.execute(
-                f"SELECT app_type,provider_id,{mid} AS mid FROM proxy_request_logs "
-                "WHERE created_at BETWEEN ? AND ? AND status_code BETWEEN 200 AND 299 "
-                "ORDER BY created_at DESC LIMIT 512", (now - 30 * 86400, now)
-            ).fetchall()
-    except (OSError, sqlite3.DatabaseError):
-        return []
 
 
 def automatic_proxy_url(cc_home: str | Path | None) -> str:
@@ -514,9 +485,9 @@ def _http_get_models_page(conn_info: CCSwitchConnection, path: str, *, timeout: 
     if conn_info.profile not in ("claude", "claude-desktop"):
         headers.pop("anthropic-version")
     if conn_info.api_key:
-        if (conn_info.profile == "codex" and conn_info.explicit_key) or conn_info.profile == "grokbuild" or path.startswith("/agy/v1/"):
+        if (conn_info.profile == "codex" and conn_info.explicit_key) or path.startswith("/agy/v1/"):
             headers["Authorization"] = "Bearer " + conn_info.api_key
-        elif conn_info.profile in ("gemini", "agy"):
+        elif conn_info.profile == "agy":
             headers["x-goog-api-key"] = conn_info.api_key
         else:
             headers["x-api-key"] = conn_info.api_key
@@ -524,8 +495,11 @@ def _http_get_models_page(conn_info: CCSwitchConnection, path: str, *, timeout: 
     try:
         conn.request("GET", path, headers=headers)
         resp = conn.getresponse()
-        raw = resp.read(MAX_CATALOG_BYTES + 1)
-        if len(raw) > MAX_CATALOG_BYTES:
+        # Codex entries may embed full instructions and tool schemas. Only the
+        # compact projection crosses SCIAuto's normal 1 MiB catalogue boundary.
+        limit = 32 * 1024 * 1024 if conn_info.profile == "codex" else MAX_CATALOG_BYTES
+        raw = resp.read(limit + 1)
+        if len(raw) > limit:
             raise CatalogError("Local proxy catalogue exceeds supported size")
         if resp.status != 200:
             raise _ProxyResponseError(resp.status)
@@ -637,8 +611,8 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
     running = probe_health(conn_info, timeout=1.8) if live_probe else False
 
     providers_list: list[dict[str, Any]] = []
-    counts = {}
-    hints = []
+    sources = (conn_info, *conn_info.peers) if conn_info else ()
+    members = {(c.profile, mid) for c in sources if c.stack_enabled for mid in c.stack_members}
     prov_index: dict[str, dict[str, Any]] = {}
     proxy_apps: list[dict[str, Any]] = []
 
@@ -649,9 +623,6 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
     if db_path.is_file():
         try:
             with _open_ro_sqlite(db_path) as db:
-                columns = _table_columns(db, "providers")
-                counts = cc_profiles.provider_counts(db, columns)
-                hints = cc_profiles.model_hints(db, columns)
                 if _table_exists(db, "proxy_config"):
                     pcols = _table_columns(db, "proxy_config")
                     pe_expr = "proxy_enabled" if "proxy_enabled" in pcols else "1"
@@ -676,7 +647,7 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
                         )
 
                 if _table_exists(db, "providers"):
-                    # Only ledger fields here. Optional model IDs are projected separately.
+                    # Ledger fields only. No provider settings or model hints.
                     for r in db.execute(
                         "SELECT id, app_type, name, is_current, in_failover_queue, cost_multiplier, "
                         "limit_daily_usd, limit_monthly_usd, provider_type FROM providers"
@@ -686,7 +657,7 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
                         app_t = str(r["app_type"] or "")
                         if pid == "default" and pname == "default" and not r["is_current"]:
                             continue
-                        in_stack = bool(conn_info and pid in conn_info.stack_members)
+                        in_stack = (app_t, pid) in members
                         entry = {
                             "id": pid,
                             "appType": app_t,
@@ -959,11 +930,7 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
     )[:24]
 
     configured = bool(db_path.is_file() or (home / "live-state.json").is_file() or (conn_info and conn_info.source == "custom"))
-    sources = (conn_info, *conn_info.peers) if conn_info else ()
-    routed = {c.profile for c in sources if c.mode == "proxy"}
     return {
-        "localProxyProfiles": cc_profiles.configuration_summary(apps if apps is not None else live_apps(home), counts, routed),
-        "localModelHints": hints,
         "configured": configured,
         "installed": bool(exe_path or configured),
         "executable": Path(exe_path).name if exe_path else ("local-proxy" if configured else ""),
@@ -974,8 +941,8 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
         "mode": conn_info.mode if conn_info else "offline",
         "appType": conn_info.app_type if conn_info else "",
         "hasContractKey": bool(conn_info and conn_info.api_key),
-        "stackEnabled": bool(conn_info and conn_info.stack_enabled),
-        "stackMemberCount": len(conn_info.stack_members) if conn_info else 0,
+        "stackEnabled": any(c.stack_enabled for c in sources),
+        "stackMemberCount": len(members),
         "source": conn_info.source if conn_info else "none",
         "today": today_totals,
         "month": month_totals,

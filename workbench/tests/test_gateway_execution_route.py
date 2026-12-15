@@ -227,7 +227,7 @@ class DesktopDispatch(TestCase):
 
     def codex_channel(self):
         self.model = "ccs-via-chat--experiment"
-        self.proxy = cc_switch_client.CCSwitchConnection("127.0.0.1",18701,app_type="codex")
+        self.proxy = cc_switch_client.CCSwitchConnection("127.0.0.1",18701,stack_enabled=True,app_type="codex")
         page = json.dumps({"models":[{"id":"experiment","wire_api":"chat"}]}).encode()
         catalogue = self.enterContext(patch.object(cc_switch_client,"_http_get_models_page",return_value=page))
         self.enterContext(patch.object(models._GatewayHandler,"_resolve_cc_switch_conn",side_effect=lambda:self.proxy))
@@ -293,7 +293,7 @@ class DesktopDispatch(TestCase):
 
     def test_native_messages_rejects_new_cc_host_even_when_upstream_spoofs_old_digest(self):
         self.model = "experiment"
-        self.proxy = cc_switch_client.CCSwitchConnection("127.0.0.1",18701)
+        self.proxy = cc_switch_client.CCSwitchConnection("127.0.0.1",18701,stack_enabled=True)
         page = {"data":[{"id":self.model, "type":"model"}]}
         get = self.enterContext(patch.object(cc_switch_client,"_http_get_models_page",return_value=json.dumps(page).encode()))
         self.enterContext(patch.object(models._GatewayHandler,"_resolve_cc_switch_conn",
@@ -312,7 +312,7 @@ class DesktopDispatch(TestCase):
     def test_reserved_upstream_name_stays_on_cc_and_transport_errors_are_private(self):
         name = self.model
         self.model = "ccs-via-claude--"+name
-        self.proxy = cc_switch_client.CCSwitchConnection("127.0.0.1",18701,api_key="synthetic-key")
+        self.proxy = cc_switch_client.CCSwitchConnection("127.0.0.1",18701,stack_enabled=True,api_key="synthetic-key")
         page = json.dumps({"data":[{"id":name,"type":"model"}]}).encode()
         self.enterContext(patch.object(cc_switch_client,"_http_get_models_page",return_value=page))
         self.enterContext(patch.object(models._GatewayHandler,"_resolve_cc_switch_conn",return_value=self.proxy))

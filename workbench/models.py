@@ -879,8 +879,8 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
                             "label": r["display_name"],
                             "description": r.get("description", ""),
                             "group": _extract_cc_group(r.get("description", "")),
-                            "catalogState": "manual" if r.get("manual") else "verified",
-                            "source": "用户指定 · 调用能力未验证" if r.get("manual") else "本机聚合网关实时激活路由",
+                            "catalogState": "verified",
+                            "source": "CC Switch 聚合目录",
                             "status": "admitted",
                         }
                     )
@@ -987,7 +987,7 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
     def _current_cc_route(self, model_id, expected):
         conn_info = self._resolve_cc_switch_conn()
         if conn_info is None:
-            self._send_json(503, {"type": "error", "error": {"type": "api_error", "message": "未检测到本机 CC Switch 模型服务，请启动 CC Switch 并开启本地代理"}})
+            self._send_json(503, {"type": "error", "error": {"type": "api_error", "message": "未检测到 CC Switch 聚合模型，请确认聚合模式已生效并重新检测"}})
             return
         catalogue = cc_routes.discover(conn_info, selected=model_id)
         route = catalogue.routes.get(model_id)

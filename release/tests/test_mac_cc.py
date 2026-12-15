@@ -22,6 +22,7 @@ class MacSwitchSmoke(unittest.TestCase):
             self.assertIs(result["mock"], True)
             self.assertEqual(result["externalRequests"], 0)
             self.assertEqual(result["protocols"], ["chat", "gemini", "messages", "responses"])
+            self.assertEqual(result["aggregateApps"], ["agy", "claude", "claude-desktop", "codex"])
             self.assertEqual(result["syncedModels"], 4)
             for name in ("bundleDiscovery", "autoDiscovery", "streamed", "restored", "noReplay"):
                 self.assertIs(result[name], True, name)

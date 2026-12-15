@@ -1,45 +1,32 @@
-import json
-from pathlib import Path
+"""Older desktop clients cannot restore the retired CC Switch account bridge."""
+import sqlite3
+import unittest
 from unittest.mock import patch
 from local_backend import Library
 from sciauto.contracts import DomainError
 from workbench.tests import test_cc_linked as fixture
-import unittest
 
 
-class DesktopGrant(unittest.TestCase):
+class DesktopAggregation(unittest.TestCase):
     def setUp(self):
-        self.env = fixture.LinkedAccounts()
+        self.env = fixture.AggregateOnly()
         self.addCleanup(self.env.doCleanups)
         self.env.setUp()
         self.lib = Library(self.env.home / "projects", [], self.env.endpoint)
         self.project = self.lib.create("Synthetic")["id"]
 
-    def action(self, op, **fields):
-        return self.lib.model_providers_rpc(self.project,"cc_"+op,fields)
+    def test_retired_account_rpcs_have_no_access_to_the_database_or_network(self):
+        for op in ("cc_list","cc_attach","cc_trial","cc_revoke"):
+            with self.subTest(op=op), patch("sqlite3.connect", wraps=sqlite3.connect) as connect:
+                with self.assertRaises(DomainError) as caught:
+                    self.lib.model_providers_rpc(self.project, op, {"confirmed": True})
+                self.assertEqual(caught.exception.code, "unsupported_op")
+                self.assertFalse(any("cc-switch.db" in str(call) for call in connect.call_args_list))
+        self.assertFalse(self.env.proxy.reads or self.env.proxy.sent)
 
-    def test_owner_can_call_the_same_route_the_picker_offers_and_revoke_it(self):
-        options = self.action("list")["accounts"]
-        row = next(r for r in options if r["name"]=="first")
-        linked, = self.action("attach",ref=row["ref"],confirmed=True,models=["shared"])["linked"]
-        model = "hub-"+linked["id"]+"--shared"
-        with self.assertRaises(DomainError):
-            self.action("trial",model=model)
+    def test_desktop_status_only_returns_the_aggregate_catalogue(self):
+        state = self.lib.model_providers_rpc(self.project, "status_live", {})["gateway"]
+        self.assertEqual(state["localProxyModelCount"], 2)
+        self.assertNotIn("manualModels", state)
+        self.assertNotIn("suggestedModels", state)
         self.assertFalse(self.env.proxy.sent)
-        result = self.action("trial",model=model,confirmed=True)
-        self.assertTrue(result["ok"])
-        self.assertNotIn("fixture-",json.dumps(result))
-        self.assertEqual(len(self.env.proxy.sent),1)
-        path, body, headers = self.env.proxy.sent[0]
-        self.assertEqual((path,body["model"],headers["Authorization"]),("/v1/responses","shared","Bearer fixture-A"))
-        self.assertNotIn(self.project,json.dumps(body))
-        self.assertEqual(self.action("revoke",id=linked["id"])["linked"],[])
-        with self.assertRaises(DomainError):
-            self.action("trial",model=model,confirmed=True)
-        self.assertEqual(len(self.env.proxy.sent),1)
-
-    def test_paired_hosts_have_no_access_to_local_account_grants(self):
-        with patch.object(self.lib,"_host_pair",object(),create=True):
-            with self.assertRaises(DomainError) as caught:
-                self.action("list")
-        self.assertEqual(caught.exception.http_status,403)

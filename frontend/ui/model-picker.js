@@ -2,7 +2,7 @@
 // Effort Reconciler, and Self-Contained Multi-Protocol Model Gateway & Budget Ledger Settings Hub.
 import * as jsxRt from "./sciauto-jsx-runtime.js";
 import * as iconsMod from "./sciauto-icons.js";
-import { LocalProxyCard, PROXY_NAME, PROXY_KEYWORDS, HOST_CATALOG_NAME, compactModelId, proxyProblem, proxyReady, proxySelectable, proxyView, usePickerGateway } from "./local-proxy.js";
+import { LocalProxyCard, PROXY_NAME, PROXY_KEYWORDS, HOST_CATALOG_NAME, compactModelId, proxyProblem, proxyReady, proxyView, usePickerGateway, aggregationRequired, sessionModels } from "./local-proxy.js";
 
 const React = jsxRt.n(),
   h = React.createElement;
@@ -293,10 +293,10 @@ export function GatewayComposerSummaryBar({ gateway, ccSwitch, hostPairActive = 
         { className: "sciauto-ccs-status-pill" },
         h("span", { className: `sciauto-led ${problem ? "sciauto-led-warn" : hasModels ? "sciauto-led-ok" : "sciauto-led-idle"}` }),
         (!isLocalProxy || !filterProxy) && h("strong", null, statusText),
-        proxySelectable(snap) && filterProxy &&
+        isLocalProxy && filterProxy &&
           h("button",{type:"button","data-filter-proxy":"true","aria-pressed":filtered,
             onClick:filterProxy,className:"sciauto-proxy-filter"},filtered?"显示全部模型":"只看 "+PROXY_NAME),
-        snap.stackEnabled && h("span", { className: "sciauto-ccs-mini-tag" }, "多渠道容灾"),
+        isLocalProxy && snap.stackEnabled && h("span", { className: "sciauto-ccs-mini-tag" }, "聚合模式"),
       ),
       (snap.today || snap.month) &&
         h(
@@ -378,8 +378,6 @@ const providerBase = value => (value || "").trim().replace(/\/+$/, "");
 
 function proxySaveError(code) {
   switch (code) {
-    case "stale_cc_route": return "供应商或端口已变化。请移除过期项并保存，核对新渠道后重新添加。";
-    case "invalid_cc_model": return "请核对手动模型的渠道、协议和 ID。同一渠道的 ID 不可重复。";
     case "invalid_cc_profile": return "请检查代理访问密钥所属渠道。";
     default: return "未能保存，请检查本机 HTTP 地址、端口和密钥。";
   }
@@ -406,7 +404,6 @@ function ProviderSettings({
   const [showUsage,setShowUsage] = React.useState(false);
 
   const [showChannelForm, setShowChannelForm] = React.useState(null);
-  const [independentSetup,setIndependentSetup] = React.useState(false);
   const [loadError, setLoadError] = React.useState("");
   const [syncNeeded,setSyncNeeded] = React.useState(false);
   const [removeId, setRemoveId] = React.useState("");
@@ -499,14 +496,13 @@ function ProviderSettings({
     setProtocol(nextProto);
     const meta = PROVIDER_PROTOCOLS.find(([k]) => k === nextProto);
     const knownDefaults = new Set(PROVIDER_PROTOCOLS.map((r) => r[2]));
-    if (!independentSetup && (!baseUrl || knownDefaults.has(baseUrl.trim()))) {
+    if (!baseUrl || knownDefaults.has(baseUrl.trim())) {
       setBaseUrl(meta ? meta[2] : "");
     }
   };
 
   function clearChannel() {
     invalidateProbe();
-    setIndependentSetup(false);
     setEditId("");
     setApiKey("");
     setName("");
@@ -518,7 +514,7 @@ function ProviderSettings({
     setCostMultiplier("1.0");
     setPriority("100");
     setInFailoverQueue(true);
-    setShowChannelForm(gwSnap.localProxyProfiles?.length ? null : false);
+    setShowChannelForm(false);
   }
 
   function editProvider(prov) {
@@ -527,7 +523,6 @@ function ProviderSettings({
       return;
     }
     setRemoveId("");
-    setIndependentSetup(false);
     invalidateProbe();
     setManualSlug("");
     setEditId(prov.id);
@@ -584,7 +579,8 @@ function ProviderSettings({
     if (!beginOperation("refresh",onReturn)) return;
     try {
       const data = await loadStatus(true);
-      if (onReturn && !proxySelectable(proxyView(data))) return;
+      const snap=proxyView(data);
+      if (aggregationRequired(snap) || (onReturn && !proxyReady(snap))) return;
       if (data && writable && !data.hostPairNotice) await syncProxy();
     } catch {
       setBanner({tone:"error",text:"当前会话的模型列表未同步。"});
@@ -609,7 +605,7 @@ function ProviderSettings({
         if (!data || data.hostPairNotice) return true;
         snap=proxyView(data);
       }
-      await syncProxy();
+      if (!aggregationRequired(snap)) await syncProxy();
       if (proxyReady(snap)) setBanner({tone:"ok",text:args.reset?"已恢复自动检测。":"已保存连接设置。"});
     } catch (error) {
       setBanner({tone:"error",text:saved?"连接设置已保存，当前会话的模型列表未同步。":proxySaveError(error?.code)});
@@ -623,19 +619,6 @@ function ProviderSettings({
       if (await onQuickSelectModel(id)===false) throw Error();
     } catch {
       setBanner({tone:"error",text:"未确认切换，请检查模型目录或会话权限后重试。"});
-    } finally { finishOperation(); }
-  }
-
-  async function accountAction(action,args={}) {
-    if (!beginOperation("cc_"+action)) return;
-    try {
-      const result=await request("model-providers",{project:projectId || "",op:"cc_"+action,args});
-      if (result?.ok!==true) throw Error("未能确认授权操作，请重新读取。");
-      if (action==="attach" || action==="revoke") {
-        try { await syncProxy(); }
-        catch { setBanner({tone:"error",text:"授权状态已变化，请重新同步会话模型列表。"}); }
-      }
-      return result;
     } finally { finishOperation(); }
   }
 
@@ -810,19 +793,7 @@ function ProviderSettings({
   const saved = customProviders.find(p => p.id === editId);
   const reuseKey = saved?.hasApiKey && saved.protocol === protocol && providerBase(saved.baseUrl) === providerBase(baseUrl);
   const stagePolicies = quotaData?.stagePolicies && typeof quotaData.stagePolicies === "object" ? quotaData.stagePolicies : null;
-  const channelFormOpen = showChannelForm ?? (!catalogItems && !proxyRunning && customProviders.length===0 &&
-    !!statusData && !gwSnap.localProxyProfiles?.length);
-  function openDirect() {
-    // Host pairing controls proxy settings only. The independent provider belongs to SCIAuto.
-    if (!channelFormOpen && showChannelForm===null) {
-      setIndependentSetup(true);
-      setInFailoverQueue(false);
-      setProtocol("");
-      setBaseUrl("");
-    }
-    if (channelFormOpen) channelEditor.current?.focus?.();
-    else setShowChannelForm(true);
-  }
+  const channelFormOpen = showChannelForm ?? (!catalogItems && !proxyRunning && customProviders.length===0 && !!statusData);
   React.useLayoutEffect(()=>{
     if (channelFormOpen && showChannelForm) channelEditor.current?.focus?.();
   },[channelFormOpen,showChannelForm,editId]);
@@ -869,8 +840,6 @@ function ProviderSettings({
         onClick:()=>loadStatus(false)},"重新读取")),
 
     h(LocalProxyCard,{data:statusData,loading,failed:loadError,busy:!!busyKey,writable,
-      accountAction,
-      openDirect:!editId && openDirect,
       retrySync:syncNeeded && retrySync,
       items:catalogItems || [],refresh:refreshProxy,save:saveProxy,choose:onQuickSelectModel && useModel}),
 
@@ -939,7 +908,7 @@ function ProviderSettings({
           h(
             "div",
             { "data-ccswitch-kpi": "safety", className: "sciauto-ccs-kpi-card" },
-            h("span", { className: "sciauto-ccs-kpi-title" }, "路由准入与容灾"),
+            h("span", { className: "sciauto-ccs-kpi-title" }, "模型访问与路由"),
             h(
               "strong",
               { className: "sciauto-ccs-kpi-value tabular-nums" },
@@ -950,7 +919,7 @@ function ProviderSettings({
               { className: "sciauto-provider-subline" },
               quotaData?.balancedRecommendedModel
                 ? `均衡推荐：${quotaData.balancedRecommendedModel}`
-                : "超预算限额或上游故障时自动按优先级切换容灾渠道",
+                : "聚合模型按所选渠道发送，失败时请核对渠道并重新选择。",
             ),
           ),
         ),
@@ -1247,10 +1216,6 @@ function ProviderSettings({
         h(
           "div",
           { "data-fallback-provider-form": "true", className: "space-y-2.5 pt-1" },
-          independentSetup && h("div",{className:"sciauto-provider-subline"},
-            "此渠道仅保存到当前 SCIAuto，不改动 "+PROXY_NAME+"。请选择服务商支持的协议并填写 API 地址。"),
-          independentSetup && !loadError && !statusData?.hostPairReadOnly && !statusData?.hostPairNotice &&
-            h(ConfiguredModelHints,{gateway:gwSnap,disabled:editorLocked,manualSlug,setManualSlug}),
           h(
             "div",
             { role: "radiogroup", "aria-label": "模型渠道协议类型", className: "sciauto-provider-proto-grid" },
@@ -1306,7 +1271,7 @@ function ProviderSettings({
                 "data-provider-input": "baseUrl",
                 disabled: editorLocked,
                 value: baseUrl,
-                placeholder: independentSetup ? "请核对服务商的 API 地址" : PROVIDER_PROTOCOLS.find(([k]) => k === protocol)?.[2],
+                placeholder: PROVIDER_PROTOCOLS.find(([k]) => k === protocol)?.[2],
                 onInput: changeBase,
                 onChange: changeBase,
                 className: "font-mono",
@@ -1621,22 +1586,6 @@ function duplicateNames(items) {
   return repeated;
 }
 
-function ConfiguredModelHints({gateway,disabled,manualSlug,setManualSlug}) {
-  const hints=gateway.localModelHints;
-  if (!Array.isArray(hints) || !hints.length) return null;
-  const labels=new Map((gateway.localProxyProfiles || []).map(p=>[p.profile,p.label]));
-  const selected=new Set(manualSlug.split(/[,;\n]+/).map(s=>s.trim()));
-  return h("details",null,
-    h("summary",{className:"sciauto-provider-subline"},"从 "+PROXY_NAME+" 配置中选择模型 ID（未验证）"),
-    h("div",{className:"sciauto-provider-subline"},
-      "这些 ID 可能来自其他供应商或旧配置。请确认当前 API 账号支持后再填入。"),
-    h("div",{className:"flex flex-wrap items-center gap-2"},
-      hints.map(({profile,id})=>h("button",{key:profile+"-"+id,type:"button",disabled:disabled || selected.has(id),
-        className:"sciauto-provider-outline-btn","data-cc-model-hint":id,
-        onClick:()=>setManualSlug([manualSlug.trim(),id].filter(Boolean).join(", "))},
-        labels.get(profile)+" · "+id))));
-}
-
 export function StudioModelPicker({
   items = [],
   capabilities = null,
@@ -1662,13 +1611,13 @@ export function StudioModelPicker({
   const [proxyOnly, setProxyOnly] = React.useState(false);
   const [panelStyle, setPanelStyle] = React.useState(null);
   const suppliedGateway = gatewayProp || ccSwitchProp;
-  const {data:liveProviderSnap,refreshing,problem,syncFailed,refresh}=usePickerGateway({request,projectId,open,suppliedGateway,onReloadModels});
+  const {data:liveProviderSnap,refreshing,problem,syncFailed,refresh}=usePickerGateway({request,projectId,open,suppliedGateway,onReloadModels,onManageModels,items:Array.isArray(items)?items:[]});
   const anchorRef = React.useRef(null);
   const triggerRef = React.useRef(null);
   const popoverRef = React.useRef(null);
   const searchRef = React.useRef(null);
 
-  const safeItems = Array.isArray(items) ? items : [];
+  const safeItems = sessionModels(items,proxyView(liveProviderSnap) || suppliedGateway,suppliedGateway);
   const activeItem = safeItems.find((m) => m.id === activeModelId) || null;
   const displayLabel = activeModelId
     ? activeItem?.label || activeLabel || activeModelId
@@ -1756,12 +1705,11 @@ export function StudioModelPicker({
     if (next) {
       setSearch("");
       setProxyOnly(false);
-      if (!onManageModels || !safeItems.length) onReloadModels?.();
     }
   };
 
   const effectiveGateway = !problem && !refreshing && (proxyView(liveProviderSnap) || suppliedGateway);
-  const selectableProxy = proxySelectable(effectiveGateway);
+  const selectableProxy = proxyReady(effectiveGateway);
   const disconnected = problem || (effectiveGateway && !selectableProxy && proxyProblem(effectiveGateway,safeItems.length));
   const choicesLocked = Boolean(disabled || !writable || refreshing || syncFailed);
   React.useEffect(()=>{
@@ -1948,7 +1896,7 @@ export function StudioModelPicker({
               "div",
               { "data-model-picker-empty": "true", className: "sciauto-studio-model-empty" },
               safeItems.length === 0
-                ? "还没有可用模型。点击下方「管理模型」接入本机代理或添加直连渠道。"
+                ? "还没有可用模型。点击下方「管理模型」接入 "+PROXY_NAME+" 聚合模式或添加直连渠道。"
                 : "没有匹配的模型名称或渠道。",
             ),
       ),
@@ -2003,7 +1951,7 @@ export function StudioModelPicker({
         "aria-label": "切换模型",
         "aria-expanded": open,
         disabled,
-        "data-sciauto-tip": isEmpty ? `接入 ${PROXY_NAME}、直连渠道或本地 Ollama`
+        "data-sciauto-tip": isEmpty ? `接入 ${PROXY_NAME} 聚合模式、直连渠道或本地 Ollama`
           : activeItem ? `当前模型：${activeDetail}` : "请选择可用模型后发送",
         onClick: toggleOpen,
         className: `sciauto-model-pill-trigger sciauto-studio-model-trigger shrink-0 ${isEmpty ? "is-empty" : ""}`.trim(),
