@@ -29,6 +29,9 @@ def build_payload(slug, body):
     chat = _build_openai_chat_payload(slug, body)
     messages = chat["messages"]
     payload = {"model": slug, "stream": True, "store": False, "input": list(_input_items(messages))}
+    limit = body.get("max_tokens")
+    if type(limit) is int and limit > 0:
+        payload["max_output_tokens"] = limit
     if messages and messages[0]["role"] == "system":
         payload["instructions"] = messages[0]["content"]
     if chat.get("tools"):
@@ -112,10 +115,10 @@ def _metadata(reply, response, slug):
     if response.get("id"):
         reply.message_id = response["id"]
     usage = response.get("usage") or {}
-    reply.tokens(usage.get("input_tokens"), usage.get("output_tokens"))
-    cached = (usage.get("input_tokens_details") or {}).get("cached_tokens")
-    if type(cached) is int and cached >= 0:
-        reply.cache = cached
+    details = usage.get("input_tokens_details")
+    reply.tokens(usage.get("input_tokens"), usage.get("output_tokens"),
+                 cached=details.get("cached_tokens") if isinstance(details, dict) else None,
+                 estimated=usage.get("estimated", False))
 
 
 def _tool_field(tool, field, value):

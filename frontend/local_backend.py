@@ -188,6 +188,7 @@ class Library(DesktopApi):
         self.remote_terminals = _mod("local_ssh_terminal").RemotePool()
         self.ssh_challenges = {}
         self.hindsight_sessions = {}  # Volatile, owner-bound. Never restore approvals from a project.
+        self.mental_operations = {}  # Re-enable can observe pending jobs, never prior grants.
         self.gui_views = _mod("local_gui").Views()
         self.uncertain = {}
         self.copies = _mod("local_copy").CopyJobs()

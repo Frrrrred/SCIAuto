@@ -5,6 +5,7 @@ import { ProcessMonitorTrigger } from "./sciauto-process-monitor.js";
 import { checkPendingHome, checkPendingTurn, supportsModelEffort, resolveReviewerModel, REVIEWER_UNAVAILABLE,
   taskStatusLabel, promptMode, adaptiveWarning, ADAPTIVE_LIMITS, MAX_EXTRA_MODELS } from "../api/turn-submit.js";
 import { makeIntent } from "../api/rpc-client.js";
+import { DEFAULT_ROLE_TOKENS, MIN_ROLE_TOKENS, changeTeamOption, changeTeamPrice, teamOptionError } from "../api/team-options.js";
 import { StudioModelPicker } from "../../ui/model-picker.js";
 import { isOfficialModel, officialName, officialOptionLabel } from "../../ui/local-proxy.js";
 import { ReleaseBadgeModalTrigger } from "../../ui/release-center.js";
@@ -1546,15 +1547,49 @@ function AdaptiveChoice({label,checked,disabled,onClick,model}) {
     h("span",{className:"truncate"},label),checked && h(CheckSvg,{className:"size-3.5 shrink-0"}));
 }
 
+function TeamRateRow({model,team,disabled,onChange}) {
+  const price=team.prices?.find(p=>p.model===model.id);
+  const label=teamModelLabel(model);
+  function field(side,title) {
+    return h("input",{type:"text",inputMode:"decimal",autoComplete:"off",disabled,
+      ["data-team-"+side+"-price"]:model.id,"aria-label":label+" "+title+"单价",placeholder:title,value:price?.[side]??"",
+      className:"min-w-0 flex-1 rounded border bg-transparent px-2 py-1 text-xs",
+      onChange:e=>onChange(changeTeamPrice(team,model.id,side,e.target.value))});
+  }
+  return h("div",{className:"space-y-1 px-2 text-xs"},h("div",{className:"break-words"},label),
+    h("div",{className:"flex gap-2"},field("input","输入"),field("output","输出")));
+}
+
+function TeamAdvanced({team,models,disabled,onChange}) {
+  const warning=teamOptionError(team);
+  const rows=[team.primary,...team.models].map(id=>models.find(m=>m.id===id)).filter(Boolean);
+  return h("details",{"data-team-advanced":"true",className:"space-y-2 text-xs"},
+    h("summary",{className:"cursor-pointer px-2 py-1"},"历史表现、输出目标与单价",warning && " · 待修正"),
+    h(AdaptiveChoice,{label:"按本工程历史表现优化分工",checked:team.learn===true,disabled,
+      onClick:()=>onChange(changeTeamOption(team,{learn:!team.learn}))}),
+    h("p",{className:"px-2 text-muted-foreground"},
+      "仅本轮启用。从本工程最近 64 次任务中，参考近 180 天同主题、同模型渠道的成功率、用量和人工评价。至少 3 条有效记录才影响分工。可评价本轮意见，供后续启用此功能时参考。"),
+    h("label",{className:"sciauto-composer-menu-row"},"每路输出目标（Token）",
+      h("input",{"aria-label":"每路输出目标（Token）",type:"text",inputMode:"numeric",autoComplete:"off",disabled,
+        className:"w-20 rounded border bg-transparent px-2 py-1 text-xs",value:team.maxOutputTokens??DEFAULT_ROLE_TOKENS,
+        onChange:e=>onChange(changeTeamOption(team,{maxOutputTokens:e.target.value}))})),
+    h("p",{className:"px-2 text-muted-foreground"},
+      MIN_ROLE_TOKENS+" 至 "+DEFAULT_ROLE_TOKENS+"。部分渠道可能忽略输出目标，Codex 不接收此参数。此设置无法限制计费。"),
+    h("p",{className:"px-2 text-muted-foreground"},
+      "本轮单价（美元／百万 Token）。按渠道回报的输入、输出用量估算，不单独折算缓存费用。留空时成本未知，免费请填 0。"),
+    rows.map(model=>h(TeamRateRow,{key:model.id,model,team,disabled,onChange})),
+    warning && h("p",{role:"alert",className:"px-2"},warning));
+}
+
 function AdaptiveOptions({models,primary,team,disabled,onChange,warning}) {
   if (warning) return h("p",{className:"px-2 text-xs",role:"alert"},warning,"请先取消组队再重新开启。");
   const {maxAgents,models:extra}=team;
   const candidates=models.filter(m=>m.id && m.id!==primary);
-  const update=model=>onChange({maxAgents,models:extra.includes(model)?extra.filter(id=>id!==model):[...extra,model]});
+  const update=model=>onChange(changeTeamOption(team,{models:extra.includes(model)?extra.filter(id=>id!==model):[...extra,model]}));
   return h(React.Fragment,null,
     h("label",{className:"sciauto-composer-menu-row"},"本轮最多角色数",
       h("select",{"aria-label":"本轮最多角色数",disabled,value:maxAgents,
-        className:"bg-transparent text-xs",onChange:e=>onChange({maxAgents:Number(e.target.value),models:extra})},
+        className:"bg-transparent text-xs",onChange:e=>onChange(changeTeamOption(team,{maxAgents:Number(e.target.value)}))},
         ADAPTIVE_LIMITS.map(n=>h("option",{key:n,value:n},n)))),
     h("div",{className:"px-2 text-xs text-muted-foreground","data-team-policy":"adaptive"},
       "仅本轮授权。主模型始终可用，简单任务由它单独处理。子任务只接收目标文字和分工要求，不能读取工程文件或附件。",
@@ -1562,7 +1597,8 @@ function AdaptiveOptions({models,primary,team,disabled,onChange,warning}) {
     candidates.length>0 && h("div",{className:"sciauto-composer-menu-section"},"允许的其他模型（可选 "+extra.length+"/"+MAX_EXTRA_MODELS+"）"),
     candidates.length>0 && h("div",{className:"sciauto-session-opt-reviewer-list"},
       candidates.map(m=>h(AdaptiveChoice,{key:m.id,model:m.id,label:teamModelLabel(m),checked:extra.includes(m.id),
-        disabled:disabled || (extra.length>=MAX_EXTRA_MODELS && !extra.includes(m.id)),onClick:()=>update(m.id)}))));
+        disabled:disabled || (extra.length>=MAX_EXTRA_MODELS && !extra.includes(m.id)),onClick:()=>update(m.id)}))),
+    h(TeamAdvanced,{team,models,disabled,onChange}));
 }
 
 function TeamSettings({team,warning,onSelectAdaptive,adaptiveOnly,...props}) {
@@ -1588,9 +1624,13 @@ function TeamChoices({models, primary, selected, reviewer, disabled, reviewDisab
 }
 
 function adaptivePreview(team, models) {
+  const warning=teamOptionError(team);
+  if (warning) return warning;
   const routes=team.models.map(id=>shortModelDisplay(id,models));
   return "本轮自动组队 · "+(routes.length?"主模型及 "+routes.join("、"):"仅主模型")
-    +" · 首轮最多额外发起 "+team.maxAgents+" 次请求";
+    +" · 首轮最多额外发起 "+team.maxAgents+" 次请求"
+    +" · 每路输出目标 "+(team.maxOutputTokens??DEFAULT_ROLE_TOKENS)+" Token"
+    +(team.learn?" · 参考本工程历史表现":"");
 }
 
 function goalPreview(team, models, reviewer, reviewDisabled, warning) {

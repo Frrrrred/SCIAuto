@@ -2,10 +2,12 @@
 
 from workbench import goal_plan, model_catalog, models
 from workbench.parallel_subagents import reviewer_policy
+import local_team_performance as performance
 
 
 def _adaptive_selection(value, primary):
-    if set(value) != {"mode", "models", "maxAgents"}:
+    required = {"mode","models","maxAgents"}
+    if not required <= set(value) <= required | {"learn","prices","maxOutputTokens"}:
         raise ValueError("请指定本轮候选模型与并行上限")
     pool, limit = value["models"], value["maxAgents"]
     if type(limit) is not int or not 2 <= limit <= 4:
@@ -18,7 +20,7 @@ def _adaptive_selection(value, primary):
         if model != model.strip() or model in seen:
             raise ValueError("请移除重复模型、主模型或无效的模型名称")
         seen.add(model)
-    return {"mode":"adaptive", "models":list(pool), "maxAgents":limit}
+    return {"mode":"adaptive", "models":list(pool), "maxAgents":limit, **performance.options(value,seen)}
 
 
 def selection(value, primary):
@@ -73,13 +75,16 @@ def _first_wave(state, members, reason, catalogue):
     for member in members:
         reviewer_policy({"mode":"model", "model":member["model"]}, catalogue)
         tasks.append({"role":member["role"], "model":member["model"], "data_access_level":"none", "max_rounds":1,
+                      "max_tokens":member.get("maxOutputTokens",4096),
                       "system_prompt":"仅根据本次目标独立作答。没有工程文件访问权，不能假设已核查数据。",
                       "objective":f"{member['instruction']}\n{state['objective']}"})
     channels = {m["model"] for m in members}
     routes = _routes(catalogue, channels | {state["model"]})
     state["teamRoutes"] = routes
     state["teamMembers"] = [{"role":m["role"], "model":m["model"], "label":routes[m["model"]][0],
-                             "reason":m.get("reason","")} for m in members]
+                             "reason":m.get("reason",""),"topics":m.get("topics",[]),
+                             "historyCount":m.get("historyCount",0),"feedbackCount":m.get("feedbackCount",0)}
+                            for m in members]
     state["teamReason"] = reason
     state["teamSameModel"] = len({model_catalog.normalize_model_identity(mid) for mid in channels}) == 1
     title = "与".join(t["role"] for t in tasks) if reason else "独立分析与审校"
@@ -91,10 +96,11 @@ def _general_agent(state):
     return goal_plan.agent_mode(state) and not (state["spec"].get("contract") or state["spec"].get("researchAction"))
 
 
-def _planned(state, catalogue, pool, limit, *, explicit_only):
+def _planned(state, catalogue, pool, limit, *, explicit_only, **options):
     from workbench import team_planner
     primary = state["model"]
-    plan = team_planner.plan(state["objective"], primary, catalogue, list(pool), limit, explicit_only=explicit_only)
+    plan = team_planner.plan(state["objective"], primary, catalogue, list(pool), limit,
+                             explicit_only=explicit_only, **options)
     if plan is None:
         return None
     members = plan["members"]
@@ -106,7 +112,7 @@ def _planned(state, catalogue, pool, limit, *, explicit_only):
     return plan
 
 
-def _adaptive(state, policy, catalogue, reviewer_explicit):
+def _adaptive(state, policy, catalogue, reviewer_explicit, history):
     if not reviewer_explicit:
         raise ValueError("请为本次目标重新确认自适应候选模型")
     pool, limit = policy["models"], policy["maxAgents"]
@@ -114,21 +120,27 @@ def _adaptive(state, policy, catalogue, reviewer_explicit):
     for model in pool:
         reviewer_policy({"mode":"model", "model":model}, catalogue)
     general = _general_agent(state)
-    plan = _planned(state, catalogue, pool, limit, explicit_only=False) if general else None
+    prices = performance.price_map(policy.get("prices",[]))
+    learn = policy.get("learn",False)
+    tokens = policy.get("maxOutputTokens",4096)
+    plan = _planned(state, catalogue, pool, limit, explicit_only=False, learn=learn, prices=prices,
+                    maxOutputTokens=tokens,history=history if learn else ()) if general else None
     if plan:
         detail = {"complexity":plan["complexity"], "reason":plan["reason"]}
+        if prices:
+            state["teamPrices"] = {mid:price for mid,price in prices.items() if mid in state["teamRoutes"]}
     else:
         state["adaptiveRoutes"] = _routes(catalogue, {state["model"]})
         detail = ({"complexity":"单项任务", "reason":"未识别出适合独立并行的任务，保留主模型处理。"} if general else
                   {"complexity":"专项流程", "reason":"按专项流程执行已有核验，不增加并行分工。"})
-    state["adaptive"] = {**detail, "maxAgents":limit}
+    state["adaptive"] = {**detail, "maxAgents":limit, "learn":learn, "maxOutputTokens":tokens}
     return primary
 
 
-def configure(state, policy, catalogue, *, reviewer_explicit):
+def configure(state, policy, catalogue, *, reviewer_explicit, history=()):
     """A goal can only spend another channel's quota with a choice made this turn."""
     if policy["mode"] == "adaptive":
-        return _adaptive(state, policy, catalogue, reviewer_explicit)
+        return _adaptive(state, policy, catalogue, reviewer_explicit, history)
     if policy["mode"] == "team":
         if not _general_agent(state):
             raise ValueError("专项工作流自带核验流程，请关闭指定并行分析后再发送")
@@ -150,6 +162,7 @@ def _optional_pair(state, policy, catalogue, reviewer_explicit):
 
 
 def reserve_child(state, step, model, call_id):
+    role = None
     used = state.get("reviewRequests",0)
     if used >= REQUEST_LIMIT:
         raise ValueError("独立评审请求额度已用尽")
@@ -163,7 +176,9 @@ def reserve_child(state, step, model, call_id):
         if submitted.get(lane[2]) == call_id:
             raise PermissionError("该角色已发起过本次请求")
         submitted[lane[2]] = call_id
+        role = lane[2]
     state["reviewRequests"] = used + 1
+    return role
 
 
 def _completed(row, target):

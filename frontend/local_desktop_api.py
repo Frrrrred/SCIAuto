@@ -165,6 +165,7 @@ class DesktopApi:
 
     goal_node_action = _chat_rpc(_goal("node_action"), "goal", "node", "action")
     start_goal = _chat_rpc(_goal("start"), "version", "model", "intent", "prompt", "files", "reviewer")
+    team_feedback = _chat_rpc(_lib_call("local_team_performance", "feedback"), "goal", "role", "feedback", "revision")
     goal_report = _chat_rpc(_goal("open_report"), "goal")
     resume_goal = _chat_rpc(_goal("resume"), "goal")
     stop_goal = _chat_rpc(_goal("stop"), "goal")

@@ -18,7 +18,7 @@ class ProviderStreams(unittest.TestCase):
         self.enterContext(patch.object(self.hub, "_query_native_rollups", return_value={"byProvider": {}}))
 
     def deliver(self, frames, protocol="openai_compatible", *, document=False):
-        provider = dict(protocol=protocol, id="fixture", baseUrl="http://127.0.0.1:18111")
+        provider = dict(protocol=protocol, id="fixture", baseUrl="http://127.0.0.1:18111", apiKey="synthetic-only")
         if document:
             resp = BytesIO(json.dumps(frames).encode())
         else:
@@ -99,6 +99,25 @@ class ProviderStreams(unittest.TestCase):
                          ["text","tool_use","text"])
         self.assertEqual(events[-2]["delta"]["stop_reason"], "tool_use")
         self.assertEqual(self.record.call_args.kwargs["cache_read_tokens"], 3)
+
+    def test_estimated_usage_is_marked_in_both_local_ledgers(self):
+        self.deliver([{"choices":[{"delta":{"content":"done"}}],
+                       "usage":{"prompt_tokens":19,"completion_tokens":4,"estimated":True}}, "[DONE]"])
+        self.assertTrue(self.record.call_args.kwargs["estimated"])
+        self.assertTrue(self.metrics.call_args.kwargs["estimated"])
+
+    def test_only_final_error_status_survives_failover(self):
+        candidates = [(dict(protocol="openai_compatible", id=name, baseUrl="http://127.0.0.1:18111"), "fixture")
+                      for name in ("first", "second")]
+        output = Mock()
+        errors = [hub._UpstreamBudgetOrStatusError(code, "private upstream text") for code in (429,403)]
+        with patch.object(self.hub, "_resolve_provider_candidates", return_value=candidates), \
+             patch.object(self.hub, "_stream_provider", side_effect=errors):
+            self.hub.stream_messages({"model":"hub-first--fixture", "messages":[]}, output)
+        raw = b"".join(c.args[0] for c in output.sendall.call_args_list)
+        event, = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: ")]
+        self.assertEqual(event["error"]["http_status"], 403)
+        self.assertNotIn("private", str(event))
 
     def test_declared_model_must_match_before_label_rewriting(self):
         doc = {"model":"other","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}

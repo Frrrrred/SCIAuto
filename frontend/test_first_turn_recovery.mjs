@@ -143,6 +143,44 @@ test("adaptive role and model limits are enforced before submission, with no sub
   }
 });
 
+test("adaptive learning, per-branch tokens and known prices bind to this request only",async()=>{
+  const {data,controls,send}=adaptiveComposer();
+  controls().onSelectAdaptive({models:["b"],maxAgents:4,learn:true,maxOutputTokens:"793",
+    prices:[{model:"a",input:"0",output:"0.000001"},{model:"b",input:"1.25",output:"2.5"}]});
+  Object.assign(data,controls());
+  const calls=[];
+  const req=async(op,body)=>{calls.push(body.reviewer);return {id:"g",status:"accepted"};};
+  await send(req);
+  assert.deepEqual(calls,[{mode:"adaptive",models:["b"],maxAgents:4,learn:true,maxOutputTokens:793,
+    prices:[{model:"a",input:0,output:0.000001},{model:"b",input:1.25,output:2.5}]}]);
+  controls().onSelectAdaptive({models:[],maxAgents:2});
+  Object.assign(data,controls());
+  data.setDraft("核查新图");
+  await send(req);
+  assert.deepEqual(calls[1],{mode:"adaptive",models:[],maxAgents:2});
+});
+
+test("invalid per-role output limits or ambiguous prices never consume the grant or send the prompt",async()=>{
+  const badPrices=[
+    {model:"a",input:0,output:""},{model:"a",input:0.1234567,output:0},
+    {model:"outsider",input:"1",output:"1"},{model:"b",input:0,output:-1},
+    {model:"b",input:"bad",output:"0"},{model:"b",input:1000001,output:0},
+  ];
+  const row={model:"b",input:"1",output:"1"};
+  for(const setting of [...badPrices.map(p=>({prices:[p]})),{prices:[row,row]},
+    ...[255,4097,"1000.5","",true].map(maxOutputTokens=>({maxOutputTokens})),{learn:"false"}]){
+    const {data,send,controls,draft}=adaptiveComposer();
+    controls().onSelectAdaptive({models:["b"],maxAgents:3,...setting});
+    Object.assign(data,controls());
+    let sent=false;
+    await send(async()=>{sent=true;});
+    assert.equal(sent,false,JSON.stringify(setting));
+    assert.match(data.store.getSnapshot().errorBanner,/单价|Token|历史/);
+    assert.equal(controls().teamSelection.maxAgents,3);
+    assert.match(draft(),/核查/);
+  }
+});
+
 test("a multi-agent goal binds the selected analyst and reviewer on home and in chat",async()=>{
   for(const cid of ["","c"]){
     const {data,send}=composer(cid);

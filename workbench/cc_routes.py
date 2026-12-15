@@ -203,6 +203,7 @@ def _convert(route, response, send, cancelled):
     telemetry.record_gateway_round(
         host="cc_switch", model=route.row["id"], input_tokens=reply.usage.get("input_tokens"),
         output_tokens=reply.usage.get("output_tokens"), cache_read_tokens=reply.cache,
+        estimated=reply.usage.get("estimated", False),
         thinking=reply.thinking, tool_count=reply.tool_count, stream_mode="live",
     )
 
@@ -231,7 +232,8 @@ def stream_compatible(route, body, handler):
             cc_official.stream(route, body, reply, handler._socket_closed)
             telemetry.record_gateway_round(host="cc_switch", model=route.row["id"],
                 input_tokens=reply.usage.get("input_tokens"), output_tokens=reply.usage.get("output_tokens"),
-                cache_read_tokens=0, thinking="", tool_count=reply.tool_count, stream_mode="live")
+                cache_read_tokens=reply.cache, estimated=reply.usage.get("estimated", False),
+                thinking="", tool_count=reply.tool_count, stream_mode="live")
             return
         path, headers, payload = _request(route, body)
         headers.update({"Content-Type":"application/json","Accept":"text/event-stream, application/json","Connection":"close"})

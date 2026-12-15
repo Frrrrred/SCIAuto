@@ -13,6 +13,7 @@ import local_goal_graph as graph
 import local_goal_model as model_runner
 import local_goal_store as store
 import local_goal_team as team
+import local_team_performance as performance
 import local_home
 import local_joint_research as joint
 import local_tool_permissions as consent
@@ -180,8 +181,9 @@ def create(library, scope, chat, identity, prompt, selected, model, version, rev
         state = store.make(identity,prompt,spec,refs,choice.id,choice.display_name)
         state["stagedInputs"] = staged_inputs
         from workbench import turns
+        history = performance.history(db,lease,catalogue,{choice.id,*supplied["models"]}) if supplied.get("learn") else ()
         policy=team.configure(state, supplied if reviewer is not None else turns.reviewer_choice(db,chat),
-                              catalogue, reviewer_explicit=reviewer is not None)
+                              catalogue, reviewer_explicit=reviewer is not None, history=history)
         if state.get("teamReason") and state["inputs"]:
             _bind_team_files(state,project,lease,library.member_key,selected)
         state["reviewerPolicy"]=policy
@@ -459,27 +461,33 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
                 raise ValueError("目标工具调用状态已变更")
 
     def sub_request(sub_body):
+        from workbench.parallel_subagents import current_usage
         if library is None:
             raise RuntimeError("当前目标运行未绑定模型服务")
         payload = dict(sub_body)
         if model_id and not payload.get("model"):
             payload["model"] = model_id
         receipt = Round()
-        receipt.usage = {}
+        meter = current_usage.get()
+        receipt.usage = meter if meter is not None else {}
         child = uuid4().hex
         child_run = model_runner.DelegatedRun(guarded, call_id)
         with child_run.edit(owned=True) as state:
-            team.reserve_child(state,step,payload.get("model"),call_id)
-        def settled():
+            child_run.role = team.reserve_child(state,step,payload.get("model"),call_id)
+            if child_run.role and payload.get("max_tokens") != state["adaptive"].get("maxOutputTokens",4096):
+                raise PermissionError("子模型输出上限与本轮批准的额度不符")
+        def settled(answer=None,error=None):
             with run.edit(owned=True) as state:
-                state["subInflight"] = [key for key in state.get("subInflight",[]) if key != child]
+                if child_run.role and child_run.send_started:
+                    performance.settle(state,child_run,child,receipt.usage,answer,error)
+                if error is None or receipt.message_complete or not child_run.send_started:
+                    state["subInflight"] = [key for key in state.get("subInflight",[]) if key != child]
         try:
             answer = model_runner.infer(library,child_run,payload,receipt,child=child)
-        except Exception:
-            if receipt.message_complete or not child_run.send_started:
-                settled()
+        except Exception as error:
+            settled(error=error)
             raise
-        settled()
+        settled(answer=answer)
         return answer
 
     try:
@@ -508,6 +516,7 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
             ctx.reviewer_policy=state.get("reviewerPolicy",pairing)
             if step["id"] == "team" and state.get("teamReason"):
                 ctx.approved_team_models = {m["role"]:m["model"] for m in state["teamMembers"]}
+                ctx.approved_team_max_output_tokens = state.get("adaptive",{}).get("maxOutputTokens",4096)
             dispatch_error = team.dispatch_error(state, step, ctx.catalogue, model_id)
             if bound and step["tool"] in ("sciauto_idea_challenger","sciauto_specialist_review"):
                 ctx.review_versions = flow.versions(state)
@@ -564,6 +573,7 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
                 if parsed.get("ok") and observed:
                     current.setdefault("contractArtifacts",{}).update(observed)
             team.collect(current, step, parsed)
+            performance.admit(current, step, call_id, parsed)
             _record_step(current, step, call_id, parsed, executionInputs=execution_inputs)
             current["toolInflight"] = None
             tool_permissions.complete(db, guarded.who, ticket)

@@ -195,6 +195,38 @@ test("typing /goal exposes a one-turn choice without switching mode or hiding a 
   }
 });
 
+test("advanced settings are collapsed, opt-in and price only the currently authorized channels",async t=>{
+  const base={mode:"adaptive",primary:"a",project:"p",chat:"chat",version:"v"};
+  const props={agentMode:"multi",catalogReady:true,catalog:{version:"v",items},draft:"核查方法",
+    teamSelection:{...base,maxAgents:2,models:[]},onSelectTeam(){},onSelectAdaptive:value=>{props.teamSelection={...base,...value};}};
+  const ui=await dock(t,props);
+  const advanced=()=>ui.find("data-team-advanced","true");
+  assert.equal(advanced().tagName,"DETAILS");
+  assert.equal("open" in advanced().attrs,false);
+  assert.match(advanced().textContent,/本工程.*3.*评价/);
+  assert.match(advanced().textContent,/美元.*百万.*留空/);
+  assert.match(advanced().textContent,/180 天.*同主题.*3 条/);
+  assert.match(advanced().textContent,/部分渠道可能忽略.*Codex.*计费/);
+  const learn=()=>ui.find("aria-label","按本工程历史表现优化分工");
+  assert.equal(learn().attrs["aria-checked"],"false");
+  assert.equal(ui.find("data-team-input-price","b"),undefined);
+  learn().fire("click");await ui.draw();
+  ui.find("aria-label","每路输出目标（Token）").fire("input",{target:{value:"901"}});await ui.draw();
+  ui.find("data-adaptive-model","b").fire("click");await ui.draw();
+  ui.find("data-team-input-price","b").fire("input",{target:{value:"0"}});await ui.draw();
+  assert.match(advanced().textContent,/单价.*同时/);
+  ui.find("data-team-output-price","b").fire("input",{target:{value:"1.5"}});await ui.draw();
+  assert.deepEqual(props.teamSelection.prices,[{model:"b",input:"0",output:"1.5"}]);
+  const preview=ui.find("data-execution-preflight","true").textContent;
+  assert.match(preview,/901.*本工程历史/);
+  ui.find("data-adaptive-model","b").fire("click");await ui.draw();
+  assert.deepEqual(props.teamSelection.prices||[],[]);
+  assert.equal(props.teamSelection.learn,true);
+  assert.equal(props.teamSelection.maxOutputTokens,"901");
+  assert.equal(ui.find("data-team-input-price","b"),undefined);
+  assert.equal(learn().attrs["aria-checked"],"true");
+});
+
 test("adaptive options respect read-only mode, the extra model cap and expired catalogues",async t=>{
   const items=["a",...Array.from({length:9},(_,i)=>"m"+i)].map(id=>({id}));
   const props={agentMode:"multi",catalogReady:true,sessionModel:"a",catalog:{version:"v",items},
@@ -260,6 +292,140 @@ test("restored goal cards show both budgets even when only a child has run",asyn
   assert.match(text,/自动分派.*同一模型.*上下文.*两路只读目标/);
   assert.doesNotMatch(text,/独立验证|已完成/);
   assert.match(await draw({}),/执行失败.*0 次模型请求/);
+});
+
+async function teamPerformance(t,request){
+  const [{ConversationWorkspace}]=await loadShell("workspaces/conversation-workspace.js");
+  const {root,box,find}=mount(t);
+  const perf={status:"succeeded",inputTokens:30,outputTokens:11,durationMs:50,
+    estimated:false,costUsd:0.000002,feedback:null,revision:0};
+  const member={role:"方法",model:"a",label:"助手",reason:"有历史样本",historyCount:4,feedbackCount:3,maxOutputTokens:900,performance:perf};
+  const goal={id:"g",objective:"分析数据",requests:1,reviewRequests:2,status:"complete",adaptive:{learn:true,maxOutputTokens:900},
+    team:{adaptive:true,automatic:true,complexity:"双主题",members:[member],opinions:[{model:"a",role:"方法",label:"助手",summary:"核对样本量"}]}};
+  const props={activeProject:{id:"p"},session:{project:"p",id:"c",messages:[]},goals:[goal],request,writable:true};
+  async function draw(change={}){
+    Object.assign(props,change);
+    root.render(h(ConversationWorkspace,props));await tick();
+    return box.textContent;
+  }
+  await draw();
+  const button=score=>find("data-team-feedback",String(score));
+  return {goal,perf,button,draw,box};
+}
+
+test("member metrics distinguish reported vs estimated use, unpriced results and explicit zero cost",async t=>{
+  const {goal,perf,draw,box}=await teamPerformance(t);
+  assert.match(box.textContent,/历史.*4.*评价.*3/);
+  assert.match(box.textContent,/50 ms.*输入 30.*输出 11.*回报.*0\.000002/);
+  assert.match(box.textContent,/每路.*900/);
+  Object.assign(perf,{estimated:true,costUsd:null});
+  assert.match(await draw(),/Token.*估算.*成本未知/);
+  assert.doesNotMatch(box.textContent,/\$0/);
+  Object.assign(perf,{estimated:false,cacheReadInputTokens:9});
+  assert.match(await draw(),/缓存读取 9.*成本未知/);
+  perf.costUsd=0;
+  assert.match(await draw(),/\$0/);
+  Object.assign(perf,{status:"failed",inputTokens:null,outputTokens:null,durationMs:null,costUsd:null});
+  goal.team.opinions=[];
+  assert.match(await draw(),/失败.*用量未知.*成本未知/);
+  assert.doesNotMatch(box.textContent,/输入 0|输出 0|0 ms|\$0/);
+});
+
+test("explicit feedback is revisioned, prevents repeated submission and can be withdrawn",async t=>{
+  const calls=[],first=Promise.withResolvers();
+  const {goal,button,box,perf,draw}=await teamPerformance(t,async(op,body)=>{
+    calls.push([op,body]);
+    if(calls.length===1) await first.promise;
+    const updated=structuredClone(goal);
+    Object.assign(updated.team.members[0].performance,{feedback:body.feedback,revision:body.revision+1});
+    return updated;
+  });
+  const useful=button(5);
+  assert.match(useful.textContent,/有用/);
+  assert.match(button(1).textContent,/有问题/);
+  useful.fire("click");useful.fire("click");await tick();
+  assert.deepEqual(calls,[["team-feedback",{project:"p",chat:"c",goal:"g",role:"方法",feedback:5,revision:0}]]);
+  assert.ok("disabled" in button(1).attrs);
+  first.resolve();await tick();
+  assert.equal(button(5).attrs["aria-pressed"],"true");
+  assert.match(box.textContent,/已评价.*5/);
+  button("clear").fire("click");await tick();
+  assert.equal(calls[1][1].feedback,null);
+  assert.equal(calls[1][1].revision,1);
+  assert.equal(button("clear"),undefined);
+  assert.equal(button(5).attrs["aria-pressed"],"false");
+  Object.assign(perf,{feedback:2,revision:3});
+  await draw();
+  assert.equal(button(2).attrs["aria-pressed"],"true");
+});
+
+test("feedback requires an opted-in, matching completed opinion, success and write access",async t=>{
+  const {goal,perf,draw,button}=await teamPerformance(t,async()=>assert.fail());
+  await draw({session:{project:"elsewhere",id:"c",messages:[]}});assert.equal(button(5),undefined);
+  await draw({session:{project:"p",id:"c",messages:[]}});assert.ok(button(5));
+  await draw({writable:false});assert.equal(button(5),undefined);
+  goal.adaptive.learn=false;await draw({writable:true});assert.equal(button(5),undefined);
+  goal.adaptive.learn=true;goal.status="failed";await draw();assert.equal(button(5),undefined);
+  goal.status="complete";perf.status="unknown";await draw();assert.equal(button(5),undefined);
+  perf.status="succeeded";goal.team.opinions[0].model="other";await draw();assert.equal(button(5),undefined);
+  goal.team.opinions=[];await draw();assert.equal(button(5),undefined);
+});
+
+test("an unconfirmed or failed feedback action never marks a score as saved",async t=>{
+  let n=0;
+  const {box,button}=await teamPerformance(t,async()=>{
+    if(n++===0) throw Error("评价冲突，请刷新");
+    return {id:"wrong"};
+  });
+  button(1).fire("click");await tick();
+  assert.match(box.textContent,/评价冲突/);
+  assert.equal(button(1).attrs["aria-pressed"],"false");
+  button(1).fire("click");await tick();
+  assert.match(box.textContent,/未确认/);
+  assert.equal(button("clear"),undefined);
+});
+
+test("a mismatched revision or model in a feedback receipt cannot be adopted",async t=>{
+  let n=0;
+  const {goal,box,button}=await teamPerformance(t,async()=>{
+    const result=structuredClone(goal),row=result.team.members[0];
+    Object.assign(row.performance,{feedback:4,revision:n++===0?8:1});
+    if(n===2) row.model="other";
+    if(n===3) result.team.opinions=[];
+    return result;
+  });
+  for(let i=0;i<3;i++){
+    button(4).fire("click");await tick();
+    assert.equal(button(4).attrs["aria-pressed"],"false");
+    assert.match(box.textContent,/未确认/);
+  }
+});
+
+test("a confirmed feedback receipt remains visible even if refreshing the session fails",async t=>{
+  const {goal,box,button,draw}=await teamPerformance(t,async()=>{
+    const result=structuredClone(goal);
+    Object.assign(result.team.members[0].performance,{feedback:3,revision:1});
+    return result;
+  });
+  await draw({onRefreshSession:async()=>{throw Error("offline");}});
+  button(3).fire("click");await tick();
+  assert.match(box.textContent,/评价已保存.*刷新失败/);
+  assert.equal(button(3).attrs["aria-pressed"],"true");
+});
+
+test("late feedback cannot affect the same goal id in another chat",async t=>{
+  const done=Promise.withResolvers();
+  let refreshed=0;
+  const {goal,button,draw,box}=await teamPerformance(t,()=>done.promise);
+  await draw({onRefreshSession:()=>refreshed++});
+  button(5).fire("click");await tick();
+  await draw({session:{project:"p",id:"other",messages:[]}});
+  const updated=structuredClone(goal);
+  Object.assign(updated.team.members[0].performance,{feedback:5,revision:1});
+  done.resolve(updated);await tick();
+  assert.equal(refreshed,0);
+  assert.equal(button(5).attrs["aria-pressed"],"false");
+  assert.doesNotMatch(box.textContent,/已评价/);
 });
 
 test("planned parallel roles and observed request budgets remain distinct from completed results",async t=>{

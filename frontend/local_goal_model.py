@@ -1,5 +1,6 @@
 """Run exactly one budgeted planning inference through the existing verified transport."""
 from contextlib import contextmanager
+from time import monotonic
 
 from sciauto.messages import Round
 from workbench import goal_plan, tool_permissions, wire
@@ -18,6 +19,7 @@ class DelegatedRun:
         self.chat, self.identity = run.chat, run.identity
         self.guarded, self.call_id = guarded, call_id
         self.send_started = False
+        self.role = None
 
     @contextmanager
     def edit(self, *, owned):
@@ -64,10 +66,14 @@ def dispatch(run, send, child=None):
         else:
             state["inflight"] = True
     # The durable mark precedes the write. Recheck grant while holding the write lock.
-    with run.edit(owned=True):
+    with run.edit(owned=True) as state:
         if child:
             run.send_started = True
+            run.started_at = monotonic()
         send()
+        if child and run.role:
+            from local_team_performance import sent
+            sent(state,run,child)
 
 
 def infer(library, run, body, receipt, *, child=None):

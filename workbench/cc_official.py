@@ -220,8 +220,11 @@ def _output(client, thread, turn, reply, tools, final_only):
         elif event == "item/completed":
             output.complete(data["item"])
         elif event == "thread/tokenUsage/updated":
-            usage = data["tokenUsage"]["last"]
-            reply.tokens(usage.get("inputTokens"), usage.get("outputTokens"))
+            snapshot = data.get("tokenUsage")
+            usage = snapshot.get("last") if isinstance(snapshot, dict) else None
+            if isinstance(usage, dict):
+                reply.tokens(usage.get("inputTokens"), usage.get("outputTokens"),
+                             cached=usage.get("cachedInputTokens"), estimated=usage.get("estimated", False))
         elif event == "turn/completed" and data["turn"]["id"] == turn:
             if tools.required:
                 raise Unavailable("invalid_tool")

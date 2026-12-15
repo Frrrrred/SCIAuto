@@ -56,10 +56,11 @@ def public(state):
     if state.get("adaptive"):
         item["adaptive"] = dict(state["adaptive"])
     if state.get("teamRoutes"):
+        from local_team_performance import members
         item["team"] = {"lead":state["label"], "opinions":state.get("teamOpinions", []),
                         "adaptive":bool(state.get("adaptive")), "complexity":state.get("adaptive",{}).get("complexity",""),
                         "automatic":bool(state.get("teamReason")), "sameModel":state.get("teamSameModel", False),
-                        "reason":state.get("teamReason", ""), "members":state.get("teamMembers", []),
+                        "reason":state.get("teamReason", ""), "members":members(state),
                         "summary":state.get("teamSummary","") if state["status"] == "complete" else ""}
     from local_goal_graph import dag_topology_view
     item["nodeStates"] = dict(state.get("nodeStates", {}))

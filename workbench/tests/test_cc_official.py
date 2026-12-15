@@ -45,10 +45,12 @@ class Official(AggregationFixture):
         from sciauto import messages
         from workbench import models,wire
         chunks = []
+        receipt = messages.Round()
         with models.Manager().connect(self.endpoint) as owner:
             reason,_ = wire.streaming(owner,models.message_body(model,[{"role":"user","content":"hello"}]),
-                model,lambda w:w(),messages.Round(),lambda i,t:chunks.append(t),lambda:None,usage={})
+                model,lambda w:w(),receipt,lambda i,t:chunks.append(t),lambda:None,usage={})
         self.assertEqual((reason,chunks),("end_turn",["suc","cess"]))
+        self.assertEqual(receipt.usage, dict(input_tokens=31, output_tokens=8, cache_read_input_tokens=17, estimated=False))
         calls = self.calls()
         self.assertFalse(self.proxy.sent)
         self.assertFalse(any(c["params"].get("includeToken") for c in calls))
@@ -58,6 +60,7 @@ class Official(AggregationFixture):
         self.assertFalse(thread["allowProviderModelFallback"])
         turn, = [c["params"] for c in calls if c["method"]=="turn/start"]
         self.assertEqual(turn["input"][0]["text"],"hello")
+        self.assertNotIn("max_output_tokens", turn)
 
     def test_wrong_route_and_no_login_do_not_admit_cache(self):
         for mode,status in (("wrong","route_mismatch"),("logout","login_required"),("empty","no_models")):
@@ -188,6 +191,8 @@ for line in sys.stdin:
             continue
         for s in ["suc","cess"]:
             emit(method="item/agentMessage/delta",params={"threadId":"T","turnId":"V","itemId":"K","delta":s})
+        emit(method="thread/tokenUsage/updated", params={"threadId":"T","turnId":"V",
+             "tokenUsage":{"last":{"inputTokens":31,"outputTokens":8,"cachedInputTokens":17,"reasoningOutputTokens":6}}})
         if mode=="early":
             emit(method="item/completed",params={"threadId":"T","turnId":"V","item":{
                 "type":"agentMessage","id":"K","phase":"final_answer","text":"success"}})

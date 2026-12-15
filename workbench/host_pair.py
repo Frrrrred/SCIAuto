@@ -180,6 +180,7 @@ def _observe_reply(reply, write, model, pin, expires):
         input_tokens=usage.get("input_tokens"),
         output_tokens=usage.get("output_tokens"),
         cache_read_tokens=usage.get("cache_read_input_tokens"),
+        estimated=usage.get("estimated", False),
         stream_mode="unobserved",
         paired_identity=(pin, expires, identity) if identity else None,
     )

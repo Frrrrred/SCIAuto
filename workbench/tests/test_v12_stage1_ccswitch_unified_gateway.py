@@ -416,7 +416,8 @@ class TestV12Stage1CCSwitchUnifiedGateway(unittest.TestCase):
             )
         self.assertEqual(reason, "end_turn")
         self.assertEqual("".join(chunks), "CC Switch reply from claude-opus-5-5")
-        self.assertEqual(usage.get("input_tokens"), 64)
+        self.assertEqual(usage.get("input_tokens"), 64 + 128)
+        self.assertEqual(usage.get("cache_read_input_tokens"), 128)
         self.assertEqual(usage.get("output_tokens"), 18)
 
         # Unverified / spoofed external A6API relay NOT published by CC Switch is STILL blocked!

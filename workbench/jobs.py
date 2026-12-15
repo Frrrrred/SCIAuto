@@ -542,7 +542,11 @@ class Jobs:
             with self.project.transaction(write=True) as db:
                 self._check(db,task)
                 edit_decisions.record_request(db,task,response_model.id,body,answer[1])
-        telemetry.record_model_reply(task, response_model.id, usage, answer[1])
+        child_usage = parallel_subagents.current_usage.get() if lane else None
+        if isinstance(child_usage, dict):
+            child_usage.update(usage)
+        else:
+            telemetry.record_model_reply(task, response_model.id, usage, answer[1])
         return answer
 
     def save_completed(self,task,answer):

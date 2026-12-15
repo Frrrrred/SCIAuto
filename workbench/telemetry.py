@@ -123,10 +123,14 @@ def record_gateway_round(
     tool_count=0,
     stream_mode="batched",
     paired_identity=None,
+    estimated=False,
 ):
     in_tok = max(0, int(input_tokens or 0))
     out_tok = max(0, int(output_tokens or 0))
     cached_tok = max(0, int(cache_read_tokens or 0))
+    estimated_tokens = in_tok + out_tok if estimated else 0
+    if estimated:
+        in_tok = out_tok = cached_tok = 0
     pool = _classify_quota_pool(host, model)
     entry = {
         "at": round(time.time(), 3),
@@ -136,8 +140,10 @@ def record_gateway_round(
         "requestedModel": str(requested_model or model or ""),
         "effort": str(effort or "default"),
         "streamMode": stream_mode if stream_mode in ("live","unobserved") else "batched",
-        "usageObserved": input_tokens is not None or output_tokens is not None,
-        "usagePartial": (input_tokens is None) != (output_tokens is None),
+        "usageObserved": not estimated and (input_tokens is not None or output_tokens is not None),
+        "usagePartial": not estimated and ((input_tokens is None) != (output_tokens is None)),
+        "usageEstimated": bool(estimated),
+        "estimatedTokens": estimated_tokens,
         "inputTokens": in_tok,
         "outputTokens": out_tok,
         "cacheReadTokens": cached_tok,
@@ -182,7 +188,7 @@ def record_turn_telemetry(chat_id, job_id, *, model="", requested_model="", effo
     usage = usage or {}
     in_tok = usage.get("input_tokens", usage.get("inputTokens"))
     out_tok = usage.get("output_tokens", usage.get("outputTokens"))
-    estimated = bool(usage.get("estimated"))
+    estimated = bool(usage.get("estimated")) and not usage.get("reported_partial")
     incoming, outgoing = max(0, int(in_tok or 0)), max(0, int(out_tok or 0))
     with _LOCK:
         cur = _CHAT_TELEMETRY.get(chat_id)
@@ -333,7 +339,9 @@ def quota_ledger_snapshot(soft_limit: int = DEFAULT_POOL_SOFT_LIMIT, *, cc_snaps
             key,
             {"label": key, "rounds": 0, "usedTokens": 0, "cachedTokens": 0, "limitSource": "estimated"},
         )
-        bucket["unreportedRounds"] = bucket.get("unreportedRounds", 0) + int(not r["usageObserved"])
+        bucket["unreportedRounds"] = bucket.get("unreportedRounds", 0) + int(not r["usageObserved"] and not r["usageEstimated"])
+        bucket["estimatedRounds"] = bucket.get("estimatedRounds", 0) + int(r["usageEstimated"])
+        bucket["estimatedTokens"] = bucket.get("estimatedTokens", 0) + r["estimatedTokens"]
         bucket["partialRounds"] = bucket.get("partialRounds", 0) + int(r["usagePartial"])
         bucket["rounds"] += 1
         bucket["usedTokens"] += int(r.get("totalTokens") or 0)
@@ -345,10 +353,12 @@ def quota_ledger_snapshot(soft_limit: int = DEFAULT_POOL_SOFT_LIMIT, *, cc_snaps
         bucket.setdefault("dispatchAttempts", 0)
         bucket.setdefault("unreportedRounds", 0)
         bucket.setdefault("partialRounds", 0)
+        bucket.setdefault("estimatedRounds", 0)
+        bucket.setdefault("estimatedTokens", 0)
         bucket["softLimit"] = limit
         bucket["utilizationPct"] = min(100.0, round(bucket["usedTokens"] * 100.0 / limit, 2))
 
-    usage_source = "本进程最近 64 个已记录回合；输入与输出 token 含适配器估算，缓存单列。供应商余额未知。"
+    usage_source = "本进程最近 64 个已记录回合，估算用量和缓存命中单列。供应商余额未知。"
     if isinstance(cc_snapshot, dict) and cc_snapshot.get("configured"):
         today_info = cc_snapshot.get("today") or {}
         month_info = cc_snapshot.get("month") or {}
@@ -454,13 +464,14 @@ def observe_cc_reply(reader, model: str) -> bool:
             and obj["stop_reason"]
         ):
             return False
-        messages._observe_usage(usage, obj)
+        usage = messages.message_usage(obj)
     record_gateway_round(
         host="cc_switch",
         model=model,
         input_tokens=usage.get("input_tokens"),
         output_tokens=usage.get("output_tokens"),
         cache_read_tokens=usage.get("cache_read_input_tokens"),
+        estimated=usage.get("estimated", False),
         stream_mode="unobserved",
     )
     return True

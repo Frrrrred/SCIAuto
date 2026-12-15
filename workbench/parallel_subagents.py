@@ -241,6 +241,7 @@ REVIEW_ROLE_KEYWORDS = (
 from contextvars import ContextVar
 current_lane = ContextVar("sciauto_current_lane", default=None)
 current_memory_focus = ContextVar("sciauto_child_memory_focus", default="")
+current_usage = ContextVar("sciauto_child_usage", default=None)
 
 class LaneStopped(Exception):
     pass
@@ -767,6 +768,17 @@ def _workspace_overview(ctx):
     return "\n当前工程文件概览：" + json.dumps(items,ensure_ascii=False)
 
 
+def _check_team_limit(ctx, spec):
+    from .team_performance import DEFAULT_LIMIT, validate_limit
+    try:
+        limit = validate_limit(getattr(ctx, "approved_team_max_output_tokens", DEFAULT_LIMIT))
+        requested = validate_limit(spec.get("max_tokens", DEFAULT_LIMIT))
+    except ValueError as error:
+        raise PermissionError(str(error)) from error
+    if requested != limit:
+        raise PermissionError("每路输出上限与批准内容不符")
+
+
 def _check_team_scope(spec):
     if not isinstance(spec.get("objective"), str) or not spec["objective"].strip():
         raise PermissionError("协作目标为空")
@@ -790,6 +802,7 @@ def _approved_team_model(ctx, spec):
     if not model or spec.get("model") != model:
         raise PermissionError("协作角色或模型与批准内容不符")
     _check_team_scope(spec)
+    _check_team_limit(ctx, spec)
     catalogue = getattr(ctx, "catalogue", None)
     if sum(item.id == model for item in getattr(catalogue, "items", ())) != 1 or _is_paid_in_catalog(model, catalogue):
         raise PermissionError("协作模型未获准或目录已变化")
@@ -807,6 +820,37 @@ def _check_approved_team(ctx, specs):
         _approved_team_model(ctx, spec)
     if len(specs) != len(approved) or {s["role"] for s in specs} != set(approved):
         raise PermissionError("协作角色缺失或重复，请重新审阅任务分配")
+
+
+def _lane_request(ctx, child_id, role, body, *, focus=""):
+    """Isolate each call's metering and record it once, including a second review pass."""
+    from . import telemetry
+
+    usage = {}
+    meter = current_usage.set(usage)
+    lane = current_lane.set((ctx.job_id, child_id, role))
+    memory = current_memory_focus.set(focus)
+    blocks = None
+    try:
+        checked_lane()
+        reason, blocks = ctx.request_fn(body)
+        checked_lane()
+        return reason, blocks
+    finally:
+        current_usage.reset(meter)
+        current_lane.reset(lane)
+        current_memory_focus.reset(memory)
+        if blocks is not None or usage:
+            telemetry.record_turn_telemetry(child_id, ctx.job_id, model=body.get("model", ""), phase="subagent",
+                                            usage=_usage_or_estimate(usage, body["messages"], blocks))
+
+
+def _usage_or_estimate(usage, messages, blocks):
+    counts = [usage.get(key) for key in ("input_tokens", "output_tokens")]
+    if any(type(n) is int and n > 0 for n in counts):
+        return usage
+    return {"input_tokens": len(json.dumps(messages, ensure_ascii=False)) // 4,
+            "output_tokens": len(json.dumps(blocks or [], ensure_ascii=False)) // 4, "estimated": True}
 
 
 def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None, profiles=None, is_parallel_batch=False):
@@ -984,28 +1028,13 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
             if is_last and len(tool_trace) > 0:
                 sub_body["system"] = "已到达只读核查轮次上限或检测到重复调用：本轮严禁再发起 tool_use，请直接基于已有证据输出完整核查结论。"
 
-            token=current_lane.set((ctx.job_id,child_id,role))
             share = data_level == "full" and "review_inputs" not in spec and not (resume_id or use_isolated_sandbox)
-            scope = current_memory_focus.set(f"{role} {objective}" if share else "")
             try:
-                checked_lane()
-                reason, blocks = ctx.request_fn(sub_body)
-                checked_lane()
-                # Subagent gateways return no usage; record a char/4 estimate under the child so the parent's
-                # context panel can roll up the family (marked usageEstimated).
-                from . import telemetry
-
-                telemetry.record_turn_telemetry(
-                    child_id, ctx.job_id, model=chosen_model, phase="subagent",
-                    usage={"input_tokens": len(json.dumps(sub_body.get("messages") or [], ensure_ascii=False)) // 4,
-                           "output_tokens": len(json.dumps(blocks or [], ensure_ascii=False)) // 4, "estimated": True})
+                reason, blocks = _lane_request(ctx, child_id, role, sub_body, focus=f"{role} {objective}" if share else "")
             except LaneStopped:
                 summary="用户已停止此子任务"
                 _update_swimlane(ctx.job_id,child_id,status="stopped")
                 break
-            finally:
-                current_memory_focus.reset(scope)
-                current_lane.reset(token)
             calls = [b for b in (blocks or []) if isinstance(b, dict) and b.get("type") == "tool_use"]
             if team_model and (reason != "end_turn" or calls or not any(
                     isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
@@ -1075,11 +1104,7 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
             s2_body = {"max_tokens": prof_max_tokens, "stream": True, "messages": stage2_msgs}
             if chosen_model:
                 s2_body["model"] = chosen_model
-            token2 = current_lane.set((ctx.job_id, child_id, role))
-            try:
-                _r2, blocks2 = ctx.request_fn(s2_body)
-            finally:
-                current_lane.reset(token2)
+            _r2, blocks2 = _lane_request(ctx, child_id, role, s2_body)
             s2_txt = "\n\n".join(b.get("text", "") for b in (blocks2 or []) if isinstance(b, dict) and b.get("type") == "text").strip()
             quality_review=s2_txt
             if s2_txt:

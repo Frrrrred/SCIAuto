@@ -41,7 +41,7 @@ def _ready(raw):
     return True
 
 
-def _read(response, missing_ok, ready):
+def _read(response, missing_ok, ready, *, history=False):
     if response.status == 404 and missing_ok:
         return None
     if response.status in (401, 403):
@@ -51,13 +51,15 @@ def _read(response, missing_ok, ready):
     raw = response.read(2**20 + 1)
     if len(raw) > 2**20:
         raise Upstream("Hindsight 响应过大")
-    if ready:
-        return _ready(raw)
+    return _ready(raw) if ready else _decode(raw, list if history else dict)
+
+
+def _decode(raw, expected):
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
         data = None
-    if not isinstance(data, dict):
+    if not isinstance(data, expected):
         raise Upstream("Hindsight 返回的数据格式无效")
     return data
 
@@ -66,16 +68,16 @@ def _read(response, missing_ok, ready):
 def _connection(port, op):
     # No proxy, redirect, DNS, arbitrary URL or credential supplied by a project.
     conn = HTTPConnection("127.0.0.1", port, timeout=2)
+    hint = "，提交可能已完成。请先刷新状态，避免重复提交" if op in ("retain", "mm_create", "mm_refresh") else ""
     try:
         conn.connect()
         yield conn
     except PermissionError:
         raise
     except TimeoutError:
-        hint = "，写入可能已完成。请先刷新状态，避免重复提交" if op == "retain" else ""
         raise Upstream("Hindsight 请求超时" + hint) from None
     except (HTTPException, OSError):
-        raise Upstream("Hindsight 不可用，请检查本机服务和端口。本地记忆仍可用") from None
+        raise Upstream("Hindsight 不可用，请检查本机服务和端口。本地记忆仍可用" + hint) from None
     finally:
         conn.close()
 
@@ -196,17 +198,26 @@ def _retained(data, bank):
     return {"retained": True}
 
 
+def _exchange(op, path, payload, send_scope):
+    body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
+    with _connection(port(), op) as conn:
+        with send_scope():
+            conn.request("POST" if body else "GET", path, body, _headers())
+        conn.sock.settimeout({"retain":60, "recall":15, "auto":3, "reflect":90,
+                              "mm_create":15, "mm_refresh":15}.get(op, 5))
+        with conn.getresponse() as response:
+            return _read(response, op in ("stats", "mm_get", "mm_operation"), op == "ready",
+                         history=op == "mm_history")
+
+
 def request(op, bank, data, *, send_scope=nullcontext):
     if not isinstance(op, str) or not isinstance(bank, str) or not re.fullmatch("sciauto-[a-f0-9]{32}", bank):
         _reject()
+    if op.startswith("mm_"):
+        from . import mental_transport
+        return mental_transport.dispatch(op, bank, data, send_scope)
     payload = _payload(op, data)
     base = "/v1/default/banks/" + bank
     path = {"ready":"/health/ready", "stats":base+"/stats", "retain":base+"/memories",
             "reflect":base+"/reflect"}.get(op, base+"/memories/recall")
-    body = json.dumps(payload, ensure_ascii=False).encode() if payload else None
-    with _connection(port(), op) as conn:
-        with send_scope():
-            conn.request("POST" if body else "GET", path, body, _headers())
-        conn.sock.settimeout({"retain":60, "recall":15, "auto":3, "reflect":90}.get(op, 5))
-        with conn.getresponse() as response:
-            return _project(op, _read(response, op == "stats", op == "ready"), bank)
+    return _project(op, _exchange(op, path, payload, send_scope), bank)

@@ -108,7 +108,9 @@ class Delivery(unittest.TestCase):
         final = self.view()
         self.assertEqual(final["status"],"complete", final["events"][-1])
         self.assertEqual((final["requests"],final["reviewRequests"]), (1,count))
-        self.assertEqual(final["team"]["members"],team["members"])
+        for delivered, planned in zip(final["team"]["members"],team["members"],strict=True):
+            self.assertEqual(delivered["performance"]["status"],"succeeded")
+            self.assertEqual({k:v for k,v in delivered.items() if k!="performance"},planned)
         self.assertEqual([(o["role"],o["model"]) for o in final["team"]["opinions"]],
                          [(m["role"],m["model"]) for m in team["members"]])
         self.assertEqual(len(f.received),count+1)

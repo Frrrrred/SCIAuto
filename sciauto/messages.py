@@ -5,7 +5,7 @@ import io
 import json
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .catalog import ServiceResponseError, _unique_fields, fetch_catalog, is_terminal_error, reports_context_limit, request_bytes
 
@@ -15,7 +15,9 @@ class MessageError(ValueError):
 
 
 class ProviderTerminalError(MessageError):
-    pass
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        self.status = status if type(status) is int and 400 <= status <= 599 else None
 
 
 class ContextStreamError(ProviderTerminalError):
@@ -114,9 +116,10 @@ def _advance(stream):
     if item["type"] != "error":
         return item
     if is_terminal_error(item) and next(stream, None) is None:
+        status = item["error"].get("http_status")
         if reports_context_limit(item):
-            raise ContextStreamError("provider reported a context limit")
-        raise ProviderTerminalError("provider rejected the request")
+            raise ContextStreamError("provider reported a context limit", status=status)
+        raise ProviderTerminalError("provider rejected the request", status=status)
     raise MessageError("ambiguous provider error")
 
 
@@ -220,9 +223,28 @@ def parse_reply(raw, expected_model, usage=None):
 
 
 def _observe_usage(target, item):
-    for key,value in (item.get("usage") or {}).items():
-        if type(value) is int and value >= 0:
+    report = item.get("usage")
+    if not isinstance(report, dict):
+        return
+    for key, value in report.items():
+        if key == "estimated":
+            if value is not False:
+                target["estimated"] = True
+        elif key.endswith("_tokens") and type(value) is int and value >= 0:
             target[key] = value
+
+
+def message_usage(message, delta=None):
+    """Messages reports uncached input, cache reads and cache writes separately."""
+    usage = {}
+    _observe_usage(usage, message)
+    if delta is not None:
+        # message_start.output_tokens is an initial counter, even when nonzero.
+        usage.pop("output_tokens", None)
+        _observe_usage(usage, delta)
+    if "input_tokens" in usage:
+        usage["input_tokens"] += usage.get("cache_read_input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
+    return usage
 
 
 _MODEL_WINDOW_RE = re.compile(r"\[[^\]]+\]$")
@@ -293,22 +315,20 @@ def parse_chunks(chunks,expected_model,on_text,usage=None,on_thinking=None,*,str
     returned_model = _start_model(start)
     if envelope is not None:
         envelope["id"] = start["message"].get("id")
-    if usage is not None:
-        _observe_usage(usage, start["message"])
     matched = (canonical_model(returned_model) == canonical_model(expected_model) if strict_model
                else models_match(returned_model, expected_model))
     publish = on_text if matched else lambda index,text:None
     publish_thinking = on_thinking if (matched and on_thinking is not None) else None
     blocks, item = _read_blocks(stream,publish,publish_thinking)
     _expect(item, "message_delta")
-    if usage is not None:
-        _observe_usage(usage, item)
     reason = _string(_object(item.get("delta")), "stop_reason")
     _expect(_advance(stream), "message_stop")
     if next(stream, None) is not None:
         raise MessageError("unexpected event after message stop")
     if not matched:
         raise CompleteReplyMismatch("provider returned a different model")
+    if usage is not None:
+        usage.update(message_usage(start["message"], item))
     return reason, blocks
 
 
@@ -317,6 +337,7 @@ class Round:
     write_attempted: bool = False
     http_complete: bool = False
     message_complete: bool = False
+    usage: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 class LocalMessages:

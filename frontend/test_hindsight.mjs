@@ -7,6 +7,10 @@ const [{ LiveMemoryCard }] = await loadShell("../ui/context-rail-ext.js?hindsigh
 const online = { enabled: true, port: 8888, bank: "sciauto-a", connected: true,
   autoRecall: false, shareWithAgents: false, transport: "host", lastRecall: null, notice: "" };
 
+const missing = { topic:"overview",name:"工程综述",model:null,status:"missing",remaining:0,notice:"",queued:false,activeTopic:null };
+const summary = { ...missing,status:"ready",model:{ content:"工程样本存在分歧",stale:false,failed:false,
+  updated:"2026-03-12T09:00:00Z",usage:{total_tokens:141} } };
+
 function panel(t) {
   const { box, root, find } = mount(t);
   const requests = [], drafts = [];
@@ -29,6 +33,11 @@ function panel(t) {
     adopt: { card:{ ...card, filename:"new.md", title:"新建", body:"已修改", version:"n1", revision:1 } },
     archive: { card:{ ...card, version:"v3", revision:3, status:"archived" } },
     restore: { card:{ ...card, version:"v4", revision:4, body:"首版内容" } },
+    mm_status:missing,
+    mm_preview:{approval:"mm_once",content:"建立工程综述\n核对跨批次差异",bank:online.bank},
+    mm_confirm:{...missing,status:"pending"},
+    mm_history:{versions:[{content:"早期结果 <img src=x>",updated:"2026-03-01T12:00:00Z"}]},
+    mm_review:{text:"待核实的综述",sources:[source],unmatched:0,canAdopt:true,approval:"mm_adopt",usage:null},
   };
   const render = (id, canManageHindsight=true) => root.render(h(LiveMemoryCard, {
     project: { id }, writable: true, session: { id: "c" }, onInsertPrompt: text => drafts.push(text),
@@ -425,4 +434,257 @@ test("a changed version of a source is identified even when the source name stay
   await field("title","版本切换");
   await click("adopt_review");
   assert.match(box.textContent,/新增来源.*稳健回归 · 5.*移除来源.*稳健回归 · 4/);
+});
+
+async function openModels(p) {
+  await p.click("open");
+  assert.equal(p.elem("models"),undefined);
+  await p.click("enable");
+  assert.equal(p.elem("models").attrs["aria-expanded"],"false");
+  await p.click("models");
+}
+
+test("mental models read only the chosen topic, preview and confirm one creation with no repeat or polling",async t=>{
+  const p=panel(t);
+  const {elem,click,box,requests,responses}=p;
+  await openModels(p);
+  assert.equal(elem("models").attrs["aria-expanded"],"true");
+  assert.match(box.textContent,/持续知识演化.*Mental Models.*工程综述.*方法与可复现性.*证据与分歧/);
+  assert.deepEqual(requests.slice(2).map(r=>r.args),[{action:"mm_status",topic:"overview"}]);
+  assert.equal(elem("mm_limit").value,"0");
+  assert.equal(elem("mm_stop"),undefined);
+  assert.equal(elem("mm_tick"),undefined);
+  await click("mm_preview");
+  assert.deepEqual(requests.at(-1).args,{action:"mm_preview",topic:"overview",mode:"create",limit:0});
+  assert.match(box.textContent,/sciauto-a.*外部模型.*计费.*建立工程综述\n核对跨批次差异/);
+  assert.equal(elem("mm_preview"),undefined);
+  const ack=Promise.withResolvers();
+  responses.mm_confirm=ack.promise;
+  elem("mm_confirm").fire("click");
+  elem("mm_confirm").fire("click");
+  await tick();
+  assert.deepEqual(requests.at(-1).args,{action:"mm_confirm",topic:"overview",approval:"mm_once",confirmed:true});
+  ack.resolve({...missing,status:"pending"});
+  await tick();
+  assert.equal(requests.length,5);
+  assert.match(box.textContent,/排队中/);
+  assert.equal(elem("mm_confirm"),undefined);
+  assert.equal(elem("mm_preview"),undefined);
+  responses.mm_status={...missing,status:"running"};
+  await click("mm_status");
+  assert.match(box.textContent,/处理中/);
+  assert.equal(elem("mm_preview"),undefined);
+  responses.mm_status={...summary,status:"completed"};
+  await click("mm_status");
+  assert.match(box.textContent,/已完成.*工程样本存在分歧.*141/);
+  assert.ok(elem("mm_review"));
+  await click("mm_preview");
+  assert.deepEqual(requests.at(-1).args,{action:"mm_preview",topic:"overview",mode:"refresh",limit:0});
+  await click("mm_cancel");
+  assert.equal(elem("mm_confirm"),undefined);
+});
+
+test("finite automatic maintenance needs a reviewed allowance, exposes progress and can stop without more writes",async t=>{
+  const p=panel(t);
+  const {click,field,requests,responses,elem,box}=p;
+  await openModels(p);
+  await field("mm_limit","3");
+  assert.deepEqual(elem("mm_limit").childNodes.map(o=>o.value),["0","1","2","3"]);
+  assert.match(box.textContent,/本次服务.*确认写入.*手动推进/);
+  await click("mm_preview");
+  assert.deepEqual(requests.at(-1).args,{action:"mm_preview",topic:"overview",mode:"auto",limit:3});
+  assert.match(box.textContent,/最多 3 次/);
+  responses.mm_confirm={...summary,remaining:2,queued:true,notice:"已登记一次变化"};
+  await click("mm_confirm");
+  assert.match(box.textContent,/剩余 2 次.*已登记一次变化/);
+  assert.equal(elem("mm_review"),undefined);
+  assert.ok(elem("mm_stop"));
+  responses.mm_tick={...summary,remaining:1,status:"running"};
+  await click("mm_tick");
+  assert.deepEqual(requests.at(-1).args,{action:"mm_tick",topic:"overview"});
+  assert.match(box.textContent,/剩余 1 次/);
+  assert.equal(elem("mm_tick"),undefined);
+  responses.mm_stop={...missing,notice:"后续维护已停，请刷新状态。"};
+  await click("mm_stop");
+  assert.deepEqual(requests.at(-1).args,{action:"mm_stop",topic:"overview"});
+  assert.equal(elem("mm_stop"),undefined);
+  assert.equal(elem("mm_tick"),undefined);
+  assert.match(box.textContent,/后续维护已停/);
+  assert.doesNotMatch(box.textContent,/尚未创建/);
+  assert.equal(elem("mm_preview"),undefined);
+  responses.mm_status=summary;
+  await click("mm_status");
+  assert.equal(elem("mm_limit").value,"0");
+});
+
+test("switching topics, projects and interrupted confirmations discard pending permits",async t=>{
+  const p=panel(t);
+  const {click,field,requests,responses,elem,box,render}=p;
+  await openModels(p);
+  await click("mm_preview");
+  responses.mm_status={...missing,topic:"methods",name:"方法与可复现性"};
+  await field("mm_topic","methods");
+  assert.equal(elem("mm_confirm"),undefined);
+  assert.doesNotMatch(box.textContent,/核对跨批次差异/);
+  await click("mm_preview");
+  responses.mm_confirm=new Error("提交超时，请核对状态");
+  await click("mm_confirm");
+  assert.equal(requests.at(-1).args.topic,"methods");
+  assert.match(box.textContent,/提交超时/);
+  assert.equal(elem("mm_confirm"),undefined);
+  assert.equal(elem("mm_preview"),undefined);
+  responses.mm_status={...missing,status:"uncertain",topic:"evidence",name:"证据与分歧"};
+  await field("mm_topic","evidence");
+  assert.deepEqual(requests.at(-1).args,{action:"mm_status",topic:"evidence"});
+  assert.equal(elem("mm_preview"),undefined);
+  assert.match(box.textContent,/结果未确认/);
+  render("two");
+  assert.equal(elem("mm_status"),undefined);
+});
+
+test("existing summaries and history are plain text, entries with missing or stale evidence cannot be adopted",async t=>{
+  const p=panel(t);
+  const {click,elem,responses,box,drafts,requests}=p;
+  responses.mm_status={...summary,model:{...summary.model,stale:true}};
+  await openModels(p);
+  assert.match(box.textContent,/已过期/);
+  assert.equal(elem("mm_review"),undefined);
+  responses.mm_history.truncated=true;
+  responses.mm_history.versions.push({updated:null,content:"尚未记录时间"});
+  await click("mm_history");
+  assert.deepEqual(requests.at(-1).args,{action:"mm_history",topic:"overview"});
+  assert.match(box.textContent,/早期结果 <img src=x>/);
+  assert.match(box.textContent,/仅显示部分/);
+  await p.field("mm_version","1");
+  assert.match(box.textContent,/尚未记录时间/);
+  assert.equal(box.all().some(e=>e.tagName==="IMG"),false);
+  for(const patch of [{failed:true},{content:" "},{content:null},{stale:null}]) {
+    responses.mm_status={...summary,model:{...summary.model,...patch}};
+    await click("mm_status");
+    assert.equal(elem("mm_review"),undefined);
+    assert.doesNotMatch(box.textContent,/早期结果/);
+  }
+  responses.mm_status=summary;
+  responses.mm_review={...responses.mm_review,unmatched:1,canAdopt:false,approval:null};
+  await click("mm_status");
+  await click("mm_review");
+  assert.match(box.textContent,/1 条.*未匹配.*不可采用/);
+  assert.equal(elem("edit"),undefined);
+  assert.deepEqual(drafts,[]);
+  await click("mm_reflect");
+  assert.match(elem("question").value,/工程综述/);
+  assert.equal(elem("reflect"),undefined);
+  assert.equal(requests.at(-1).args.action,"mm_review");
+});
+
+test("model review uses the existing adoption flow, with no direct injection or write before confirmation",async t=>{
+  const p=panel(t);
+  const {click,field,elem,responses,requests,box,drafts}=p;
+  responses.mm_status=summary;
+  await openModels(p);
+  await click("mm_review");
+  assert.deepEqual(requests.at(-1).args,{action:"mm_review",topic:"overview"});
+  assert.match(box.textContent,/待核假设.*待核实的综述/);
+  assert.equal(elem("cite"),undefined);
+  await click("edit");
+  assert.equal(elem("body").value,"待核实的综述");
+  await field("title","新建");
+  await field("body","已修改");
+  await click("adopt_review");
+  assert.equal(requests.some(r=>r.args.action==="adopt"),false);
+  await click("adopt");
+  assert.deepEqual(requests.at(-1).args,{action:"adopt",title:"新建",body:"已修改",filename:null,version:null,confirmed:true,approval:"mm_adopt"});
+  assert.ok(elem("cite"));
+  assert.equal(elem("adopt"),undefined);
+  assert.deepEqual(drafts,[]);
+});
+
+test("an active topic can be found from a different topic and stopped after rechecking queued changes",async t=>{
+  const p=panel(t);
+  const {click,elem,box,responses,requests}=p;
+  responses.mm_status={...missing,activeTopic:"methods"};
+  await openModels(p);
+  assert.match(box.textContent,/自动维护中.*方法与可复现性/);
+  await p.field("mm_limit","1");
+  await click("mm_preview");
+  assert.match(box.textContent,/替换.*方法与可复现性/);
+  const active={...summary,topic:"methods",name:"方法与可复现性",activeTopic:"methods",remaining:2};
+  responses.mm_status=active;
+  await click("mm_active");
+  assert.equal(elem("mm_confirm"),undefined);
+  assert.deepEqual(requests.at(-1).args,{action:"mm_status",topic:"methods"});
+  assert.ok(elem("mm_stop"));
+  responses.retain={retained:true,mental:{...active,remaining:1,queued:true,notice:"已收到新事实"}};
+  await click("preview");
+  await click("retain");
+  assert.match(box.textContent,/方法与可复现性.*剩余 1 次.*已收到新事实.*刷新主题状态/);
+  assert.equal(elem("mm_tick"),undefined);
+  assert.equal(elem("mm_review"),undefined);
+  assert.equal(requests.at(-1).args.action,"retain");
+  responses.mm_status={...active,remaining:1,queued:true};
+  await click("mm_status");
+  assert.match(box.textContent,/有待检查的变化/);
+  assert.ok(elem("mm_stop"));
+  await click("disable");
+  await click("enable");
+  assert.equal(elem("mm_stop"),undefined);
+  assert.equal(elem("models").attrs["aria-expanded"],"false");
+});
+
+test("a failed status check never offers a new write and still lets the owner stop future checks",async t=>{
+  const p=panel(t);
+  p.responses.mm_status=new Error("查询未完成");
+  await openModels(p);
+  assert.equal(p.elem("mm_preview"),undefined);
+  p.responses.mm_stop={...missing,notice:"后续维护已停，请刷新状态。"};
+  await p.click("mm_stop");
+  assert.deepEqual(p.requests.at(-1).args,{action:"mm_stop",topic:"overview"});
+  assert.equal(p.elem("mm_stop"),undefined);
+  assert.match(p.box.textContent,/后续维护已停/);
+});
+
+test("an uncertain action is reconciled only after external verification and a second click, never by retrying",async t=>{
+  const p=panel(t);
+  const {click,requests,elem,box,responses}=p;
+  responses.mm_status={...missing,status:"uncertain"};
+  await openModels(p);
+  assert.equal(elem("mm_reconcile"),undefined);
+  await click("mm_check");
+  assert.match(box.textContent,/已核实.*无在途任务.*不会撤销或重复提交/);
+  assert.equal(requests.at(-1).args.action,"mm_status");
+  await click("mm_check_cancel");
+  assert.equal(elem("mm_reconcile"),undefined);
+  await click("mm_check");
+  await click("mm_status");
+  assert.equal(elem("mm_reconcile"),undefined);
+  await click("mm_check");
+  responses.mm_reconcile={...summary,notice:"已解除未决状态"};
+  await click("mm_reconcile");
+  assert.deepEqual(requests.at(-1).args,{action:"mm_reconcile",topic:"overview",confirmed:true});
+  assert.equal(elem("mm_check"),undefined);
+  assert.equal(elem("mm_reconcile"),undefined);
+  assert.equal(elem("mm_confirm"),undefined);
+  assert.equal(elem("mm_limit").value,"0");
+  assert.equal(requests.some(r=>["mm_preview","mm_confirm","mm_tick"].includes(r.args.action)),false);
+  assert.match(box.textContent,/已解除未决状态/);
+});
+
+test("manual refresh cancels approval and writes invalidate the selected model even without an automatic allowance",async t=>{
+  const p=panel(t);
+  const {click,elem,box,responses}=p;
+  responses.mm_status=summary;
+  await openModels(p);
+  await click("mm_preview");
+  await click("mm_status");
+  assert.equal(elem("mm_confirm"),undefined);
+  await click("mm_preview");
+  await click("preview");
+  await click("retain");
+  assert.equal(elem("mm_confirm"),undefined);
+  assert.match(box.textContent,/记忆已写入.*刷新主题状态/);
+  await click("mm_status");
+  await click("mm_review");
+  await click("reflection");
+  assert.equal(elem("edit"),undefined);
+  assert.equal(elem("models").attrs["aria-expanded"],"false");
 });

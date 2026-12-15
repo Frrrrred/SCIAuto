@@ -24,6 +24,7 @@ class GoalTeam(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve(strict=True)
         lib = self.lib = Library(root/"projects", [])
         self.received = []
+        self.request_caps = []
         self.offline = set()
         self.both = Barrier(2, timeout=8)
         self.home = root/"empty"
@@ -73,6 +74,7 @@ class GoalTeam(unittest.TestCase):
                 role = stack[data["model"]] if stack else name
                 prompt = data["input" if stack else "messages"]
                 fixture.received.append((role, data["model"], self.headers["Authorization"], str(prompt)))
+                fixture.request_caps.append(data.get("max_tokens",data.get("max_completion_tokens")))
                 synthesis = role == "lead" and "【只读子智能体角色：" not in str(prompt)
                 if synthesis:
                     default = {"complete":True,"summary":"综合意见","evidence":["team"]}
@@ -80,7 +82,7 @@ class GoalTeam(unittest.TestCase):
                 else:
                     fixture.both.wait()
                     if role in fixture.offline:
-                        self.send_error(403, "denied")
+                        self.send_error(getattr(fixture,"http_status",403), "synthetic rejection")
                         return
                     text = role + "-observation"
                 if stack:
@@ -91,6 +93,8 @@ class GoalTeam(unittest.TestCase):
                 self.end_headers()
                 finish = getattr(fixture,"finish_reasons",{}).get("synthesis" if synthesis else role,"stop")
                 frame = {"model":data["model"],"choices":[{"delta":{"content":text},"finish_reason":finish}]}
+                if usage := getattr(fixture,"usage",{}).get(role):
+                    frame["usage"] = usage
                 self.wfile.write(("data: "+json.dumps(frame)+"\n\ndata: [DONE]\n\n").encode())
 
         provider = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Provider))

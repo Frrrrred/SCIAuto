@@ -128,6 +128,9 @@ def framed(reader, headers, owner, receipt, *, limit=MAX_SSE_STREAM_BYTES):
 
 
 def read_reply(reader, owner, model, receipt, publish, usage=None):
+    receipt.usage.clear()
+    if usage is not None:
+        usage.clear()
     code, media, headers = response_head(reader)
     parts = framed(reader, headers, owner, receipt,limit=None if code==200 and media==b"text/event-stream" else MAX_SSE_STREAM_BYTES)
     if code != 200:
@@ -139,11 +142,18 @@ def read_reply(reader, owner, model, receipt, publish, usage=None):
         raise CatalogError("模型回复的内容类型无效")
     try:
         # A routed selection must not accept a cheaper sibling from the same model family.
-        answer = parse_chunks(parts, upstream(model), publish, usage if usage is not None else getattr(receipt, "usage", None),
+        answer = parse_chunks(parts, upstream(model), publish, receipt.usage,
                               strict_model=model.id.startswith(("ccs-", "agy-", "codex-", "hub-")))
     except (CompleteReplyMismatch, ProviderTerminalError):
         receipt.message_complete = receipt.http_complete
         raise
+    counts = {"input_tokens", "output_tokens"} & receipt.usage.keys()
+    if len(counts) == 1 and not receipt.usage.get("estimated"):
+        # Retain an observed side of a partial report, but never use it as an exact total.
+        receipt.usage["reported_partial"] = True
+    receipt.usage["estimated"] = bool(receipt.usage.get("estimated")) or len(counts) < 2
+    if usage is not None:
+        usage.update(receipt.usage)
     receipt.message_complete = True
     return answer
 

@@ -456,6 +456,21 @@ def inspect_node_detail(state: dict, node_id: str) -> dict:
     }
 
 
+def _next_attempt(state, key):
+    attempts = state.setdefault("attempts", {})
+    attempts[key] = attempts.get(key, 0) + 1
+    if key != "team" or not state.get("teamRoutes"):
+        return
+    # Only the latest wave is visible and eligible for feedback. A delayed rating
+    # for a previous wave must not bind to a newly generated opinion.
+    previous = state.pop("teamMeasurements", {})
+    floors = state.setdefault("teamRevisionFloor", {})
+    for role, sample in previous.items():
+        floors[role] = max(floors.get(role,0),sample["revision"]) + 1
+    for field in ("teamOpinions","teamSummary","teamSubmitted","leadInputReceipts"):
+        state.pop(field,None)
+
+
 def apply_node_action(state: dict, node_id: str, action: str, *, override_args: dict | None = None) -> dict:
     """Mutate `state` in-place for per-node `pause / resume_node / skip / retry / rerun / recover_stale / inspect`."""
     key = identifier(node_id)
@@ -492,8 +507,7 @@ def apply_node_action(state: dict, node_id: str, action: str, *, override_args: 
         state["pending"] = [p for p in state.get("pending", ()) if p.get("id") != key]
         state["pending"].insert(0, step_copy)
         state.setdefault("retryActions",{})[key]=step_copy
-        attempts = state.setdefault("attempts", {})
-        attempts[key] = attempts.get(key, 0) + 1
+        _next_attempt(state, key)
         return {
             "id": state.get("id"),
             "node": inspect_node_detail(state, key),
@@ -573,8 +587,7 @@ def apply_node_action(state: dict, node_id: str, action: str, *, override_args: 
         state["skippedNodes"] = [s for s in state.get("skippedNodes", ()) if s != key]
         if original and not any(p.get("id") == key for p in state.get("pending", ())):
             state.setdefault("pending", []).insert(0, {k: original[k] for k in ("id","tool","args","outputs","writeScope","source") if k in original})
-        attempts = state.setdefault("attempts", {})
-        attempts[key] = attempts.get(key, 0) + 1
+        _next_attempt(state, key)
         if state.get("status") in ("paused", "failed", "blocked", "stopped"):
             state["status"] = "ready"
     return {

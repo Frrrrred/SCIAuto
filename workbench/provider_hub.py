@@ -36,6 +36,7 @@ import uuid
 from sciauto import route_policy
 from sciauto.contracts import DomainError
 from sciauto.json_codec import strict_loads
+from sciauto.messages import message_usage
 from . import cc_profiles, cc_switch_client, dsh_channel, identity, telemetry
 
 PROTOCOL_LABELS = {
@@ -128,7 +129,8 @@ def estimate_round_cost_usd(
     cache_t = max(0, int(cache_read_tokens or 0))
     in_rate = input_price_per_m
     out_rate = output_price_per_m
-    cache_rate = 0.0
+    # A custom input price has no separate cache price. Do not assume free cache hits.
+    cache_rate = input_price_per_m
     if in_rate is None or out_rate is None:
         low = slug.lower()
         matched = False
@@ -136,13 +138,13 @@ def estimate_round_cost_usd(
             if key in low:
                 in_rate = r_in if in_rate is None else in_rate
                 out_rate = r_out if out_rate is None else out_rate
-                cache_rate = r_cache
+                cache_rate = r_cache if cache_rate is None else cache_rate
                 matched = True
                 break
         if not matched:
             in_rate = 1.0 if in_rate is None else in_rate
             out_rate = 4.0 if out_rate is None else out_rate
-            cache_rate = 0.1
+            cache_rate = 0.1 if cache_rate is None else cache_rate
     billable_in = max(0, in_t - cache_t)
     base_cost = (billable_in * float(in_rate) + out_t * float(out_rate) + cache_t * float(cache_rate)) / 1_000_000.0
     return round(max(0.0, base_cost * max(0.0, float(cost_multiplier))), 6)
@@ -637,11 +639,7 @@ def _inference_request(base, protocol, slug, body):
     url = root + _API_ROUTES[protocol]
     if protocol == "openai_responses":
         from .cc_responses import build_payload
-        payload = build_payload(slug, body)
-        limit = body.get("max_tokens")
-        if type(limit) is int and limit > 0:
-            payload["max_output_tokens"] = limit
-        return url, payload
+        return url, build_payload(slug, body)
     if protocol == "anthropic_compatible":
         return url, {**body, "model": slug, "stream": True}
     return url, _cloud_chat_payload(root, slug, body)
@@ -963,7 +961,8 @@ class _ModelReply:
         self.expose_thinking = expose_thinking
         self.usage = {}
         self.tools = {}
-        self.tool_count = self.cache = 0
+        self.tool_count = 0
+        self.native_start = {}
         self.message_id = None
         self.reason = ""
         self.thinking = ""
@@ -982,7 +981,8 @@ class _ModelReply:
 
     def start(self, kind, **fields):
         if not self.started:
-            usage = {k: v for k, v in self.usage.items() if k == "input_tokens"}
+            usage = self._messages_usage()
+            usage.pop("output_tokens", None)
             self.emit("message_start", message={
                 "id": self.message_id or "msg_" + uuid.uuid4().hex[:24], "role": "assistant", "model": self.model,
                 "stream_mode": "live", "content": [], "usage": usage,
@@ -1001,14 +1001,35 @@ class _ModelReply:
             self.thinking += value[:1200 - len(self.thinking)]
         self.emit("content_block_delta", index=self.index, delta={"type": kind + "_delta", kind: value})
 
-    def tokens(self, incoming, outgoing):
-        for key, value in (("input_tokens", incoming), ("output_tokens", outgoing)):
+    @property
+    def cache(self):
+        return self.usage.get("cache_read_input_tokens")
+
+    def _messages_usage(self):
+        # The workbench uses total prompt tokens. The Messages wire format partitions them.
+        usage = self.usage.copy()
+        if "input_tokens" in usage:
+            usage["input_tokens"] -= usage.get("cache_read_input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
+        return usage
+
+    def tokens(self, incoming, outgoing, *, cached=None, estimated=False):
+        for key, value in (("input_tokens", incoming), ("output_tokens", outgoing),
+                           ("cache_read_input_tokens", cached)):
             if type(value) is int and value >= 0:
                 self.usage[key] = value
+        if self.cache is not None and self.cache > self.usage.get("input_tokens", self.cache):
+            self.usage.pop("cache_read_input_tokens")
+        if estimated is not False:
+            self.usage["estimated"] = True
 
     def gemini(self, frame):
         usage = frame.get("usageMetadata") or {}
-        self.tokens(usage.get("promptTokenCount"), usage.get("candidatesTokenCount"))
+        output = usage.get("candidatesTokenCount")
+        thoughts = usage.get("thoughtsTokenCount")
+        if type(output) is int and output >= 0 and type(thoughts) is int and thoughts >= 0:
+            output += thoughts
+        self.tokens(usage.get("promptTokenCount"), output, cached=usage.get("cachedContentTokenCount"),
+                    estimated=usage.get("estimated", False))
         candidates = frame.get("candidates")
         if not candidates:
             return
@@ -1022,7 +1043,11 @@ class _ModelReply:
 
     def openai(self, frame):
         usage = frame.get("usage") or {}
-        self.tokens(usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        details = usage.get("prompt_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
+        self.tokens(usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                    cached=usage.get("prompt_cache_hit_tokens") if cached is None else cached,
+                    estimated=usage.get("estimated", False))
         choices = frame.get("choices")
         if not choices:
             return
@@ -1068,14 +1093,13 @@ class _ModelReply:
                 args = strict_loads("".join(tool["fragments"]).strip() or "{}")
             self.tool(tool["name"], args, tool.get("id"))
         reason = "max_tokens" if self.reason in ("MAX_TOKENS", "length", "max_tokens") else "end_turn"
-        self.emit("message_delta", delta={"stop_reason": "tool_use" if self.tool_count else reason}, usage=self.usage)
+        self.emit("message_delta", delta={"stop_reason": "tool_use" if self.tool_count else reason},
+                  usage=self._messages_usage())
         self.emit("message_stop")
 
     def anthropic_document(self, doc):
         self.message_id = doc.get("id")
-        usage = doc.get("usage") or {}
-        self.tokens(usage.get("input_tokens"), usage.get("output_tokens"))
-        self.cache = usage.get("cache_read_input_tokens") or 0
+        self.usage = message_usage(doc)
         self.reason = doc.get("stop_reason")
         for block in doc.get("content") or ():
             kind = block.get("type")
@@ -1092,9 +1116,7 @@ class _ModelReply:
         if kind == "message_start":
             message = frame["message"]
             message["model"] = self.model
-            usage = message.get("usage") or {}
-            self.tokens(usage.get("input_tokens"), None)
-            self.cache = usage.get("cache_read_input_tokens") or 0
+            self.native_start = message
             self.started = True
         elif not self.started and kind != "ping":
             raise ValueError("模型响应缺少起始事件")
@@ -1103,7 +1125,7 @@ class _ModelReply:
         elif kind == "content_block_delta" and len(self.thinking) < 1200:
             self.thinking += str(frame["delta"].get("thinking") or "")[:1200 - len(self.thinking)]
         elif kind == "message_delta":
-            self.tokens(None, (frame.get("usage") or {}).get("output_tokens"))
+            self.usage = message_usage(self.native_start, frame)
         self.send(_sse_bytes(kind, frame))
         return kind == "message_stop"
 
@@ -1292,6 +1314,7 @@ class ProviderHub:
         input_tokens: int | None,
         output_tokens: int | None,
         cache_read_tokens: int | None = 0,
+        estimated: bool = False,
     ) -> float:
         pid = str(provider.get("id") or "direct")
         proto = str(provider.get("protocol") or "openai_compatible")
@@ -1312,6 +1335,9 @@ class ProviderHub:
         in_t = max(0, int(input_tokens or 0))
         out_t = max(0, int(output_tokens or 0))
         cache_t = max(0, int(cache_read_tokens or 0))
+        if estimated:
+            # Keep the conservative budget estimate without claiming measured tokens.
+            in_t = out_t = cache_t = 0
         with self._lock:
             ctx = self._open_usage_db(write=True)
             assert ctx is not None
@@ -2082,8 +2108,12 @@ class ProviderHub:
                 )
                 if retryable and not headers_sent and idx + 1 < len(eligible):
                     continue
-                err_msg = (str(exc).replace(api_key, mask_api_key(api_key)) if api_key else str(exc))[:400]
-                send_downstream(_sse_bytes("error", {"type": "error", "error": {"type": "api_error", "message": err_msg}}))
+                status = exc.status if isinstance(exc, _UpstreamBudgetOrStatusError) else None
+                if type(status) is int and 400 <= status <= 599:
+                    error = dict(type="api_error", http_status=status, message=f"上游模型服务返回 HTTP {status}")
+                else:
+                    error = dict(type="api_error", message=(str(exc).replace(api_key, mask_api_key(api_key)) if api_key else str(exc))[:400])
+                send_downstream(_sse_bytes("error", {"type": "error", "error": error}))
                 return
 
     def _stream_provider(self, *, protocol, provider, outbound_base, api_key, slug,
@@ -2105,6 +2135,7 @@ class ProviderHub:
                 raise ValueError("上游模型响应无效或未完整结束，请检查模型渠道") from exc
             tokens = {key: reply.usage.get(key) for key in ("input_tokens", "output_tokens")}
             tokens["cache_read_tokens"] = reply.cache
+            tokens["estimated"] = reply.usage.get("estimated", False)
             self.record_provider_usage(provider=provider, slug=slug, **tokens)
             telemetry.record_gateway_round(host=host_tag, model=f"hub-{provider['id']}--{slug}",
                                            requested_model=returned_model, **tokens,

@@ -1,5 +1,6 @@
 // Command router & turn submission service for SCIAuto Open Workbench.
 import { initializeResearchFiles, makeIntent, stageAttachments } from "./rpc-client.js";
+import { teamDraft,teamPayload } from "./team-options.js";
 import { draftKey } from "../store/draft-store.js";
 import { navigateWorkspace } from "../router/spa-router.js";
 import { reconcileEffortForModel } from "../../ui/chat-state.mjs";
@@ -537,7 +538,7 @@ export function agentControls(ctx, state) {
     selectTeam(analyst ? {analyst,review} : null);
   }
   function onSelectAdaptive(choice) {
-    selectTeam(choice ? {mode:"adaptive",maxAgents:choice.maxAgents,models:[...choice.models]} : null);
+    selectTeam(choice ? {mode:"adaptive",...teamDraft(choice)} : null);
   }
   function onChangeAgentMode(nextMode) {
     const mode = nextMode==="plan" ? "plan" : "research";
@@ -576,9 +577,10 @@ function consumeAdaptive(input,primary,mode,liveTeam) {
   }
   const warning=adaptiveWarning(team,curPid,curCid,catalog,primary);
   if (warning) throw Error(warning);
+  const payload=teamPayload(team);
   // Consume before the request. Even a lost acknowledgement may mean work has started.
   store.patch({teamSelection:null});
-  return {mode:"adaptive",maxAgents:team.maxAgents,models:[...team.models]};
+  return payload;
 }
 
 function selectedTeam({teamSelection: team, curPid, curCid, catalog}, primary, reviewer) {

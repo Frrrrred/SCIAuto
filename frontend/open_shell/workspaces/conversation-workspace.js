@@ -7,6 +7,7 @@ import { GitForkSvg, SparklesSvg, RefreshSvg, EditPenSvg, RelayWindowSvg, Downlo
   BookSvg, CopyCloneSvg, RewindSvg } from "./sciauto-icons.js";
 import { triggerBlobDownload } from "../api/rpc-client.js";
 import { ProjectFilesInspector } from "../components/files-workstation.js";
+import { MemberMetrics, TeamFeedback } from "../components/team-performance.js";
 import { renderMarkdownBlocks } from "../components/streaming-markdown.js";
 import { CollapsibleThinkingCard } from "../../ui/prose-craft.js";
 import { humanizeToolName, LiveExecutionHud } from "../../ui/live-execution-hud.js";
@@ -777,7 +778,18 @@ function TeamBudget({requests,reviewRequests}) {
     "子任务已占用 "+reviewRequests+" 次请求");
 }
 
-function TeamResults({goal}) {
+function Opinion({opinion,goal,access}) {
+  const {role,model,label,summary}=opinion;
+  const member=goal.team.members?.find(m=>m.role===role && m.model===model);
+  return h("details",{className:"break-words"},
+    h("summary",{className:"cursor-pointer text-xs",title:model},
+      [role,label,member?.reason].filter(Boolean).join(" · "),
+      h(MemberMetrics,{member,adaptive:goal.adaptive})),
+    h("div",{className:"whitespace-pre-wrap"},summary),
+    summary?.trim() && h(TeamFeedback,{goal,member,access}));
+}
+
+function TeamResults({goal,...access}) {
   const {team,adaptive}=goal;
   if (!team) return h(AssignmentNote,{adaptive});
   const opinions=team.opinions || [];
@@ -785,15 +797,15 @@ function TeamResults({goal}) {
   const planned=members.filter(m=>!opinions.some(o=>o.role===m.role));
   return h("section",{"aria-label":"协作分派与结果",className:"space-y-2 text-sm"},
     (team.automatic || team.adaptive) && h(AssignmentNote,{team}),
+    adaptive?.maxOutputTokens && h("p",{className:"text-xs text-muted-foreground"},
+      "每路输出目标 "+adaptive.maxOutputTokens+" Token · "+(adaptive.learn?"已启用本工程历史表现优化":"未启用历史表现优化")),
     planned.length>0 && h("div",{className:"break-words text-xs"},
-      "计划分工",planned.map(m=>h("p",{key:m.role,title:m.model},[m.role,m.label,m.reason].filter(Boolean).join(" · ")))),
+      "计划分工",planned.map(m=>h("div",{key:m.role,title:m.model},[m.role,m.label,m.reason].filter(Boolean).join(" · "),
+        h(MemberMetrics,{member:m,adaptive})))),
     h(TeamBudget,{requests:goal.requests,reviewRequests:goal.reviewRequests}),
     team.summary && h("div",{className:"whitespace-pre-wrap break-words"},
       h("strong",null,"综合意见",team.lead?" · "+team.lead:""),"\n",team.summary),
-    opinions.map(o=>h("details",{key:o.role,className:"break-words"},
-      h("summary",{className:"cursor-pointer text-xs",title:o.model},
-        [o.role,o.label,members.find(m=>m.role===o.role)?.reason].filter(Boolean).join(" · ")),
-      h("div",{className:"whitespace-pre-wrap"},o.summary))));
+    opinions.map(opinion=>h(Opinion,{key:JSON.stringify([opinion.role,opinion.model]),opinion,goal,access})));
 }
 
 export function ConversationWorkspace({
@@ -887,7 +899,7 @@ export function ConversationWorkspace({
             h("strong", { className: "text-foreground" }, `工作流 · ${goal.objective || goal.id}`),
             h(GoalControls, { goal, session, project:activeProject?.id, writable, request, onRefreshSession }),
           ),
-          (goal.team || goal.adaptive) && h(TeamResults,{goal}),
+          (goal.team || goal.adaptive) && h(TeamResults,{goal,project:activeProject?.id,session,writable,request,onRefreshSession}),
           h(DagTopologyGraph, {
             goal,
             topology: goal.topology,

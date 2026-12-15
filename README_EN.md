@@ -90,7 +90,19 @@ Enter `/goal Review study design, statistics, figures and reproducibility` and e
 
 Independent topics determine the team size. Related topics are combined to stay within the limit. A single topic stays with the lead. Assignment uses research stage preferences, model identity and reasoning settings, then distributes roles across the approved pool. These rules do not estimate prices or benchmark performance. Allow one initial call per role plus lead synthesis. Workers only receive the objective. Keep sensitive material out of it and check file evidence independently.
 
+**Choosing models from past team performance**
+
+Expand the history, output and pricing controls in the adaptive team menu. Opt in for the current goal to use performance history and contribute outcomes. Only models approved for this submission are candidates. Rate a completed role's opinion from 1 to 5 or withdraw the rating. A rerun shows its own answer and usage. A stale page cannot rate a newer answer.
+
+The planner considers opted-in receipts in the last 64 goals for the current project, actor and grant generation. It matches the topic combination, model and route revision over 180 days with a 30-day half-life. Each signal needs at least three valid observations and sufficient recent weight. Human feedback and known delivery outcomes come first, followed by research fit and team distribution. Cost and token use break ties. Revoked access and ambiguous disconnects do not count as delivery failures. A complete response still requires scientific review.
+
+Enter current USD rates per million input and output tokens. Comparisons use measured usage without separate cache discounts. They exclude other service charges. A missing rate disables price comparisons for that topic. Insufficient metering disables token comparisons too. The output target of 256–4096 tokens per role depends on provider support. The ChatGPT Official Codex route does not accept it. It cannot cap spending.
+
 **Project memory and Hindsight**
+
+Native Mental Models on local Hindsight 1.1.0 cover project overview, methods and reproducibility, and conflicting evidence. Check status, preview, then confirm a single creation or delta refresh. Optional maintenance of one topic permits 1–3 submissions in total. It checks on confirmation, after an approved memory write, or on manual advancement. Changes arriving during a job wait for the next check. Status, evidence and history reads never trigger generation. No scheduler is installed. Disabling the integration or restarting the SCIAuto service revokes future permission. Submitted jobs can still finish.
+
+History shows up to ten prior versions. After a lost receipt, check the Hindsight service before manually clearing the pause. Pending operation IDs live only until the SCIAuto service restarts. Check for unfinished jobs before opting back in. Hindsight may call external models and retain older facts. Missing document IDs or unmatched source revisions block adoption. A separately approved Reflect query can help check the evidence.
 
 Project owners can enable a running [local Hindsight service](https://github.com/hindsightai/hindsight) under Research memory → Hindsight. This integration is off by default and uses loopback only. The default port is 8888. Set `SCIAUTO_HINDSIGHT_PORT` and optionally `SCIAUTO_HINDSIGHT_API_KEY` before launching SCIAuto. Installation and startup remain under your control.
 

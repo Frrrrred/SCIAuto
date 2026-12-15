@@ -1,6 +1,6 @@
 """Opt-in Hindsight ranking of current project memory. No remote text enters a turn."""
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from http.client import HTTPException
 import json
@@ -14,6 +14,7 @@ from workbench import hindsight_transport as transport
 from workbench import hooks, memory_policy, process_monitor, provenance
 from workbench.event_log import get_workspace_guard_lock
 import local_memory
+import local_mental
 import local_reflection
 
 
@@ -46,7 +47,9 @@ class _Session:
     share: str = ""
     last_recall: dict | None = None
     host: bool = False
+    pairing: tuple = ()
     reflection: local_reflection.Review | None = None
+    mental: local_mental.State = field(default_factory=local_mental.State)
 
 
 def _identity(note):
@@ -129,11 +132,15 @@ def _guard(lib, project, lease):
         raise _blocked("盲法保护期间暂停 Hindsight")
 
 
+def _identity_of_host(pair):
+    return (getattr(pair, "pin", None), getattr(pair, "port", None)) if pair is not None else ()
+
+
 def _current(lib, project, lease, bank, session):
     _guard(lib, project, lease)
     if session is None or lib.hindsight_sessions.get(bank) is not session:
         raise _blocked("请重新启用本工程 Hindsight")
-    if session.host != (_pair(lib) is not None) or (not session.host and session.port != transport.port()):
+    if session.pairing != _identity_of_host(_pair(lib)) or (not session.host and session.port != transport.port()):
         raise _blocked("Hindsight 服务位置变化，请重新启用")
 
 
@@ -158,7 +165,7 @@ def _check_preview(review, data, project, lease, bank):
         raise _blocked("记忆预览已失效，请重新确认")
 
 
-def _request(lib, project, lease, session, op, payload=None, *, ticket=None):
+def _request(lib, project, lease, session, op, payload=None, *, ticket=None, before_send=None):
     bank = _bank(project, lease)
     with get_workspace_guard_lock(project.path):
         _current(lib, project, lease, bank, session)
@@ -166,7 +173,7 @@ def _request(lib, project, lease, session, op, payload=None, *, ticket=None):
         data = payload() if payload else {}
 
     @contextmanager
-    def send_scope():
+    def send_scope(*, preflight=False):
         # Revalidate after TCP/TLS setup, release the lock before waiting for a reply.
         with get_workspace_guard_lock(project.path):
             _current(lib, project, lease, bank, session)
@@ -176,8 +183,11 @@ def _request(lib, project, lease, session, op, payload=None, *, ticket=None):
                 payload()
             if ticket:
                 local_reflection.check(session, ticket)
+            if before_send and not preflight:
+                before_send()
             yield
 
+    send_scope.preflight = lambda: send_scope(preflight=True)
     try:
         result = _exchange(lib, session, op, bank, data, send_scope)
     except DomainError as exc:
@@ -202,20 +212,25 @@ def _evidence(project, lease):
     return [r for r in rows if r.get("sourceKind") != "synthesis"]
 
 
+def _references(project, lease, bank):
+    refs = {}
+    for note in _evidence(project, lease):
+        item = _item(bank, note)
+        refs[item["document_id"]] = (item["metadata"], {k:note[k] for k in ("filename","version","title")})
+    return refs
+
+
 def _reflect(lib, project, lease, bank, session, ticket):
     data = _request(lib, project, lease, session, "reflect", lambda: {"query":ticket.query}, ticket=ticket)
     with get_workspace_guard_lock(project.path):
         _current(lib, project, lease, bank, session)
-        refs = {}
-        for note in _evidence(project, lease):
-            item = _item(bank, note)
-            refs[item["document_id"]] = (item["metadata"], {k:note[k] for k in ("filename","version","title")})
-        return local_reflection.result(session, ticket, data, refs)
+        return local_reflection.result(session, ticket, data, _references(project, lease, bank))
 
 
 _SETTINGS = ("enable", "disable", "status", "auto_on", "auto_off", "share_on", "share_off")
 _FIELDS = {
     **local_reflection.FIELDS,
+    **local_mental.FIELDS,
     **{name:set() for name in _SETTINGS}, "monitor":set(),
     "preview":{"filename", "version"}, "retain":{"approval", "confirmed"}, "recall":{"query"},
 }
@@ -235,7 +250,10 @@ def _configure(lib, project, lease, bank, action):
         lib.hindsight_sessions.pop(bank, None)
     elif action == "enable":
         _guard(lib, project, lease)
-        lib.hindsight_sessions[bank] = _Session(transport.port(),host=_pair(lib) is not None)
+        pair = _pair(lib)
+        session = _Session(transport.port(),host=pair is not None,pairing=_identity_of_host(pair))
+        session.mental.tasks = lib.mental_operations.setdefault(bank, {})
+        lib.hindsight_sessions[bank] = session
     elif action != "status":
         session = lib.hindsight_sessions.get(bank)
         name, switch = action.split("_")
@@ -249,6 +267,8 @@ def _configure(lib, project, lease, bank, action):
 
 def _execute(lib, project, lease, session, action, args):
     bank = _bank(project, lease)
+    if action in local_mental.FIELDS:
+        return local_mental.Models(lib, project, lease, session).operate(action, args)
     if action == "reflect":
         with get_workspace_guard_lock(project.path):
             _current(lib, project, lease, bank, session)
@@ -266,7 +286,12 @@ def _execute(lib, project, lease, session, action, args):
                 raise
         return _status(lib, bank) if action == "enable" else request("stats") | _status(lib, bank)
     if action == "retain":
-        return request("retain", lambda: _payload(session, project, lease, bank, args))
+        models = local_mental.Models(lib, project, lease, session)
+        def prepare():
+            item = _payload(session, project, lease, bank, args)
+            models.capture(item)
+            return item
+        return models.retained(request("retain", prepare))
     data = request("recall", lambda: {"query":args["query"]})
     with get_workspace_guard_lock(project.path):
         _current(lib, project, lease, bank, session)

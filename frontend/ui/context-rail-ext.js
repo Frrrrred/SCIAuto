@@ -136,7 +136,7 @@ function memoryCitation(row) {
   return "@memory:"+encodeURIComponent(value)+"#"+encodeURIComponent(row.version)+" ";
 }
 
-function HindsightActions({ rows, busy, call, button, onInsertPrompt, invalidateReport }) {
+function HindsightActions({ rows, busy, call, button, onInsertPrompt, invalidateReport, onRetained }) {
   const [selection, select] = React.useState("");
   const [preview, review] = React.useState(null);
   const [query, setQuery] = React.useState("");
@@ -153,8 +153,10 @@ function HindsightActions({ rows, busy, call, button, onInsertPrompt, invalidate
   }
   function retain() {
     review(null); invalidateReport(); setHits(null);
-    return call("retain", { approval: preview.approval, confirmed: true }, () =>
-      say("服务已接收。事实提取可能为空，请检索核对。"));
+    return call("retain", { approval: preview.approval, confirmed: true }, res=>{
+      onRetained();
+      say("服务已接收。事实提取可能为空，请检索核对。"+(res.mental ? maintenanceReceipt(res.mental) : ""));
+    });
   }
   function recall() {
     setHits(null); say("");
@@ -351,33 +353,181 @@ function KnowledgeLibrary({ tools, library, show, refresh }) {
       : h("p",null,"暂无知识卡。可在深度反思后核查并采用。"));
 }
 
-function knowledgeTabs({ button, online, seed, setSeed, library, show, refresh }) {
-  const reflecting = seed!==null;
-  return h("div", { className:actionRow },
-    online && button("reflection",reflecting ? "收起反思" : "深度反思",()=>setSeed(reflecting ? null : ""),false,reflecting),
-    button("knowledge",library ? "收起长期知识" : "长期知识",()=>library ? show(null) : refresh(),false,Boolean(library)));
+const modelTopics = { overview:"工程综述", methods:"方法与可复现性", evidence:"证据与分歧" };
+const modelStates = { missing:"尚未创建", pending:"排队中", running:"处理中", completed:"已完成",
+  failed:"任务失败", cancelled:"已取消", uncertain:"结果未确认", ready:"可查阅" };
+
+function maintenanceReceipt({topic, status, remaining, notice, queued}) {
+  return [modelTopics[topic],modelStates[status],"剩余 "+remaining+" 次",queued && "有待检查的变化",
+    notice,"请刷新主题状态。"].filter(Boolean).join(" · ");
 }
 
-function KnowledgeWorkbench({ online, bank, onMutated, ...props }) {
-  const { button, call } = props;
-  const [seed, setSeed] = React.useState(null);
+function modelDate(updated) {
+  const time = new Date(updated);
+  return updated && Number.isFinite(time.valueOf()) ? time.toLocaleString() : "暂无更新时间";
+}
+
+function modelSummary(model) {
+  const state = model.failed ? "生成失败" : model.stale ? "已过期" : model.stale===false ? "待核实" : "时效未知";
+  return h("div", { className:"space-y-1 rounded-lg bg-muted/30 p-2" },
+    h("p", { className:"text-muted-foreground" }, state+" · "+modelDate(model.updated)),
+    h("p", { className:reviewText }, model.content || "暂无正文"),
+    model.usage && h("p", { className:"text-muted-foreground" }, "用量 · "+model.usage.total_tokens+" tokens"));
+}
+
+function ModelVersions({ versions, truncated, busy }) {
+  const [index, select] = React.useState("0");
+  if (!versions.length) return h("p",null,"暂无历史版本。");
+  return h("div", { className:"space-y-1" },
+    truncated && h("p",null,"仅显示部分历史版本。"),
+    h("select", { className:hindsightInput, "data-hindsight":"mm_version", "aria-label":"查看主题历史版本",
+      disabled:busy, value:index, onChange:e=>select(e.target.value) },
+      versions.map((v,i)=>h("option", { key:i, value:String(i) }, "版本记录 "+(i+1)+" · "+modelDate(v.updated)))),
+    h("p",{ className:reviewText },versions[index].content));
+}
+
+function ModelPermission({ data, tools }) {
+  const { button, call, busy, updateTopic } = tools;
+  const [limit, setLimit] = React.useState(0);
+  const [preview, review] = React.useState(null);
+  const mode = limit ? "auto" : data.model ? "refresh" : "create";
+  const action = { create:"创建", refresh:"刷新", auto:"自动维护" }[mode];
+  if (preview) return h("div",{ className:"space-y-1 break-words" },
+    h("strong",null,limit ? "自动维护 · 最多 "+limit+" 次" : "仅"+action+"一次"),
+    limit>0 && data.activeTopic && h("p",null,"本次授权将替换正在自动维护的主题「"+modelTopics[data.activeTopic]+"」。"),
+    h("p",null,"工程 Bank "+preview.bank+" 可能包含旧版本。Hindsight 可能调用外部模型并计费。"),
+    h("p",{ className:reviewText },preview.content),
+    h("div",{ className:actionRow },
+      button("mm_cancel","取消",()=>review(null)),
+      button("mm_confirm","确认"+action,()=>updateTopic(data.topic,"mm_confirm",{approval:preview.approval,confirmed:true}))));
+  return h("div",{ className:"space-y-1" },
+    h("select",{ className:hindsightInput, "data-hindsight":"mm_limit", "aria-label":"自动维护次数上限",
+      disabled:busy, value:String(limit), onChange:e=>setLimit(Number(e.target.value)) },
+      h("option",{value:"0"},"仅本次 · 不自动维护"),
+      [1,2,3].map(n=>h("option",{key:n,value:String(n)},"自动维护 · 最多 "+n+" 次"))),
+    limit>0 && h("p",{ className:"text-muted-foreground" },
+      "仅本次服务有效，限一个主题。确认后按需创建或刷新一次，后续由确认写入记忆或手动推进触发。创建和刷新合计计次，无变化不消耗次数。"),
+    button("mm_preview","预览"+action,()=>call("mm_preview",{topic:data.topic,mode,limit},review)));
+}
+
+function modelReviewable({model,status,queued}) {
+  return ["ready","completed"].includes(status) && model?.content?.trim() && !queued && !model.failed && model.stale===false;
+}
+
+function modelCommands({ data, tools, versions, history, review, pending, result }) {
+  const { button, call, updateTopic } = tools;
+  const { topic, model, remaining } = data;
+  return h("div",{ className:actionRow },
+    remaining>0 && !pending && button("mm_tick","手动推进",()=>updateTopic(topic,"mm_tick")),
+    remaining>0 && button("mm_stop","停止后续维护",()=>updateTopic(topic,"mm_stop")),
+    model && button("mm_history",versions ? "收起版本" : "查看版本",()=>versions ? history(null) :
+      call("mm_history",{topic},history),false,Boolean(versions)),
+    modelReviewable(data) && !result && button("mm_review","核对来源",()=>call("mm_review",{topic},review)));
+}
+
+function ReconcileModel({ topic, tools }) {
+  const [checking, check] = React.useState(false);
+  const { button, updateTopic } = tools;
+  if (!checking) return button("mm_check","手动对账",()=>check(true));
+  return h("div",{className:"space-y-1"},
+    h("p",null,"请先在 Hindsight 核实任务状态。仅在已核实无在途任务时确认。对账只清除未决提示，不会撤销或重复提交，也不会调用模型。后续生成需重新授权。"),
+    h("div",{className:actionRow},
+      button("mm_check_cancel","取消",()=>check(false)),
+      button("mm_reconcile","已核实无在途任务，确认对账",()=>updateTopic(topic,"mm_reconcile",{confirmed:true}))));
+}
+
+function ModelControls({ data, tools }) {
+  const [versions, history] = React.useState(null);
+  const [result, review] = React.useState(null);
+  const pending = ["pending","running","uncertain"].includes(data.status);
+  return h("div",{ className:"space-y-2" },
+    modelCommands({data,tools,versions,history,review,pending,result}),
+    data.status==="uncertain" && h(ReconcileModel,{topic:data.topic,tools}),
+    versions && h(ModelVersions,{...versions,busy:tools.busy}),
+    result ? h(ReflectionResult,{result,tools})
+      : !pending && !data.remaining && h(ModelPermission,{data,tools}),
+    result && !result.canAdopt && tools.button("mm_reflect","用深度反思单独核查",()=>
+      tools.rethink("请核对「"+modelTopics[data.topic]+"」的主要依据、分歧和局限。")));
+}
+
+function modelStatus(data, tools) {
+  const active = data.activeTopic;
+  return h("div",{role:"status",className:"space-y-1"},
+    h("strong",null,modelStates[data.status]),
+    data.remaining>0 && h("p",null,"自动维护 · 剩余 "+data.remaining+" 次"),
+    active && active!==data.topic && tools.button("mm_active","自动维护中 · "+modelTopics[active],()=>tools.updateTopic(active)),
+    data.queued && h("p",null,"有待检查的变化"),
+    data.notice && h("p",null,data.notice));
+}
+
+function topicFeedback(task, tools) {
+  if (task.stopped) return h("p",{role:"status"},task.stopped);
+  if (tools.busy || task.data) return null;
+  return h("div",{className:"space-y-1"},
+    h("p",null,"主题状态未确认，请刷新核对。"),
+    tools.button("mm_stop","停止本主题后续维护",()=>tools.updateTopic(task.topic,"mm_stop")));
+}
+
+function MentalModels({ task, tools, write }) {
+  const { topic, data } = task;
+  const changed = data && task.write!==write;
+  return h("div",{className:"space-y-2"},
+    h("div",{className:"flex items-center gap-1"},
+      h("select",{ className:hindsightInput, "aria-label":"持续知识演化主题", "data-hindsight":"mm_topic",
+        value:topic, disabled:tools.busy, onChange:e=>tools.updateTopic(e.target.value) },
+        Object.entries(modelTopics).map(([id,name])=>h("option",{key:id,value:id},name))),
+      tools.button("mm_status","刷新状态",()=>tools.updateTopic(topic))),
+    topicFeedback(task,tools),
+    changed && h("p",{role:"status"},"记忆已写入，请刷新主题状态。"),
+    data && !changed && h("div",{className:"space-y-2"},
+      modelStatus(data,tools),
+      data.model && modelSummary(data.model),
+      h(ModelControls,{data,tools})));
+}
+
+function knowledgeTabs({ tools, task, setTask, library, show, refresh }) {
+  const { rethink, updateTopic } = tools;
+  function fold(id, label, open, start, close=()=>setTask(null)) {
+    return tools.button(id,open ? "收起"+label : label,open ? close : start,false,Boolean(open));
+  }
+  return h("div", { className:actionRow },
+    rethink && fold("reflection","深度反思",task?.query!==undefined,()=>rethink("")),
+    fold("knowledge","长期知识",library,refresh,()=>show(null)),
+    rethink && fold("models","持续知识演化 · Mental Models",task?.topic,()=>updateTopic("overview")));
+}
+
+function activeReview({ online, task, bank, tools, write }) {
+  if (!online || !task) return null;
+  if (task.topic) return h(MentalModels,{key:bank,task,tools,write});
+  return h(Reflection,{ key:JSON.stringify([bank,task.query]), seed:task.query, tools });
+}
+
+function KnowledgeWorkbench({ online, bank, onMutated, write, ...props }) {
+  const { call } = props;
+  const [task, setTask] = React.useState(null);
   const [library, show] = React.useState(null);
   const [notice, say] = React.useState("");
+  React.useEffect(()=>setTask(null),[online,bank]);
   function refresh() {
     say(""); show(null);
     return call("knowledge",{},res=>show({cards:res.cards}));
   }
   function saved(card, message, snapshot) {
-    if (snapshot) setSeed(null);
+    if (snapshot) setTask(null);
     show({cards:[card,...(library?.cards || snapshot).filter(c=>c.filename!==card.filename)]});
     say(message+" · "+card.title+" v"+card.revision);
     if (onMutated) onMutated(); else emitContextUpdated();
   }
-  const tools = { ...props, saved, rethink:online ? setSeed : null };
+  function updateTopic(topic, action="mm_status", args={}) {
+    setTask({topic});
+    return call(action,{topic,...args},data=>setTask(action==="mm_stop" ?
+      {topic,stopped:data.notice || "后续维护已停，请刷新状态。"} : {topic,data,write}));
+  }
+  const tools = { ...props, saved, updateTopic, rethink:online ? query=>setTask({query}) : null };
   return h("div", { className:"space-y-2 border-t pt-2" },
-    knowledgeTabs({ button, online, seed, setSeed, library, show, refresh }),
+    knowledgeTabs({ tools, task, setTask, library, show, refresh }),
     notice && h("p", { role:"status" }, notice),
-    online && seed!==null && h(Reflection,{ key:JSON.stringify([bank,seed]), seed, tools }),
+    activeReview({online,task,bank,tools,write}),
     library && h(KnowledgeLibrary,{ tools, library, show, refresh }));
 }
 
@@ -415,6 +565,7 @@ function useHindsight(pid, request) {
 
 function HindsightPanel({ pid, rows, request, onInsertPrompt, onMutated }) {
   const { panel, report, busy, error, call, change, close, invalidateReport } = useHindsight(pid, request);
+  const [write, markWrite] = React.useState(0);
   function button(action, label, onClick, disabled = false, expanded) {
     return h("button", { type: "button", "data-hindsight": action, disabled: busy || disabled,
       className: hindsightButtonClass(busy || disabled), "aria-expanded":expanded, onClick }, label);
@@ -438,8 +589,9 @@ function HindsightPanel({ pid, rows, request, onInsertPrompt, onMutated }) {
         h("code", { className: "block break-all text-[10px] text-muted-foreground" }, panel.bank),
         panel.connected === true && h(HindsightActions, {
           key:panel.bank, rows:rows.filter(row=>row.sourceKind!=="synthesis"), busy, call, button, onInsertPrompt, invalidateReport,
+          onRetained:()=>markWrite(n=>n+1),
         })),
-      h(KnowledgeWorkbench,{ online:panel.enabled && panel.connected===true, bank:panel.bank, busy, call, button, onInsertPrompt, onMutated })));
+      h(KnowledgeWorkbench,{ online:panel.enabled && panel.connected===true, bank:panel.bank, write, busy, call, button, onInsertPrompt, onMutated })));
 }
 
 export function LiveMemoryCard({ memory, evolution, project, session, request, writable, onMutated, onInsertPrompt }) {
