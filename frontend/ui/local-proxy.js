@@ -453,7 +453,88 @@ function proxyOptions(data,items,writable,failed,choose) {
   return {snap,status,live,selectable,label,hint,canEdit,models,count:ids.size};
 }
 
-export function LocalProxyCard({data,loading,failed,busy,writable,items,refresh,save,choose,retrySync,openDirect}) {
+const protocolName={openai_compatible:"Chat Completions",openai_responses:"Responses",
+  gemini:"Gemini",anthropic_compatible:"Messages"};
+
+function AccountForm({row,busy,run}) {
+  const [consent,setConsent]=React.useState(false);
+  const [ids,setIds]=React.useState(row.models.join(", "));
+  const [proto,setProto]=React.useState(row.protocol);
+  const submit=()=>consent && run("attach",{ref:row.ref,confirmed:true,protocol:proto,
+    models:[...new Set(ids.split(/[,，;\n]/).map(s=>s.trim()).filter(Boolean))]});
+  return h("div",{className:"space-y-2"},
+    h("div",{className:"sciauto-provider-subline break-all"},row.baseUrl," · ",protocolName[proto]),
+    h("div",{className:"sciauto-provider-form-grid"},
+      proto.startsWith("openai_") && h("label",{className:"sciauto-provider-field"},"接口",
+        h(StudioSelect,{"aria-label":"直连接口",value:proto,disabled:busy,
+          onChange:e=>{setProto(e.target.value);setConsent(false);}},
+          ["openai_compatible","openai_responses"].map(p=>h("option",{key:p,value:p},protocolName[p])))),
+      h("label",{className:"sciauto-provider-field"},"模型 ID，用逗号分隔",
+        h("input",{"data-cc-accounts":"models",value:ids,disabled:busy,placeholder:"留空时读取该账号模型目录",
+          onInput:e=>{setIds(e.target.value);setConsent(false);}}))),
+    h("label",{className:"sciauto-provider-subline"},
+      h("input",{type:"checkbox","data-cc-accounts":"consent",checked:consent,disabled:busy,
+        onChange:e=>setConsent(e.target.checked)}),
+      " 允许本机 SCIAuto 服务使用该账号的 API Key 请求上述地址。授权适用于本机工作台，服务退出时失效。"),
+    h("div",{className:"sciauto-provider-actions"},
+      h("button",{type:"button","data-cc-accounts":"attach",disabled:busy || !consent,
+        className:"sciauto-provider-primary-btn",onClick:submit},ids.trim()?"授权并加入模型列表":"授权并读取模型列表"),
+      h("span",{className:"sciauto-provider-subline"},"不复制保存密钥，不导入登录凭据。实际调用可能计费。")));
+}
+
+function ActiveAccount({row,busy,run,choose,items}) {
+  const [selected,setSelected]=React.useState("");
+  const slug=row.models.includes(selected)?selected:row.models[0];
+  const model="hub-"+row.id+"--"+slug;
+  return h("div",{className:"space-y-1.5"},
+    h("div",{className:"sciauto-provider-actions"},
+      h("strong",null,row.name),h("span",{className:"sciauto-provider-chip"},protocolName[row.protocol]),
+      h("button",{type:"button","data-cc-revoke":row.id,className:"sciauto-provider-ghost-btn",disabled:busy,
+        onClick:()=>run("revoke",{id:row.id})},"撤销授权")),
+    h("div",{className:"sciauto-provider-actions"},
+      h(StudioSelect,{"aria-label":"选择 "+row.name+" 的模型",value:slug,disabled:busy,
+        onChange:e=>setSelected(e.target.value)},row.models.map(m=>h("option",{key:m,value:m},m))),
+      h("button",{type:"button","data-cc-trial":row.id,disabled:busy,className:"sciauto-provider-outline-btn",
+        onClick:()=>run("trial",{model,confirmed:true},row.name+" · "+slug)},"发送测试（可能计费）"),
+      choose && h("button",{type:"button","data-cc-use":row.id,disabled:busy || !items.some(m=>m.id===model),
+        className:"sciauto-provider-primary-btn",onClick:()=>choose(model)},"在对话中使用")));
+}
+
+function AccountAccess({action,active,busy,choose,items}) {
+  const [options,setOptions]=React.useState(null);
+  const [linked,setLinked]=React.useState(null);
+  const [ref,setRef]=React.useState("");
+  const [message,setMessage]=React.useState("");
+  const rows=linked && linked.snapshot===active ? linked.rows : active || [];
+  const selected=options?.find(r=>r.ref===ref) || options?.[0];
+  async function run(op,args,label) {
+    setMessage("");
+    try {
+      const result=await action(op,args);
+      if (!result) return;
+      if (result.linked) setLinked({snapshot:active,rows:result.linked});
+      if (op==="list") { setOptions(result.accounts); setRef(""); }
+      if (op==="trial") setMessage(label+" 已收到完整回复 · "+result.milliseconds+" ms");
+      if (op==="attach") { setOptions(null); setMessage("授权成功，可发送测试或在对话中选择模型。"); }
+      if (op==="revoke") setMessage("已撤销，后续请求不再使用此账号。");
+    } catch (e) { setMessage(e?.message || "操作未完成，请重新核对账号和服务状态。"); }
+  }
+  return h("div",{className:"sciauto-provider-probed-box space-y-2"},
+    h("div",{className:"sciauto-provider-actions"},
+      h("strong",null,"使用 CC Switch 的 API 账号"),
+      h("button",{type:"button","data-cc-accounts":"open",className:"sciauto-provider-outline-btn",disabled:busy,
+        onClick:()=>options?setOptions(null):run("list",{})},options?"收起":rows.length?"添加或更新授权":"选择供应商")),
+    options && (selected ? h(React.Fragment,null,
+      h(StudioSelect,{"aria-label":"选择 CC Switch 供应商",disabled:busy,value:selected.ref,
+        onChange:e=>setRef(e.target.value)},options.map(r=>h("option",{key:r.ref,value:r.ref},r.app+" · "+r.name+" · "+r.ref.slice(20,24)))),
+      h(AccountForm,{key:selected.ref,row:selected,busy,run})):
+      h("div",{className:"sciauto-provider-subline"},"未发现可引用的静态 API 账号。订阅登录请通过已授权路由使用，或单独配置 API 服务。")),
+    rows.map(row=>h(ActiveAccount,{key:row.id,row,busy,run,choose,items})),
+    rows.length>0 && h("div",{className:"sciauto-provider-subline"},"测试仅发送一次「Reply with OK.」，不附带工程内容。"),
+    message && h("div",{role:"status",className:"sciauto-provider-subline"},message));
+}
+
+export function LocalProxyCard({data,loading,failed,busy,writable,items,refresh,save,choose,retrySync,openDirect,accountAction}) {
   const [expanded,setExpanded] = React.useState(null);
   const {snap,status,live,selectable,label,hint,canEdit,models,count} = proxyOptions(data,items,writable,failed,choose);
   const editing = expanded ?? ["auth_required","invalid_url","disabled"].includes(status);
@@ -461,5 +542,7 @@ export function LocalProxyCard({data,loading,failed,busy,writable,items,refresh,
   return h("section",{"data-ccswitch-gateway-card":"true",className:"sciauto-provider-section"},
     h(ProxyHeader,{live,label,count,canEdit,editing,toggle:()=>setExpanded(!editing),busy:locked,refresh,loading,writable,catalogOnly:snap.catalogOnly,retry:selectable && writable && retrySync}),
     h(ProxyConnection,{data,canEdit,editing,hint,status,snap,busy:locked,refresh,save,failed,openDirect}),
+    canEdit && !data.hostPairActive && !data.hostPairNotice && !data.containerMode && accountAction &&
+      h(AccountAccess,{busy:locked,action:accountAction,choose,items,active:data.linkedAccounts}),
     models && !retrySync && h(ProxyChoice,{models,busy:locked,choose,catalogOnly:snap.catalogOnly}));
 }

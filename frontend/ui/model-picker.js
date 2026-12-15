@@ -626,6 +626,19 @@ function ProviderSettings({
     } finally { finishOperation(); }
   }
 
+  async function accountAction(action,args={}) {
+    if (!beginOperation("cc_"+action)) return;
+    try {
+      const result=await request("model-providers",{project:projectId || "",op:"cc_"+action,args});
+      if (result?.ok!==true) throw Error("未能确认授权操作，请重新读取。");
+      if (action==="attach" || action==="revoke") {
+        try { await syncProxy(); }
+        catch { setBanner({tone:"error",text:"授权状态已变化，请重新同步会话模型列表。"}); }
+      }
+      return result;
+    } finally { finishOperation(); }
+  }
+
   const buildCandidateModels = () => {
     const picked = probedModels.filter((m) => selectedSlugs[m.slug] !== false);
     const extra = manualSlug
@@ -856,6 +869,7 @@ function ProviderSettings({
         onClick:()=>loadStatus(false)},"重新读取")),
 
     h(LocalProxyCard,{data:statusData,loading,failed:loadError,busy:!!busyKey,writable,
+      accountAction,
       openDirect:!editId && openDirect,
       retrySync:syncNeeded && retrySync,
       items:catalogItems || [],refresh:refreshProxy,save:saveProxy,choose:onQuickSelectModel && useModel}),

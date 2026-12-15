@@ -183,6 +183,7 @@ class Library(DesktopApi):
         self.terminals = Terminals()
         self.remote_terminals = _mod("local_ssh_terminal").RemotePool()
         self.ssh_challenges = {}
+        self.hindsight_sessions = {}  # Volatile, owner-bound. Never restore approvals from a project.
         self.gui_views = _mod("local_gui").Views()
         self.uncertain = {}
         self.copies = _mod("local_copy").CopyJobs()
@@ -641,12 +642,23 @@ class Library(DesktopApi):
         if safe_proj and safe_proj != "default":
             with self.selected(safe_proj) as (proj, lease, _):
                 proj.check(lease, "write")
+                if safe_op.startswith("cc_") and proj.owner != lease.sid:
+                    raise DomainError("owner_required", "仅工程所有者可管理本机直连授权。", http_status=403)
         else:
             self.personal_id()
             with self.profile_scope(None) as (p_proj, p_lease):
                 p_proj.check(p_lease, "write")
 
-        if safe_op == "configure_ccswitch":
+        if safe_op.startswith("cc_"):
+            if pair is not None or not reg_srv or getattr(reg_srv, "provider_hub", None) is not hub:
+                raise DomainError("host_read_only", "请在本机桌面网关管理直连账号。", http_status=403)
+            if safe_op == "cc_trial":
+                from workbench.cc_linked import test_inference
+                return test_inference(self.manager, self.endpoint, hub, safe_args)
+            res = hub.cc_accounts(safe_op[3:], safe_args)
+            if safe_op == "cc_list":
+                return res
+        elif safe_op == "configure_ccswitch":
             if pair is not None and "*" not in getattr(pair, "allowed", ()):
                 raise DomainError("host_read_only", "当前配对仅允许使用已授权模型，请在宿主机修改连接设置。", http_status=403)
             res = pair.host_providers_action("configure_ccswitch", safe_args) if pair is not None else hub.configure_ccswitch(safe_args)

@@ -561,20 +561,22 @@ def _provider_key(fields, existing, base_url, protocol):
     return key
 
 
-def _probe_headers(protocol, key):
+def _probe_headers(protocol, key, *, bearer=False):
     if protocol == "anthropic_compatible":
+        if bearer:
+            return {"Authorization": f"Bearer {key}", "anthropic-version": "2023-06-01"}
         return {"x-api-key": key, "anthropic-version": "2023-06-01"}
     if protocol == "gemini":
         return {"x-goog-api-key": key}
     return {"Authorization": f"Bearer {key}"} if key else {}
 
 
-def _probe_url(base, protocol):
+def _probe_url(base, protocol, *, exact=False):
     if protocol == "gemini":
         return base.removesuffix("/v1beta") + "/v1beta/models"
     if protocol == "ollama":
         return base.removesuffix("/v1") + "/v1/models"
-    return base + ("/models" if re.search(r"/v\d+$", base) else "/v1/models")
+    return base + ("/models" if exact or re.search(r"/v\d+$", base) else "/v1/models")
 
 
 def _catalogue_rows(protocol, doc):
@@ -587,14 +589,14 @@ def _catalogue_rows(protocol, doc):
     return doc.get("data")
 
 
-def _probe_listing(base, protocol, key, allow_manual):
-    headers = _probe_headers(protocol, key)
+def _probe_listing(base, protocol, key, allow_manual, *, bearer=False, exact=False):
+    headers = _probe_headers(protocol, key, bearer=bearer)
     if protocol == "ollama":
         code, doc = _http_json_get(base.removesuffix("/v1") + "/api/tags", headers)
         tags = _catalogue_rows("tags", doc)
         if code == 200 and isinstance(tags, list):
             return "tags", tags
-    code, doc = _http_json_get(_probe_url(base, protocol), headers)
+    code, doc = _http_json_get(_probe_url(base, protocol, exact=exact), headers)
     # Single-purpose endpoints may omit a model list. Never mask authentication errors.
     if protocol in ("anthropic_compatible", "openai_responses") and allow_manual and code in (404, 405):
         return protocol, []
@@ -1088,6 +1090,8 @@ def _route_digest(provider, slug):
     # Bind the destination, never credentials, budget counters or display preferences.
     endpoint = str(provider.get("baseUrl") or "").strip().rstrip("/")
     identity = [provider["id"], slug, provider.get("protocol") or "ollama", endpoint]
+    if provider.get("grant"):
+        identity.append(provider["grant"])
     return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -1103,6 +1107,13 @@ class ProviderHub:
         self._lock = RLock()
         self.credentials_dir = Path(credentials_dir).resolve() if credentials_dir else default_credentials_dir()
         self._cc_home = Path(cc_home).resolve() if cc_home else None
+        from .cc_linked import LinkedAccounts
+        self._linked = LinkedAccounts(self._cc_home, self._lock)
+
+    def cc_accounts(self, op, fields):
+        if os.environ.get("SCIAUTO_CONTAINER_MODE") == "1":
+            raise DomainError("host_read_only", "请在本机桌面端管理直连授权。", http_status=403)
+        return self._linked.action(op, fields)
 
     @property
     def providers_file(self) -> Path:
@@ -1744,6 +1755,7 @@ class ProviderHub:
             "ccSwitch": gw_st,
             "nativeHosts": [native_entry],
             "customProviders": custom_views,
+            "linkedAccounts": self._linked.action("active", {})["linked"],
             "supportedProtocols": [{"id": k, "label": v} for k, v in PROTOCOL_LABELS.items()],
         }
 
@@ -1751,7 +1763,7 @@ class ProviderHub:
         with self._lock:
             store = self._load_store()
             providers = sorted(
-                (p for p in store["providers"] if isinstance(p, dict)),
+                store["providers"] + self._linked.records(),
                 key=lambda x: (int(x.get("priority") or 100), str(x.get("name") or "")),
             )
         rows: list[dict[str, str]] = []
@@ -1806,6 +1818,10 @@ class ProviderHub:
         with self._lock:
             store = self._load_store()
             all_enabled = [dict(p) for p in store["providers"] if isinstance(p, dict) and p.get("enabled", True)]
+            linked = self._linked.records()
+        for account in linked:
+            if account["id"] == pid:
+                return [(account, slug)] if any(m["slug"] == slug for m in account["models"]) else []
 
         primary: tuple[dict[str, Any], str] | None = None
         failovers: list[tuple[dict[str, Any], str]] = []
@@ -1904,7 +1920,7 @@ class ProviderHub:
             base_url = validate_provider_url(str(provider.get("baseUrl") or ""), protocol=protocol)
             _ensure_not_bare_external_paid_relay(base_url, str(provider.get("name") or ""), slug)
             outbound_base = resolve_outbound_url(base_url)
-            api_key = str(provider.get("apiKey") or "").strip()
+            api_key = self._linked.key(provider) if provider.get("grant") else str(provider.get("apiKey") or "").strip()
             host_tag = f"hub:{provider['id']}"
             try:
                 telemetry.record_dispatch(host_tag, f"hub-{provider['id']}--{slug}")
@@ -1921,23 +1937,28 @@ class ProviderHub:
                 )
                 if retryable and not headers_sent and idx + 1 < len(eligible):
                     continue
-                err_msg = (str(exc).replace(api_key, mask_api_key(api_key)) if api_key else str(exc))[:400]
+                if provider.get("grant"):
+                    err_msg = (f"所选供应商返回 HTTP {exc.status}" if isinstance(exc, _UpstreamBudgetOrStatusError)
+                               else "所选供应商未返回完整回复，请检查授权、协议和模型。")
+                else:
+                    err_msg = (str(exc).replace(api_key, mask_api_key(api_key)) if api_key else str(exc))[:400]
                 send_downstream(_sse_bytes("error", {"type": "error", "error": {"type": "api_error", "message": err_msg}}))
                 return
 
     def _stream_provider(self, *, protocol, provider, outbound_base, api_key, slug,
                          returned_model, host_tag, body, send, is_cancelled):
+        versioned = provider.get("grant") or re.search(r"/v\d+$", outbound_base)
         if protocol == "openai_responses":
             from .cc_responses import build_payload
-            url = outbound_base + ("/responses" if re.search(r"/v\d+$", outbound_base) else "/v1/responses")
+            url = outbound_base + ("/responses" if versioned else "/v1/responses")
             headers = _probe_headers(protocol, api_key)
             payload = build_payload(slug, body)
             limit = body.get("max_tokens")
             if type(limit) is int and limit > 0:
                 payload["max_output_tokens"] = limit
         elif protocol == "anthropic_compatible":
-            url = outbound_base + ("/messages" if re.search(r"/v\d+$", outbound_base) else "/v1/messages")
-            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+            url = outbound_base + ("/messages" if versioned else "/v1/messages")
+            headers = _probe_headers(protocol, api_key, bearer=provider.get("bearer",False))
             payload = {**body, "model": slug, "stream": True}
         elif protocol == "gemini":
             base = outbound_base if outbound_base.endswith("/v1beta") else outbound_base + "/v1beta"
@@ -1945,7 +1966,8 @@ class ProviderHub:
             headers = {"x-goog-api-key": api_key}
             payload = _build_gemini_payload(body)
         else:
-            versioned = outbound_base.endswith("/v1") if protocol == "ollama" else re.search(r"/v\d+$", outbound_base)
+            if protocol == "ollama":
+                versioned = outbound_base.endswith("/v1")
             url = outbound_base + ("/chat/completions" if versioned else "/v1/chat/completions")
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
             payload = _build_openai_chat_payload(slug, body)

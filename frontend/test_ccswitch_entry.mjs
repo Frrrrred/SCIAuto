@@ -16,6 +16,44 @@ test("an absent status and stale listeners never count as ready before a success
   assert.equal(proxyReady({running:true,listenPort:15721}),true);
 });
 async function click(el) { assert.ok(el,"missing control"); el.fire("click"); await tick();await tick(); }
+
+test("direct credentials require per-account consent before linking, trial, selection and revocation",async t=>{
+  const candidate={ref:"r1",name:"Lab",app:"Codex",protocol:"openai_responses",baseUrl:"https://api.example.org/v1",models:["alpha"]};
+  const active={...candidate,id:"ccref-42"};
+  const mid="hub-ccref-42--alpha";
+  const v=await panel(t,null,{catalogItems:[{id:mid,label:"Alpha"}],reply:p=>{
+    if(p.op==="cc_list")return {ok:true,accounts:[candidate],linked:[]};
+    if(p.op==="cc_attach")return {ok:true,linked:[active]};
+    if(p.op==="cc_trial")return {ok:true,milliseconds:51};
+    if(p.op==="cc_revoke")return {ok:true,linked:[]};
+    return status(directConfig);
+  }});
+  assert.deepEqual(v.events.map(r=>r[1]),["status"]);
+  await click(v.find("data-cc-accounts","open"));
+  assert.match(v.card().textContent,/api.example.org/);
+  assert.ok("disabled" in v.find("data-cc-accounts","attach").attrs);
+  v.find("data-cc-accounts","consent").fire("input",{target:{checked:true}});
+  await tick();
+  assert.ok(!("disabled" in v.find("data-cc-accounts","attach").attrs));
+  await click(v.find("data-cc-accounts","attach"));
+  assert.deepEqual(v.events.find(r=>r[1]==="cc_attach")[2],{ref:"r1",models:["alpha"],protocol:"openai_responses",confirmed:true});
+  assert.ok(!v.events.some(r=>r[1]==="cc_trial" || r[0]==="choose"));
+  await click(v.find("data-cc-trial","ccref-42"));
+  assert.deepEqual(v.events.find(r=>r[1]==="cc_trial")[2],{model:mid,confirmed:true});
+  assert.match(v.card().textContent,/51 ms/);
+  await click(v.find("data-cc-use","ccref-42"));
+  assert.deepEqual(v.events.at(-1),["choose",mid]);
+  await click(v.find("data-cc-revoke","ccref-42"));
+  assert.deepEqual(v.events.find(r=>r[1]==="cc_revoke")[2],{id:"ccref-42"});
+  assert.ok(!v.find("data-cc-use","ccref-42"));
+});
+
+test("paired and read-only panels cannot start local credential grants",async t=>{
+  const a=await panel(t,status(directConfig),{writable:false});
+  assert.ok(!a.find("data-cc-accounts","open"));
+  const b=await panel(t,{...status(directConfig),hostPairActive:true,hostGateway:directConfig});
+  assert.ok(!b.find("data-cc-accounts","open"));
+});
 async function panel(t,data,patch={}) {
   const v=mount(t),events=[];
   const {reply,...props}=patch;
