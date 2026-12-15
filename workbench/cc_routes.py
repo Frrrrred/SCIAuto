@@ -229,7 +229,8 @@ def stream_compatible(route, body, handler):
         if route.protocol == "official":
             from . import cc_official
             reply = provider_hub._ModelReply(route.row["id"], send)
-            cc_official.stream(route, body, reply, handler._socket_closed)
+            pool = getattr(getattr(handler,"server",None),"official_sessions",None)
+            cc_official.stream(route, body, reply, handler._socket_closed, pool=pool)
             telemetry.record_gateway_round(host="cc_switch", model=route.row["id"],
                 input_tokens=reply.usage.get("input_tokens"), output_tokens=reply.usage.get("output_tokens"),
                 cache_read_tokens=reply.cache, estimated=reply.usage.get("estimated", False),

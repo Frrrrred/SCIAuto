@@ -1657,6 +1657,16 @@ function officialAttachmentPreview(files) {
   return parts.length ? "文件名、"+parts.join("、")+"将发送给所选模型" : "";
 }
 
+function officialPageHint(model, files, mode, draft) {
+  if (!isOfficialModel(model) || mode === "multi" || /^\s*\/goal\s*$/i.test(draft)) return null;
+  const pdfs = files.filter(file=>/\.pdf$/i.test(file.name));
+  if (pdfs.length !== 1) return null;
+  const ref = pdfs[0].ref;
+  if (!ref?.stagedReceipt || !ref.stagedPath) return null;
+  return h("div",{className:"sciauto-compose-guidance", role:"note"},
+    h("span",null,"按 PDF 实际页码选读，可加 ",h("code",null,"@pages:2,4-6"),"，与正文用空格隔开。省略时按默认规则读取。"));
+}
+
 function ComposerGuidance({catalog, writable, sessionModel, onManageModels, onReloadModels}) {
   if (catalog?.retry) return null;
   if (writable === false) return h("div",{className:"sciauto-compose-guidance",role:"status"},"项目只读，无法发送消息。");
@@ -1990,6 +2000,7 @@ export function ResearchComposerDock({
             ),
           ),
         ),
+      writable && !preparingFiles && !switchingModel && !sending && officialPageHint(activeModelObj, stagedFiles, submitMode, draft),
       mentionPopoverSlot,
       choices.menu,
       h("textarea", {

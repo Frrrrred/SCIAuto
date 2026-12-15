@@ -158,7 +158,7 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
             attachments, text = local_home.prepare_turn(
                 project, lease, library.member_key, prompt, None, refs, library=library, sources=sources,
                 chat=chat, memory_sources=explicit, official_inputs=inputs,
-                reuse_turn_history=user_draft, allow_turn_refs=user_draft)
+                reuse_turn_history=user_draft, allow_turn_refs=user_draft, allow_page_selection=user_draft)
         text=local_delegation.with_role(project,lease,jobs,chat,text)
         cat = library.manager.catalogue(library.endpoint)
         choice = local_models.published(cat,version,model)

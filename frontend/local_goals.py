@@ -148,7 +148,14 @@ def _bind_team_files(state, project, lease, secret, selected):
             raise ValueError("当前主模型的只读工具无法核查该附件，请改用支持附件的官方渠道或提供可读取的文字版本。")
 
 
+def _check_goal_pages(prompt):
+    from local_official_inputs import page_selection
+    if isinstance(prompt, str) and page_selection(prompt) is not None:
+        raise ValueError("/goal 暂不支持 PDF 选页，请在 ChatGPT Official 普通会话中选择一份 PDF 并使用 @pages。")
+
+
 def create(library, scope, chat, identity, prompt, selected, model, version, reviewer=None, *, open_chat=None):
+    _check_goal_pages(prompt)
     project, lease, jobs = scope
     supplied=team.selection(reviewer, model)
     request_hash = local_models.submission(chat,identity,model,[prompt,selected]+([supplied] if reviewer is not None else []))[1]
@@ -824,6 +831,7 @@ def _finish_agent_goal(run, state, item):
 def _planner_inputs(body, state, read_staged, root):
     """Only the selected lead may receive staged attachments. Delegates remain objective-only."""
     from local_official_inputs import official_blocks
+    _check_goal_pages(state.get("objective"))
     remaining = set(state["stagedInputs"])
     delivered = {}
 

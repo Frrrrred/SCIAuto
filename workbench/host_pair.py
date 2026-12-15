@@ -105,6 +105,17 @@ def _paired_route(item, authorization):
     return hmac.new(authorization, f"{item.id}\0{route}".encode(), sha256).hexdigest()
 
 
+def _isolate_continuation(body, model, authorization):
+    """A different desktop pairing must never address a previous pairing's idle client."""
+    from .official_session import FIELD, ticket
+    mark = ticket(body)
+    body.pop(FIELD,None)
+    if mark and model.id.startswith("ccs-via-official--") and model.route_sha256:
+        scope,n = mark
+        payload = f"official-session-v1\0{_paired_route(model,authorization)}\0{scope}".encode()
+        body[FIELD] = dict(scope=hmac.new(authorization,payload,sha256).hexdigest(),order=n)
+
+
 def _rows(items, allowed, descriptions: dict[str, str] | None = None, *, authorization=None):
     allow_all = "*" in allowed
     desc_map = descriptions or {}
@@ -672,6 +683,8 @@ class _PairHandler(BaseHTTPRequestHandler):
                                            "message":"宿主模型渠道已变化，请刷新并重新选择。"}})
                 return
             model = next(item for item in catalogue.items if item.id == body["model"])
+            if "sciautoContinuation" in body:
+                _isolate_continuation(body,model,self.server.authorization)
             with Manager().connect(self.server.endpoint) as owner:
                 owner.check_listener()
                 route_policy.require_local_gateway(owner, body["model"])

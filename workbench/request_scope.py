@@ -2,19 +2,22 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
+import hmac
 import json
 import re
 import secrets
 import time
 
-from . import toolpack_router
+from . import official_session, toolpack_router
 
 _active=ContextVar("request_scope",default=None)
 _registry={}
 _lock=Lock()
+_official_key=secrets.token_bytes(32)
 
 @contextmanager
-def scope(project,lease,chat,job,model,*,child="",rules="",memory="",files=(),routing_stage="locked"):
+def scope(project,lease,chat,job,model,*,child="",rules="",memory="",files=(),routing_stage="locked",
+          official_mode="", official_prompt=""):
     token=secrets.token_hex(24)
     identity=(str(project.path),json.dumps([lease.sid,lease.generation,chat,child]))
     scope_order=None
@@ -27,6 +30,8 @@ def scope(project,lease,chat,job,model,*,child="",rules="",memory="",files=(),ro
             scope_order=db.execute("SELECT seq FROM context_generations WHERE chat=? AND actor=? AND generation=?",key).fetchone()[0]
     ctx=dict(token=token,model=model,rules=rules,memory=memory,files=files,project=project,lease=lease,chat=chat,job=job,child=child,sequence=0,scope_order=scope_order)
     ctx["routing_stage"] = routing_stage
+    if type(scope_order) is int and scope_order > 0 and official_mode in ("quick", "solo", "research") and not (memory or files):
+        ctx["official"] = (official_mode, official_prompt)
     with _lock: _registry[token]=identity
     previous=_active.set(ctx)
     try:
@@ -46,6 +51,41 @@ def provider_failover_allowed():
 
 def binding(key):
     with _lock: return _registry.get(key)
+
+
+def _take_official_admission():
+    """Consume at most one main request, even if the active context was copied."""
+    ctx = _active.get()
+    if not ctx or "official" not in ctx:
+        return None
+    with _lock:
+        admission = ctx.pop("official", None)
+        if admission and not ctx["sequence"] and ctx["token"] in _registry:
+            return ctx, admission
+
+
+def official_continuation(body, model):
+    """Only an opaque local identifier and the existing order leave Jobs."""
+    entry = _take_official_admission()
+    if not entry:
+        return None
+    ctx, (mode, prompt) = entry
+    if model != ctx["model"] or model.id != body.get("model") or not model.id.startswith("ccs-via-official--"):
+        return None
+    if not re.fullmatch("[0-9a-f]{64}", getattr(model, "route_sha256", "") or ""):
+        return None
+    # Research may add a private plan, micro-skill or peer message after Jobs
+    # prepared the user prompt. Such a request must not outlive this turn.
+    texts = official_session.plain_dialogue(body.get("messages"))
+    if not texts or texts[-1] != prompt:
+        return None
+    # A fork gets a separate chat ID. Restored or copied projects get a new file identity.
+    project, lease = ctx["project"], ctx["lease"]
+    identity = [project.id, str(project.path), project.key, project.db_key, lease.sid, lease.generation,
+                lease.role, ctx["chat"], mode, ctx["routing_stage"], model.id, model.route_sha256]
+    digest = hmac.digest(_official_key, json.dumps(identity).encode(), "sha256")
+    return {"scope":digest.hex(), "order":ctx["scope_order"]}
+
 
 def current_sample(job):
     ctx = _active.get()

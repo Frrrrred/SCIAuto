@@ -91,6 +91,25 @@ def _reference_draft(task):
     return turn.get("draft") or task.user_draft or ""
 
 
+def _official_mode(task):
+    """Only the original user text may seed a reusable main thread."""
+    if not task.model.id.startswith("ccs-via-official--"):
+        return ""
+    turn = task.turn or {}
+    # Policy snapshots alone are normal UI metadata. New kinds of turn context
+    # (including decisions, relays and expanded inputs) default to a fresh thread.
+    allowed = {"draft", "options", "files", "memorySources", "skillSources",
+               "handoffPolicy", "reviewerPolicy", "receiptIntent", "allowPartialMaxTokens"}
+    context = (task.history_paths, harness_chat.binding.get(), turn.get("memorySources"), turn.get("skillSources"))
+    if turn.keys() - allowed or any(context):
+        return ""
+    draft = turn.get("draft", task.user_draft if task.user_draft is not None else task.prompt)
+    if draft.strip() != task.prompt.strip() or compaction.EXACT_TURN.search(draft):
+        return ""
+    options = turn.get("options", {})
+    return "" if options.keys() - {"mode", "effort"} else options.get("mode", "quick")
+
+
 def _check_staged(root, paths, history_paths):
     from . import agent_tools, hooks
     from .manuscript_io import check_path
@@ -457,7 +476,8 @@ class Jobs:
         )
         from . import request_scope
         with request_scope.scope(self.project, task.lease, task.chat, task.id, task.model, rules=instructions,
-                                 memory=memory, files=turn_files, routing_stage=task.routing_stage):
+                                 memory=memory, files=turn_files, routing_stage=task.routing_stage,
+                                 official_mode=_official_mode(task), official_prompt=task.prompt):
             return self._answer(task, owner, body)
 
     def _answer(self, task, owner, body):

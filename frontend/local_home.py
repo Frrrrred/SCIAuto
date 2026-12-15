@@ -411,24 +411,56 @@ def context_prompt(project, lease, secret, text, folder, files, *, max_prompt_by
     return prepare_turn(project, lease, secret, text, folder, files, max_prompt_bytes=max_prompt_bytes)[1]
 
 
+def _turn_attachments(project, lease, secret, items, official_inputs, pages):
+    import local_official_inputs as official
+
+    target = official.page_target(items, pages) if pages is not None else None
+    selected_bytes = {}
+    snapshots = []
+    for item in items:
+        if item is not target:
+            snapshots.append(attachment(project, lease, secret, item))
+            continue
+        # A normal preview extracts the first three pages. Keep unselected text out of
+        # both the active model context and the saved conversation attachment snapshot.
+        raw = staged_bytes(project, lease, item)
+        path = item["stagedPath"]
+        selected_bytes[path] = raw
+        detail = "仅选读 PDF 物理页 " + ",".join(map(str, pages))
+        snapshots.append(_staged_result(item["name"], path, raw, item["sha256"], item["stagedReceipt"],
+                                        prepared=("pdf", detail)))
+    if official_inputs is None or not snapshots:
+        return snapshots, {}
+    if pages is not None:
+        # Client file-kind labels are hints. Check again after classifying staged bytes,
+        # before an unsupported extension could leave a second PDF in the plain previews.
+        official.page_target(snapshots, pages)
+    refs = {item["stagedPath"]: item for item in snapshots if official.supported(item)}
+
+    def read(path):
+        if path in selected_bytes:
+            return selected_bytes[path]
+        return staged_bytes(project, lease, refs[path])
+
+    official_inputs.extend(official.official_blocks(refs.values(), read, root=project.path, pages=pages))
+    return snapshots, refs
+
+
 def prepare_turn(project, lease, secret, text, folder, files, *, library=None, sources=None,
                  max_prompt_bytes=None, chat="", memory_sources=None, official_inputs=None,
-                 reuse_turn_history=False, allow_turn_refs=True):
+                 reuse_turn_history=False, allow_turn_refs=True, allow_page_selection=True):
     eff_limit = max_prompt_bytes or (DEFAULT_TURN_PROMPT_BYTES if project is not None else local_members.LIMIT)
     validate_draft(text, files, max_draft_bytes=max_prompt_bytes, max_text_bytes=eff_limit)
+    from local_official_inputs import PageSelectionError, page_selection
+    pages = page_selection(text) if allow_page_selection else None
+    if pages is not None and official_inputs is None:
+        raise PageSelectionError("@pages 目前仅支持 ChatGPT Official，请切换渠道后重新发送。")
     blocks = [text.strip()]
     if folder:
         selected = local_members.consume(project, lease, secret, folder, True)
         blocks.append("【工程目录】\n" + selected)
     items, skills = selections(files)
-    snapshots = [attachment(project, lease, secret, item) for item in items]
-    if official_inputs is not None and snapshots:
-        import local_official_inputs as official
-        refs = {item["stagedPath"]: item for item in snapshots if official.supported(item)}
-        official_inputs.extend(official.official_blocks(refs.values(),
-            lambda path: staged_bytes(project, lease, refs[path]), root=project.path))
-    else:
-        refs = {}
+    snapshots, refs = _turn_attachments(project, lease, secret, items, official_inputs, pages)
     for item in snapshots:
         detail = item["text"].split("\n",1)[0] if item.get("stagedPath") in refs else item["text"]
         blocks.append(f"【附件 {item['name']}】\n{detail}")

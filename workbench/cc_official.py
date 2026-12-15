@@ -5,12 +5,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import threading
 import time
 import tomllib
 
 from sciauto.catalog import PublishedModel
-from . import cc_switch_client as cc, codex_stdio, official_context, official_inputs, official_tools
+from . import cc_switch_client as cc, codex_stdio, official_context, official_inputs, official_tools, official_session
 from .codex_stdio import Unavailable
 
 _ENV = frozenset("LOCALAPPDATA APPDATA PROGRAMDATA USERPROFILE TEMP TMP PATH SYSTEMROOT SYSTEMDRIVE WINDIR "
@@ -213,7 +214,30 @@ def _events(client, thread, turn):
 _PING_SECONDS = 30
 
 
-def _output(client, thread, turn, reply, tools, final_only):
+def _frame(output, reply, event, data):
+    if event == "item/agentMessage/delta":
+        output.append(data["itemId"], data["delta"])
+    elif event == "item/completed":
+        output.complete(data["item"])
+        return data["item"]["type"]=="contextCompaction"
+    elif event == "thread/tokenUsage/updated":
+        snapshot = data.get("tokenUsage")
+        usage = snapshot.get("last") if isinstance(snapshot, dict) else None
+        if isinstance(usage, dict):
+            reply.tokens(usage.get("inputTokens"), usage.get("outputTokens"),
+                         cached=usage.get("cachedInputTokens"), estimated=usage.get("estimated", False))
+    return event=="thread/compacted"
+
+
+def _finish(output, turn, tools, capture):
+    if tools.required:
+        raise Unavailable("invalid_tool")
+    output.finish(turn)
+    if capture is not None and len(output.parts)==1:
+        capture.append("".join(next(iter(output.parts.values()))))
+
+
+def _output(client, thread, turn, reply, tools, final_only, capture=None):
     # Keep the host bridge alive even while a plan buffers its final JSON.
     sent = time.monotonic()
     def heartbeat():
@@ -227,26 +251,17 @@ def _output(client, thread, turn, reply, tools, final_only):
     for event, data in _events(client, thread, turn):
         if event == "item/tool/call":
             return tools.resolve(data)
-        elif event == "item/agentMessage/delta":
-            output.append(data["itemId"], data["delta"])
-        elif event == "item/completed":
-            output.complete(data["item"])
-        elif event == "thread/tokenUsage/updated":
-            snapshot = data.get("tokenUsage")
-            usage = snapshot.get("last") if isinstance(snapshot, dict) else None
-            if isinstance(usage, dict):
-                reply.tokens(usage.get("inputTokens"), usage.get("outputTokens"),
-                             cached=usage.get("cachedInputTokens"), estimated=usage.get("estimated", False))
-        elif event == "turn/completed" and data["turn"]["id"] == turn:
-            if tools.required:
-                raise Unavailable("invalid_tool")
-            output.finish(data["turn"])
+        if event == "turn/completed" and data["turn"]["id"] == turn:
+            _finish(output,data["turn"],tools,capture)
             return
+        if _frame(output,reply,event,data):
+            capture = None
 
 
 def _still_current(conn):
     live = cc._discovered_proxy(conn.official_home)
     return any(c.profile == "codex" and c.official_home and c.binding == conn.binding
+               and c.stack_revision == conn.stack_revision
                for c in (live, *live.peers))
 
 
@@ -279,23 +294,103 @@ def _verified_client(stack, conn, slug, images, deadline, cancelled):
     return client, key
 
 
-def stream(route, body, reply, cancelled):
-    from . import telemetry
+def _file_identity(path, optional=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return ()
+        raise
+    if not stat.S_ISREG(info.st_mode) or getattr(info,"st_file_attributes",0) & 1024:
+        raise ValueError("identity unavailable")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _session_stamp(conn):
+    # Keep only filesystem metadata. The client exclusively owns credentials and instructions.
+    if (os.getenv("SCIAUTO_OFFICIAL_CONTINUATION","0")!="1" or
+            os.getenv("SCIAUTO_OFFICIAL_CONTEXT","auto")!="auto"):
+        return None
+    try:
+        command,_,key = runtime(conn)
+        if not key:
+            return None
+        home = _codex_home()
+        return (conn.binding,conn.stack_revision,str(home),str(key),_file_identity(Path(command[0])),
+                _file_identity(home/"auth.json"),_file_identity(home/"AGENTS.md", True),
+                _file_identity(home/"AGENTS.override.md", True))
+    except (ValueError,OSError):
+        return None
+
+
+def _reuse(item, route, deadline, cancelled):
+    """Before sending a delta, check the live unmodified catalog and the idle client."""
+    conn = route.connection
+    command, env, key = runtime(conn)
+    with codex_stdio.session(command,env,conn.base_url+"/v1",deadline,cancelled) as standard:
+        row = _select(standard, deadline, route.upstream, False)
+        if not row:
+            raise Unavailable("no_models")
+    client = item.client
+    client.cancelled = cancelled
+    try:
+        status = client.call("getAuthStatus", {"includeToken":False, "refreshToken":False}, deadline)
+        if status.get("authMethod")!="chatgpt":
+            raise Unavailable("login_required")
+        current = _select(client,deadline,route.upstream,False)
+    except (Unavailable,OSError) as exc:
+        if isinstance(exc,Unavailable) and exc.status in ("route_mismatch","login_required"):
+            raise
+        return None
+    if official_context._same_model(row,current):
+        return client,key
+
+
+def _acquire(stack, item, route, body, tools, deadline, cancelled):
+    if item:
+        old = _reuse(item,route,deadline,cancelled)
+        if old:
+            stack.enter_context(item.stack.pop_all())
+            current = official_inputs.turn_input({"messages":body["messages"][-1:]})
+            return *old,item.thread,current,item.turns
+        item.close()
     inputs = official_inputs.turn_input(body)
     images = any(part["type"] == "image" for part in inputs)
+    client,key = _verified_client(stack,route.connection,route.upstream,images,deadline,cancelled)
+    thread = _start(client,route.upstream,body,deadline,tools)
+    return client,key,thread,inputs,0
+
+
+def _dispatch(route, body, reply, cancelled, item, stack, stamp, capture):
+    from . import telemetry
     tools = official_tools.Offered(body)
     conn = route.connection
     deadline = time.monotonic()+25
-    with ExitStack() as stack:
-        client, key = _verified_client(stack,conn,route.upstream,images,deadline,cancelled)
-        thread = _start(client, route.upstream, body, deadline, tools)
-        _check_dispatch(conn,key,deadline,cancelled)
-        turn = client.call("turn/start", {
-            "threadId":thread, "environments":[], "model":route.upstream,
-            "input":inputs,
-        }, deadline)
-        telemetry.record_dispatch("cc_switch", route.row["id"])
-        call = _output(client,thread,turn["turn"]["id"],reply,tools,body.get("sciautoFinalOnly") is True)
+    client,key,thread,inputs,count = _acquire(stack,item,route,body,tools,deadline,cancelled)
+    _check_dispatch(conn,key,deadline,cancelled)
+    if stamp and stamp!=_session_stamp(conn):
+        raise Unavailable("route_mismatch")
+    turn = client.call("turn/start", {
+        "threadId":thread, "environments":[], "model":route.upstream,
+        "input":inputs,
+    }, deadline)
+    telemetry.record_dispatch("cc_switch", route.row["id"])
+    if count:
+        reply.emit("ping",sciautoContinuation="delta")
+    call = _output(client,thread,turn["turn"]["id"],reply,tools,body.get("sciautoFinalOnly") is True,capture)
+    return call,client,thread,count+1
+
+
+def stream(route, body, reply, cancelled, *, pool=None):
+    conn = route.connection
+    mark = official_session.ticket(body) if pool else None
+    stamp = _session_stamp(conn) if mark else None
+    request = official_session.request(body,mark,stamp) if stamp else None
+    capture = []
+    with (pool or official_session.Pool()).borrow(request) as (item,save), ExitStack() as stack:
+        call,client,thread,count = _dispatch(route,body,reply,cancelled,item,stack,stamp,capture)
+        if not call:
+            official_session.retain(save,request,body,stack,client,thread,count,capture)
     if call:
         if cancelled() or not _still_current(conn):
             raise Unavailable("route_mismatch")

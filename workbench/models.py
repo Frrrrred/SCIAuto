@@ -566,6 +566,8 @@ class _ThreadingTCPServer(SlotLimited, socketserver.ThreadingMixIn, socketserver
 
     def __init__(self, *args, **kwargs):
         self.accepted = {}
+        from .official_session import Pool
+        self.official_sessions = Pool()
         self.connections = Condition()
         super().__init__(*args, **kwargs)
 
@@ -601,6 +603,7 @@ class _ThreadingTCPServer(SlotLimited, socketserver.ThreadingMixIn, socketserver
     def server_close(self):
         with self.connections:
             self._client_capability = None
+        self.official_sessions.close()
         route_policy.unregister_gateway(self)
         super().server_close()
 
@@ -939,6 +942,10 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "model field is required"}})
             return
         body["model"] = model_id
+        if "sciautoContinuation" in body and not model_id.startswith("ccs-via-official--"):
+            self._send_json(400, {"type":"error","error":{"type":"invalid_request_error",
+                             "message":"当前渠道不接受官方会话续接参数"}})
+            return
 
         if is_paid_relay_model(model_id) or model_id in (getattr(self.server, "known_paid_ids", None) or ()):
             telemetry.record_blocked_paid(model_id)

@@ -2,6 +2,7 @@
 from collections import defaultdict
 import json
 import re
+from itertools import groupby
 
 from . import context_reuse
 
@@ -136,6 +137,56 @@ def _dialogue_copies(history):
     return bool(chunks)
 
 
+ROW_NOTICE = ("For a history record with rowTemplate, keep before, then for each line of rows "
+              "replace {1}, {2}, ... with the exact pipe-separated fields in order, then keep after. "
+              "Preserve IDs, signs, units and all repeated observations.\n")
+_NUMBER = re.compile(r"([+-]?[0-9]+(?:\.[0-9]+)?)")
+
+
+def _row(line):
+    if not 32 <= len(line) <= 512 or any(s in line for s in ("{","}","|","<",">")):
+        return None,None
+    parts = _NUMBER.split(line)
+    if not 7 <= len(parts) <= 33:
+        return None,None
+    template = parts[0]+"".join("{"+str(i)+"}"+s for i,s in enumerate(parts[2::2],1))
+    return template,"|".join(parts[1::2])
+
+
+def _longest_run(value):
+    start = 0
+    best = None
+    rows = ((_row(line),len(line)) for line in value.splitlines(keepends=True))
+    for template,group in groupby(rows,lambda r:r[0][0]):
+        begin = start
+        numbers = []
+        for (_,fields),size in group:
+            start += size
+            if template:
+                numbers.append(fields)
+        if len(numbers)>=12 and (not best or start-begin > best[1]-best[0]):
+            best = begin,start,template,numbers
+    return best
+
+
+def _records(history):
+    changed = False
+    for message in history:
+        value = message["content"]
+        if message["role"]!="user" or not isinstance(value,str) or not 900<=len(value)<=128000:
+            continue
+        if any(t in value for t in ("~~~",chr(96)*3,"[Image ")):
+            continue
+        run = _longest_run(value)
+        if run:
+            begin,end,template,numbers = run
+            data = dict(before=value[:begin],rowTemplate=template,rows="\n".join(numbers),after=value[end:])
+            if len(json.dumps(data,ensure_ascii=False).encode())+len(ROW_NOTICE)<len(value.encode())*.8:
+                message["content"] = data
+                changed = True
+    return changed
+
+
 def project(messages):
     """Input is the fresh sanitized projection. The active user prompt is always literal."""
     # Structured external results could themselves look like host-generated references.
@@ -144,4 +195,6 @@ def project(messages):
         return ""
     tools = _tool_copies(messages)
     dialogue = _dialogue_copies(messages[:-1])
-    return NOTICE if tools or dialogue else ""
+    if tools or dialogue:
+        return NOTICE
+    return ROW_NOTICE if _records(messages[:-1]) else ""

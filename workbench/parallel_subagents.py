@@ -762,17 +762,108 @@ def build_consensus_matrix(results):
     return dict(agreements=agreements,disagreements=disagreements,uniqueFindings=individual)
 
 
-def _workspace_overview(ctx):
+def _workspace_items(ctx):
     from . import agent_tools
     if ctx.project_path is None or not Path(ctx.project_path).is_dir():
         return ""
-    items = agent_tools._tool_list_files(ctx, {"path":"","recursive":True})["items"][:40]
+    return agent_tools._tool_list_files(ctx, {"path":"","recursive":True})["items"][:40]
+
+
+def _workspace_overview(ctx):
+    return _overview_text(_workspace_items(ctx))
+
+
+def _overview_text(items):
+    if isinstance(items, str):
+        return items
     body = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
     columns = ["path", "directory", "size"]
     if items and all(isinstance(row, dict) and list(row) == columns for row in items):
         table = {"columns": columns, "rows": [list(row.values()) for row in items]}
         body = min(body, json.dumps(table, ensure_ascii=False, separators=(",", ":")), key=len)
     return "\n当前工程文件概览： " + body
+
+
+_BRIEF_TOOL_HELP = {
+    "sciauto_list_files": "List project files and directories.",
+    "sciauto_read_file": "Read project text/code lines, PDF pages, CSV/TSV summaries, .sav dictionaries, .xlsx sheets or .docx text.",
+    "sciauto_inspect_table_precision": "Check raw IEEE-754, formulas and rounding vs formats in .xlsx, .csv, .tsv, .sav or .zsav.",
+    "sciauto_literature_search": "Search papers and preprints via Crossref, OpenAlex, arXiv and EuropePMC.",
+    "sciauto_literature_read": "Get open-access sections, abstracts or passages by ID, URL or project PDF.",
+}
+
+
+def _public_search(spec, objective):
+    if spec.get("requirements") or not re.search(r"文献|literature|bibliograph", str(spec.get("role")), re.I):
+        return False
+    # A bibliographic identifier may itself contain a slash or a dot.
+    query = re.sub(r"(?:https?://doi\.org/)?\b10\.\d{4,9}/[-._;()/a-z0-9]+", " DOI ", objective, flags=re.I)
+    return (re.search(r"公开文献|\b(?:doi|pubmed|arxiv|crossref|openalex)\b", query, re.I)
+            and not re.search(r"工程|项目|目录|本地|文件|附件|工作区|[/\\]|\.\w+|\b(?:pdf|files?|local|project|workspace)\b", query, re.I))
+
+
+def _specified_paths(spec, objective, items):
+    if (not re.match(r"(?:请)?(?:仅|只)|(?:read exact|only)\b", objective, re.I)
+            or re.search(r"全部|整个|目录|文献|\b(?:all|entire|literature|doi)\b", objective, re.I)):
+        return []
+    required = set()
+    for req in spec.get("requirements", ()):
+        path = req.get("path") if isinstance(req, dict) else None
+        if not isinstance(path, str) or path not in objective:
+            return []
+        required.add(path)
+    targets = [row for row in items if row["path"] in required]
+    return targets if len(targets) == len(required) else []
+
+
+def _brief_menu(tools, literature):
+    # Keep every tool and all parameter descriptions, bounds and defaults intact.
+    return [dict(tool, description=_BRIEF_TOOL_HELP[tool["name"]])
+            if tool["name"] in _BRIEF_TOOL_HELP and ("literature" in tool["name"]) != literature
+            else tool for tool in tools]
+
+
+def _lane_context(spec, items, tools, listing):
+    """Narrow only explicit tasks whose authorized menu can still retrieve the directory."""
+    names = {tool["name"] for tool in tools}
+    if not isinstance(items, list) or "sciauto_list_files" not in names:
+        return listing, tools
+    objective = str(spec["objective"]).strip()
+    if "sciauto_literature_search" in names and _public_search(spec, objective):
+        short = "\n本轮先查公开文献，工程目录可用 sciauto_list_files 查询。"
+        return min(listing, short, key=lambda text: len(text.encode())), _brief_menu(tools, True)
+    targets = _specified_paths(spec, objective, items)
+    if not targets or "sciauto_read_file" not in names:
+        return listing, tools
+    short = _overview_text(targets) + "\n仅列指定路径，其他路径可用 sciauto_list_files 查询。"
+    return min(listing, short, key=lambda text: len(text.encode())), _brief_menu(tools, False)
+
+
+def _overview_reference(listing, result, index):
+    """A changed size, order, type or path makes this a different observation."""
+    rows = result.get("items")
+    if not isinstance(rows, list) or _overview_text(rows[:40]) != listing:
+        return listing
+    hint = f"\n工程概览同下文第 {index} 次 sciauto_list_files 返回的前 {min(len(rows), 40)} 项。"
+    return min(listing, hint, key=lambda text: len(text.encode()))
+
+
+def _lane_history(messages, listing, active):
+    if not listing or listing == active:
+        return list(messages)
+    # Only replace the host suffix, never an identical passage inside the objective.
+    head, marker, tail = messages[0]["content"].rpartition(listing)
+    if not marker:
+        return list(messages)
+    return [dict(messages[0], content=head+active+tail), *messages[1:]]
+
+
+def _observed_result(raw):
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _check_team_limit(ctx, spec):
@@ -1007,8 +1098,9 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
             if not ro_db_probe_ok:
                 raise PermissionError("无法为子智能体启用 SQLite query_only=ON 只读连接隔离")
 
-        listing_summary = "" if (spec.get("review_inputs") or data_level == "none") else (
-            overview if overview is not None else _workspace_overview(ro_ctx))
+        items = "" if (spec.get("review_inputs") or data_level == "none") else (
+            overview if overview is not None else _workspace_items(ro_ctx))
+        listing_summary = _overview_text(items)
         if data_level != "none" and sandbox_tmp is not None and sandbox_tmp.omitted:
             listing_summary += "\n隔离副本缺少以下输入，相关判断待核验：" + json.dumps(sandbox_tmp.omitted,ensure_ascii=False)[:3000]
         skill_contract_block = ""
@@ -1024,8 +1116,11 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
                     break
         except Exception:
             skill_contract_block = ""
+        ro_tools = readonly_schemas(allowed_ro_tools) if prof_max_rounds > 1 else []
+        adaptive = "review_inputs" not in spec and not spec.get("resume_id") and not use_isolated_sandbox
+        initial_listing, menu = _lane_context(spec, items if adaptive else None, ro_tools, listing_summary)
         prompt_text = _lane_prompt(role, objective, data_level, sys_prompt, skill_contract_block,
-                                   listing_summary, spec.get("review_inputs"))
+                                   initial_listing, spec.get("review_inputs"))
         prior_messages: list[dict] = []
         resume_id = re.sub(r"[^A-Za-z0-9_-]", "", str(spec.get("resume_id") or "").strip())[:64]
         if resume_id and ctx.project_path is not None:
@@ -1040,7 +1135,8 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
                         except ValueError:
                             pass
         messages = [*prior_messages, {"role": "user", "content": prompt_text}]
-        ro_tools = readonly_schemas(allowed_ro_tools) if prof_max_rounds > 1 else []
+        active_listing = initial_listing
+        listing_calls = 0
         tool_trace = []
         inspected = {}
         call_fingerprints: list[str] = []
@@ -1057,6 +1153,8 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
                 break
 
             steers = _consume_steers_for(ctx.job_id, child_id, role)
+            if steers:
+                active_listing, menu = listing_summary, ro_tools
             for steer_note in steers:
                 messages.append({"role": "user", "content": f"【用户实时追加指令（Steer）】\n{steer_note}"})
                 _emit_subagent_bus_event(ctx.project_path, ctx.job_id, child_id, "focus", "user", {"steer": steer_note})
@@ -1066,12 +1164,12 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
             sub_body = {
                 "max_tokens": prof_max_tokens,
                 "stream": True,
-                "messages": list(messages),
+                "messages": _lane_history(messages, initial_listing, active_listing),
             }
             if chosen_model:
                 sub_body["model"] = chosen_model
-            if ro_tools and not is_last:
-                sub_body["tools"] = ro_tools
+            if menu and not is_last:
+                sub_body["tools"] = menu
             if is_last and len(tool_trace) > 0:
                 sub_body["system"] = "已到达只读核查轮次上限或检测到重复调用：本轮严禁再发起 tool_use，请直接基于已有证据输出完整核查结论。"
 
@@ -1095,6 +1193,7 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
                     for note in later:
                         _emit_subagent_bus_event(ctx.project_path,ctx.job_id,child_id,"focus","user",{"steer":note,"delivery":disposition})
                     if not is_last:
+                        active_listing, menu = listing_summary, ro_tools
                         messages.append({"role":"assistant","content":summary})
                         messages.append({"role":"user","content":"\n".join(later)})
                         summary=""
@@ -1122,10 +1221,17 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
                 was_rejected, res_json = _execute_readonly_call(ro_ctx, call, allowed_ro_tools)
                 if was_rejected:
                     rejected_writes += 1
-                if call_name=="sciauto_read_file" and not was_rejected:
-                    read=json.loads(res_json)
-                    if read.get("ok") and isinstance(read.get("content"),str):
-                        inspected[read["path"]]=read
+                if call_name == "sciauto_list_files":
+                    listing_calls += 1
+                response = _observed_result(res_json)
+                if was_rejected or response.get("ok") is not True:
+                    menu = ro_tools
+                    if not was_rejected and call_name == "sciauto_read_file":
+                        active_listing = listing_summary
+                elif adaptive and call_name == "sciauto_list_files":
+                    active_listing = _overview_reference(listing_summary, response, listing_calls)
+                elif call_name == "sciauto_read_file" and isinstance(response.get("content"), str):
+                    inspected[response["path"]] = response
                 tool_trace.append({"name": call_name, "rejected": was_rejected})
                 results.append({"type": "tool_result", "tool_use_id": call_id, "content": res_json})
 
@@ -1148,7 +1254,8 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
                     ),
                 },
             ]
-            s2_body = {"max_tokens": prof_max_tokens, "stream": True, "messages": stage2_msgs}
+            s2_body = {"max_tokens": prof_max_tokens, "stream": True,
+                       "messages": _lane_history(stage2_msgs, initial_listing, active_listing)}
             if chosen_model:
                 s2_body["model"] = chosen_model
             _r2, blocks2 = _lane_request(ctx, child_id, role, s2_body)
@@ -1278,7 +1385,7 @@ def run_parallel_subagents(ctx, specs, *, max_workers=None):
         _objective(spec)
     folded=evaluate_host_multiagent_gate(ctx,specs,is_parallel_call=True)
     if folded:return dict(folded,results=[],consensusMatrix={},totalRejectedWrites=0)
-    overview = "" if all(s.get("review_inputs") or resolve_data_access_level(s) == "none" for s in specs) else _workspace_overview(ctx)
+    overview = "" if all(s.get("review_inputs") or resolve_data_access_level(s) == "none" for s in specs) else _workspace_items(ctx)
     profiles = {} if getattr(ctx, "approved_team_models", None) is not None else subagent_profiles.load_profiles(ctx.project_path)
     base_index = len(ctx.delegations)
     workers = len(specs) if max_workers is None else min(int(max_workers), len(specs))

@@ -5,6 +5,7 @@ import json
 import re
 import socket
 from . import request_scope
+from .official_session import FIELD as _CONTINUATION
 
 from sciauto.catalog import CatalogError, _response, service_error, response_head, body_parts, gateway_headers
 from sciauto.route_policy import require_local_gateway
@@ -160,7 +161,16 @@ def read_reply(reader, owner, model, receipt, publish, usage=None):
 
 def streaming(owner, body, model, send, receipt, publish, check, *, usage=None):
     require_local_gateway(owner, body.get("model", ""))
-    packet, _, wire_bytes = _packet_and_size(owner.port, body, owner=owner, model=model)
+    if _CONTINUATION in body:
+        body = {k:v for k,v in body.items() if k != _CONTINUATION}
+    continuation = request_scope.official_continuation(body, model)
+    outgoing = {**body, _CONTINUATION:continuation} if continuation else body
+    try:
+        packet, _, wire_bytes = _packet_and_size(owner.port, outgoing, owner=owner, model=model)
+    except RequestBodyTooLarge:
+        if not continuation:
+            raise
+        packet, _, wire_bytes = _packet_and_size(owner.port, body, owner=owner, model=model)
     owner.check_listener()
     with socket.create_connection(("127.0.0.1", owner.port), timeout=10) as sock:
         owner.check_peer(sock.getsockname()[1])
