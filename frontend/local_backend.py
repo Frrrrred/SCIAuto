@@ -731,6 +731,9 @@ class Library(DesktopApi):
             self._remember_project(project.id, project.path, sid=lease.sid)
             return project.id
 
+    def agent_memory_grant(self, project, lease, turn):
+        return _mod("local_hindsight").agent_grant(self, project, lease, turn)
+
     def agent_file(self):
         af = _mod("local_agent_file")
         if not self.personal_path.exists():

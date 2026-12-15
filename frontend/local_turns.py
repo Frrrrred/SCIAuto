@@ -179,7 +179,9 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
             turn["responseStyle"] = response_style
         if decision is not None:
             turn["decision"] = decision
-        turn["memorySources"]=local_memory_auto.for_turn(project,lease,prompt,text,explicit)
+        # Automatic handoffs can include a transcript, and decisions can quote prior actions.
+        recall_library = library if relay is None and decision is None else None
+        turn["memorySources"]=local_memory_auto.for_turn(project,lease,prompt,text,explicit,library=recall_library)
         if connector:turn["researchConnector"]=connector
         try:
             check_relay=(lambda db:local_relay.verify_send(db,lease,chat,submission,relay)) if relay else None

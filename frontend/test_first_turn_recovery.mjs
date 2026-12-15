@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { dispatchWorkbenchPrompt as submit, requiresModelCatalog, readOnlyPrompt } from "./open_shell/api/turn-submit.js";
+import { agentControls, dispatchWorkbenchPrompt as submit, requiresModelCatalog, readOnlyPrompt } from "./open_shell/api/turn-submit.js";
 import { createDraftStore } from "./open_shell/store/draft-store.js";
 import { createWorkbenchStore } from "./open_shell/store/workbench-store.js";
 import {readFileSync} from "node:fs";
@@ -42,6 +42,79 @@ test("a multi-agent goal binds the selected analyst and reviewer on home and in 
   }
 });
 
+test("a slash goal does not inherit an automatic dual-mode model, but keeps an explicit reviewer",async()=>{
+  for(const cid of ["","c"]) for(const reviewer of ["","b"]){
+    const {data,send}=composer(cid);
+    data.reviewerModel=reviewer;
+    data.setDraft("/goal 请并行核查实验方法和绘图结果");
+    const calls=[];
+    await send(async(action,body)=>{
+      calls.push([action,body]);
+      return {status:cid?"accepted":"running",project:"p",id:"goal"};
+    });
+    assert.equal(calls[0][0],cid?"start-goal":"start-home-turn");
+    assert.deepEqual(calls[0][1].reviewer,reviewer?{mode:"model",model:"b"}:undefined);
+    assert.equal(data.store.getSnapshot().reviewerSelection,null);
+  }
+});
+
+test("ordinary auto pairing does not become an explicit reviewer for later goals",async()=>{
+  const {data,send}=composer();
+  let reviewer;
+  await send(async(action,body)=>{reviewer=body.reviewer;return {id:"c",status:"done"};});
+  assert.deepEqual(reviewer,{mode:"model",model:"b"});
+  assert.equal(data.store.getSnapshot().reviewerSelection,null);
+});
+
+test("explicit reviewers follow their first turn only into the matching chat and project",async()=>{
+  const {data,send}=composer("");
+  const ctx={...data,writable:true,ownsSelection:()=>true,canUseCatalog:()=>true};
+  const controls=(scope={})=>agentControls({...ctx,...scope},data.store.getSnapshot());
+  controls().onChangeReviewer("b");
+  assert.equal(controls().reviewerModel,"b");
+  assert.equal(controls({curPid:"foreign"}).reviewerModel,"");
+  assert.equal(controls({curCid:"foreign"}).reviewerModel,"");
+  Object.assign(data,controls());
+  data.setDraft("/goal 并行核查方法和结果");
+  await send(async(action,body)=>{
+    assert.deepEqual(body.reviewer,{mode:"model",model:"b"});
+    return {project:"p",id:"new",status:"running"};
+  });
+  assert.equal(controls({curCid:"new"}).reviewerModel,"b");
+  assert.equal(controls().reviewerModel,"");
+  controls({curCid:"new"}).onChangeReviewer("");
+  assert.equal(controls({curCid:"new"}).reviewerModel,"");
+});
+
+test("a changed or retired explicit reviewer blocks dual and goal turns until reconfirmed",async()=>{
+  for(const cid of ["","c"]) for(const prompt of ["普通审校","/goal 并行核查方法和结果"]) for(const retired of [true,false]){
+    const {data,send,draft}=composer(cid);
+    const ctx={...data,writable:true,ownsSelection:()=>true,canUseCatalog:()=>true};
+    const controls=()=>agentControls(ctx,data.store.getSnapshot());
+    controls().onChangeReviewer("b");
+    ctx.catalog=data.catalog=retired
+      ? {...data.catalog,items:[{id:"a"},{id:"new-provider"}]}
+      : {...data.catalog,version:"changed"};
+    Object.assign(data,controls());
+    data.setDraft(prompt);
+    const calls=[];
+    const request=async(action,body)=>{
+      calls.push(body.reviewer);
+      return {project:"p",id:"new",status:prompt.startsWith("/")?(cid?"accepted":"running"):"done"};
+    };
+    await send(request);
+    assert.deepEqual(calls,[]);
+    assert.equal(draft(),prompt);
+    assert.equal(data.stagedFiles.length,1);
+    assert.match(data.store.getSnapshot().errorBanner,/重新选择/);
+    const next=retired?"new-provider":"b";
+    controls().onChangeReviewer(next);
+    Object.assign(data,controls());
+    await send(request);
+    assert.deepEqual(calls,[{mode:"model",model:next}]);
+  }
+});
+
 test("a stale team selection keeps the draft and never silently sends on another channel",async()=>{
   const {data,send,draft}=composer("c");
   data.agentMode="multi";
@@ -52,6 +125,17 @@ test("a stale team selection keeps the draft and never silently sends on another
   assert.equal(sent,false);
   assert.equal(draft(),"my prompt");
   assert.match(data.store.getSnapshot().errorBanner,/重新选择/);
+});
+
+test("a slash goal with an unavailable explicit reviewer never changes channels silently",async()=>{
+  const {data,send,draft}=composer("c");
+  data.reviewerModel="retired";
+  data.setDraft("/goal 请并行核查实验方法和绘图结果");
+  let sent=false;
+  await send(async()=>{sent=true;});
+  assert.equal(sent,false);
+  assert.equal(draft(),"/goal 请并行核查实验方法和绘图结果");
+  assert.match(data.store.getSnapshot().errorBanner,/指定审校模型.*重新选择/);
 });
 
 test("an answer or approval continues the same turn without sending the pending draft, its files or a new goal", async () => {

@@ -1,0 +1,174 @@
+"""A fixed, local Hindsight API. No arbitrary proxy paths or remote prose cross the pair."""
+from contextlib import contextmanager, nullcontext
+from http.client import HTTPConnection, HTTPException
+import json
+import os
+import re
+
+from sciauto.contracts import DomainError
+
+
+class Upstream(DomainError):
+    def __init__(self, message):
+        super().__init__("hindsight_upstream", message, http_status=502)
+
+
+def port():
+    port = os.environ.get("SCIAUTO_HINDSIGHT_PORT", "8888")
+    if not (port.isascii() and port.isdecimal() and len(port) <= 5 and 1024 <= int(port) <= 65535):
+        raise DomainError("hindsight_port", "请将 SCIAUTO_HINDSIGHT_PORT 配置为 1024 至 65535 的本机端口")
+    return int(port)
+
+
+def _headers():
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    key = os.environ.get("SCIAUTO_HINDSIGHT_API_KEY", "").strip()
+    if key:
+        if not key.isascii() or not key.isprintable():
+            raise Upstream("Hindsight 本机认证配置无效")
+        headers["Authorization"] = "Bearer " + key
+    return headers
+
+
+def _ready(raw):
+    try:
+        obj = json.loads(raw)
+    except (ValueError, RecursionError):
+        obj = raw.decode("ascii", "replace")
+    status = obj.get("status") if isinstance(obj, dict) else obj
+    if not isinstance(status, str) or status.strip().lower() not in ("ready", "ok", "healthy"):
+        raise Upstream("Hindsight 服务尚未就绪，请检查本机服务与数据库")
+    return True
+
+
+def _read(response, missing_ok, ready):
+    if response.status == 404 and missing_ok:
+        return None
+    if response.status in (401, 403):
+        raise Upstream("Hindsight 未授权，请检查本机服务认证")
+    if response.status != 200:
+        raise Upstream(f"Hindsight 请求失败（HTTP {response.status}），请核对服务状态")
+    raw = response.read(2**20 + 1)
+    if len(raw) > 2**20:
+        raise Upstream("Hindsight 响应过大")
+    if ready:
+        return _ready(raw)
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        raise Upstream("Hindsight 返回的数据格式无效")
+    return data
+
+
+@contextmanager
+def _connection(port, op):
+    # No proxy, redirect, DNS, arbitrary URL or credential supplied by a project.
+    conn = HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.connect()
+        yield conn
+    except PermissionError:
+        raise
+    except TimeoutError:
+        hint = "，写入可能已完成。请先刷新状态，避免重复提交" if op == "retain" else ""
+        raise Upstream("Hindsight 请求超时" + hint) from None
+    except (HTTPException, OSError):
+        raise Upstream("Hindsight 不可用，请检查本机服务和端口。本地记忆仍可用") from None
+    finally:
+        conn.close()
+
+
+def _reject():
+    raise DomainError("hindsight_input", "请求与当前工程记忆操作不符", http_status=400)
+
+
+def _payload(op, data):
+    if not isinstance(data, dict):
+        _reject()
+    if op in ("ready", "stats") and not data:
+        return None
+    if op in ("recall", "auto") and set(data) == {"query"}:
+        query = data["query"]
+        if isinstance(query, str) and 0 < len(query.strip()) <= 512:
+            return dict(query=query.strip(), budget="low", types=["world", "experience"], max_tokens=2048)
+    if op == "retain" and set(data) == {"document_id", "metadata", "content"}:
+        _validate_item(data)
+        return {"items": [data], "async": False}
+    _reject()
+
+
+def _valid_id(doc):
+    return isinstance(doc, str) and re.fullmatch("sci-[a-f0-9]{64}", doc)
+
+
+def _metadata(row):
+    meta = row.get("metadata")
+    if isinstance(meta, dict) and set(meta) == {"sciauto_revision"}:
+        digest = meta["sciauto_revision"]
+        if isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest):
+            return meta
+    return None
+
+
+def _validate_item(data):
+    text = data["content"]
+    if not isinstance(text, str) or not 0 < len(text.encode("utf8")) <= 131072:
+        _reject()
+    if not _valid_id(data["document_id"]) or not _metadata(data):
+        _reject()
+
+
+def _results(data):
+    rows = data.get("results")
+    if not isinstance(rows, list):
+        raise Upstream("Hindsight 未返回有效的召回列表")
+    return [{"document_id":row["document_id"], "metadata":_metadata(row)} for row in rows
+            if isinstance(row, dict) and _valid_id(row.get("document_id")) and _metadata(row)][:256]
+
+
+def _project(op, data, bank):
+    if op == "ready":
+        return {"ready": True, "port": port()}
+    if op in ("recall", "auto"):
+        return {"results": _results(data)}
+    if data is None and op == "stats":
+        return {"stats": None}
+    if not isinstance(data, dict) or data.get("bank_id") != bank:
+        raise Upstream("Hindsight 返回的工程与请求不一致")
+    if op == "stats":
+        return {"stats": _stats(data, bank)}
+    return _retained(data, bank)
+
+
+def _stats(data, bank):
+    if data is None:
+        return None
+    stats = dict(documents=data.get("total_documents"), facts=data.get("total_nodes"),
+                 pending=data.get("pending_operations"), failed=data.get("failed_operations"))
+    if data.get("bank_id") != bank or not all(type(n) is int and n >= 0 for n in stats.values()):
+        raise Upstream("Hindsight 工程统计与预期不符")
+    return stats
+
+
+def _retained(data, bank):
+    if not (data.get("success") is True and data.get("async") is False
+            and type(data.get("items_count")) is int and data["items_count"] == 1 and data.get("bank_id") == bank):
+        raise Upstream("Hindsight 未确认当前工程的写入结果，请先刷新状态")
+    return {"retained": True}
+
+
+def request(op, bank, data, *, send_scope=nullcontext):
+    if not isinstance(op, str) or not isinstance(bank, str) or not re.fullmatch("sciauto-[a-f0-9]{32}", bank):
+        _reject()
+    payload = _payload(op, data)
+    base = "/v1/default/banks/" + bank
+    path = {"ready":"/health/ready", "stats":base+"/stats", "retain":base+"/memories"}.get(op, base+"/memories/recall")
+    body = json.dumps(payload, ensure_ascii=False).encode() if payload else None
+    with _connection(port(), op) as conn:
+        with send_scope():
+            conn.request("POST" if body else "GET", path, body, _headers())
+        conn.sock.settimeout({"retain":60, "recall":15, "auto":3}.get(op, 5))
+        with conn.getresponse() as response:
+            return _project(op, _read(response, op == "stats", op == "ready"), bank)

@@ -9,6 +9,14 @@ from sciauto import contracts as _contracts, fs_atomic as _fs_atomic
 
 OPTIONAL_PACKS = (
     {
+        "id": "parallel_agents",
+        "summary": "并行委派多名子智能体独立分析",
+        "modules": (),
+        "native": ("sciauto_delegate_parallel",),
+        "extensions": (),
+        "keywords": ("parallel", "并行", "多智能体", "多agent", "多 agent", "multi-agent", "multiagent", "subagent", "专家组"),
+    },
+    {
         "id": "deep_science",
         "summary": "科学数据精度/电镜/分子/流程图",
         "modules": ("workbench.science_precision",),
@@ -133,16 +141,13 @@ _SESSION_PACK_BASE_TTL: dict[str, dict[str, int]] = {}
 _SESSION_LAST_TOUCH_TS: dict[str, float] = {}
 
 
-def _canonical_chat_keys(chat_id: str, project_id: str = "") -> tuple[str, list[str]]:
+def _canonical_chat_keys(chat_id, project_id, workspace_path) -> tuple[str, str]:
+    """Disk is already workspace-local. In-memory state must include that same scope."""
     raw = str(chat_id or "").strip()
     pid = str(project_id or "").strip()
-    if ":" in raw and not pid:
-        pid, bare = raw.split(":", 1)
-    else:
-        bare = raw
-    primary = f"{pid}:{bare}" if pid and bare else raw
-    aliases = [k for k in dict.fromkeys([primary, bare, raw]) if k]
-    return primary, aliases
+    primary = f"{pid}:{raw}" if pid and raw and not raw.startswith(f"{pid}:") else raw
+    scoped = f"{Path(workspace_path).resolve()}\0{primary}" if workspace_path else primary
+    return primary, scoped
 
 
 def _load_persisted_pack_state(workspace_path: str | Path | None) -> dict:
@@ -190,19 +195,13 @@ def _save_persisted_pack_state(workspace_path: str | Path | None, chat_key: str,
 
 
 def get_session_pack_state(chat_id: str, *, project_id: str = "", workspace_path: str | Path | None = None) -> dict:
-    primary, aliases = _canonical_chat_keys(chat_id, project_id)
-    ttl_map = None
-    for k in aliases:
-        if k in _SESSION_PACK_TTL:
-            ttl_map = dict(_SESSION_PACK_TTL[k])
-            break
+    primary, key = _canonical_chat_keys(chat_id, project_id, workspace_path)
+    ttl_map = _SESSION_PACK_TTL.get(key)
     if ttl_map is None and workspace_path:
-        saved = (_load_persisted_pack_state(workspace_path).get("sessions") or {})
-        for k in aliases:
-            if k in saved and isinstance(saved[k].get("ttl"), dict):
-                ttl_map = {str(pk): int(v) for pk, v in saved[k]["ttl"].items()}
-                break
-    ttl_map = ttl_map or {}
+        saved = (_load_persisted_pack_state(workspace_path).get("sessions") or {}).get(primary)
+        if isinstance(saved, dict) and isinstance(saved.get("ttl"), dict):
+            ttl_map = {str(pk): int(v) for pk, v in saved["ttl"].items()}
+    ttl_map = dict(ttl_map or {})
     return {
         "sessionKey": primary,
         "mountedPacks": sorted(ttl_map.keys()),
@@ -230,6 +229,9 @@ def _used_packs(used_tools, mounted):
         pid = pack["id"]
         if pid not in mounted:
             continue
+        if used.intersection(pack.get("native", ())):
+            matched.add(pid)
+            continue
         for mod_name in pack["modules"]:
             mod = _try_import(mod_name)
             if any(s["name"] in used for s in getattr(mod, "SCHEMAS", ())):
@@ -255,26 +257,29 @@ def activate_session_packs(
         raise ValueError(f"请指定有效的工具包 ID（可选：{valid_ids}）")
     ttl_val = max(1, min(int(ttl_turns or DEFAULT_STICKY_TTL_TURNS), 32))
     now_ts = time.time()
-    primary, aliases = _canonical_chat_keys(chat_id, project_id)
+    primary, ckey = _canonical_chat_keys(chat_id, project_id, workspace_path)
     if primary:
-        if len(_SESSION_STICKY_PACKS) >= 512 and primary not in _SESSION_STICKY_PACKS:
+        if len(_SESSION_STICKY_PACKS) >= 512 and ckey not in _SESSION_STICKY_PACKS:
             evict_k = next(iter(_SESSION_STICKY_PACKS))
             _SESSION_STICKY_PACKS.pop(evict_k, None)
             _SESSION_PACK_TTL.pop(evict_k, None)
             _SESSION_PACK_BASE_TTL.pop(evict_k, None)
             _SESSION_LAST_TOUCH_TS.pop(evict_k, None)
-        for ckey in aliases:
-            ttl_map = _SESSION_PACK_TTL.setdefault(ckey, {})
-            base_map = _SESSION_PACK_BASE_TTL.setdefault(ckey, {})
-            for pid in chosen:
-                ttl_map[pid] = ttl_val
-                base_map[pid] = ttl_val
-            _SESSION_LAST_TOUCH_TS[ckey] = now_ts
-            _sync_sticky_set(ckey)
-        _save_persisted_pack_state(workspace_path, primary, _SESSION_PACK_TTL.get(primary, {}), now_ts)
+        if ckey not in _SESSION_PACK_TTL:
+            state = get_session_pack_state(chat_id, project_id=project_id, workspace_path=workspace_path)
+            _SESSION_PACK_TTL[ckey] = state["ttlByPack"]
+        ttl_map = _SESSION_PACK_TTL[ckey]
+        base_map = _SESSION_PACK_BASE_TTL.setdefault(ckey, {})
+        for pid in chosen:
+            ttl_map[pid] = ttl_val
+            base_map[pid] = ttl_val
+        _SESSION_LAST_TOUCH_TS[ckey] = now_ts
+        _sync_sticky_set(ckey)
+        _save_persisted_pack_state(workspace_path, primary, ttl_map, now_ts)
     mounted = []
     for pack in OPTIONAL_PACKS:
         if pack["id"] in chosen:
+            mounted.extend(pack.get("native", ()))
             for mod_name in pack["modules"]:
                 mod = _try_import(mod_name)
                 if mod is not None:
@@ -301,10 +306,9 @@ def advance_session_pack_window(
     """Sliding-window TTL metabolism for sticky optional toolpacks with optional 60-min Prompt-Cache quiet window."""
     import time
 
-    primary, aliases = _canonical_chat_keys(chat_id, project_id)
+    primary, ckey = _canonical_chat_keys(chat_id, project_id, workspace_path)
     if not primary:
         return {"activePacks": [], "evictedPacks": []}
-    ckey = next((k for k in aliases if k in _SESSION_PACK_TTL or k in _SESSION_STICKY_PACKS), primary)
     if ckey in _SESSION_STICKY_PACKS and ckey not in _SESSION_PACK_TTL:
         _SESSION_PACK_TTL[ckey] = {pid: int(default_ttl) for pid in _SESSION_STICKY_PACKS[ckey]}
         _SESSION_PACK_BASE_TTL[ckey] = {pid: int(default_ttl) for pid in _SESSION_STICKY_PACKS[ckey]}
@@ -336,12 +340,7 @@ def advance_session_pack_window(
                 evicted.append(pid)
             else:
                 ttl_map[pid] = nxt
-    for alias in aliases:
-        if ttl_map:
-            _SESSION_PACK_TTL[alias] = dict(ttl_map)
-        else:
-            _SESSION_PACK_TTL.pop(alias, None)
-        _sync_sticky_set(alias)
+    _sync_sticky_set(ckey)
     _SESSION_LAST_TOUCH_TS[ckey] = now_ts
     _save_persisted_pack_state(workspace_path, primary, ttl_map, now_ts)
     return {"activePacks": sorted(ttl_map.keys()), "evictedPacks": sorted(evicted), "cacheProtected": False}
@@ -442,9 +441,6 @@ def mount_intent_packs(chat_id: str, prompt: str, *, project_id: str = "", works
         return []
     state = get_session_pack_state(chat_id, project_id=project_id, workspace_path=workspace_path)
     already = set(state.get("mountedPacks") or ())
-    primary, aliases = _canonical_chat_keys(chat_id, project_id)
-    for key in aliases:
-        already.update(_SESSION_STICKY_PACKS.get(key, ()))
     fresh = [pid for pid in wanted if pid not in already]
     if fresh:
         activate_session_packs(chat_id, fresh, project_id=project_id, workspace_path=workspace_path)
@@ -476,8 +472,6 @@ def _selection(prompt, files, opts):
             workspace_path=opts.get("workspacePath"),
         )
         selected.update(pack_st.get("mountedPacks") or ())
-        if chat_key in _SESSION_STICKY_PACKS:
-            selected.update(_SESSION_STICKY_PACKS[chat_key])
     if opts.get("contract"):
         selected.add("researchflow_suite")
     exts = {Path(str(f.get("name", "") if isinstance(f, dict) else f)).suffix.lower() for f in (files or ())}
@@ -496,7 +490,7 @@ def offered_tools(*, prompt="", files=(), options=None, connector=None, extra_sc
 
 
 def _deferred_core(mount_all, low_p, exts, opts_dict):
-    deferred_core = set()
+    deferred_core = {name for pack in OPTIONAL_PACKS for name in pack.get("native", ())}
     if not mount_all:
         # Keep `sciauto_dag_workflow` always mounted in the 20-tool core; defer `sciauto_run_r` unless R files/keywords are present!
         if ".r" not in exts and ".rmd" not in exts and not any(k in low_p for k in ("r语言", "rscript", "renv", "ggplot", "bioconductor")):
@@ -505,8 +499,6 @@ def _deferred_core(mount_all, low_p, exts, opts_dict):
             deferred_core.add("sciauto_search_attachment_chunks")
         if not opts_dict.get("contract") and not any(k in low_p for k in ("harness", "驾驭", "契约", "人审门")):
             deferred_core.add("sciauto_harness_manage")
-        if not any(k in low_p for k in ("parallel", "并行", "多智能体", "多agent", "subagent", "专家组")):
-            deferred_core.add("sciauto_delegate_parallel")
     return deferred_core
 
 
@@ -530,6 +522,9 @@ def _pack_schemas(modules, active_ids):
     for pack in OPTIONAL_PACKS:
         if pack["id"] not in active_ids:
             continue
+        if native := pack.get("native"):
+            from . import agent_tools
+            yield from (s for s in agent_tools.SCHEMAS if s["name"] in native)
         for mod_name in pack["modules"]:
             yield from getattr(modules.get(mod_name), "SCHEMAS", ())
 

@@ -73,7 +73,7 @@ class GoalTeam(unittest.TestCase):
                 role = stack[data["model"]] if stack else name
                 prompt = data["input" if stack else "messages"]
                 fixture.received.append((role, data["model"], self.headers["Authorization"], str(prompt)))
-                if role == "lead":
+                if role == "lead" and "【只读子智能体角色：" not in str(prompt):
                     text = json.dumps({"complete":True,"summary":"综合意见","evidence":["team"]})
                 else:
                     fixture.both.wait()

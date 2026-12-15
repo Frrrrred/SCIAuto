@@ -86,13 +86,13 @@ class Hindsight(TestCase):
         self.assertEqual(preview["content"], "优选方法\n拟合使用稳健回归")
         with self.assertRaises(DomainError):
             self.call("retain", approval=preview["approval"], confirmed="true")
-        self.assertEqual(self.api.calls, [])
+        self.assertTrue(self.api.calls and all(c[:2] == ("/health/ready", {}) for c in self.api.calls))
         token = self.preview()["approval"]
         self.call("retain", approval=token, confirmed=True)
         with self.assertRaises(DomainError):
             self.call("retain", approval=token, confirmed=True)
-        self.assertEqual(len(self.api.calls), 1)
-        path, payload, auth = self.api.calls[0]
+        self.assertEqual(len(self.api.calls), 2)
+        path, payload, auth = self.api.calls[1]
         self.assertEqual(auth, "Bearer synthetic-key")
         self.assertEqual(path, "/v1/default/banks/" + first["bank"] + "/memories")
         self.assertIs(payload["async"], False)
@@ -102,7 +102,7 @@ class Hindsight(TestCase):
         self.assertFalse(self.call("disable")["enabled"])
         with self.assertRaises(DomainError):
             self.call("monitor")
-        self.assertEqual(len(self.api.calls), 1)
+        self.assertEqual(len(self.api.calls), 2)
 
     def test_recall_returns_only_matching_current_local_versions_across_restarts(self):
         first = self.call("enable")
@@ -142,7 +142,7 @@ class Hindsight(TestCase):
             provenance.ProvenanceLedger(project.path).set_blind_lock("protected.txt", reason="test")
         with self.assertRaises(DomainError):
             self.call("retain", approval=token, confirmed=True)
-        self.assertEqual(self.api.calls, [])
+        self.assertTrue(self.api.calls and all(c[:2] == ("/health/ready", {}) for c in self.api.calls))
         self.assertFalse(self.call("disable")["enabled"])
 
     def test_only_approved_fabric_entries_and_recheck_when_source_changes(self):
@@ -194,7 +194,7 @@ class Hindsight(TestCase):
             token = self.preview()["approval"]
         with self.assertRaises(DomainError):
             self.call("retain", approval=token, confirmed=True)
-        self.assertEqual(self.api.calls, [])
+        self.assertTrue(self.api.calls and all(c[:2] == ("/health/ready", {}) for c in self.api.calls))
 
     def test_actual_desktop_rpc_preserves_auth_errors_with_no_secret_echo(self):
         site = self.lib.root / "site"
@@ -221,7 +221,7 @@ class Hindsight(TestCase):
         self.assertEqual(request("enable", auth=False)[0], 403)
         self.assertTrue(request("snapshot", op="r14-context-rail")[1]["memory"]["canManageHindsight"])
         self.assertTrue(request("enable")[1]["enabled"])
-        self.assertEqual(self.api.calls, [])
+        self.assertTrue(self.api.calls and all(c[:2] == ("/health/ready", {}) for c in self.api.calls))
         self.api.reply = lambda *_: (403, {"detail": "do-not-expose"})
         code, body = request("monitor")
         self.assertEqual(code, 502)

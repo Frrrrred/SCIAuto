@@ -105,7 +105,9 @@ class TestR21Stage3LiveTurnOrchestrator(unittest.TestCase):
             names1 = [t["name"] for t in b1["tools"]]
             names2 = [t["name"] for t in b2["tools"]]
             self.assertIn("sciauto_dag_workflow", names1)
-            self.assertEqual(names1, names2, "Prompt keywords must NOT churn core tool schemas and bust KV cache!")
+            self.assertEqual([*names1, "sciauto_delegate_parallel"], names2)
+            followup = turns.configure({"messages": [{"role":"user","content":"继续"}]}, opts1)
+            self.assertEqual(b2["tools"], followup["tools"])
 
             # Sticky pack activated on Turn 1 remains mounted on Turn 2 via `chatId`
             toolpack_router.activate_session_packs("c_cache_1", ["deep_science"], workspace_path=ws)

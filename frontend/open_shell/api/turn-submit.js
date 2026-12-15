@@ -151,10 +151,13 @@ export function supportsModelEffort(catalog,id){
   return (capabilities?.supportsEffort??catalog?.items?.find(item=>item.id===id)?.supportsEffort)!==false;
 }
 
-export function resolveReviewerModel(selectedModel, catalog, reviewerModel = "", agentMode = "single") {
+export const REVIEWER_UNAVAILABLE = "指定审校模型不可用或目录已改变，请重新选择。";
+
+export function resolveReviewerModel(selectedModel, catalog, reviewerModel = "", agentMode = "single", selection = null) {
   const items = Array.isArray(catalog?.items) ? catalog.items : [];
-  if (reviewerModel && reviewerModel !== selectedModel && items.some((item) => item.id === reviewerModel)) {
-    return reviewerModel;
+  if (reviewerModel) {
+    if (selection && (selection.version !== catalog?.version || selection.model !== reviewerModel)) return null;
+    return reviewerModel !== selectedModel && items.some(item => item.id === reviewerModel) ? reviewerModel : null;
   }
   if (agentMode === "dual") {
     const primaryVendor = String(selectedModel || "").split(/[-/:]/)[0].toLowerCase();
@@ -513,8 +516,16 @@ function turnOptions({ catalog, curCid, session, effortLevel }, model, isPlan) {
 
 export function agentControls(ctx, state) {
   const {curPid,curCid,writable,ownsSelection,canUseCatalog,session,catalog,store} = ctx;
-  const {teamSelection: saved,agentMode,homeModel,reviewerModel} = state;
-  const teamSelection = saved && saved.project===curPid && saved.chat===curCid ? saved : null;
+  const {agentMode,homeModel} = state;
+  const scoped = saved => saved && saved.project===curPid && saved.chat===curCid ? saved : null;
+  const teamSelection = scoped(state.teamSelection);
+  const reviewerSelection = scoped(state.reviewerSelection);
+  function onChangeReviewer(model) {
+    if (!writable || !ownsSelection() || !canUseCatalog()) return;
+    store.patch({reviewerSelection:model ? {
+      model,project:curPid,chat:curCid,version:catalog.version,
+    } : null, agentMode:model && agentMode==="single" ? "dual" : agentMode});
+  }
   function onSelectTeam(analyst, review) {
     if (!writable || !ownsSelection() || !canUseCatalog()) return;
     const primary = sendModel(session, catalog, homeModel);
@@ -525,11 +536,11 @@ export function agentControls(ctx, state) {
   function onChangeAgentMode(nextMode) {
     const mode = nextMode==="plan" ? "plan" : "research";
     return saveSessionOptions(ctx,{mode},{agentMode:nextMode,
-      reviewerModel:nextMode==="dual" ? reviewerModel : "",
+      reviewerSelection:nextMode==="dual" ? reviewerSelection : null,
       teamSelection:nextMode==="multi" ? teamSelection : null});
   }
-  return {teamSelection,onSelectTeam,onChangeAgentMode,
-    reviewerModel:agentMode==="multi" ? teamSelection?.review||"" : reviewerModel};
+  return {teamSelection,reviewerSelection,onSelectTeam,onChangeAgentMode,onChangeReviewer,
+    reviewerModel:agentMode==="multi" ? teamSelection?.review||"" : reviewerSelection?.model||""};
 }
 
 function selectedTeam({teamSelection: team, curPid, curCid, catalog}, primary, reviewer) {
@@ -543,10 +554,13 @@ function selectedTeam({teamSelection: team, curPid, curCid, catalog}, primary, r
 }
 
 function turnBody(input, model, prompt, mode) {
-  const {curPid, catalog, decisionPayload, stagedFiles, reviewerModel, agentMode, store} = input;
-  const reviewer = resolveReviewerModel(model, catalog, reviewerModel, agentMode);
+  const {curPid, catalog, decisionPayload, stagedFiles, reviewerModel, agentMode} = input;
+  // A dual-mode suggestion is scoped to that turn. A /goal needs an explicit choice
+  // before its automatic analysis may send the objective to another model.
+  const reviewer = resolveReviewerModel(model, catalog, reviewerModel, mode === "multi" ? mode : agentMode,
+    input.reviewerSelection);
   const team = mode === "multi" && selectedTeam(input, model, reviewer);
-  if (reviewer && !reviewerModel && agentMode === "dual") store.patch?.({ reviewerModel: reviewer });
+  if (reviewerModel && !reviewer) throw Error(REVIEWER_UNAVAILABLE);
   return {
     project: curPid, version: catalog.version, model, prompt,
     files: decisionPayload ? [] : stagedFiles.map(file => file.ref),
@@ -561,7 +575,7 @@ function confirmsFirstTurn(result, { project, prompt }) {
   return result.status === "done" || (prompt.startsWith("/goal ") && ["running", "complete"].includes(result.status));
 }
 
-function promptMode({ decisionPayload, agentMode }, raw) {
+export function promptMode({ decisionPayload, agentMode }, raw) {
   if (decisionPayload) return { mode: "single", prompt: raw };
   if (raw.startsWith("/plan ")) return { mode: "plan", prompt: raw.slice(6).trim() };
   if (/^\/goal\s/i.test(raw)) return { mode: "multi", prompt: raw.slice(6).trim() };
@@ -587,9 +601,9 @@ async function sendPrompt(input, raw, model) {
   const receipt = await submit(input, "start-home-turn", {
     ...common, prompt: isGoal ? "/goal " + prompt : prompt, folder, options, stage: "locked", trackReceipt:true,
   }, confirmsFirstTurn);
-  if (common.reviewer?.mode==="team" && input.ownsSelection() &&
-      input.store.getSnapshot().teamSelection===input.teamSelection) {
-    input.store.patch({teamSelection:{...input.teamSelection,chat:receipt.id}});
+  const key=common.reviewer?.mode==="team" ? "teamSelection" : "reviewerSelection";
+  if (common.reviewer && input[key] && input.ownsSelection() && input.store.getSnapshot()[key]===input[key]) {
+    input.store.patch({[key]:{...input[key],chat:receipt.id}});
   }
   return receipt.id;
 }

@@ -2,7 +2,7 @@
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { ProcessMonitorTrigger } from "./sciauto-process-monitor.js";
-import { checkPendingHome, checkPendingTurn, supportsModelEffort, resolveReviewerModel, taskStatusLabel } from "../api/turn-submit.js";
+import { checkPendingHome, checkPendingTurn, supportsModelEffort, resolveReviewerModel, REVIEWER_UNAVAILABLE, taskStatusLabel, promptMode } from "../api/turn-submit.js";
 import { makeIntent } from "../api/rpc-client.js";
 import { StudioModelPicker } from "../../ui/model-picker.js";
 import { isOfficialModel, officialName, officialOptionLabel } from "../../ui/local-proxy.js";
@@ -1519,6 +1519,7 @@ function ReviewerChoices({models,primary,selected,auto,onSelect,disabled}){
     h("div",{className:"sciauto-composer-menu-section"},"独立审校副模型配对"),
     h("div",{className:"sciauto-session-opt-reviewer-list"},
       rows.length?h(ReviewerChoice,{id:"",title,selected,onSelect,disabled}):
+        selected===null?h(ReviewerChoice,{id:"",title:"清除失效选择，仅使用主模型",selected,onSelect,disabled}):
         h("span",{className:"text-xs text-muted-foreground"},"当前目录没有其他可用模型，将仅使用主模型"),
       rows.map(m=>h(ReviewerChoice,{key:m.id,id:m.id,title:officialOptionLabel(m)||m.label||m.id,selected,onSelect,disabled}))));
 }
@@ -1532,15 +1533,26 @@ function teamPicker(title, value, choices, disabled, change) {
       choices.map(m=>h("option",{key:m.id,value:m.id},officialOptionLabel(m) || (m.label && m.label!==m.id ? m.label+" · "+m.id : m.id)))));
 }
 
-function TeamChoices({models, primary, selected, reviewer, disabled, onSelect}) {
+const REVIEW_DISABLED = "此会话审校已关闭，不自动分派子任务";
+
+function TeamChoices({models, primary, selected, reviewer, disabled, reviewDisabled, onSelect}) {
+  const inactive=reviewDisabled && !selected;
   return h(React.Fragment,null,
-    h("div",{className:"sciauto-composer-menu-section"},"多模型并行"),
+    h("div",{className:"sciauto-composer-menu-section"},"并行分派"),
     teamPicker("分析模型",selected,models,disabled,id=>onSelect?.(id,id && reviewer!==id ? reviewer : "")),
     teamPicker("审校模型",reviewer,models.filter(m=>m.id!==primary && m.id!==selected),disabled,
       id=>onSelect?.(selected || (id ? primary : ""),id)),
-    h("div",{className:"px-2 text-xs text-muted-foreground"},
-      selected ? "先向两路并行发送本次目标，再由主模型综合。可能产生额外费用。" :
-        "指定审校后，默认由主模型同时承担独立分析。可另选分析模型。"));
+    h("div",{className:"px-2 text-xs text-muted-foreground","data-team-policy":inactive?"off":selected?"selected":"auto"},
+      inactive ? REVIEW_DISABLED+"。可手动指定团队。" : selected ? "指定团队后，两路分别处理本次目标，主模型综合。"
+        : "通用目标明确要求并行核查两项独立内容时，可由同一主模型在两个上下文中分别处理。可另选审校模型。目标限制请求次数或费用时不自动分派。",
+      !inactive && "首轮子任务只接收目标文字，不能读取工程文件，按当前权限执行，可能额外发起 2 次模型请求。"));
+}
+
+function goalPreview(team, models, reviewer, reviewDisabled) {
+  if (reviewDisabled && !team && !reviewer) return REVIEW_DISABLED;
+  const route = team ? "并行分析 "+shortModelDisplay(team.analyst,models)+" · 审校 "+(reviewer||"待选择")
+    : reviewer ? "按需分派 · 审校 "+reviewer : "按需分派 · 同一主模型分开处理";
+  return route+" · 首轮可能额外发起 2 次请求";
 }
 
 function modelHint(catalog,sessionModel) {
@@ -1677,7 +1689,9 @@ export function ResearchComposerDock({
   permPreset,
   effortLevel = "high",
   agentMode = "single",
+  reviewDisabled = false,
   reviewerModel = "",
+  reviewerSelection = null,
   teamSelection = null,
   onSelectTeam,
   sessionId = "",
@@ -1783,11 +1797,13 @@ export function ResearchComposerDock({
   const effortRow = EFFORT_TIERS.find(([k]) => k === normEffort) || EFFORT_TIERS[3];
   const effortLabel = supportsEffort ? effortRow[1] : "默认";
 
-  reviewerModel = resolveReviewerModel(activeModelId,{items:allModels},reviewerModel,"single")||"";
+  const requestedReviewer = reviewerModel;
+  reviewerModel = resolveReviewerModel(activeModelId,{items:allModels,version:catalog?.version},requestedReviewer,"single",reviewerSelection)||"";
+  const staleReviewer = requestedReviewer && !reviewerModel;
   const effectiveAgentMode = reviewerModel && agentMode === "single" ? "dual" : agentMode || "single";
   const agentRow = AGENT_COLLAB_MODES.find(([k]) => k === effectiveAgentMode) || AGENT_COLLAB_MODES[0];
   const autoPairedId = resolveReviewerModel(activeModelId,{items:allModels},"",effectiveAgentMode);
-  const reviewerShort = reviewerModel
+  const reviewerShort = staleReviewer ? "请重新选择" : reviewerModel
     ? shortModelDisplay(reviewerModel, allModels)
     : autoPairedId
       ? shortModelDisplay(autoPairedId, allModels)
@@ -1796,17 +1812,19 @@ export function ResearchComposerDock({
   const permShort = PERMISSION_PRESETS.find(([id]) => id === permPreset)?.[1] ||
     (permPreset === "custom" ? "自定义" : "继承");
   const draftTokens = React.useMemo(() => draftTokenEstimate(draft || ""), [draft]);
-  const extraCalls = ["multi", "dual"].includes(effectiveAgentMode);
+  const {mode:submitMode} = promptMode({agentMode:effectiveAgentMode},draft?.trim()||"");
+  const extraCalls = ["multi", "dual"].includes(submitMode);
   const nearLimit = Number.isFinite(utilPct) && utilPct >= (softPct ?? 75);
   const preview = [];
   if (draft?.trim() && !sending && !switchingModel && !submitBlocked && writable &&
-      (draftTokens >= 1000 || extraCalls || stagedFiles.length || nearLimit ||
+      (draftTokens >= 1000 || extraCalls || staleReviewer || stagedFiles.length || nearLimit ||
        ["auto_edit", "sandbox_auto", "custom"].includes(permPreset) || /@(skill|mcp)\b/i.test(draft))) {
     preview.push("草稿约 " + draftTokens + " Token（未计入历史、附件和工具）", "权限 " + permShort);
     const attachmentNote = isOfficialModel(activeModelObj) && officialAttachmentPreview(stagedFiles);
     if (attachmentNote) preview.push(attachmentNote);
-    if (teamSelection && effectiveAgentMode==="multi") {
-      preview.push("并行分析 "+shortModelDisplay(teamSelection.analyst,allModels)+" · 审校 "+(reviewerShort||"待选择")+" · 可能产生额外调用");
+    if (staleReviewer) preview.push(REVIEWER_UNAVAILABLE);
+    else if (submitMode==="multi") {
+      preview.push(goalPreview(teamSelection, allModels, reviewerModel && reviewerShort, reviewDisabled));
     } else if (extraCalls) preview.push(agentRow[1] + "可能产生额外调用");
     if (nearLimit) preview.push("上下文已用 " + Math.round(utilPct) + "%");
   }
@@ -2022,10 +2040,10 @@ export function ResearchComposerDock({
                   ),
                 ),
                 effectiveAgentMode === "multi" && onSelectTeam ?
-                  h(TeamChoices,{models:allModels,primary:activeModelId,selected:teamSelection?.analyst||"",
+                  h(TeamChoices,{models:allModels,primary:activeModelId,reviewDisabled,selected:teamSelection?.analyst||"",
                     reviewer:teamSelection?reviewerModel:"",disabled:!writable||!catalogReady,onSelect:onSelectTeam}) :
                 (effectiveAgentMode === "dual" || effectiveAgentMode === "multi") &&
-                  h(ReviewerChoices,{models:allModels,primary:activeModelId,selected:reviewerModel,auto:autoPairedId,
+                  h(ReviewerChoices,{models:allModels,primary:activeModelId,selected:staleReviewer?null:reviewerModel,auto:autoPairedId,
                     disabled:!writable,onSelect:onChangeReviewer}),
                 h(
                   "div",

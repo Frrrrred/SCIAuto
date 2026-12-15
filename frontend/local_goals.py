@@ -162,7 +162,8 @@ def create(library, scope, chat, identity, prompt, selected, model, version, rev
         state = store.make(identity,prompt,spec,refs,choice.id,choice.display_name)
         state["stagedInputs"] = staged_inputs
         from workbench import turns
-        policy=team.configure(state, supplied if reviewer is not None else turns.reviewer_choice(db,chat), catalogue)
+        policy=team.configure(state, supplied if reviewer is not None else turns.reviewer_choice(db,chat),
+                              catalogue, reviewer_explicit=reviewer is not None)
         state["reviewerPolicy"]=policy
         state["requestHash"] = request_hash
         if action := spec.get("researchAction"):
@@ -189,7 +190,7 @@ def create(library, scope, chat, identity, prompt, selected, model, version, rev
             check_routing_choice(catalogue, project.path, choice.id, turns.routing_stage(db, chat, choice.id))
         if reviewer is not None and supplied["mode"] != "team":
             db.execute("CREATE TABLE IF NOT EXISTS chat_review_choice (chat TEXT PRIMARY KEY, policy TEXT)")
-            db.execute("INSERT OR REPLACE INTO chat_review_choice VALUES (?, ?)", (chat, json.dumps(policy)))
+            db.execute("INSERT OR REPLACE INTO chat_review_choice VALUES (?, ?)", (chat, json.dumps(supplied)))
         db.execute("INSERT INTO research_goals VALUES(?,?,?,?,?)",
                    (identity,chat,lease.sid,lease.generation,store.dump(state)))
 
@@ -446,7 +447,8 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
         receipt = Round()
         receipt.usage = {}
         child = uuid4().hex
-        with run.edit(owned=True) as state:
+        child_run = model_runner.DelegatedRun(guarded, call_id)
+        with child_run.edit(owned=True) as state:
             used = state.get("reviewRequests",0)
             if used >= team.REQUEST_LIMIT:
                 raise ValueError("独立评审请求额度已用尽")
@@ -455,9 +457,9 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
             with run.edit(owned=True) as state:
                 state["subInflight"] = [key for key in state.get("subInflight",[]) if key != child]
         try:
-            answer = model_runner.infer(library,run,payload,receipt,child=child)
+            answer = model_runner.infer(library,child_run,payload,receipt,child=child)
         except Exception:
-            if receipt.message_complete:
+            if receipt.message_complete or not child_run.send_started:
                 settled()
             raise
         settled()
@@ -522,6 +524,8 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
                     parsed.update(ok=False,error="声明产物未生成新版本："+"、".join(missed))
         with run.transaction(owned=True) as (db, current):
             tool_permissions.check(db, guarded.who, ticket)
+            if current.get("toolInflight") != call_id:
+                raise tool_permissions.ToolDenied("目标工具调用状态已变更")
             agent_tools.apply_artifacts(
                 db,
                 run.chat,
@@ -552,7 +556,8 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
                 return "halt"
     except tool_permissions.ToolDenied as error:
         with run.edit(owned=True) as current:
-            consent.declined(current, step, str(error))
+            if current.get("toolInflight") == call_id:
+                consent.declined(current, step, str(error))
         return "halt"
     return "tool"
 
@@ -691,6 +696,8 @@ def _finish_agent_goal(run, state, item):
         "",
         "## 已验证子任务与证据链",
     ]
+    if state.get("teamSameModel"):
+        lines.extend(["两路意见由同一模型分别生成，仅供参考，仍需独立核验。", ""])
     for opinion in state.get("teamOpinions", ()):
         lines.extend([f"### {opinion['role']} · {opinion['label']} (`{opinion['model']}`)", opinion["summary"], ""])
     for ev in state["events"]:

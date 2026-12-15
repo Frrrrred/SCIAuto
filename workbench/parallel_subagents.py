@@ -240,6 +240,7 @@ REVIEW_ROLE_KEYWORDS = (
 
 from contextvars import ContextVar
 current_lane = ContextVar("sciauto_current_lane", default=None)
+current_memory_focus = ContextVar("sciauto_child_memory_focus", default="")
 
 class LaneStopped(Exception):
     pass
@@ -937,6 +938,8 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
                 sub_body["system"] = "已到达只读核查轮次上限或检测到重复调用：本轮严禁再发起 tool_use，请直接基于已有证据输出完整核查结论。"
 
             token=current_lane.set((ctx.job_id,child_id,role))
+            share = data_level == "full" and "review_inputs" not in spec and not (resume_id or use_isolated_sandbox)
+            scope = current_memory_focus.set(f"{role} {objective}" if share else "")
             try:
                 checked_lane()
                 reason, blocks = ctx.request_fn(sub_body)
@@ -954,6 +957,7 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
                 _update_swimlane(ctx.job_id,child_id,status="stopped")
                 break
             finally:
+                current_memory_focus.reset(scope)
                 current_lane.reset(token)
             calls = [b for b in (blocks or []) if isinstance(b, dict) and b.get("type") == "tool_use"]
             if reason == "end_turn" or not calls or is_last:

@@ -643,7 +643,7 @@ def enqueue_home(library,project,lease,jobs,revision,model,intent,text,folder,fi
         db_prompt = prompt.encode("utf-8")[:58000].decode("utf-8", errors="ignore") + "\n\n[完整附件与脉络已挂载至本轮上下文]"
     submission=local_models.submission(chat,intent,model,db_prompt)
     import local_memory_auto
-    turn["memorySources"]=local_memory_auto.for_turn(project,lease,text,prompt,explicit)
+    turn["memorySources"]=local_memory_auto.for_turn(project,lease,text,prompt,explicit,library=library)
     if core_options is not None:
         turn["options"]=core_options
     if response_style:

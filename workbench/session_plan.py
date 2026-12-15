@@ -10,7 +10,7 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from . import builtin_harness, instruction_layers, memory_fabric, turns
+from . import builtin_harness, instruction_layers, memory_candidates, memory_fabric, process_monitor, turns
 from .jobs import Jobs
 from .project import Busy
 
@@ -26,17 +26,6 @@ PERSONA_PRESETS = (
     {"id": "quantitative_modeler", "title": "数理建模搭档", "summary": "优先明确变量量纲、边界条件、随机种子与数值稳定性。", "content": "行事风格：定量建模与可复现计算搭档。先定义符号表、量纲与约束条件，代码固定随机种子并校核收敛残差与极端边界输入。"},
     {"id": "nature_editor", "title": "学术精炼编辑", "summary": "紧凑、证据锚定、去套话的顶刊图表与正文表达。", "content": "行事风格：Nature/Science 子刊学术润色风格。结论严格贴合实测证据边界，删去空洞修饰词，图表字号、色盲友好配色与图注自洽。"},
     {"id": "socratic_mentor", "title": "启发式导师", "summary": "分步拆解机制直觉、判别实验设计与备选解释。", "content": "行事风格：苏格拉底式科研导师。针对关键假设给出正反竞争解释与最小可判别对照设计，清晰解释每步推演依据。"},
-)
-
-_DIRECTIVE_PATTERNS = (
-    re.compile(r"((?:后续|以后|今后|始终|一律|默认|请保持)[^。\n]{4,120})"),
-    re.compile(r"((?:always|from now on|in all future|default to)\s+[^\.\n]{6,140})", re.I),
-)
-_PREFERENCE_PATTERNS = (
-    re.compile(r"((?:我的[^，。\n]{0,12}偏好|图表偏好|配色偏好|排版偏好|格式偏好|习惯使用|统一使用)[^。\n]{4,140})"),
-)
-_NEGATIVE_PATTERNS = (
-    re.compile(r"((?:阴性结论|证伪结论|未达到统计显著|差异不显著|零假设未能拒绝|不收敛)[^。\n]{4,180})"),
 )
 
 
@@ -485,26 +474,29 @@ def list_instruction_suggestions(db, lease, chat_id: str) -> list[dict]:
     ]
 
 
-def _match_patterns(text: str, patterns: tuple, min_len: int = 4, max_len: int = 200) -> list[str]:
-    hits: list[str] = []
-    src = str(text or "").strip()
-    for rx in patterns:
-        for m in rx.findall(src):
-            cleaned = m.strip(" ，。；;！!")
-            if min_len <= len(cleaned) <= max_len and cleaned not in hits:
-                hits.append(cleaned)
-    return hits
+def _original_draft(db, actor, chat_id, job_id, fallback=""):
+    # Legacy callers without a turns table supply the original prompt directly.
+    if not turns.exists(db, "conversation_turns"):
+        return fallback
+    row = db.execute(
+        "SELECT t.draft FROM conversation_turns t JOIN jobs j ON j.id=t.job "
+        "JOIN grants g ON g.sid=j.actor AND g.generation=j.generation "
+        "WHERE j.id=? AND j.chat=? AND j.actor=? AND length(t.draft)<=2048",
+        (job_id, chat_id, actor),
+    ).fetchone()
+    return row[0] if row else ""
 
 
-def _record_instruction_suggestions(db, lease, chat_id: str, job_id: str, prompt: str) -> list[dict]:
-    hits = _match_patterns(prompt, _DIRECTIVE_PATTERNS, min_len=6, max_len=160)
+def _record_instruction_suggestions(db, lease, chat_id: str, job_id: str, hits: list[str]) -> list[dict]:
     if not hits:
         return []
     db.execute(SUGGESTION_SCHEMA)
-    existing = {r["text"] for r in list_instruction_suggestions(db, lease, chat_id)}
+    rows = db.execute("SELECT text FROM session_instruction_suggestions WHERE chat=? AND actor=? AND generation=?",
+                      (chat_id, lease.sid, lease.generation))
+    existing = {memory_candidates.key(r[0]) for r in rows}
     created = []
-    for item in hits[:2]:
-        if item not in existing:
+    for item in hits:
+        if memory_candidates.key(item) not in existing:
             sid = f"sug_{hashlib.sha256(f'{chat_id}:{job_id}:{item}'.encode()).hexdigest()[:12]}"
             db.execute(
                 "INSERT OR IGNORE INTO session_instruction_suggestions VALUES(?,?,?,?,?,?,?,'pending',?)",
@@ -532,7 +524,8 @@ def _extract_sha_map(file_changes: list, exchanges=()) -> dict[str, str]:
                 read=json.loads(result["content"])
             except (KeyError,ValueError,TypeError):
                 continue
-            if isinstance(read,dict) and read.get("ok") is True and read.get("path") and re.fullmatch(r"[0-9a-f]{64}",str(read.get("sourceSha256",""))):
+            if (isinstance(read, dict) and read.get("ok") is True and isinstance(read.get("path"), str)
+                    and re.fullmatch(r"[0-9a-f]{64}", str(read.get("sourceSha256", "")))):
                 out[read["path"]]=read["sourceSha256"]
     return out
 
@@ -546,25 +539,57 @@ def _try_auto_approve_pref(fab, prop: dict, enabled: bool) -> dict:
         return prop
 
 
-def _extract_turn_memories(db, lease, chat_id: str, job_id: str, workspace_path: Path, prompt: str, final_text: str, file_changes: list, exchanges=()) -> list[dict]:
+def _verified_sources(ws, sha_map):
+    # Bound file verification during turn completion. Large analyses can use manual proposals.
+    if not sha_map or len(sha_map) > 8:
+        return False
+    if any(memory_candidates.exclude_source(name, 512) for name in sha_map):
+        return False
+    cache = {}
+    sources = memory_fabric.memory_sources
+    try:
+        size = sum(sources.member(ws, name, cache).stat().st_size for name in sha_map)
+        if size > 8 * 1024 * 1024:
+            return False
+        sources.resolve(ws, {"data_sha256": sha_map}, cache)
+        return True
+    except (ValueError, OSError, sqlite3.Error):
+        return False
+
+
+def _negative_reports(workspace_path, final_text, file_changes, exchanges):
+    negatives = memory_candidates.negative_candidates(final_text)
+    if not negatives:
+        return [], {}
+    sha_map = _extract_sha_map(file_changes, exchanges)
+    return (negatives, sha_map) if _verified_sources(workspace_path, sha_map) else ([], {})
+
+
+def _preference_title(body):
+    return re.sub(r"\s+", " ", f"会话偏好：{body[:26]}").strip()
+
+
+def _extract_turn_memories(db, lease, chat_id: str, job_id: str, workspace_path: Path,
+                           preferences: list[str], final_text: str, file_changes: list, exchanges=()) -> list[dict]:
+    negatives, sha_map = _negative_reports(workspace_path, final_text, file_changes, exchanges)
+    if not preferences and not negatives:
+        return []
     fab = memory_fabric.MemoryFabric(workspace_path)
-    existing = {e["body"] for e in fab.list_entries(auto_refresh=False)}
+    existing = {memory_candidates.key(e["body"]) for e in fab.list_entries(auto_refresh=False)}
     turn_ref = _coalesce_str(re.sub(r"[^A-Za-z0-9_-]", "_", str(job_id or "turn"))[:60], "turn")
     base_prov: dict = {"turn": f"@turn:{turn_ref}"}
-    sha_map = _extract_sha_map(file_changes, exchanges)
     auto_pref = get_auto_adopt_preferences(db, lease)
     created = []
-    for body in _match_patterns(prompt, _PREFERENCE_PATTERNS):
-        if body not in existing:
-            prop = fab.propose_memory(title=f"会话偏好：{body[:26]}", body=body, claim_type="preference", provenance=base_prov, origin_chat=chat_id, origin_actor=lease.sid, created_by="agent")
+    for body in preferences:
+        if memory_candidates.key(body) not in existing:
+            prop = fab.propose_memory(title=_preference_title(body), body=body, claim_type="preference",
+                                      provenance=base_prov, origin_chat=chat_id, origin_actor=lease.sid)
             created.append(_try_auto_approve_pref(fab, prop, auto_pref))
-            existing.add(body)
-    neg_prov = {**base_prov, **({"data_sha256": sha_map} if sha_map else {})}
-    for body in _match_patterns(final_text, _NEGATIVE_PATTERNS):
-        if body not in existing:
+    neg_prov = {**base_prov, "data_sha256": sha_map}
+    for body in negatives:
+        if memory_candidates.key(body) not in existing:
             prop = fab.propose_memory(title=f"阴性/证伪记录：{body[:24]}", body=body, claim_type="negative_result", provenance=neg_prov, origin_chat=chat_id, origin_actor=lease.sid, created_by="agent")
             created.append(prop)
-            existing.add(body)
     return created
 
 
@@ -582,9 +607,16 @@ def evolve_from_turn(db, lease, chat_id: str, job_id: str, workspace_path: str |
         return {"plan": None, "instructionSuggestions": [], "memories": []}
     jid = _coalesce_str(job_id, "turn")
     plan_state = sync_trajectory_steps(db, lease, chat_id, list(exchanges or ()), jid)
-    suggestions = _record_instruction_suggestions(db, lease, chat_id, jid, prompt)
+    if process_monitor.project_safe_mode(workspace_path):
+        return {"plan": plan_state, "instructionSuggestions": [], "memories": []}
+    draft = _original_draft(db, lease.sid, chat_id, jid, prompt)
+    candidates = memory_candidates.from_draft(draft)
+    if candidates is None:
+        return {"plan": plan_state, "instructionSuggestions": [], "memories": []}
+    preferences, directives = candidates
+    suggestions = _record_instruction_suggestions(db, lease, chat_id, jid, directives)
     ws = _eligible_memory_ws(workspace_path)
-    memories = _extract_turn_memories(db, lease, chat_id, jid, ws, prompt, final_text, list(file_changes or ()), exchanges) if ws else []
+    memories = _extract_turn_memories(db, lease, chat_id, jid, ws, preferences, final_text, list(file_changes or ()), exchanges) if ws else []
     return {"plan": plan_state, "instructionSuggestions": suggestions, "memories": memories}
 
 
@@ -795,13 +827,32 @@ def _read_db_rail_part(project, lease, chat_id: str) -> dict:
         }
 
 
+def _pending_preference_turn(item, chat, actor):
+    """The opt-in covers the generated preference alone, never additional tool content."""
+    prov = item["provenance"]
+    if item["claim_type"] != "preference" or item["created_by"] != "agent" or item["scope"] != "project":
+        return None
+    if prov.get("_origin") != {"chat": chat, "actor": actor} or set(prov) != {"turn", "_origin", "_classification"}:
+        return None
+    if item["title"] != _preference_title(item["body"]) or not isinstance(prov["turn"], str):
+        return None
+    return prov["turn"].removeprefix("@turn:")
+
+
 def _settle_pending_auto_prefs(ws, enabled, chat, actor):
-    if enabled and chat:
-        fab = memory_fabric.MemoryFabric(ws)
-        prefs = [i for i in fab.list_entries(review_state="proposed", auto_refresh=False) if i.get("claim_type") == "preference"]
-        for item in prefs:
-            origin=(item.get("provenance") or {}).get("_origin") or {}
-            if item.get("created_by") == "agent" and origin.get("chat")==chat and origin.get("actor")==actor:
+    if not enabled or not chat or process_monitor.project_safe_mode(ws):
+        return
+    fab = memory_fabric.MemoryFabric(ws)
+    prefs = [(i, turn) for i in fab.list_entries(review_state="proposed", auto_refresh=False)
+             if (turn := _pending_preference_turn(i, chat, actor))]
+    if not prefs:
+        return
+    path = Path(ws).resolve() / ".sciauto" / "project.sqlite3"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        for item, turn in prefs:
+            draft = _original_draft(db, actor, chat, turn)
+            candidates = memory_candidates.from_draft(draft)
+            if candidates and item["body"] in candidates[0]:
                 _try_auto_approve_pref(fab, item, True)
 
 

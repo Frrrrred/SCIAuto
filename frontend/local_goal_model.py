@@ -1,11 +1,30 @@
 """Run exactly one budgeted planning inference through the existing verified transport."""
+from contextlib import contextmanager
+
 from sciauto.messages import Round
-from workbench import goal_plan, wire
+from workbench import goal_plan, tool_permissions, wire
 from workbench.models import process_key, ChoiceError
 from local_goal_store import event
 
 MAX_REQUESTS = 12
 ELASTIC_MAX_REQUESTS = 128
+
+
+class DelegatedRun:
+    """Bind every child read and wire write to its live tool ticket and invocation."""
+    def __init__(self, guarded, call_id):
+        run = guarded.run
+        self.project, self.lease = run.project, run.lease
+        self.chat, self.identity = run.chat, run.identity
+        self.guarded, self.call_id = guarded, call_id
+        self.send_started = False
+
+    @contextmanager
+    def edit(self, *, owned):
+        with self.guarded.edit(owned=owned) as state:
+            if state.get("toolInflight") != self.call_id:
+                raise tool_permissions.ToolDenied("目标工具调用状态已变更")
+            yield state
 
 
 def planning_body(state):
@@ -37,6 +56,8 @@ def observe(library, run):
 
 
 def dispatch(run, send, child=None):
+    if child and not isinstance(run, DelegatedRun):
+        raise tool_permissions.ToolDenied("子请求未绑定委派授权")
     with run.edit(owned=True) as state:
         if child:
             state.setdefault("subInflight",[]).append(child)
@@ -44,6 +65,8 @@ def dispatch(run, send, child=None):
             state["inflight"] = True
     # The durable mark precedes the write. Recheck grant while holding the write lock.
     with run.edit(owned=True):
+        if child:
+            run.send_started = True
         send()
 
 

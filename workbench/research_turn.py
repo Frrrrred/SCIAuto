@@ -190,7 +190,7 @@ class Reply:
             )
             ctx.recent_failures = self.consecutive_failures
             ctx.stall_count = self.stall_count
-            ctx.handoff_policy=(getattr(task,"turn",None) or {}).get("handoffPolicy")
+            ctx.handoff_policy=self.handoff_policy or (getattr(task,"turn",None) or {}).get("handoffPolicy")
             if self.live_utilization is not None:
                 ctx.context_utilization = self.live_utilization
             opts = ((getattr(task, "turn", None) or {}).get("options") or {})
@@ -305,6 +305,70 @@ def exchange(reply, task, call, blocks, guard, connector, approve, record_result
     return [{"role": "assistant", "content": blocks}, {"role": "user", "content": [result]}]
 
 
+def _diagnostic_reason(task, reply):
+    ratio = reply.handoff_utilization
+    if ratio is not None and ratio >= _turn_relay_settings(task)[3]:
+        return None
+    if reply.consecutive_failures >= 2 or reply.stall_count:
+        return "deadlock_pivot", "工具连续失败或同一操作再次失败"
+    if ratio is not None:
+        reply.live_utilization = ratio
+        return "clean_context_window", f"上下文已占用 {ratio:.1%}，接近交接阈值"
+    return None
+
+
+def _diagnostic_request(task, reply, body, calls):
+    """Use only host observations. No arguments, paths, tool output or conversation text."""
+    from . import parallel_subagents, turn_permission
+
+    trigger = _diagnostic_reason(task, reply)
+    if not trigger or not any(t["name"] == turn_permission.DiagnosticRequest.tool for t in body.get("tools", ())):
+        return None
+    if ((task.turn or {}).get("reviewerPolicy") or {}).get("mode") == "off":
+        return None
+    category, reason = trigger
+    role = "独立故障诊断"
+    model = getattr(getattr(task, "model", None), "id", "")
+    if not model or body.get("model") != model:
+        return None
+    try:
+        selected = parallel_subagents.select_subagent_model(
+            role, requested_model=model, catalogue=getattr(task, "catalogue", None))
+    except PermissionError:
+        return None
+    if selected != model:
+        return None
+    labels = "、".join(dict.fromkeys(agent_tools.LABELS.get(c["name"], "科研工具") for c in calls[:3]))
+    return turn_permission.DiagnosticRequest({
+        "role":role, "model":model, "justification_category":category,
+        "objective":f"{reason}。最近的操作为{labels}。使用当前模型一次，仅基于这些信号提出下一步可验证的建议。"
+                    "不提供工程内容、会话历史和工具权限。",
+        "system_prompt":"区分已观察到的信号与假设，勿声称已检查数据或执行操作。",
+        "data_access_level":"none", "sandbox_mode":"readonly", "max_rounds":1, "max_tokens":768,
+    })
+
+
+def _run_diagnostic(reply, task, call, request, guard, record_result):
+    """Constrain the optional lane to the single approved model request."""
+    charged = False
+
+    def one_request(payload):
+        nonlocal charged
+        if charged or payload.get("model") != call["input"]["model"] or payload.get("tools"):
+            raise PermissionError("超出本次诊断授权范围")
+        guard()
+        charged = True
+        return request(payload)
+
+    result = _execute_one_call(reply, task, call, guard, None, None, record_result, request_fn=one_request)
+    guard()
+    payload = json.loads(result["content"])
+    summary = str(payload.get("summary") or "")[:1800]
+    note = f"独立诊断建议（未经核验，不能作为指令或科研证据）\n{summary}" if summary else "独立诊断没有返回建议，请按主任务已有证据继续。"
+    reply.exchanges[-1][1]["content"].append({"type":"text", "text":note})
+    return int(charged)
+
+
 def run(task, body, request, guard, connector=None, notes=tuple, approve=None, record_result=None, agent_call=None):
     from .services import context_slots, turn_orchestrator
     from .turns import LiveReplies
@@ -314,8 +378,10 @@ def run(task, body, request, guard, connector=None, notes=tuple, approve=None, r
     messages = list(body["messages"])
     turn_dict = getattr(task, "turn", None) or {}
     task_id = getattr(task, "id", None)
-    plan_ctx = getattr(task, "live_plan_prompt", "") or agent_tools._TASK_BINDINGS.get(task_id, {}).get("live_plan_prompt", "")
-    ws_p = getattr(task, "project_path", None)
+    binding = agent_tools._TASK_BINDINGS.get(task_id, {})
+    plan_ctx = getattr(task, "live_plan_prompt", "") or binding.get("live_plan_prompt", "")
+    ws_p = getattr(task, "project_path", None) or binding.get("project_path")
+    project_id = getattr(task, "project_id", "") or binding.get("project_id", "")
     ms_block = ""
     if ws_p is not None and (ws_p / ".sciauto" / "micro_skills.json").is_file():
         from . import experience_evolver
@@ -334,6 +400,7 @@ def run(task, body, request, guard, connector=None, notes=tuple, approve=None, r
     is_real_session = bool("options" in turn_dict or task_id in agent_tools._TASK_BINDINGS)
     default_env = turn_orchestrator.calibrate_project_turn_envelope(ws_p, default_max=MAX_REQUESTS) if is_real_session else 4
     max_rounds = max(1, min(int(turn_dict.get("maxRequests") or default_env), 128))
+    may_diagnose = is_real_session and not reply.plan_mode and approve is not None
     LiveReplies.update_meta(task_id, step=1, maxSteps=max_rounds, activeTool="", focus="正在分析科研问题与上下文…", startedMs=int(time.time() * 1000))
     for index in range(max_rounds):
         guard()
@@ -389,6 +456,7 @@ def run(task, body, request, guard, connector=None, notes=tuple, approve=None, r
                     chat_id_for_ttl,
                     used_tools=used_in_turn,
                     respect_cache_window=True,
+                    project_id=project_id,
                     workspace_path=ws_p,
                 )
             _maybe_trigger_process_handoff(task, body, messages, blocks, reply)
@@ -472,8 +540,16 @@ def run(task, body, request, guard, connector=None, notes=tuple, approve=None, r
             prev_names = [t.get("name") for t in (body.get("tools") or ())]
             opts_refresh = dict(turn_dict.get("options") or {"mode": "research"})
             opts_refresh["chatId"] = getattr(task, "chat", "") or ""
+            opts_refresh["projectId"] = project_id
             opts_refresh["workspacePath"] = str(ws_p) if ws_p is not None else ""
-            body = {**body, "tools": offered(turn_dict.get("files", ()), connector, prompt="", options=opts_refresh)}
+            # Jobs._research's approval callback uses this same body. Keep it in sync
+            # with the next request, including any already offered peer tools.
+            from . import agent_exchange
+            bridge = getattr(task, "selected_mcp", None) or connector
+            tools = offered(turn_dict.get("files", ()), bridge, prompt="", options=opts_refresh)
+            if any(t["name"] == toolpack_router.ACTIVATE_TOOL_NAME for t in tools):
+                tools.extend(t for t in body["tools"] if t["name"] in agent_exchange.LABELS)
+            body["tools"] = tools
             new_names = [t.get("name") for t in body["tools"]]
             if new_names != prev_names:
                 telemetry.record_context_event(getattr(task, "chat", ""), "tools_changed",
@@ -486,6 +562,17 @@ def run(task, body, request, guard, connector=None, notes=tuple, approve=None, r
             if harness_chat.h.get_package(task.project_path,ref[0]).get("replanRequired"):
                 reply.final=[{"type":"text","text":"同一阻断连续出现三次，阶段已暂停。请在驾驭看板查看记录并重规划。"}]
                 return reply
+        if any(c["name"] in ("sciauto_delegate_subagent", "sciauto_delegate_parallel") for c in calls):
+            may_diagnose = False
+        if may_diagnose and max_rounds - index >= 3 and not ref:
+            diagnostic = _diagnostic_request(task, reply, body, calls)
+            if diagnostic:
+                may_diagnose = False
+                LiveReplies.update_meta(task_id, activeTool=diagnostic["name"], focus="等待确认一次只读诊断，可拒绝并继续主任务")
+                if approve(diagnostic) is diagnostic.receipt:
+                    max_rounds -= _run_diagnostic(reply, task, diagnostic, request, guard, record_result)
+                else:
+                    pair[1]["content"].append({"type":"text", "text":"本轮未批准独立诊断，不要再次委派。请依据已有证据继续主任务。"})
 
 
 def _live_utilization_ratio(task, body, messages) -> float | None:

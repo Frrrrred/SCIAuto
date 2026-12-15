@@ -158,11 +158,15 @@ def get(db,who,key,now=None):
     return effective(row,now)
 
 
+def request_key(who, job, action):
+    return uuid5(NAMESPACE_URL,json.dumps([*who,job,action],ensure_ascii=False)).hex
+
+
 def request(db,who,job,action,tool,args,now=None):
     schema(db)
     pref=policy(db,who,tool)
     raw=json.dumps(args,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
-    key=uuid5(NAMESPACE_URL,json.dumps([*who,job,action],ensure_ascii=False)).hex
+    key=request_key(who, job, action)
     status={"project":"allowed","allow":"allowed","ask":"pending","deny":"denied"}[pref["mode"]]
     end=(time() if now is None else now)+WAIT
     cur=db.execute("INSERT OR IGNORE INTO tool_requests VALUES(?,?,?,?,?,?,?,?,?,?)",

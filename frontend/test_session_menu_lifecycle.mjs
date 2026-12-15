@@ -21,6 +21,7 @@ const shims={
     }
   `,
   "./sciauto-tool-permissions.js":"export const resolveEffectivePreset=data=>data.preset",
+  "./sciauto-command-card.js":"export const CommandCard=()=>null,locateCommand=()=>null",
 };
 const aliases={"./sciauto-use-read.js":"./ui/use-read.js","./sciauto-prose-craft.js":"./ui/prose-craft.js",
   "./sciauto-icons.js":"./ui/icons.js","./sciauto-button-primitive.js":"./open_shell/button-primitive.js",
@@ -30,7 +31,9 @@ const hooks=registerHooks({resolve(id,ctx,next){
   if(shims[id])return {url:"data:text/javascript,"+encodeURIComponent(shims[id]),shortCircuit:true};
   return next(id,ctx);
 }});
-const {SessionMenu}=await import("./ui/session-menu.in.js").finally(()=>hooks.deregister());
+const [{SessionMenu},{GoalCard}]=await Promise.all([
+  import("./ui/session-menu.in.js"),import("./ui/goals.js"),
+]).finally(()=>hooks.deregister());
 
 const items=[{id:"a",label:"Primary",window:120000},{id:"b",label:"Reviewer"}];
 async function restored(t, request, settings={}) {
@@ -131,6 +134,61 @@ test("the official default channel keeps three team roles distinct without expos
   assert.deepEqual(choices,[[analyst,""],[analyst,reviewer]]);
 });
 
+test("automatic dispatch distinguishes roles, separate contexts and permission checks",async t=>{
+  const ui=await dock(t,{agentMode:"multi",catalogReady:true,onSelectTeam(){}});
+  const note=ui.find("data-team-policy","auto");
+  assert.match(note.textContent,/明确.*并行.*两.*独立/);
+  assert.match(note.textContent,/同一主模型.*上下文/);
+  assert.match(note.textContent,/权限.*额外.*2 次/);
+  assert.match(note.textContent,/不能读取工程文件/);
+  assert.match(note.textContent,/次数.*费用.*不自动分派/);
+});
+
+test("restored goal cards show both budgets even when only a child has run",async t=>{
+  const {root,box}=mount(t);
+  const goal={id:"g",objective:"核查",requests:0,status:"failed",events:[],outputs:{},tasks:{}};
+  async function draw(extra){
+    root.render(h(GoalCard,{goal:{...goal,...extra},session:{project:"p",id:"chat"}}));
+    await tick();
+    return box.textContent;
+  }
+  const team={automatic:true,sameModel:true,reason:"两路只读目标"};
+  const text=await draw({reviewRequests:1,team});
+  assert.match(text,/执行失败.*主任务已占用 0 次请求.*子任务已占用 1 次请求/);
+  assert.match(text,/自动分派.*同一模型.*上下文.*两路只读目标/);
+  assert.doesNotMatch(text,/独立验证|已完成/);
+  assert.match(await draw({}),/执行失败.*0 次模型请求/);
+});
+
+test("planned parallel roles and observed request budgets remain distinct from completed results",async t=>{
+  const [{ConversationWorkspace}]=await loadShell("workspaces/conversation-workspace.js");
+  const {root,box}=mount(t);
+  const goal={id:"goal",objective:"审查科研结果",requests:0,reviewRequests:0,status:"running",
+    team:{lead:"主模型",automatic:true,sameModel:true,reason:"核查两项独立证据",members:[
+      {role:"方法审查",model:"a",label:"研究助手"},{role:"图件审查",model:"a",label:"研究助手"}],opinions:[]}};
+  async function draw(){
+    root.render(h(ConversationWorkspace,{activeProject:{id:"p"},session:{project:"p",id:"chat",messages:[]},goals:[goal]}));
+    await tick();
+    return box.textContent;
+  }
+  const before=await draw();
+  assert.match(before,/自动分派.*同一模型.*上下文/);
+  assert.match(before,/核查两项独立证据/);
+  assert.match(before,/方法审查.*研究助手.*图件审查.*研究助手/);
+  assert.match(before,/子任务已占用 0 次请求/);
+  assert.doesNotMatch(before,/独立验证|已完成|已调用|综合意见/);
+  goal.status="failed";goal.reviewRequests=1;
+  assert.match(await draw(),/子任务已占用 1 次请求/);
+  assert.doesNotMatch(box.textContent,/已完成|综合意见/);
+  goal.status="complete";goal.reviewRequests=2;goal.requests=1;
+  goal.team.summary="已汇总两份意见";
+  goal.team.opinions=goal.team.members.map(m=>({...m,summary:"建议进一步核查"}));
+  const complete=await draw();
+  assert.match(complete,/主任务已占用 1 次请求.*子任务已占用 2 次请求/);
+  assert.match(complete,/已汇总两份意见/);
+  assert.equal(complete.match(/方法审查/g).length,1);
+});
+
 test("team opinions and the synthesis are visible in the conversation",async t=>{
   const [{ConversationWorkspace}]=await loadShell("workspaces/conversation-workspace.js");
   const {root,box}=mount(t);
@@ -151,6 +209,17 @@ test("open composer excludes its primary from reviewers and closes options on se
   assert.equal(ui.find("data-composer-popover","session-options"),undefined);
 });
 
+test("a stale reviewer remains unselected until explicitly cleared, including a single-model catalogue",async t=>{
+  const selections=[];
+  for(const available of [items,items.slice(0,1)]){
+    const ui=await dock(t,{catalog:{items:available},reviewerModel:"retired",onChangeReviewer:id=>selections.push(id)});
+    const reset=ui.find("data-session-opt-reviewer","");
+    assert.equal(reset.attrs["data-active"],"false");
+    reset.fire("click");await tick();
+  }
+  assert.deepEqual(selections,["",""]);
+});
+
 test("fixed effort is respected when only the model row carries the capability",async t=>{
   const ui=await dock(t,{catalog:{items:[{id:"a",supportsEffort:false}]}});
   assert.equal(ui.find("data-session-opt-effort","default").attrs["data-active"],"true");
@@ -164,8 +233,10 @@ test("read-only sessions cannot change agent, reviewer, effort or tool policy",a
 });
 
 const [{saveSessionOptions,resolveReviewerModel}]=await loadShell("api/turn-submit.js");
-test("an independent reviewer never silently resolves to the primary model",()=>{
-  assert.equal(resolveReviewerModel("a",{items},"a","dual"),"b");
+test("dual pairing is suggested only when the user has not chosen any reviewer",()=>{
+  assert.equal(resolveReviewerModel("a",{items},"","dual"),"b");
+  assert.equal(resolveReviewerModel("a",{items},"a","dual"),null);
+  assert.equal(resolveReviewerModel("a",{items},"retired","dual"),null);
   assert.equal(resolveReviewerModel("a",{items:[items[0]]},"a","dual"),null);
   assert.equal(resolveReviewerModel("a",{items},"","single"),null);
 });

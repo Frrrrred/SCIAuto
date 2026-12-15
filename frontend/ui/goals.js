@@ -89,7 +89,12 @@ export function GoalCard({goal,session,canWrite,request}){
   }
   return h("article",{"aria-label":"目标执行记录","data-goal":goal.id,className:"rounded-xl border p-4 text-sm"},
     h("header",{className:"font-medium"},goal.objective),
-    h("p",{role:"status"},(labels[goal.status]||goal.status)+" · "+goal.requests+" 次模型请求"),
+    h("p",{role:"status"},labels[goal.status]||goal.status," · ",
+      Number.isInteger(goal.reviewRequests) && (goal.team || goal.reviewRequests>0)
+        ? "主任务已占用 "+goal.requests+" 次请求 · 子任务已占用 "+goal.reviewRequests+" 次请求"
+        : goal.requests+" 次模型请求"),
+    goal.team?.automatic&&h("p",{className:"text-xs text-muted-foreground"},"自动分派",
+      goal.team.sameModel&&" · 同一模型，使用不同上下文",goal.team.reason&&" · "+goal.team.reason),
     hasTasks&&(React.Suspense?h(React.Suspense,{fallback:null},h(DagTopologyGraph,{goal,topology:updated?.goal===goal?updated.topology:goal.topology,writable:canWrite,onNodeAction:handleNodeAction})):h(DagTopologyGraph,{goal,topology:updated?.goal===goal?updated.topology:goal.topology,writable:canWrite,onNodeAction:handleNodeAction})),
     inspectedNode&&h("pre",{"aria-label":"节点检视摘要",className:"my-2 max-h-36 overflow-auto rounded-lg border bg-muted/30 p-2 font-mono text-xs whitespace-pre-wrap"},JSON.stringify(inspectedNode,null,2)),
     h("ol",{className:"my-3 space-y-2"},goal.events.map(row=>h("li",{key:row.sequence,"data-event":row.kind},

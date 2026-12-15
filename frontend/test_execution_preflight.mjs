@@ -23,6 +23,40 @@ test("routine or blocked drafts have no extra prompt",async t=>{
   assert.equal(await dock(t,{draft:"",permPreset:"sandbox_auto"}),undefined);
 });
 
+test("automatic goal previews disclose the two possible requests, route and permissions",async t=>{
+  for(const props of [{draft:"/goal 请并行核查实验方法和绘图结果"},{agentMode:"multi"},
+    {agentMode:"dual",draft:" /GOAL 并行检查数据与图件"}]){
+    const preview=await dock(t,props);
+    assert.match(preview,/权限.*同一主模型.*额外.*2 次/);
+    assert.doesNotMatch(preview,/Reviewer|独立审校/);
+  }
+  const explicit=await dock(t,{draft:"/goal 请并行核查实验方法和绘图结果",agentMode:"dual",reviewerModel:"b"});
+  assert.match(explicit,/Reviewer.*额外.*2 次/);
+  assert.doesNotMatch(explicit,/同一主模型/);
+  const selected=await dock(t,{agentMode:"multi",teamSelection:{analyst:"a",review:"b"},reviewerModel:"b"});
+  assert.match(selected,/并行分析 Primary.*审校 Reviewer.*额外.*2 次/);
+  assert.doesNotMatch(selected,/按需分派/);
+  assert.doesNotMatch(await dock(t,{draft:"/plan 先审后做",agentMode:"multi"})||"",/额外/);
+});
+
+test("stale reviewers are never previewed as automatic pairing or same-model delegation",async t=>{
+  for(const draft of ["核对方法","/goal 并行核查数据和绘图结果"]){
+    for(const reviewerModel of ["retired","b"]){
+      const preview=await dock(t,{draft,agentMode:"dual",reviewerModel,reviewerSelection:{model:reviewerModel,version:"old"}});
+      assert.match(preview,/审校模型.*重新选择/);
+      assert.doesNotMatch(preview,/额外|同一主模型|Reviewer/);
+    }
+  }
+});
+
+test("a disabled session reviewer suppresses automatic dispatch warnings unless explicitly overridden",async t=>{
+  const props={draft:"/goal 并行核查数据和绘图结果",reviewDisabled:true};
+  const inactive=await dock(t,props);
+  assert.match(inactive,/审校已关闭.*不自动分派/);
+  assert.doesNotMatch(inactive,/额外|同一主模型/);
+  assert.match(await dock(t,{...props,agentMode:"dual",reviewerModel:"b"}),/Reviewer.*额外.*2 次/);
+});
+
 test("official attachment preview names only the content to be sent and never includes filenames",async t=>{
   const id="ccs-via-official--gpt-demo";
   const model={sessionModel:id,catalog:{items:[{id}]}};

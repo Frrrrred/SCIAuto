@@ -7,6 +7,24 @@ from . import tool_permissions as permits
 from . import tool_events, slurm_observations
 
 
+class DiagnosticRequest(dict):
+    """Host-owned one-shot action. Ordinary model JSON cannot opt out of job cancellation."""
+    action = "sciauto-host-diagnostic"
+    tool = "sciauto_delegate_subagent"
+
+    def __init__(self, spec):
+        super().__init__(id=self.action, name=self.tool, input=spec)
+        # Per-request identity, never serialized into tool arguments or model JSON.
+        self.receipt = object()
+
+
+def _optional_diagnostic(call):
+    host = isinstance(call, DiagnosticRequest)
+    if host != (call["id"] == DiagnosticRequest.action) or (host and call["name"] != DiagnosticRequest.tool):
+        raise permits.ToolDenied("诊断审批标识仅供宿主使用")
+    return host
+
+
 def _trusted_host_consent(task) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     """Read human consent and registered Slurm job IDs ONLY from host-controlled task attributes."""
     src = getattr(task, "host_consent_source", None)
@@ -19,6 +37,7 @@ def _trusted_host_consent(task) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
 
 
 def once(jobs, task, call):
+    diagnostic = _optional_diagnostic(call)
     who = permits.scope(task.chat, task.lease)
     jobs.live.check()
     raw_path = getattr(jobs.project, "path", None)
@@ -55,7 +74,7 @@ def once(jobs, task, call):
                 permits._patch_request_row(db_target or db, str(row["id"]), status="denied", revision=new_rev)
             deny_reason = cascade["reason"]
             status = "denied"
-        elif cascade["decision"] == "ask":
+        elif diagnostic or cascade["decision"] == "ask":
             if row["status"] == "allowed" and int(row["revision"]) == 0:
                 # Only downgrade the initial auto-generated request; preserve human answer(..., 'allow') where revision >= 1!
                 db.execute("UPDATE tool_requests SET status='pending',revision=1 WHERE id=?", (row["id"],))
@@ -100,12 +119,13 @@ def once(jobs, task, call):
                     permits.start(db, who, row["id"])
                 status = row["status"]
 
-    if deny_reason:
+    if deny_reason and not diagnostic:
         raise permits.ToolDenied(deny_reason)
     return status
 
 
 def wait(jobs, task, call, body):
+    diagnostic = _optional_diagnostic(call)
     with jobs.project.transaction(write=True) as db:
         jobs._check(db, task)
         tool_events.requested(db, task.id, call)
@@ -115,14 +135,34 @@ def wait(jobs, task, call, body):
     while status == "pending":
         sleep(.15)
         status = once(jobs,task,call)
+    if diagnostic and status in ("denied", "expired"):
+        with jobs.project.transaction(write=True) as db:
+            jobs._check(db, task)
+            if status == "expired":
+                # effective() computes expiration without persisting it. Otherwise
+                # settling the main task would mark the unanswered request done.
+                scope = permits.scope(task.chat, task.lease)
+                key = permits.request_key(scope, task.id, call["id"])
+                changed = db.execute("UPDATE tool_requests SET status='expired' WHERE id=? AND status='pending'", (key,))
+                if changed.rowcount:
+                    permits._patch_request_row(db, key, status="expired")
+            tool_events.finish(db, task.id, "result", "未获准执行可选诊断，继续主任务。", call["id"])
+        return False
     if status != "allowed":
         raise permits.ToolDenied("本次工具操作未获授权")
+    if diagnostic:
+        return call.receipt
 
 
 def validate(db,job):
     if not permits.exists(db,permits.REQUEST):return
-    denied=db.execute("SELECT 1 FROM tool_requests WHERE job=? AND status IN ('revoked','denied','expired','stopped') LIMIT 1",(job,)).fetchone()
-    if denied:raise permits.ToolDenied("工具授权已撤回或拒绝")
+    denied = db.execute("""SELECT id,chat,actor,generation,tool,status FROM tool_requests
+                         WHERE job=? AND status IN ('revoked','denied','expired','stopped')""", (job,))
+    for key, chat, actor, generation, tool, status in denied:
+        if (status in ("denied", "expired") and tool == DiagnosticRequest.tool and
+                key == permits.request_key((chat, actor, generation), job, DiagnosticRequest.action)):
+            continue
+        raise permits.ToolDenied("工具授权已撤回或拒绝")
 
 
 def settle(db,job,status):

@@ -80,11 +80,22 @@ The preview connects to CC Switch through active aggregation catalogs only. Prov
 
 Choose the lead model and open Conversation options → Multi-agent to specify an analyst and a separate reviewer. After you approve delegation, both workers receive the objective in parallel. The lead synthesizes the results. Allow at least three model calls. Check task status before retrying a failed branch.
 
+Try `/goal Review statistics and citations in parallel` in a general agent workflow. An explicit parallel request with two recognized independent topics can start two temporary roles under the current delegation permissions. Each sees only the objective and consumes one call. Both use separate contexts on the lead model unless you explicitly choose a reviewer for this task. Sequential instructions, disabled review and specialized workflows skip automatic pairing.
+
+In research conversations, repeated tool failures, stalled operations or high context use may prompt a one-time diagnostic if enough turns remain. You must approve it separately even in automatic mode. The current model receives the diagnostic category and tool labels, with no access to files, tools or chat history.
+
 **Project memory and Hindsight**
 
 Project owners can enable a running [local Hindsight service](https://github.com/hindsightai/hindsight) under Research memory → Hindsight. This integration is off by default and uses loopback only. The default port is 8888. Set `SCIAUTO_HINDSIGHT_PORT` and optionally `SCIAUTO_HINDSIGHT_API_KEY` before launching SCIAuto. Installation and startup remain under your control.
 
 Refresh to see readiness, documents, facts, pending operations and failures. Preview and confirm each approved note before indexing it. Re-indexing replaces that document in Hindsight. Recall lists only current, approved local versions. Select a result to add an `@memory` reference to the draft. Blinding and safe mode block requests. Check whether Hindsight calls external models. Disabling it or removing a local memory leaves the service copy intact.
+
+Docker Desktop installations use the paired host with management permission to reach the local service. Two separate opt-ins reset when SCIAuto restarts.
+
+- **Automatic recall** requires automatic use of the project and each note version. The service receives up to 512 characters of the current draft after credential filtering. Attachments and history are excluded. Returned identifiers rank authorized local notes, up to three notes and 8192 bytes per turn. Local search remains available during outages. Keep sensitive data out of queries.
+- **Read-only agent sharing** allows new agents with full read access in ordinary research chats to use up to two automatically selected notes matching their role and objective. Explicit mentions, sandbox copies, resumed agents and formal input reviews are excluded. Re-enabling sharing does not restore old grants.
+
+Explicit long-term preferences can become local memory candidates. Negative findings with verifiable file sources require human review. Candidates never trigger automatic writes to Hindsight.
 
 </details>
 

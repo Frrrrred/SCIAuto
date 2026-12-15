@@ -39,6 +39,21 @@ class Task:
     host_project: object = field(default=None, compare=False, repr=False)
     routing_stage: str = "locked"
     tool_offer_recorded: Event = field(default_factory=Event, compare=False, repr=False)
+    agent_memory: object = field(default=None, compare=False, repr=False)
+
+
+def _with_agent_memory(task, body, focus):
+    """Keep the optional child context out of transcripts, telemetry and resume files."""
+    grant = getattr(task, "agent_memory", None)
+    if not focus or not grant:
+        return body
+    first, *rest = body["messages"]
+    if first.get("role") != "user" or not isinstance(first.get("content"), str):
+        return body
+    text = grant(focus)
+    if not text:
+        return body
+    return {**body, "messages": [{**first, "content": first["content"] + text}, *rest]}
 
 
 def _append_official_inputs(task, body, *, index=-1):
@@ -257,6 +272,7 @@ class Jobs:
                     raise Busy("此会话已有排队、进行中或终态待确认的任务")
                 library = getattr(self, "library", None)
                 panel = (lambda **args: library.agent_notebook(self.project, lease, **args)) if library else None
+                grant = getattr(library, "agent_memory_grant", None)
                 from .toolpack_router import ProjectConnector
                 selection = (turn or {}).get("researchConnector")
                 resolve = getattr(self, "selected_mcp", None)
@@ -265,7 +281,8 @@ class Jobs:
                     self.project.check(lease)
                     return library.slurm_action(route["alias"],route["version"],self.project.id,chat,"cancel","","",route["job"],"")
                 task = Task(key,lease,chat,catalogue,model,prompt,slurm_cancel=cancel if library else None,selected_mcp=bound,user_draft=user_draft,turn=turn,panel_notebook=panel,project_path=self.project.path,host_project=self.project,
-                            routing_stage=turns.routing_stage(db, chat, model.id))
+                            routing_stage=turns.routing_stage(db, chat, model.id),
+                            agent_memory=grant(self.project,lease,turn) if grant and (turn or {}).get("memorySources") else None)
                 db.execute("""INSERT INTO jobs(id,chat,actor,generation,model,label,status,owner_pid,owner_birth)
                               VALUES(?,?,?,?,?,?,'queued',?,?)""",
                            (task.id,chat,lease.sid,lease.generation,model.id,model.display_name,*self.process))
@@ -474,6 +491,15 @@ class Jobs:
     def _stream(self,task,owner,body):
         from . import parallel_subagents
         lane=parallel_subagents.current_lane.get()
+        outgoing = _with_agent_memory(task, body, parallel_subagents.current_memory_focus.get()) if lane else body
+        def dispatch(send):
+            if outgoing is body:
+                return self._send(task, send, business=True)
+            from .event_log import get_workspace_guard_lock
+            with get_workspace_guard_lock(self.project.path):
+                if not task.agent_memory.valid():
+                    raise AccessDenied("子智能体记忆共享授权已变更")
+                return self._send(task, send, business=True)
         def check():
             self._guard(task)
             parallel_subagents.checked_lane()
@@ -495,7 +521,7 @@ class Jobs:
         from . import request_scope
         from contextlib import nullcontext
         with (request_scope.scope(self.project,task.lease,task.chat,task.id,response_model,child=lane[1]) if lane else nullcontext()):
-            answer = wire.streaming(owner,body,response_model,lambda send:self._send(task,send,business=True),
+            answer = wire.streaming(owner,outgoing,response_model,dispatch,
                                     Round() if lane else task.receipt,publish,check,usage=usage)
         # Persist the first main request with tools once, even without explicit Skills.
         # A reviewer or a later synthesis step must not replace that evidence.

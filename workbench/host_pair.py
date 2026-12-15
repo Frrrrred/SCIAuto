@@ -7,7 +7,7 @@ Includes:
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from http.client import HTTPException, HTTPResponse, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -262,30 +262,37 @@ class HostPair:
 
     @contextmanager
     def _response(self, path, data=None, *, dispatch_model=None, expect_json=False, allow_json_error=False,
-                  expected_route=""):
+                  expected_route="", send_scope=nullcontext, deadline=None):
+        def remaining(limit):
+            if deadline is None:
+                return limit
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("配对请求已超时")
+            return min(left, limit)
         self._reload_if_changed()
         if time.time() >= self.expires:
             raise PermissionError("本次宿主配对已过期")
-        if path == "/v1/host-providers" and "*" not in self.allowed:
+        if path in ("/v1/host-providers", "/v1/host-hindsight") and "*" not in self.allowed:
             raise PermissionError("当前配对仅允许使用已授权模型")
         target_host = getattr(self, "_host", "") or HOST
-        connection = HTTPSConnection(target_host, self.port, timeout=15, context=self.ctx)
+        connection = HTTPSConnection(target_host, self.port, timeout=remaining(15), context=self.ctx)
         try:
             try:
                 connection.connect()
             except ssl.SSLError:
                 connection.close()
                 self._load_from_folder()
-                connection = HTTPSConnection(target_host, self.port, timeout=15, context=self.ctx)
+                connection = HTTPSConnection(target_host, self.port, timeout=remaining(15), context=self.ctx)
                 connection.connect()
             if not hmac.compare_digest(self.pin, sha256(connection.sock.getpeercert(binary_form=True)).hexdigest()):
                 connection.close()
                 self._load_from_folder()
-                connection = HTTPSConnection(target_host, self.port, timeout=15, context=self.ctx)
+                connection = HTTPSConnection(target_host, self.port, timeout=remaining(15), context=self.ctx)
                 connection.connect()
                 if not hmac.compare_digest(self.pin, sha256(connection.sock.getpeercert(binary_form=True)).hexdigest()):
                     raise PermissionError("宿主证书与配对身份不符")
-            connection.sock.settimeout(120)
+            connection.sock.settimeout(remaining(120))
             if dispatch_model:
                 from . import telemetry
 
@@ -293,12 +300,10 @@ class HostPair:
             headers = {"Authorization": "Bearer " + self._token, "Content-Type": "application/json"}
             if expected_route:
                 headers["X-SCIAuto-Provider-Route"] = expected_route
-            connection.request(
-                "POST" if data is not None else "GET",
-                path,
-                data,
-                headers,
-            )
+            with send_scope():
+                if deadline is not None:
+                    connection.sock.settimeout(remaining(120))
+                connection.request("POST" if data is not None else "GET", path, data, headers)
             with connection.getresponse() as reply:
                 media = "application/json" if expect_json else ("text/event-stream" if data is not None else "application/json")
                 if reply.status != 200 or reply.headers.get_content_type() != media:
@@ -378,6 +383,13 @@ class HostPair:
         ).encode("utf-8")
         with self._response("/v1/host-ecosystem", payload, expect_json=True) as reply:
             return json.loads(reply.read(MAX_CATALOG_BYTES).decode("utf-8"))
+
+    def hindsight(self, op, bank, data, *, send_scope=nullcontext):
+        payload = json.dumps(dict(op=op,bank=bank,data=data),ensure_ascii=False).encode()
+        deadline = time.monotonic() + 4 if op == "auto" else None
+        with self._response("/v1/host-hindsight", payload, expect_json=True,
+                            send_scope=send_scope, deadline=deadline) as reply:
+            return json.loads(reply.read(MAX_CATALOG_BYTES))
 
     def host_providers_action(self, op, args=None):
         payload = json.dumps({"op": str(op or ""), "args": args if isinstance(args, dict) else {}}, ensure_ascii=False).encode("utf-8")
@@ -530,12 +542,37 @@ class _PairHandler(BaseHTTPRequestHandler):
     def _can_manage_providers(self):
         return "*" in self.server.allowed and getattr(self.server, "provider_hub", None) is not None
 
+    def _hindsight(self):
+        from . import hindsight_transport
+        from sciauto.json_codec import strict_loads
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get("Transfer-Encoding") or not 0 < length <= 262144:
+                self.send_error(413)
+                return
+            self.inbound.finish_phase()
+            self.inbound.arm(15)
+            doc = strict_loads(self.rfile.read(length).decode())
+            self.inbound.finish_phase()
+            if not isinstance(doc,dict) or set(doc) != {"op","bank","data"}:
+                self.send_error(400)
+                return
+            result = hindsight_transport.request(doc["op"],doc["bank"],doc["data"])
+            self._send_json_bytes(200, result)
+        except DomainError as exc:
+            self._send_json_bytes(exc.http_status, exc.to_payload())
+        except (ValueError, TypeError, RecursionError):
+            self.send_error(400)
+
     def do_POST(self):
         from . import wire
         from .models import Manager
 
         if not self._authorized():
             self.send_error(403)
+            return
+        if self.path == "/v1/host-hindsight" and self._can_manage_providers():
+            self._hindsight()
             return
         if self.path == "/v1/host-providers" and self._can_manage_providers():
             try:
