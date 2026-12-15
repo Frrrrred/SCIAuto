@@ -72,6 +72,29 @@ In this example, group A takes **2 seconds** longer on average. Set aside the 14
 Switch models in chat and track usage and budgets in Settings. Import research skills or connect your own tools via MCP.
 
 <details>
+<summary><strong>Local preview beyond r6 · CC Switch accounts, parallel review and Hindsight</strong></summary>
+
+**Use existing API accounts**
+
+1. On the local desktop, open Settings → Model services → CC Switch → Choose provider. Review the destination, protocol and model IDs for each account. Models with identical names have separate channel IDs.
+2. Authorize each trusted destination individually. Enter model IDs or leave the field empty to fetch its catalog. The grant applies to the local service until revoked or the service stops. SCIAuto reads the selected static key at authorization and request time without saving a copy. Reauthorize after endpoint or key changes.
+3. Send a test to make one potentially billable request containing only `Reply with OK.`. Choose the model for chat to send real conversation context to that provider.
+
+Only configurations with a clear endpoint and static API key can be linked. Use supported CC Switch routes for managed sign-ins, or configure a separate API provider for unsupported formats. SCIAuto leaves the global provider unchanged.
+
+**Parallel review**
+
+Choose the lead model and open Conversation options → Multi-agent to specify an analyst and a separate reviewer. After you approve delegation, both workers receive the objective in parallel. The lead synthesizes the results. Allow at least three model calls. Check task status before retrying a failed branch.
+
+**Project memory and Hindsight**
+
+Project owners can enable a running [local Hindsight service](https://github.com/hindsightai/hindsight) under Research memory → Hindsight. This integration is off by default and uses loopback only. The default port is 8888. Set `SCIAUTO_HINDSIGHT_PORT` and optionally `SCIAUTO_HINDSIGHT_API_KEY` before launching SCIAuto. Installation and startup remain under your control.
+
+Refresh to see readiness, documents, facts, pending operations and failures. Preview and confirm each approved note before indexing it. Re-indexing replaces that document in Hindsight. Recall lists only current, approved local versions. Select a result to add an `@memory` reference to the draft. Blinding and safe mode block requests. Check whether Hindsight calls external models. Disabling it or removing a local memory leaves the service copy intact.
+
+</details>
+
+<details>
 <summary><strong>Connect CC Switch</strong></summary>
 
 In **Settings → Model services → CC Switch**, choose **Detect and sync**. Check the active mode for the corresponding app in [CC Switch](https://github.com/farion1231/cc-switch).

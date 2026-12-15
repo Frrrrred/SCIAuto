@@ -58,6 +58,7 @@ jobs:
           python -B release/tests/ci_science.py portable
           python -B -m unittest -v release.tests.test_promotion
           python -B -m unittest -v workbench.tests.test_cc_published_channels workbench.tests.test_proxy_onboarding workbench.tests.test_model_routing_integrity workbench.tests.test_cc_responses
+          python -B -m unittest -v workbench.tests.test_cc_linked frontend.tests.test_cc_account_rpc frontend.tests.test_goal_team frontend.tests.test_hindsight
           python -B -m unittest -v workbench.tests.test_provider_probe_contract frontend.tests.test_session_turns.ConversationTurns.test_turn_preview_arrives_while_the_model_is_still_blocked frontend.tests.test_session_turns.ConversationTurns.test_live_metadata_only_publishes_public_tool_progress_and_coalesces_tokens frontend.tests.test_local_http.DesktopHTTPTests.test_home_prompt_and_first_delta_cross_the_live_http_gateway_before_completion
           python -B -m unittest -v workbench.tests.test_v14_stage1_release_catalog_and_whitelist workbench.tests.test_v14_stage2_docs_and_visual_integrity
           python -B -m unittest -v frontend.tests.test_windows_ssh_client.Bundle release.tests.test_windows_python_runtime
@@ -72,6 +73,7 @@ jobs:
         run: |
           node --test frontend/test_v14_stage3_in_app_release_center.mjs
           node --test frontend/test_ccswitch_entry.mjs frontend/test_ccswitch_recovery.mjs
+          node --test frontend/test_first_turn_recovery.mjs frontend/test_session_menu_lifecycle.mjs frontend/test_hindsight.mjs
           node --test frontend/test_turn_receipts.mjs frontend/test_onboarding_flow.mjs
           node --test frontend/test_p1_evidence_ui.mjs frontend/test_r12_ui_modules.mjs frontend/test_r14_context_rail_plan_persona.mjs frontend/test_r14_memory_and_agents_rail.mjs frontend/test_r15_dynamic_ui_and_sse.mjs frontend/test_r16_ux_dag_and_controls.mjs frontend/test_r19_frontend_upgrade.mjs frontend/test_r20_ux_and_critical_nodes.mjs frontend/test_r21_s5_modular_frontend_and_vdom.mjs frontend/test_r22_s4_gates_and_timeline.mjs
 
