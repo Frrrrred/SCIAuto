@@ -104,7 +104,7 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
     def test_windows_and_linux_downloads_track_their_own_revisions(self) -> None:
         version = release_catalog.PRODUCT_VERSION
         releases = "https://github.com/Frrrrred/SCIAuto/releases"
-        windows = f"v{version}-r5"
+        windows = f"v{version}-r6"
         prefix = f"{windows}/SCIAuto-{version}-windows-x64"
         downloads = {
             prefix + "-offline.exe", prefix + ".exe", prefix + "-offline-quick.zip", prefix + "-quick.zip",
@@ -116,7 +116,10 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
                 targets = re.findall(r"\]\(" + re.escape(releases) + r"/download/([^)]+)\)", doc)
                 self.assertEqual(set(targets), downloads)
                 self.assertIn(f'{releases}/tag/{windows}"', doc)
-                self.assertIn(f"]({releases}/tag/v{version}-r4)", doc)
+                self.assertIn(f"]({releases}/tag/v{version}-r5)", doc)
+                self.assertIn("Responses", doc)
+                self.assertNotIn("Source preview since the r5 installer", doc)
+                self.assertNotIn("r5 安装包尚未包含", doc)
                 for topic in ("CC Switch", "Docker Desktop", "WSL 2", "Python 3.11", "desktop.env", "WebView2"):
                     self.assertIn(topic, doc)
 

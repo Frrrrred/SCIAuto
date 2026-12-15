@@ -33,7 +33,7 @@ function maybePortal(vnode, anchorEl) {
   return vnode;
 }
 
-const WINDOWS_TAG = "v1.0.0-r5";
+const WINDOWS_TAG = "v1.0.0-r6";
 const WINDOWS_DOWNLOADS = [
   {"name": "SCIAuto-1.0.0-windows-x64-offline.exe", "zh": "离线安装包（含 Python）", "en": "Offline installer with Python"},
   {"name": "SCIAuto-1.0.0-windows-x64.exe", "zh": "轻量安装包", "en": "Lightweight installer"},
@@ -69,14 +69,14 @@ const OFFLINE_FALLBACK_PAYLOAD = {
       date: "2026-12-15",
       channel: "stable",
       zh: {
-        title: "SCIAuto v1.0.0-r5 — 普通路由与多渠道模型发现",
-        tagline: "保留当前路由。即使模型目录为空，也能确认近期使用的模型或手动填入已知 ID。",
-        highlights: ["手填本地端口后，仍会分别检测该端口上已启用的应用。可查看各渠道的模型数量和授权状态。", "在本地代理的「连接设置」核对近期候选，或手动补充模型。保存时不发送对话请求。", "支持 Antigravity 的生成与聊天接口，以及手动配置 Grok Build 的 Responses 模型。"],
+        title: "SCIAuto v1.0.0-r6 — 直连配置与实时对话",
+        tagline: "没有启动代理也能找到直连配置入口。提问发出后即可看到自己的消息，并逐段阅读回复。",
+        highlights: ["区分直连、代理和独立客户端。已配置的应用会显示接入方式，普通路由无需开启聚合。", "可为各账号分别配置 Messages、Chat Completions、Responses、Gemini 或 Ollama，保存前请核对地址和模型 ID。", "发送后立即显示提问，随后显示公开回复和工具进度。重连预览时不会重新发送提问。"],
       },
       en: {
-        title: "SCIAuto v1.0.0-r5 — Local proxy routing and model discovery",
-        tagline: "Keep your current route. Confirm a recent model or enter a known ID even when the catalog is empty.",
-        highlights: ["Entering a local port keeps discovery active for each enabled app on that port. Check model counts and authorization by app.", "Review recent candidates or add a model in the local proxy connection settings. Saving sends no chat requests.", "Use Antigravity generation and chat endpoints, or add Grok Build Responses models manually."],
+        title: "SCIAuto v1.0.0-r6 — Direct providers and streaming chat",
+        tagline: "Set up a direct provider with the proxy off. See your prompt immediately and read the reply as it arrives.",
+        highlights: ["Check which apps use a direct connection, a proxy or a separate client. Routing works without Aggregation.", "Set up Messages, Chat Completions, Responses, Gemini or Ollama separately for each account. Verify endpoints and model IDs before saving.", "See your question, public reply text and tool progress. Reconnecting the preview does not resend the question."],
       },
     },
   ],

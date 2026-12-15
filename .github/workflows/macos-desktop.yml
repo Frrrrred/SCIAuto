@@ -48,7 +48,9 @@ jobs:
           python3 -B -m unittest -v release.tests.test_mac_signing release.tests.test_mac_dependencies release.tests.test_mac_cc release.tests.test_mac_distribution
           python3 -B -m unittest -v release.tests.test_macos_desktop release.tests.test_mac_relocation release.tests.test_desktop_service_identity release.tests.test_cold_start release.tests.test_slim_workbench_assets
           python3 -B -m unittest -v workbench.tests.test_macos_environment workbench.tests.test_proxy_onboarding workbench.tests.test_cc_published_channels
-          node --test frontend/test_environment_management.mjs frontend/test_ccswitch_entry.mjs
+          python3 -B -m unittest -v workbench.tests.test_provider_probe_contract frontend.tests.test_session_turns.ConversationTurns.test_turn_preview_arrives_while_the_model_is_still_blocked frontend.tests.test_session_turns.ConversationTurns.test_live_metadata_only_publishes_public_tool_progress_and_coalesces_tokens frontend.tests.test_local_http.DesktopHTTPTests.test_home_prompt_and_first_delta_cross_the_live_http_gateway_before_completion
+          node --test frontend/test_environment_management.mjs frontend/test_ccswitch_entry.mjs frontend/test_ccswitch_recovery.mjs
+          node --test frontend/test_turn_receipts.mjs frontend/test_onboarding_flow.mjs
       - name: Prepare pinned resources without signing credentials
         run: sh release/desktop/mac_build.sh "$RUNNER_TEMP/mac-build" --prepare-only
       - name: Build the self-contained app and disk image

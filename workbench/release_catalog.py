@@ -14,7 +14,7 @@ from typing import Any
 
 
 PRODUCT_VERSION = "1.0.0"
-WINDOWS_TAG = f"v{PRODUCT_VERSION}-r5"
+WINDOWS_TAG = f"v{PRODUCT_VERSION}-r6"
 _WINDOWS_BASE = "https://github.com/Frrrrred/SCIAuto/releases/download/"
 _WINDOWS_ASSETS = (
     (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline.exe", "离线安装包（含 Python）", "Offline installer with Python"),
@@ -90,7 +90,75 @@ _WINDOWS_UPDATE = {
     "date": "2026-12-15",
     "channel": "stable",
     "zh": {
-        "title": f"SCIAuto {WINDOWS_TAG} — 普通路由与多渠道模型发现",
+        "title": f"SCIAuto {WINDOWS_TAG} — 直连配置与实时对话",
+        "tagline": "没有启动代理也能找到直连配置入口。提问发出后即可看到自己的消息，并逐段阅读回复。",
+        "highlights": [
+            "区分直连、代理和独立客户端。已配置的应用会显示接入方式，普通路由无需开启聚合。",
+            "可为各账号分别配置 Messages、Chat Completions、Responses、Gemini 或 Ollama，保存前请核对地址和模型 ID。",
+            "发送后立即显示提问，随后显示公开回复和工具进度。重连预览时不会重新发送提问。",
+        ],
+        "breakthroughs": [
+            dict(title="从直连配置开始", pain="代理关闭时，用户看不到已配置的应用，也不知道下一步如何操作。",
+                 mechanism="按应用显示配置状态和模型提示，提供独立的直连设置入口。",
+                 result="可保留现有客户端设置，按需添加自己的 API 渠道。", route="settings", routeLabel="打开设置"),
+            dict(title="在回复完成前看到进展", pain="长任务结束前看不到刚发出的提问和回复。",
+                 mechanism="先显示提问，再同步已收到的公开文字和工具进度。", result="完成后合并为一问一答。",
+                 route="settings", routeLabel="查看模型设置"),
+        ],
+        "benchmarks": [
+            dict(scenario="离线模拟，直连配置", before="只提示未检测到代理", after="显示应用及接入方式", change="不显示占位端口"),
+            dict(scenario="本机 HTTP，模拟上游暂停", before="完成后才显示回复", after="暂停期间已收到首段文字", change="最终仅一问一答"),
+        ],
+        "securityAndDataSafety": [
+            "请自行核对模型提示和账号授权。不会自动导入上游密钥或登录凭据。",
+            "升级前请备份项目、渠道设置和 desktop.env，停止服务并退出。回退时使用升级前备份，r5 无法识别独立 Responses 渠道。",
+        ],
+        "limitations": [
+            "订阅账号能否转发取决于客户端和服务商。仅一次性返回结果的服务会在完成时显示正文。",
+            "Windows x64 需要 WebView2。安装包未签名，请核对 SHA-256。",
+        ],
+    },
+    "en": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Direct providers and streaming chat",
+        "tagline": "Set up a direct provider with the proxy off. See your prompt immediately and read the reply as it arrives.",
+        "highlights": [
+            "Check which apps use a direct connection, a proxy or a separate client. Routing works without Aggregation.",
+            "Set up Messages, Chat Completions, Responses, Gemini or Ollama separately for each account. Verify endpoints and model IDs before saving.",
+            "See your question, public reply text and tool progress. Reconnecting the preview does not resend the question.",
+        ],
+        "breakthroughs": [
+            dict(title="Connect directly", pain="With the proxy off, configured apps and next steps were hard to find.",
+                 mechanism="Review app status and model hints, then open direct setup.",
+                 result="Add an API provider and keep existing client settings.",
+                 route="settings", routeLabel="Open settings"),
+            dict(title="Follow a long reply", pain="The question and answer appeared only after the turn ended.",
+                 mechanism="Show the question immediately and forward public text and tool progress as they arrive.",
+                 result="The completed turn contains one question and one answer.",
+                 route="settings", routeLabel="View model settings"),
+        ],
+        "benchmarks": [
+            dict(scenario="Offline direct setup", before="Proxy unavailable", after="App and connection options visible", change="No placeholder port"),
+            dict(scenario="Local HTTP with a paused test provider", before="Text appeared at completion", after="First text received during pause", change="One final exchange"),
+        ],
+        "securityAndDataSafety": [
+            "Confirm model hints and account permissions. Upstream keys and sign-ins are never imported automatically.",
+            "Back up projects, provider settings and desktop.env before upgrading. Stop the service and exit. Roll back with the old backup because r5 cannot read independent Responses channels.",
+        ],
+        "limitations": [
+            "Subscription forwarding depends on the client and provider. Single-response providers display the answer on completion.",
+            "Windows x64 requires WebView2. Check SHA-256 before using these unsigned builds.",
+        ],
+    },
+}
+
+
+_WINDOWS_R5 = {
+    "version": "1.0.0",
+    "tag": "v1.0.0-r5",
+    "date": "2026-12-15",
+    "channel": "stable",
+    "zh": {
+        "title": "SCIAuto v1.0.0-r5 — 普通路由与多渠道模型发现",
         "tagline": "保留当前路由。即使模型目录为空，也能确认近期使用的模型或手动填入已知 ID。",
         "highlights": [
             "手填本地端口后，仍会分别检测该端口上已启用的应用。可查看各渠道的模型数量和授权状态。",
@@ -119,7 +187,7 @@ _WINDOWS_UPDATE = {
         ],
     },
     "en": {
-        "title": f"SCIAuto {WINDOWS_TAG} — Local proxy routing and model discovery",
+        "title": "SCIAuto v1.0.0-r5 — Local proxy routing and model discovery",
         "tagline": "Keep your current route. Confirm a recent model or enter a known ID even when the catalog is empty.",
         "highlights": [
             "Entering a local port keeps discovery active for each enabled app on that port. Check model counts and authorization by app.",
@@ -215,6 +283,9 @@ _WINDOWS_R4 = {
 def _windows_links(lang: str, tag: str) -> str:
     return " · ".join(f"[{zh if lang == 'zh' else en}]({_WINDOWS_BASE}{tag}/{name})" for name, zh, en in _WINDOWS_ASSETS)
 
+
+_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R5, _WINDOWS_R4)
+_WINDOWS_TAGS = {entry["tag"] for entry in _WINDOWS_EDITIONS}
 
 _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (
     {
@@ -720,8 +791,9 @@ def get_release(version: str = PRODUCT_VERSION) -> dict[str, Any]:
     target = str(version or PRODUCT_VERSION).strip().lstrip("vV")
     if target in (PRODUCT_VERSION, WINDOWS_TAG[1:]):
         return copy.deepcopy(_WINDOWS_UPDATE)
-    if target == _WINDOWS_R4["tag"][1:]:
-        return copy.deepcopy(_WINDOWS_R4)
+    for release in _WINDOWS_EDITIONS[1:]:
+        if target == release["tag"][1:]:
+            return copy.deepcopy(release)
     for item in _RELEASE_LEDGER:
         if item["version"] == target:
             return copy.deepcopy(item)
@@ -843,7 +915,7 @@ def _render_single_lang_release(
 
     lines.append(f"## {'下载安装、升级与 SHA-256 校验' if is_zh else 'Download, Upgrade & SHA-256 Verification'}")
     lines.append("")
-    if entry.get("tag") in (WINDOWS_TAG, _WINDOWS_R4["tag"]):
+    if entry.get("tag") in _WINDOWS_TAGS:
         lines.extend([_windows_links(lang, entry["tag"]), ""])
     if is_zh:
         lines.append(
@@ -997,13 +1069,13 @@ def render_changelog_markdown() -> str:
         "---",
         "",
     ]
-    for entry in (_WINDOWS_UPDATE, _WINDOWS_R4, *_RELEASE_LEDGER):
+    for entry in (*_WINDOWS_EDITIONS, *_RELEASE_LEDGER):
         ver = entry["version"]
         dt = entry["date"]
         zh = entry["zh"]
         en = entry["en"]
         lines.append(f"## [{entry.get('tag', ver)}] - {dt}")
-        if entry.get("tag") in (WINDOWS_TAG, _WINDOWS_R4["tag"]):
+        if entry.get("tag") in _WINDOWS_TAGS:
             lines.extend(["", _windows_links("zh", entry["tag"])])
         lines.append("")
         lines.append(f"### {_md_escape_inline(zh['title'])}")
