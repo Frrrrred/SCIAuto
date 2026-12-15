@@ -78,7 +78,94 @@ function renderProvenanceChips(prov) {
     chips.map(([k, v], idx) => h("code", { key: idx, className: "sciauto-chip font-mono tabular-nums" }, `${k}:${v}`)));
 }
 
-export function LiveMemoryCard({ memory, evolution, project, session, request, writable, onMutated }) {
+function HindsightPanel({ pid, rows, request, onInsertPrompt }) {
+  const [panel, setPanel] = React.useState(null);
+  const [selection, select] = React.useState("");
+  const [preview, review] = React.useState(null);
+  const [query, setQuery] = React.useState("");
+  const [hits, setHits] = React.useState(null);
+  const [report, setReport] = React.useState(null);
+  const [notice, say] = React.useState("");
+  const { busy, error, run, setError } = useRailMutation();
+  const chosen = rows.find(row => row.filename === selection) || rows[0];
+  const activeReview = chosen && preview?.filename === chosen.filename && preview.version === chosen.version;
+  const matches = (hits || []).map(hit => rows.find(row =>
+    row.filename === hit.filename && row.version === hit.version)).filter(Boolean);
+  function call(action, args, after) {
+    return run(pid, () => request("lab-resources", {
+      project: pid, op: "r12-memory-hindsight", args: { action, ...args },
+    }), "Hindsight 服务不可用，本地记忆仍可用", after, false);
+  }
+  function reset(next) {
+    setPanel(next);
+    review(null); setHits(null); setReport(null); setQuery(""); say(""); setError("");
+  }
+  function button(action, label, onClick, disabled = false) {
+    return h("button", { type: "button", "data-hindsight": action, disabled: busy || disabled,
+      className: "sciauto-chip border px-2 py-1 hover:bg-muted disabled:opacity-50", onClick }, label);
+  }
+  function monitor() {
+    say(""); setReport(null);
+    return call("monitor", {}, res => setReport({ ...res, at: new Date().toLocaleTimeString() }));
+  }
+  function prepare() {
+    const note = { filename: chosen.filename, version: chosen.version };
+    review(null); say("");
+    return call("preview", note, res => review({ ...note, ...res }));
+  }
+  function retain() {
+    review(null); setReport(null); setHits(null);
+    return call("retain", { approval: preview.approval, confirmed: true }, () =>
+      say("服务已接收。事实提取可能为空，请检索核对。"));
+  }
+  function recall() {
+    setHits(null); say("");
+    return call("recall", { query: query.trim() }, res => setHits(res.hits));
+  }
+  const stats = report?.stats;
+  const inputClass = "w-full min-w-0 rounded-lg border bg-background px-2 py-1 text-xs";
+  return h("section", { className: "mt-2 space-y-2 rounded-xl border border-border/60 p-2 text-xs", "aria-label": "Hindsight 记忆管理" },
+    h("div", { className: "flex flex-wrap items-center justify-between gap-1" },
+      button("open", panel ? "收起 Hindsight" : "Hindsight · 管理与监控",
+        () => panel ? reset(null) : call("status", {}, reset)),
+      busy && h("span", { role: "status" }, "处理中…")),
+    error && h("p", { role: "alert" }, error),
+    panel && h("div", { className: "space-y-2" },
+      h("p", { className: "text-muted-foreground" }, "仅连接本机 Hindsight。服务可能调用外部模型。停用或删除本地记忆后，服务仍保留已发送的副本。"),
+      h("div", { className: "flex flex-wrap items-center gap-1" },
+        panel.port && h("code", null, "127.0.0.1:" + panel.port),
+        panel.enabled ? button("disable", "停用", () => call("disable", {}, reset))
+          : button("enable", "为本工程启用至服务退出", () => call("enable", {}, reset)),
+        panel.enabled && button("monitor", "刷新健康与统计", monitor)),
+      panel.enabled && h("div", { className: "space-y-2" },
+        h("code", { className: "block break-all text-[10px] text-muted-foreground" }, panel.bank),
+        report && h("p", { role: "status" }, "服务就绪 · " + report.at,
+          stats ? ` · 文档 ${stats.documents} · 事实 ${stats.facts} · 待处理 ${stats.pending} · 失败 ${stats.failed}`
+            : " · 尚无工程统计，请确认服务支持此接口"),
+        h("div", { className: "flex items-center gap-1" },
+          h("input", { className: inputClass, "aria-label": "发送至 Hindsight 的查询", "data-hindsight": "query",
+            maxLength: 512, disabled: busy, value: query, placeholder: "搜索已索引的记忆",
+            onInput: e => { setQuery(e.target.value); setHits(null); } }),
+          button("recall", "查询", recall, !query.trim())),
+        hits && !matches.length && h("p", { role: "status" }, "没有命中仍有效的本地记忆。"),
+        matches.map(row => h("div", { key: row.filename, className: "space-y-1 rounded-lg bg-muted/30 p-2" },
+          h("strong", null, row.title),
+          h("p", { className: "max-h-24 overflow-auto whitespace-pre-wrap break-words" }, row.body),
+          onInsertPrompt && button("insert", "引用到输入框", () =>
+            onInsertPrompt("@memory:" + encodeURIComponent(row.filename.replace(/^fabric:/, "")) + " ")))),
+        chosen && h("div", { className: "flex items-center gap-1" },
+          h("select", { className: inputClass, "aria-label": "选择要索引的本地记忆",
+            value: chosen.filename, disabled: busy, onChange: e => { select(e.target.value); review(null); say(""); } },
+            rows.map(row => h("option", { key: row.filename, value: row.filename }, row.title))),
+          button("preview", "预览写入", prepare)),
+        activeReview && h("div", { className: "space-y-1" },
+          h("p", null, "将发送以下标题、正文及版本摘要，替换 Hindsight 中同条记忆的旧文档及其记忆单元。确认在两分钟内有效。"),
+          h("pre", { className: "max-h-40 overflow-auto whitespace-pre-wrap break-words" }, preview.content),
+          button("retain", "确认写入这一条", retain), button("cancel", "取消", () => review(null))),
+        notice && h("p", { role: "status" }, notice))));
+}
+
+export function LiveMemoryCard({ memory, evolution, project, session, request, writable, onMutated, onInsertPrompt }) {
   const [filterCat, setFilterCat] = React.useState("all");
   const [searchText, setSearchText] = React.useState("");
   const [editingProposal, setEditingProposal] = React.useState(null);
@@ -173,6 +260,8 @@ export function LiveMemoryCard({ memory, evolution, project, session, request, w
       className: autoPref ? "sciauto-chip border border-emerald-500/40 text-emerald-600 cursor-pointer" : "sciauto-chip cursor-pointer hover:text-foreground",
     }, `偏好自动采用 · ${autoPref ? "开" : "关"}`),
     error && h("p", { role: "alert", className: "mt-2 text-xs" }, error),
+    canWriteMem && project?.id && memory?.canManageHindsight &&
+      h(HindsightPanel, { key: project.id, pid: project.id, rows: dirEntries, request, onInsertPrompt }),
     stale.length > 0 && h("div", { className: "mt-2 space-y-1.5" },
       stale.map((item) => h("div", { key: item.id, role: "alert", className: "space-y-1 text-xs" },
         h("strong", { className: "block font-medium" }, `来源变动待复核 · ${item.title}`),

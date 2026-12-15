@@ -247,7 +247,8 @@ def build_rail_snapshot_fast(lib, target_key: str, chat_id: str, args: dict) -> 
         return {
             "writable": writable, "plan": plan,
             "persona": {"hostInstruction": {"exists": bool(host_inst.get("content")), "preview": str(host_inst.get("content") or "")[:280]}, "projectInstruction": proj_inst, "chatInstruction": {**chat_inst, "canWrite": writable}, "hits": rules["hits"], "sentHits": sent_hits, "externalCandidates": rules["externalCandidates"], "suggestions": suggestions, "presets": personas},
-            "memory": {"directory": mem_dir, "policy": mem_pol, "autoAdoptPreferences": auto_pref, "fabric": fab_payload, "hypothesisProposals": hyp_proposals},
+            "memory": {"directory": mem_dir, "policy": mem_pol, "autoAdoptPreferences": auto_pref, "fabric": fab_payload, "hypothesisProposals": hyp_proposals,
+                       "canManageHindsight": not is_personal and lease.role == "owner" and lease.sid == project.owner},
             "agents": {"leadModel": lead_model, "reviewerPolicy": reviewer_pol, "observedReviewer": lib.observed_reviewer(ws), "customAgents": custom_agents, "builtinProfiles": builtin_profs, "delegatedHistory": delegated},
             "evolution": {
                 "softWatermarkPct": round(soft_w * 100),
@@ -628,6 +629,10 @@ def _context_rail(lib, target_key, args):
 
 
 def handle_r12_resource(lib, key, op, args) -> dict:
+    if op == "r12-memory-hindsight":
+        import local_hindsight
+        with lib.lane_reader(key) as (project, lease, _):
+            return local_hindsight.operate(lib, project, lease, args)
     if op == "r12-quota-ledger":
         return quota_payload(lib)
     target_key = lib._home_target_key(key)
