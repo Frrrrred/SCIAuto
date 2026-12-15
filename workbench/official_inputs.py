@@ -134,7 +134,11 @@ def turn_input(body):
     # Apply the same protection to solo and /goal before JSON escaping alters token boundaries.
     # Only text and tool blocks reach this pass. Inline image bytes stay separate.
     messages, _ = mask_outbound_secrets(messages)
+    note = ""
+    if len(messages)>1 and str(body.get("model","")).startswith("ccs-via-official--"):
+        from .official_history import project
+        note = project(messages)
     texts = _current_texts(messages.pop()["content"])
     if messages:
-        texts[0] = "Earlier messages (JSON):\n"+_compact(messages)+"\nCurrent input:\n"+texts[0]
+        texts[0] = note+"Earlier messages (JSON):\n"+_compact(messages)+"\nCurrent input:\n"+texts[0]
     return [{"type":"text","text":text} for text in texts] + images

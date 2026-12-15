@@ -162,31 +162,55 @@ def _tool_list_files(ctx, args):
     return {"ok": True, "directory": rel_posix or ".", "count": len(items), "truncated": truncated, "items": items}
 
 
+class _PdfPageError(ValueError):
+    """A bad citation must not be retried as a parser failure."""
+
+
+def _pdf_excerpts(total, page, extract):
+    if not total:
+        raise ValueError("PDF 无可用页面")
+    if page is not None and page > total:
+        raise _PdfPageError(f"PDF 页码超出范围，文档共 {total} 页")
+    first, last = (1, min(total, 6)) if page is None else (page, page)
+    excerpts = []
+    for number in range(first, last + 1):
+        text = extract(number - 1) or ""
+        shown = text[:2500]
+        excerpts.append({"page": number, "text": shown, "totalChars": len(text),
+                         "truncated": len(shown) < len(text), "textAvailable": bool(shown.strip())})
+    clipped = any(item["truncated"] for item in excerpts)
+    return {"kind": "pdf", "pages": total, "excerpts": excerpts,
+            "startPage": first, "endPage": last, "contentTruncated": clipped,
+            "truncated": clipped or len(excerpts) < total}
+
+
 def _read_pdf_file(raw, page=None):
+    if page is not None and (type(page) is not int or page < 1):
+        raise _PdfPageError("PDF 页码必须是从 1 开始的整数")
     for mod_name in ("pypdf", "PyPDF2"):
         try:
             mod = __import__(mod_name)
             reader = mod.PdfReader(io.BytesIO(raw))
-            total = len(reader.pages)
-            indices = [page - 1] if (isinstance(page, int) and 1 <= page <= total) else list(range(min(total, 6)))
-            out = []
-            for idx in indices:
-                out.append({"page": idx + 1, "text": (reader.pages[idx].extract_text() or "")[:2500]})
-            return {"kind": "pdf", "pages": total, "excerpts": out}
+            return _pdf_excerpts(len(reader.pages), page, lambda i: reader.pages[i].extract_text())
+        except _PdfPageError:
+            raise
         except Exception:
             continue
+    return _pdf_engine_preview(raw, page)
+
+
+def _pdf_engine_preview(raw, page):
     try:
         res = research_engine.run("pages", {"data": base64.b64encode(raw).decode("ascii")})
-        pages = res.get("pages", [])
-        indices = [page - 1] if (isinstance(page, int) and 1 <= page <= len(pages)) else list(range(min(len(pages), 6)))
-        return {
-            "kind": "pdf",
-            "title": res.get("title", ""),
-            "pages": len(pages),
-            "excerpts": [{"page": i + 1, "text": pages[i][:2500]} for i in indices],
-        }
+        pages = res.get("pages")
+        if not isinstance(pages, list):
+            raise ValueError("PDF 页面无效")
+        return {"title": res.get("title", ""), **_pdf_excerpts(len(pages), page, pages.__getitem__)}
+    except _PdfPageError:
+        raise
     except Exception:
-        return {"kind": "pdf", "bytes": len(raw), "note": "PDF 已读取，可通过 Python 脚本进一步解析"}
+        return {"ok": False, "dataUsable": False, "kind": "pdf", "bytes": len(raw),
+                "note": "未能解析 PDF 正文，请检查文档或提供可检索的文本。"}
 
 
 def _tool_read_file(ctx, args):
@@ -257,20 +281,41 @@ def _read_member(stream, size, target, rel_posix, args):
         result = docx_preview.preview(raw, 6000)
         return {"ok": result["previewStatus"] != "refused", "kind": "docx",
                 "path": rel_posix, "sourceSha256": source_sha, **result}
-    text = raw.decode("utf-8-sig", errors="replace")
-    lines = text.splitlines()
-    start = max(1, int(args.get("start_line") or 1))
-    end = min(len(lines), max(start, int(args.get("end_line") or min(len(lines), start + 199))))
-    numbered = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(start, end + 1))
-    return {
-        "ok": True,
-        "path": rel_posix, "sourceSha256":source_sha,
-        "totalLines": len(lines),
-        "startLine": start,
-        "endLine": end,
-        "content": numbered[:16000],
-        "contentTruncated": len(numbered) > 16000,
-    }
+    lines = raw.decode("utf-8-sig", errors="replace").splitlines()
+    return {"ok": True, "path": rel_posix, "sourceSha256": source_sha, **_text_excerpt(lines, args)}
+
+
+def _line_range(total, args):
+    start = args.get("start_line", 1)
+    if type(start) is not int or start < 1 or (start > total and "start_line" in args):
+        raise ValueError(f"起始行无效，文件共 {total} 行")
+    end = args.get("end_line", start + 199)
+    if type(end) is not int or end < start:
+        raise ValueError("结束行必须是大于或等于起始行的整数")
+    return start, min(end, total)
+
+
+def _text_excerpt(lines, args):
+    start, end = _line_range(len(lines), args)
+    remaining = 16000
+    shown = []
+    clipped = False
+    for number in range(start, end + 1):
+        prefix = ("\n" if shown else "") + f"{number}: "
+        line = lines[number - 1]
+        # A partial line number cannot serve as a citation.
+        remaining -= len(prefix)
+        if remaining < min(1, len(line)):
+            clipped = True
+            break
+        shown.append(prefix + line[:remaining])
+        remaining -= len(line)
+        if remaining < 0:
+            clipped = True
+            break
+    return {"totalLines": len(lines), "startLine": start, "endLine": start + len(shown) - 1,
+            "content": "".join(shown), "contentTruncated": clipped,
+            "truncated": clipped or len(shown) < len(lines)}
 
 
 def _tool_write_file(ctx, args):

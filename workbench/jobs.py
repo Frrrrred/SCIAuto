@@ -1,5 +1,6 @@
 """Persist ownership before scheduling; fence every write against the project's current grant."""
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
+from hashlib import sha256
 from codecs import utf_8_decode
 from dataclasses import dataclass, field, replace
 from threading import Event, RLock
@@ -40,6 +41,7 @@ class Task:
     routing_stage: str = "locked"
     tool_offer_recorded: Event = field(default_factory=Event, compare=False, repr=False)
     agent_memory: object = field(default=None, compare=False, repr=False)
+    history_paths: frozenset[str] = field(default_factory=frozenset, compare=False, repr=False)
 
 
 def _with_agent_memory(task, body, focus):
@@ -66,6 +68,42 @@ def _append_official_inputs(task, body, *, index=-1):
         text = message["content"]
         prefix = [{"type":"text", "text":text}] if isinstance(text,str) else text
         message["content"] = [*prefix, *blocks]
+
+
+def _current_prompt(task):
+    """Only the active job may carry an expanded attachment prompt. Persist the short form."""
+    turn=task.turn or {}
+    if "expandedContext" not in turn and "expandedContextSha256" not in turn:
+        return task.prompt
+    text=turn.get("expandedContext")
+    if not isinstance(text,str) or not text.strip():
+        raise ValueError("本轮附件上下文缺失，请重新选择")
+    raw=text.encode("utf-8")
+    if len(raw)>2*1024*1024 or ("expandedContextSha256" in turn and sha256(raw).hexdigest()!=turn["expandedContextSha256"]):
+        raise ValueError("本轮附件上下文已改变或超限，请重新选择")
+    return text
+
+
+def _reference_draft(task):
+    turn=task.turn or {}
+    if turn.get("relay") or turn.get("decision") is not None:
+        return ""
+    return turn.get("draft") or task.user_draft or ""
+
+
+def _check_staged(root, paths, history_paths):
+    from . import agent_tools, hooks
+    from .manuscript_io import check_path
+    try:
+        for path in paths:
+            check_path(root,path,write=False)
+        if history_paths:
+            # Historical snapshots carry canonical paths. Never reopen an older upload.
+            locks=hooks._list_blind_locks_readonly(root,strict=True)
+            if any(agent_tools._is_blind_locked_nfc_nfd(path,locks) for path in history_paths):
+                raise AccessDenied("历史附件已受盲法保护，已停止本次发送")
+    except PermissionError as error:
+        raise AccessDenied("本轮或历史附件已受保护，已停止本次发送") from error
 
 
 def _verified_choice(selected, catalogue, *, label="模型"):
@@ -348,12 +386,21 @@ class Jobs:
             raise AccessDenied("任务已停止或已失效")
 
     def _send(self,task,send, *, business=False):
-        with self.manager.admit(task.catalogue.endpoint), self.project.transaction(write=True) as db:
+        from .event_log import get_workspace_guard_lock
+        files=(task.turn or {}).get("files",()) if business else ()
+        paths={f["stagedPath"] for f in files if isinstance(f,dict) and "stagedPath" in f}
+        protected=business and (paths or task.history_paths)
+        guard=get_workspace_guard_lock(self.project.path) if protected else nullcontext()
+        with guard, self.manager.admit(task.catalogue.endpoint), self.project.transaction(write=True) as db:
             self._check(db,task)
             if business:
+                if protected:
+                    _check_staged(self.project.path,paths,task.history_paths)
                 if (task.turn or {}).get("teamSkills"):
                     raise AccessDenied("旧任务使用了已移除的团队技能")
                 memory_policy.context(db,task.lease,(task.turn or {}).get("memorySources",[]))
+                if task.cancelled.is_set():
+                    raise AccessDenied("任务已停止")
                 task.receipt.write_attempted = True
                 task.receipt.http_complete = task.receipt.message_complete = False
             send()
@@ -363,6 +410,7 @@ class Jobs:
     def _request(self,task,stack):
         with self.project.transaction() as db:
             self._check(db,task)
+        prompt=_current_prompt(task)
         # Personal chats share the instructions database. Finish the grant check
         # before opening the personal store's recovery transaction.
         defaults = self.read_layers()
@@ -378,9 +426,11 @@ class Jobs:
         with get_workspace_guard_lock(self.project.path), self.project.transaction() as db:
             self._check(db,task)
             draft = (task.turn or {}).get("draft", task.prompt)
-            history = compaction.history(db,task.lease,task.chat,draft)
+            sources=set()
+            history = compaction.history(db,task.lease,task.chat,_reference_draft(task),source_turns=sources)
+            task=replace(task,history_paths=turns.staged_paths(db,sources))
             memory=memory_policy.context(db,task.lease,(task.turn or {}).get("memorySources",[]))
-        history.append({"role":"user","content":task.prompt+memory})
+        history.append({"role":"user","content":prompt+memory})
         with self.project.transaction(write=True) as db:
             self._check(db,task)
             layers = instruction_layers.active(db,task.lease,task.chat,defaults)
@@ -451,8 +501,27 @@ class Jobs:
         answer = self._stream(task, owner, body)
         if answer[0] == "tool_use":
             call = research_turn.single_call(*answer)
-            turn_permission.wait(self,task,call,body)
+            if turn_permission.wait(self,task,call,body) is False:
+                raise AccessDenied("本次工具操作未获授权")
+            if cfg_opts["mode"]=="solo" and not turns.reply_text(answer[1]).strip():
+                return self._solo_reply(task,owner,body,answer[1],call)
         return answer
+
+    def _solo_reply(self,task,owner,body,blocks,call):
+        self._guard(task)
+        result,figure=turns.prepare_solo(task,call,self.project.path.name)
+        # Reuse the authorized main request once. Never recover earlier attachment bytes
+        # from the database, reassemble memories or offer tools to the synthesis.
+        follow={k:v for k,v in body.items() if k not in ("tools","tool_choice")}
+        follow["messages"]=[*body["messages"],{"role":"assistant","content":blocks},
+                            {"role":"user","content":[result]}]
+        self._guard(task)
+        reason,reply=self._stream(task,owner,follow)
+        self._guard(task)
+        text=turns.reply_text(reply)
+        if reason!="end_turn" or not text.strip() or any(b["type"]=="tool_use" for b in reply):
+            raise ValueError("工具结果未获得完整的最终回复")
+        return turns.SoloReply(blocks,result,figure,text)
 
     def _research(self, task, owner, body):
         with self.project.transaction() as db:
@@ -519,7 +588,6 @@ class Jobs:
             raise ChoiceError("本轮所选型号已离开获准目录")
         usage = {}
         from . import request_scope
-        from contextlib import nullcontext
         with (request_scope.scope(self.project,task.lease,task.chat,task.id,response_model,child=lane[1]) if lane else nullcontext()):
             answer = wire.streaming(owner,outgoing,response_model,dispatch,
                                     Round() if lane else task.receipt,publish,check,usage=usage)
@@ -556,7 +624,10 @@ class Jobs:
 
     def _publish(self,task,answer):
         prepared=None
-        if (isinstance(answer,tuple) and answer[0]=="tool_use" and task.turn
+        if isinstance(answer,turns.SoloReply):
+            prepared=answer
+            answer=("tool_use",answer.blocks)
+        elif (isinstance(answer,tuple) and answer[0]=="tool_use" and task.turn
                 and task.turn.get("options",{}).get("mode")=="solo"):
             calls=[b for b in answer[1] if b.get("type")=="tool_use"]
             durable_tools = {"sciauto_dag_workflow", "sciauto_cli_factory", "bound_scientific_cli"}

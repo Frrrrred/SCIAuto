@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import logging
 import os
@@ -259,28 +259,53 @@ def _legacy_memory_match(rows, token):
     return hits[0] if hits else None
 
 
-def _collect_turns(root: Path | None, chat_id: str = "",lease=None) -> list[dict[str, str]]:
-    if root is None:
-        return []
+@contextmanager
+def _turn_db(root):
     proj_db = root / ".sciauto" / "project.sqlite3"
-    if not proj_db.is_file():
+    if not proj_db.is_file() or is_reparse_or_link(proj_db.parent) or is_reparse_or_link(proj_db):
+        raise ValueError("会话记录不可用")
+    with closing(sqlite3.connect(proj_db.as_uri() + "?mode=ro", uri=True, timeout=2.0)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        yield db
+
+
+def _reused_turn_ids(root, chat_id, lease, text):
+    from . import compaction
+    ids = set(compaction.EXACT_TURN.findall(text))
+    if not ids:
+        return set()
+    try:
+        with _turn_db(root) as db:
+            visible = compaction.replayable_turns(db, lease, chat_id, ids)
+    except (sqlite3.Error, OSError) as exc:
+        raise ValueError("无法核对历史轮次，请刷新会话后重试") from exc
+    if visible != ids:
+        raise ValueError("工程引用不可用，请重新选择历史轮次")
+    return visible
+
+
+def _recent_turns(db, chat_id, lease):
+    from . import turns
+    sql = (
+        f"SELECT j.id, m.text FROM {turns.history_jobs(db)} v JOIN jobs j ON j.id=v.id "
+        "JOIN messages m ON m.job=j.id "
+        "WHERE j.status='done' AND m.role='assistant' "
+        + ("AND v.chat=? " if chat_id else "AND v.chat=j.chat ")
+        + ("AND j.actor=? AND j.generation=? " if lease else "")
+        + "ORDER BY m.n DESC LIMIT 30"
+    )
+    params = ((chat_id,) if chat_id else ()) + ((lease.sid,lease.generation) if lease else ())
+    return db.execute(sql, params)
+
+
+def _collect_turns(root: Path | None, chat_id: str = "",lease=None) -> list[dict[str, str]]:
+    if root is None or not (chat_id or lease):
         return []
     out: list[dict[str, str]] = []
     try:
-        with closing(sqlite3.connect(proj_db.as_uri() + "?mode=ro", uri=True, timeout=2.0)) as db:
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if not ({"jobs", "messages"} <= tables):
-                return []
-            sql = (
-                "SELECT j.id, m.text FROM jobs j JOIN messages m ON m.job=j.id "
-                "WHERE j.status='done' AND m.role='assistant' "
-                + ("AND j.chat=? " if chat_id else "")
-                + ("AND j.actor=? AND j.generation=? " if lease else "")
-                + "ORDER BY m.n DESC LIMIT 30"
-            )
-            if not chat_id and not lease:return []
-            params = ((chat_id,) if chat_id else ()) + ((lease.sid,lease.generation) if lease else ())
-            for jid, txt in db.execute(sql, params):
+        with _turn_db(root) as db:
+            for jid, txt in _recent_turns(db, chat_id, lease):
                 snippet = re.sub(r"\s+", " ", str(txt or "")).strip()[:72]
                 out.append({"kind": "turn", "value": str(jid), "label": f"@turn:{str(jid)[:12]}", "detail": snippet, "body": str(txt or "")})
     except (sqlite3.Error, OSError, ValueError):
@@ -366,7 +391,10 @@ def _resolve_mention_skill(root, slug, resolver, strict):
     return skill_router.resolve_skill_markdown(root, slug)
 
 
-def expand_mention_tokens(workspace_path: str | Path | None, text: str, *, chat_id: str = "",lease=None,skill_resolver=None,strict=False,memory_sources=None,skill_sources=None) -> dict:
+def expand_mention_tokens(
+    workspace_path: str | Path | None, text: str, *, chat_id: str = "", lease=None, skill_resolver=None,
+    strict=False, memory_sources=None, skill_sources=None, reuse_turn_history=False, allow_turn_refs=True,
+) -> dict:
     """Expand `@file:...`, `@folder:...`, `@agent:...`, `@memory:...`, `@turn:...` tokens into read-only blocks."""
     raw = str(text or "")
     if workspace_path is None or "@" not in raw:
@@ -380,6 +408,8 @@ def expand_mention_tokens(workspace_path: str | Path | None, text: str, *, chat_
     skill_sources = [] if skill_sources is None else skill_sources
     memories_cache: list[dict[str, str]] | None = None
     turns_cache: list[dict[str, str]] | None = None
+    reuse = allow_turn_refs and reuse_turn_history and chat_id and lease
+    reused = _reused_turn_ids(root, chat_id, lease, raw) if reuse else set()
 
     for match in pattern.finditer(raw):
         from urllib.parse import unquote
@@ -416,6 +446,8 @@ def expand_mention_tokens(workspace_path: str | Path | None, text: str, *, chat_
             if hit:
                 blocks.append(f"【点名工程记忆 {hit['title']}】\n{hit['body']}")
         elif mkind == "turn":
+            if not allow_turn_refs or mval in reused:
+                continue
             if turns_cache is None:
                 turns_cache = _collect_turns(root, chat_id=chat_id,lease=lease)
             hits=[t for t in turns_cache if t["value"]==mval] or [t for t in turns_cache if t["value"].startswith(mval)]

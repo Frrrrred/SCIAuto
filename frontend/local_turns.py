@@ -150,11 +150,15 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
         sources=[]
         explicit=[]
         inputs = [] if model.startswith("ccs-via-official--") else None
+        user_draft = decision is None and relay is None
         if relay is not None:
             # Stored handoff text can quote @file: syntax. It has no authority to expand attachments.
             attachments,text=[],prompt
         else:
-            attachments,text=local_home.prepare_turn(project,lease,library.member_key,prompt,None,refs,library=library,sources=sources,chat=chat,memory_sources=explicit,official_inputs=inputs)
+            attachments, text = local_home.prepare_turn(
+                project, lease, library.member_key, prompt, None, refs, library=library, sources=sources,
+                chat=chat, memory_sources=explicit, official_inputs=inputs,
+                reuse_turn_history=user_draft, allow_turn_refs=user_draft)
         text=local_delegation.with_role(project,lease,jobs,chat,text)
         cat = library.manager.catalogue(library.endpoint)
         choice = local_models.published(cat,version,model)
@@ -179,13 +183,16 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
             turn["responseStyle"] = response_style
         if decision is not None:
             turn["decision"] = decision
+        if relay is not None:
+            turn["relay"] = True
+        db_prompt = local_home.queue_prompt(text, turn)
         # Automatic handoffs can include a transcript, and decisions can quote prior actions.
-        recall_library = library if relay is None and decision is None else None
+        recall_library = library if user_draft else None
         turn["memorySources"]=local_memory_auto.for_turn(project,lease,prompt,text,explicit,library=recall_library)
         if connector:turn["researchConnector"]=connector
         try:
-            check_relay=(lambda db:local_relay.verify_send(db,lease,chat,submission,relay)) if relay else None
-            task = jobs.enqueue(lease,chat,cat,text,submission=submission,expected=choice,turn=turn,open_chat=check_relay)
+            check_relay=(lambda db:local_relay.verify_send(db,lease,chat,submission,relay)) if relay is not None else None
+            task = jobs.enqueue(lease,chat,cat,db_prompt,submission=submission,expected=choice,turn=turn,open_chat=check_relay)
         except AlreadySubmitted as previous:
             return turn_result(project,lease,chat,submission,previous.status,tracked)
         return turn_result(project,lease,chat,submission,jobs.run(task),tracked)

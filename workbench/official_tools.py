@@ -36,8 +36,12 @@ class Offered:
         if not name or alias in self.original or not isinstance(schema,dict):
             raise Unavailable("invalid_tool")
         self.original[alias] = (name,schema)
+        # Plain aliases already contain the complete SCIAuto name. Hashed aliases do not.
+        description = str(tool.get("description") or name)
+        if alias != "sci_" + name and description != name and not description.startswith(name + " — "):
+            description = name + " — " + description
         self.specs.append({"type":"function","name":alias,"inputSchema":schema,"deferLoading":False,
-                           "description":name+" — "+str(tool.get("description") or name)})
+                           "description":description})
 
     def guidance(self):
         if not self.specs:

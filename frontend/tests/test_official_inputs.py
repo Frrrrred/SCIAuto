@@ -156,8 +156,6 @@ class OfficialAttachments(TestCase):
 
     def test_official_inputs_reach_tool_continuation_and_are_not_in_history(self):
         from workbench.official_inputs import turn_input
-        from workbench.turns import _live_solo_synthesis
-        from types import SimpleNamespace
 
         item = self.stage("sample.png",base64.b64decode(PNG))
         blocks = [{"type":"tool_use","id":"t1","name":"sciauto_read_attachment","input":{"attachment":"notes.txt"}}]
@@ -171,11 +169,21 @@ class OfficialAttachments(TestCase):
             self.assertEqual(image,{"type":"image","url":"data:image/png;base64,"+PNG})
             self.assertNotIn(PNG,text["text"])
         self.assertNotIn(PNG,str(self.lib.conversation(self.pid,result["id"])))
-        task = SimpleNamespace(model=self.model,catalogue=self.lib.manager.catalogue.return_value,
-                               turn={"officialInputs":self.answer.call_args_list[0].args[1]["messages"][-1]["content"][1:]},
-                               prompt="inspect")
-        self.answer.side_effect = None
-        with patch("workbench.models.Manager.connect"),patch("workbench.telemetry.record_model_reply"):
-            answer = _live_solo_synthesis(task,blocks,{"type":"tool_result","tool_use_id":"t1","content":"result"})
-        self.assertEqual(answer,"complete")
-        self.assertIn(PNG,str(self.answer.call_args.args[1]["messages"][0]))
+
+    def test_solo_synthesis_reuses_the_approved_image_once_on_the_original_connection(self):
+        from workbench.official_inputs import turn_input
+        item=self.stage("solo.png",base64.b64decode(PNG))
+        call={"type":"tool_use","id":"s1","name":"sciauto_project_info","input":{}}
+        self.answer.side_effect=[("tool_use",[call]),("end_turn",[{"type":"text","text":"complete"}])]
+        with patch("workbench.turn_permission.once",return_value="allowed"):
+            result=self.lib.start_home_turn(self.pid,self.lib.draft_models()["version"],OFFICIAL,
+                "b"*32,"inspect",None,[item],{"mode":"solo","effort":"default"})
+        self.assertEqual(result["status"],"done")
+        first,second=self.answer.call_args_list
+        self.assertIs(first.args[0],second.args[0])
+        self.assertEqual(first.args[1]["messages"],second.args[1]["messages"][:-2])
+        _,image=turn_input(second.args[1])
+        self.assertEqual(image,{"type":"image","url":"data:image/png;base64,"+PNG})
+        record=self.lib.conversation(self.pid,result["id"])
+        self.assertEqual(record["messages"][-1]["content"],"complete")
+        self.assertNotIn(PNG,str(record))

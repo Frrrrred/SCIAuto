@@ -183,10 +183,13 @@ def _save_staged(project, lease, name, raw, digest):
 
 
 def _publish_attachment(project, lease, parent, parent_key, control, name, raw, digest, store, exclusive_files):
+    from workbench import manuscript_io
+
     prefix = digest[:8]
     for _ in range(8):
         stored = prefix + "-" + name
         rel = "uploads/" + stored
+        manuscript_io.check_path(project.path, rel, write=False)
         scope = (project.id, project.key, lease.sid, lease.generation, rel, parent_key, digest)
         with project.transaction(write=True) as db:
             project.authorize(db, lease, "write")
@@ -269,6 +272,9 @@ def _read_staged_member(project, parent, rel, member, size, digest):
 
 
 def staged_bytes(project, lease, value, *, chat=None, changes=()):
+    from workbench import manuscript_io
+    from workbench.event_log import get_workspace_guard_lock
+
     if project is None or lease is None:
         raise PermissionError("引用暂存附件需要关联工程")
     rel, name = value.get("stagedPath"), value.get("name")
@@ -278,7 +284,7 @@ def staged_bytes(project, lease, value, *, chat=None, changes=()):
             or not re.fullmatch("[0-9a-f]{48}", receipt) or not isinstance(digest, str)
             or not re.fullmatch("[0-9a-f]{64}", digest)):
         raise PermissionError("暂存附件缺少有效回执或摘要，请重新选择")
-    with project.transaction() as db:
+    with get_workspace_guard_lock(project.path), project.transaction() as db:
         project.authorize(db, lease)
         if not turns.exists(db, "staged_attachment_receipts"):
             raise PermissionError("暂存附件需要重新选择")
@@ -298,6 +304,7 @@ def staged_bytes(project, lease, value, *, chat=None, changes=()):
                 raise PermissionError("附件变更不属于当前授权")
             member, size = version
             digest = edge["new"]
+        manuscript_io.check_path(project.path, rel, write=False)
         with local_members.scoped(project, "uploads") as (parent, parent_key, directory, _):
             if not directory or parent_key != parent_id:
                 raise PermissionError("附件目录已更改，请重新选择")
@@ -404,7 +411,9 @@ def context_prompt(project, lease, secret, text, folder, files, *, max_prompt_by
     return prepare_turn(project, lease, secret, text, folder, files, max_prompt_bytes=max_prompt_bytes)[1]
 
 
-def prepare_turn(project, lease, secret, text, folder, files, *, library=None, sources=None, max_prompt_bytes=None, chat="",memory_sources=None, official_inputs=None):
+def prepare_turn(project, lease, secret, text, folder, files, *, library=None, sources=None,
+                 max_prompt_bytes=None, chat="", memory_sources=None, official_inputs=None,
+                 reuse_turn_history=False, allow_turn_refs=True):
     eff_limit = max_prompt_bytes or (DEFAULT_TURN_PROMPT_BYTES if project is not None else local_members.LIMIT)
     validate_draft(text, files, max_draft_bytes=max_prompt_bytes, max_text_bytes=eff_limit)
     blocks = [text.strip()]
@@ -445,7 +454,9 @@ def prepare_turn(project, lease, secret, text, folder, files, *, library=None, s
     if project is not None and "@" in text:
         from workbench.interactive_controls import expand_mention_tokens
         blocks.extend(expand_mention_tokens(project.path,text,chat_id=chat,lease=lease,skill_resolver=resolve_plain,
-                                           strict=True,memory_sources=memory_sources,skill_sources=turn_sources)["blocks"])
+                                           strict=True,memory_sources=memory_sources,skill_sources=turn_sources,
+                                           reuse_turn_history=reuse_turn_history,
+                                           allow_turn_refs=allow_turn_refs)["blocks"])
     blocks.extend(local_home_skills.instructions(project, lease, secret, text, skills, resolve=resolve, sources=turn_sources))
     prompt = finish_context(project, lease, text, blocks, max_prompt_bytes=eff_limit)
     if sources is not None:
@@ -463,6 +474,19 @@ def finish_context(project, lease, text, blocks, *, max_prompt_bytes=None):
     if not prompt:
         raise ValueError("任务内容为空")
     return prompt
+
+
+def queue_prompt(prompt, turn):
+    """Bind a complete one-turn message to its compact queue and history representation."""
+    encoded = prompt.encode("utf-8")
+    if len(encoded) > DEFAULT_TURN_PROMPT_BYTES:
+        raise DraftTooLarge("本轮内容与附件合计超过 2 MiB，请缩短内容或减少附件。")
+    if len(encoded) <= 60_000:
+        return prompt
+    turn["expandedContext"] = prompt
+    turn["expandedContextSha256"] = hashlib.sha256(encoded).hexdigest()
+    prefix = encoded[:58_000].decode("utf-8", errors="ignore")
+    return prefix + "\n\n【历史节选，仅保留开头。完整正文仅用于原发送轮次，后续如需全文请重新提供。】"
 
 
 def prior(db, lease, intent, digest):
@@ -635,13 +659,10 @@ def enqueue_home(library,project,lease,jobs,revision,model,intent,text,folder,fi
         "reviewerPolicy":reviewer_policy(policy,catalog),
         "handoffPolicy":policy_snapshot,
     }
-    db_prompt = prompt
     if inputs:
         turn["officialInputs"] = inputs
-    if len(prompt.encode("utf-8")) > 60000:
-        turn["expandedContext"] = prompt
-        db_prompt = prompt.encode("utf-8")[:58000].decode("utf-8", errors="ignore") + "\n\n[完整附件与脉络已挂载至本轮上下文]"
-    submission=local_models.submission(chat,intent,model,db_prompt)
+    db_prompt = queue_prompt(prompt, turn)
+    submission=local_models.submission(chat,intent,model,prompt)
     import local_memory_auto
     turn["memorySources"]=local_memory_auto.for_turn(project,lease,text,prompt,explicit,library=library)
     if core_options is not None:

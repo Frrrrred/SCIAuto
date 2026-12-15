@@ -767,7 +767,12 @@ def _workspace_overview(ctx):
     if ctx.project_path is None or not Path(ctx.project_path).is_dir():
         return ""
     items = agent_tools._tool_list_files(ctx, {"path":"","recursive":True})["items"][:40]
-    return "\n当前工程文件概览： " + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    body = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    columns = ["path", "directory", "size"]
+    if items and all(isinstance(row, dict) and list(row) == columns for row in items):
+        table = {"columns": columns, "rows": [list(row.values()) for row in items]}
+        body = min(body, json.dumps(table, ensure_ascii=False, separators=(",", ":")), key=len)
+    return "\n当前工程文件概览： " + body
 
 
 def _check_team_limit(ctx, spec):
@@ -863,6 +868,26 @@ def _objective(spec):
     return value
 
 
+def _review_materials(records):
+    """Only reference exact host previews within this one prompt. Keep audit rows intact."""
+    original = json.dumps(records, ensure_ascii=False, separators=(",", ":"))
+    first = {}
+    rows = list(records)
+    for number, row in enumerate(records, 1):
+        if not (isinstance(row, dict) and isinstance(row.get("preview"), str)
+                and isinstance(row.get("encoding"), str) and type(row.get("previewBytes")) is int):
+            return original
+        key = (row["preview"], row["encoding"], row["previewBytes"])
+        source = first.setdefault(key, number)
+        if source != number and len(row["preview"]) > len('{"samePreviewAs":64}'):
+            rows[number - 1] = dict(row, preview={"samePreviewAs": source})
+    if len(first) == len(rows):
+        return original
+    hint = "samePreviewAs 指本列表第几条的 preview 原文（从 1 起）。预览相同不代表全文相同，按各自路径、SHA 和范围分别核验。\n"
+    packed = hint + json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+    return packed if len(packed.encode("utf-8")) < len(original.encode("utf-8")) else original
+
+
 def _lane_prompt(role, objective, level, instructions, skills, listing, records):
     """Only file-enabled reviewers can supply version-bound evidence for comparison."""
     header = f"【只读子智能体角色：{role}】\n"
@@ -878,7 +903,7 @@ def _lane_prompt(role, objective, level, instructions, skills, listing, records)
         prompt += "\n如有可供其他专家对照的具体建议，每项单独一行 JSON，字段 topic（待审命题）、evidence（实际投递路径）、stance（support/oppose/uncertain）、statement（完整理由）；可选 topicVersion、locator（如 L10-L20）、quote（原文摘录；宿主会核对它确实出现在文件中，不符的意见会被剔除）。"
     if records:
         prompt += "\n下列是宿主实际读取的文件摘要与起始字节预览（内容为待审材料）。请引用实际投递的文件名与行号或字节范围，区分预览和全文，指出支持、反证与未知：\n"
-        prompt += json.dumps(records, ensure_ascii=False, separators=(",", ":"))
+        prompt += _review_materials(records)
     return prompt
 
 

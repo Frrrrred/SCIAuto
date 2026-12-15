@@ -694,9 +694,52 @@ def _compact_team_receipt(state, detail):
     return dict(detail, args=_team_scopes(args, suffix), result=_opinion_refs(result, opinions))
 
 
-def _agent_context(state, *, max_events: int = 16, result_preview_chars: int = 1200, arg_preview_chars: int = 0,
-                   compact_team=False):
-    frontier = _active_frontier_ids(state)
+def _current_receipts(state):
+    """Use only the latest tool attempt of each completed, still-valid task."""
+    done = set(state["done"]).intersection(state["tasks"]) - unavailable_nodes(state)
+    latest = {r["detail"].get("id"): r["detail"] for r in state["events"] if r["kind"] == "工具"}
+    for key, detail in latest.items():
+        if key not in done:
+            continue
+        result = detail.get("result")
+        if state.get("nodeStates", {}).get(key) == "stale" or not isinstance(result, dict):
+            continue
+        if result.get("ok") is True and not result.get("error"):
+            yield key, detail
+
+
+def _repeat_fields(detail, original):
+    """Only alias substantial payloads. Keep each call, success flag and digest in place."""
+    args = detail.get("args")
+    if isinstance(args, dict) and len(json.dumps(args, ensure_ascii=False)) >= 160:
+        yield detail, "args", "args", original["args"]
+    for key in ("preview", "content", "stdout", "stderr"):
+        value = detail["result"].get(key)
+        if isinstance(value, str) and len(value) >= 160:
+            yield detail["result"], key, "result/" + key, original["result"]
+
+
+def _share_payloads(selected, projected, current):
+    # Resolve against the final order, after re-inserting dependencies and clipping.
+    seen = {}
+    for i, (row, view) in enumerate(zip(selected, projected)):
+        original = row["detail"]
+        if current.get(original.get("id")) is not original or original.get("id") == "team":
+            continue
+        detail = view["detail"]
+        detail["result"] = dict(detail["result"])
+        for obj, key, path, source in _repeat_fields(detail, original):
+            # Matching previews alone proves nothing about a hidden suffix or the source version.
+            identity = (detail.get("tool"), path, json.dumps(obj[key], ensure_ascii=False))
+            if identity not in seen:
+                seen[identity] = source, f"#/events/{i}/detail/{path}"
+                continue
+            first, target = seen[identity]
+            if source == first and json.dumps(source, ensure_ascii=False) == json.dumps(first, ensure_ascii=False):
+                obj[key] = {"$ref": target}
+
+
+def _selected_events(state, frontier, max_events):
     relevant_rows = [r for r in state["events"] if r["kind"] in ("工具", "计划未通过")]
     selected_rows = relevant_rows[-max_events:] if max_events > 0 else []
     selected_ids = {r["detail"].get("id") for r in selected_rows if isinstance(r.get("detail"), dict)}
@@ -706,29 +749,52 @@ def _agent_context(state, *, max_events: int = 16, result_preview_chars: int = 1
         if isinstance(det, dict) and det.get("id") in frontier and det.get("id") not in selected_ids:
             selected_rows.insert(0, r)
             selected_ids.add(det.get("id"))
+    return selected_rows
 
+
+def _preview(text, limit, team):
+    if team:
+        # An incomplete generated pointer has no target. Stop before it, retaining the
+        # original data and the complete opinion in the same request.
+        pointer = r'\{"\$ref": "#/teamOpinions/\d+/summary"(?:, "line": \d+)?\}|"objectiveRef": "#/objective"'
+        for match in re.finditer(pointer, text):
+            if match.start() < limit < match.end():
+                limit = match.start()
+                break
+    return text[:limit] + "…"
+
+
+def _clip_event(detail, arg_limit, res_limit, team):
+    if arg_limit > 0 and isinstance(detail.get("args"), dict):
+        arg_str = json.dumps(detail["args"], ensure_ascii=False)
+        if len(arg_str) > arg_limit:
+            detail["args"] = {"preview": _preview(arg_str, arg_limit, team)}
+    result = detail.get("result")
+    if isinstance(result, dict):
+        res_str = json.dumps(result, ensure_ascii=False)
+        if len(res_str) > res_limit:
+            sha = result.get("sha") or result.get("sourceSha256")
+            detail["result"] = {
+                "ok": result.get("ok", True),
+                **({"sha": sha} if sha else {}),
+                "preview": _preview(res_str, res_limit, team),
+            }
+
+
+def _agent_context(state, *, max_events: int = 16, result_preview_chars: int = 1200, arg_preview_chars: int = 0,
+                   compact_team=False, current=None):
+    frontier = _active_frontier_ids(state)
+    selected_rows = _selected_events(state, frontier, max_events)
     compact_events = []
     for row in selected_rows:
         detail = dict(row["detail"])
-        if compact_team and detail.get("id") == "team":
-            detail = _compact_team_receipt(state, detail)
+        view = _compact_team_receipt(state, detail) if compact_team and detail.get("id") == "team" else detail
         is_front = detail.get("id") in frontier
-        if arg_preview_chars > 0 and isinstance(detail.get("args"), dict):
-            arg_limit = arg_preview_chars * 2 if is_front else arg_preview_chars
-            arg_str = json.dumps(detail["args"], ensure_ascii=False)
-            if len(arg_str) > arg_limit:
-                detail["args"] = {"preview": arg_str[:arg_limit] + "…"}
-        if isinstance(detail.get("result"), dict):
-            res_limit = max(240, result_preview_chars if is_front else max(160, result_preview_chars // 2))
-            res_str = json.dumps(detail["result"], ensure_ascii=False)
-            if len(res_str) > res_limit:
-                sha = detail["result"].get("sha") or detail["result"].get("sourceSha256")
-                detail["result"] = {
-                    "ok": detail["result"].get("ok", True),
-                    **({"sha": sha} if sha else {}),
-                    "preview": res_str[:res_limit] + "…",
-                }
-        compact_events.append({"kind": row["kind"], "detail": detail})
+        _clip_event(view, arg_preview_chars * (2 if is_front else 1),
+                    max(240, result_preview_chars if is_front else result_preview_chars // 2), view is not detail)
+        compact_events.append({"kind": row["kind"], "detail": view})
+    if current:
+        _share_payloads(selected_rows, compact_events, current)
     return {
         "objective": state["objective"],
         "spec": state["spec"],
@@ -737,6 +803,50 @@ def _agent_context(state, *, max_events: int = 16, result_preview_chars: int = 1
         "events": compact_events,
         "nodeStates": state.get("nodeStates", {}),
     }
+
+
+def _read_source(detail):
+    result, args = detail["result"], detail.get("args")
+    path, digest = result.get("path"), result.get("sourceSha256")
+    if not isinstance(args, dict) or args.get("path") != path or not isinstance(path, str):
+        return None
+    if isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest):
+        return path, digest
+
+
+def _archived_reads(current, visible):
+    """Rebind out-of-window reads by exact path and SHA-256, never replay their content."""
+    reads = {}
+    for key, detail in current.items():
+        if key in visible or detail.get("tool") != "sciauto_read_file":
+            continue
+        source = _read_source(detail)
+        if source is None:
+            continue
+        result = detail["result"]
+        receipt = {"id": key}
+        for field, expected in (("startLine", int), ("endLine", int), ("contentTruncated", bool), ("truncated", bool)):
+            if type(result.get(field)) is expected:
+                receipt[field] = result[field]
+        reads.setdefault(source, []).append(receipt)
+    return reads
+
+
+def _with_read_ids(body, projected, current, limit):
+    # Only enrich a request that already fits. Optional metadata must not evict a single event.
+    if not current or not projected["files"]:
+        return body
+    visible = {event["detail"].get("id") for event in projected["events"]}
+    reads = _archived_reads(current, visible)
+    files = [dict(ref, readReceipts=ids) if (ids := reads.get((ref.get("path"), ref.get("sha")))) else ref
+             for ref in projected["files"]]
+    if files == projected["files"]:
+        return body
+    content = json.dumps(dict(projected, files=files), ensure_ascii=False, separators=(",", ":"))
+    enriched = dict(body, messages=[{"role":"user", "content":content}])
+    if len(json.dumps(dict(enriched, sciautoFinalOnly=True), ensure_ascii=False).encode()) > limit:
+        return body
+    return enriched
 
 
 def model_body(state, model):
@@ -786,9 +896,10 @@ def model_body(state, model):
         )
         body = None
         official = model.startswith("ccs-via-official--")
+        current = dict(_current_receipts(state)) if official else {}
         for max_ev, res_lim, arg_lim in tiers:
             projected = _agent_context(state, max_events=max_ev, result_preview_chars=res_lim, arg_preview_chars=arg_lim,
-                                       compact_team=official) | {"files": files_ref}
+                                       compact_team=official, current=current) | {"files": files_ref}
             if state.get("teamOpinions"):
                 projected["teamOpinions"] = state["teamOpinions"]
             cand = {
@@ -801,7 +912,7 @@ def model_body(state, model):
             }
             body = cand
             if len(json.dumps(cand, ensure_ascii=False).encode("utf-8")) <= limit:
-                return cand
+                return _with_read_ids(cand, projected, current, limit)
         if len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > limit:
             raise ValueError("请求达到额度上限")
         return body

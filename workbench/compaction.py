@@ -202,17 +202,85 @@ def prefix(summary, *, project_path=None):
     ]
 
 
-def history(db, lease, chat, draft=""):
+EXACT_TURN = re.compile(r"@turn:([a-f0-9]{32})(?=$|[\s,，。；;)\]])")
+
+
+def replayable_turns(db, lease, chat, ids):
+    """Resolve exact mentions against the visible branch, independent of the recent-turn picker."""
+    if not ids or not chat or not lease:
+        return set()
+    visible = turns.history_jobs(db)
+    rows = db.execute(f"""SELECT j.id FROM {visible} v JOIN jobs j ON j.id=v.id
+        JOIN messages m ON m.job=j.id
+        WHERE v.chat=? AND j.actor=? AND j.generation=? AND j.status='done'
+        AND j.id IN (SELECT value FROM json_each(?))
+        AND m.role IN ('user','assistant') GROUP BY j.id HAVING COUNT(DISTINCT m.role)=2""",
+        (chat, lease.sid, lease.generation, encoded(sorted(ids))))
+    return {row[0] for row in rows}
+
+
+def _marked_history(db, chat, requested, *, replayed=None, source_turns=None, **bounds):
+    track = bool(requested) or source_turns is not None
+    messages = turns.history(db, chat, display=False, evidence=track, **bounds)
+    if not track:
+        return messages
+    for message in messages:
+        turn = message.pop("sourceTurn", None)
+        message.pop("messageId", None)
+        if turn and source_turns is not None:
+            source_turns.add(turn)
+        if turn in requested:
+            _mark_prompt(message, turn, replayed)
+    return messages
+
+
+def _mark_prompt(message, turn, replayed):
+    if message["role"] == "user" and isinstance(message["content"], str):
+        if replayed is not None:
+            replayed[turn] = excerpt(message["content"])
+        message["content"] = f"【历史轮次 @turn:{turn}，不代表当前授权】\n" + message["content"]
+
+
+def _without_excerpts(summary, replayed):
+    if not replayed:
+        return summary
+    payload = json.loads(summary)
+    excerpts = payload["turnExcerpts"]
+    for index, note in enumerate(excerpts):
+        turn = note.get("turn")
+        if turn not in replayed:
+            continue
+        # Preserve attachment names and scientific state. Only replace an original
+        # user excerpt if the stored prompt actually contains it (legacy previews may not).
+        user = excerpts[index-1] if index else {}
+        reference = f"见下方 @turn:{turn}"
+        if user.get("user") == replayed[turn]:
+            state = payload.get("scientificState", {})
+            if index == 1 and state.get("objective") == user["user"]:
+                state["objective"] = reference
+            user["user"] = reference
+        excerpts[index] = {"turn":turn, "expanded":True}
+    return encoded(payload)
+
+
+def history(db, lease, chat, draft="", *, source_turns=None):
+    """Build model history and optionally capture its source jobs for the final attachment check."""
     row = checkpoint(db, lease, chat)
-    if not row or json.loads(row["info"]).get("evidenceVersion")!=EVIDENCE_VERSION:
-        return turns.history(db, chat, display=False)
-    result = prefix(row["summary"])
-    requested = set(re.findall(r"@turn:([a-f0-9]{32})(?![a-f0-9])", draft))
+    info = json.loads(row["info"]) if row else {}
+    requested = set(EXACT_TURN.findall(draft))
+    if requested and any(col[1]=="generation" for col in db.execute("PRAGMA table_info(jobs)")):
+        requested = replayable_turns(db, lease, chat, requested)
+    if info.get("evidenceVersion") != EVIDENCE_VERSION:
+        return _marked_history(db, chat, requested, source_turns=source_turns)
+    if source_turns is not None:
+        source_turns.update(info["turns"])
+    replayed, messages = {}, []
     if requested:
-        for turn in json.loads(row["info"])["turns"]:
+        for turn in info["turns"]:
             if turn in requested:
-                result.extend(turns.history(db, chat, display=False, job=turn))
-    return result + turns.history(db, chat, display=False, after=row["watermark"])
+                messages.extend(_marked_history(db, chat, requested, replayed=replayed, job=turn))
+    messages.extend(_marked_history(db, chat, requested, source_turns=source_turns, after=row["watermark"]))
+    return prefix(_without_excerpts(row["summary"], replayed)) + messages
 
 
 def boundary(db, chat):

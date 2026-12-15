@@ -388,13 +388,11 @@ def run(task, body, request, guard, connector=None, notes=tuple, approve=None, r
         injection=[]
         ms_block = experience_evolver.RepoMicroSkillStore(ws_p).render_prompt_block(str(turn_dict.get("draft") or ""),injection=injection)
         if injection:turn_dict["experienceSources"]=injection
-    exp_ctx = turn_dict.get("expandedContext") if isinstance(turn_dict.get("expandedContext"), str) else ""
-    # Keep `body["system"]` prefix-pinned for KV Prompt Cache; append ephemeral context to turn tail!
+    # Jobs has already supplied the full user message, including any expanded attachments.
     messages = context_slots.append_ephemeral_turn_tail(
         messages,
         micro_skills_block=ms_block,
         live_plan_prompt=plan_ctx if plan_ctx not in str(body.get("system") or "") else "",
-        expanded_context=exp_ctx or "",
         response_style=str(turn_dict.get("responseStyle") or ""),
     )
     is_real_session = bool("options" in turn_dict or task_id in agent_tools._TASK_BINDINGS)

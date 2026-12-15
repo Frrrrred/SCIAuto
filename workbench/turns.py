@@ -1,6 +1,7 @@
 """Conversation options and completed structured turns, scoped to an authorized project transaction."""
 import json
 import time
+from dataclasses import dataclass
 from threading import Event, Lock
 from collections import deque
 
@@ -170,15 +171,47 @@ def configure(body, options, files=(), connector=None):
     return body
 
 
+@dataclass(frozen=True)
+class SoloReply:
+    blocks: list
+    result: dict
+    figure: tuple | None
+    text: str
+
+
+def _check_figure(task):
+    from .tool_capabilities import check
+    from . import builtin_harness
+    root=getattr(task,"project_path",None)
+    check(csv_figure.NAME,root)
+    builtin_harness.check_write_gate(root,csv_figure.NAME,chat=getattr(task,"chat",None))
+
+
+def prepare_solo(task,call,title):
+    """Stage only the two offered solo tools. Nothing is published until the reply commits."""
+    figure=None
+    if call["name"]==csv_figure.NAME:
+        _check_figure(task)
+        content,figure=csv_figure.prepare(task.id,task.turn["files"],call["input"])
+    elif call["name"]==TOOL["name"] and call["input"]=={}:
+        content=title
+    else:
+        raise ValueError("工具或参数不在授权范围")
+    return {"type":"tool_result","tool_use_id":call["id"],"content":content},figure
+
+
 def tool_result(db, task, reason, calls, title, prepared=None):
     if (task.turn["options"]["mode"], reason, len(calls)) != ("solo", "tool_use", 1):
         raise ValueError("模型返回了未授权的工具调用")
     call = calls[0]
+    if isinstance(prepared,SoloReply):
+        if prepared.figure is not None:
+            from . import figure_store
+            _check_figure(task)
+            figure_store.insert(db,*prepared.figure)
+        return prepared.result
     if call["name"] == csv_figure.NAME:
-        from .tool_capabilities import check
-        check(call["name"], getattr(task, "project_path", None))
-        from . import builtin_harness
-        builtin_harness.check_write_gate(getattr(task,"project_path",None),call["name"],chat=getattr(task,"chat",None))
+        _check_figure(task)
         content = csv_figure.execute(db,task.id,task.turn["files"],call["input"])
     elif call["name"] == TOOL["name"] and call["input"] == {}:
         content = title
@@ -204,36 +237,8 @@ def tool_result(db, task, reason, calls, title, prepared=None):
     return {"type":"tool_result", "tool_use_id":call["id"], "content":content}
 
 
-def _live_solo_synthesis(task, blocks, result):
-    from .jobs import Jobs, _append_official_inputs
-    if hasattr(Jobs._request, "assert_called") or hasattr(Jobs._stream, "assert_called"):
-        return ""
-    cat = getattr(task, "catalogue", None)
-    model = getattr(task, "model", None)
-    if cat is None or model is None:
-        return ""
-    try:
-        from .models import Manager, message_body
-        from . import telemetry, wire
-        from sciauto.messages import Round
-        with Manager().connect(cat.endpoint) as owner:
-            follow_msgs = [
-                {"role": "user", "content": task.prompt},
-                {"role": "assistant", "content": blocks},
-                {"role": "user", "content": [result]},
-            ]
-            body = message_body(model, follow_msgs)
-            _append_official_inputs(task, body, index=0)
-            usage = {}
-            reason, follow_blocks = wire.streaming(
-                owner, body, model, lambda send: send(), Round(), lambda idx, part: None, lambda: None, usage=usage
-            )
-            telemetry.record_model_reply(task, model.id, usage, follow_blocks)
-            if reason == "end_turn":
-                return "\n\n".join(b["text"] for b in follow_blocks if b.get("type") == "text")
-    except Exception:
-        return ""
-    return ""
+def reply_text(blocks):
+    return "\n\n".join(b["text"] for b in blocks if b["type"]=="text")
 
 
 def complete(db, task, reason, blocks, title, *, prepared=None):
@@ -244,11 +249,7 @@ def complete(db, task, reason, blocks, title, *, prepared=None):
     result = tool_result(db,task,reason,calls,title,prepared) if calls else None
     if result:
         tool_events.finish(db,task.id,"error" if result.get("is_error") else "result",result["content"],result["tool_use_id"])
-    text = "\n\n".join(b["text"] for b in blocks if b["type"] == "text")
-    if result and not text:
-        synthesized = _live_solo_synthesis(task, blocks, result)
-        if synthesized:
-            text = synthesized
+    text = prepared.text if isinstance(prepared,SoloReply) else reply_text(blocks)
     if reason=="max_tokens":
         text += "\n\n[输出达到模型长度上限，正文未完]"
     finished = int(time.time()*1000)
@@ -283,6 +284,18 @@ def history_jobs(db):
     if exists(db,"rewound_jobs"):
         return f"(SELECT s.id,s.chat,s.job_actor FROM {source} s WHERE NOT EXISTS (SELECT 1 FROM rewound_jobs r WHERE r.chat=s.chat AND r.job=s.id))"
     return source
+
+
+def staged_paths(db,source_turns):
+    """Inspect only attachment paths from the history selected by this read transaction."""
+    if not source_turns or not exists(db,"conversation_turns"):
+        return frozenset()
+    rows=db.execute("""SELECT DISTINCT json_extract(f.value,'$.stagedPath')
+                       FROM conversation_turns t, json_each(t.files) f
+                       WHERE t.job IN (SELECT value FROM json_each(?))
+                         AND f.type='object' AND json_type(f.value,'$.stagedPath') IS NOT NULL""",
+                    (json.dumps(list(source_turns)),))
+    return frozenset(row[0] for row in rows)
 
 
 
@@ -353,7 +366,11 @@ def decorate(row, item, result, display, evidence=False):
             if evidence:item["tool"].update(callId=call["id"],isError=bool(tool.get("is_error")))
     elif tool:
         result.append({"role":"assistant","content":blocks})
-        item.update(role="user", content=[tool])
+        if item["content"].strip() and not reply_text(blocks).strip():
+            # Older solo jobs kept the synthesis in messages.text only.
+            result.append({"role":"user","content":[tool]})
+        else:
+            item.update(role="user", content=[tool])
 
 
 def research_history(row,item,result,display,blocks,exchanges,evidence=False):
