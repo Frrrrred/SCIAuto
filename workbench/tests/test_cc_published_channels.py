@@ -6,11 +6,13 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 from threading import Thread
 import unittest
 from unittest.mock import patch
 
 from sciauto import messages, route_policy
+from sciauto.contracts import DomainError
 from workbench import models, wire
 from workbench.provider_hub import ProviderHub
 
@@ -33,7 +35,13 @@ class LocalSwitch(BaseHTTPRequestHandler):
             app = "claude-desktop"
         elif self.path.startswith("/gemini/"):
             app = "gemini"
+        elif self.path.startswith("/agy/"):
+            app = "agy"
         self.server.reads.append((app, self.path, self.headers))
+        if app == "agy" and self.path.startswith("/agy/v1/"):
+            return self.reply(self.server.catalogues.get("agy-chat", {"data":[]}))
+        if app in getattr(self.server, "no_listing", ()):
+            return self.reply({}, 404)
         if app in self.server.offline:
             self.reply({"error": "private-auth-value"}, 401)
         else:
@@ -44,14 +52,14 @@ class LocalSwitch(BaseHTTPRequestHandler):
         self.server.sent.append((self.path, data, self.headers))
         if getattr(self.server,"reject",False):
             return self.reply({"error":"private-auth-value"}, 429)
-        if self.path == "/v1/responses":
+        if self.path in ("/v1/responses", "/grokbuild/v1/responses"):
             doc = {"status": "completed", "model": data["model"], "output": [
                 {"type":"message", "content":[{"type":"output_text","text":"success"}]}]}
             self.reply(doc)
-        elif self.path == "/v1/chat/completions":
+        elif self.path in ("/v1/chat/completions", "/agy/v1/chat/completions"):
             self.reply({"model": getattr(self.server, "returned", data["model"]),
                         "choices": [{"message":{"content":"success"}, "finish_reason":"stop"}]})
-        elif self.path.startswith("/gemini/"):
+        elif self.path.startswith(("/gemini/", "/agy/")):
             self.reply({"candidates":[{"content":{"parts":[{"text":"success"}]},"finishReason":"STOP"}]})
         else:
             events = [
@@ -64,6 +72,37 @@ class LocalSwitch(BaseHTTPRequestHandler):
             ]
             raw = "".join(f"event: {k}\ndata: {json.dumps(dict(type=k, **v))}\n\n" for k,v in events)
             self.reply(raw.encode(), media="text/event-stream")
+
+
+class ManualValidation(unittest.TestCase):
+    def test_boundaries_and_invalid_protocols(self):
+        from workbench.cc_profiles import manual_entries
+        def item(name):
+            return {"profile":"claude","id":name,"protocol":"messages"}
+        batch = [item(str(n)) for n in range(63)] + [item("m"*384)]
+        self.assertEqual(manual_entries(batch), batch)
+        for bad in ("", "m"*385, None, "bad id", "two\nlines", "hub-direct--q", "ccs-via-chat--q"):
+            with self.subTest(bad=bad), self.assertRaises(DomainError):
+                manual_entries([item(bad)])
+        for bad in (None, [None], batch+[item("extra")], [item("dupe")]*2,
+                    [dict(item("lab"), protocol="chat")],[dict(item("lab"), profile=[])],
+                    [dict(item("bad/path"), profile="gemini", protocol="gemini")]):
+            with self.assertRaises(DomainError):
+                manual_entries(bad)
+        with self.assertRaises(DomainError):
+            manual_entries([item("lab-secret")],"secret")
+        hidden = "ccs-claude-a6api--private"
+        with patch.object(route_policy, "_ADMITTED_CCSWITCH_MODELS", {hidden}), self.assertRaises(DomainError):
+            manual_entries([item(hidden)])
+
+    def test_genai_canonical_ids_are_stable_after_save(self):
+        from workbench.cc_profiles import manual_entries
+        raw = [{"profile":"agy","id":"try@effort-high","protocol":"gemini"}]
+        saved = manual_entries(raw)
+        self.assertEqual(saved[0]["id"],"models/try@effort-high")
+        self.assertEqual(manual_entries(saved),saved)
+        with self.assertRaises(DomainError):
+            manual_entries([dict(raw[0],id="a"*384)])
 
 
 class PublishedChannels(unittest.TestCase):
@@ -191,7 +230,7 @@ class PublishedChannels(unittest.TestCase):
         self.assertEqual(len(self.choices()),4)
         self.assertTrue(any(path == "/claude-desktop/v1/models" for _, path, _ in self.proxy.reads))
 
-    def test_disabled_profiles_and_manual_endpoint_are_isolated(self):
+    def test_same_port_keeps_all_active_apps_but_isolates_the_manual_key(self):
         for app in ("gemini","claude-desktop"):
             self.apps[app]["mode"]="direct"
         self.save()
@@ -203,8 +242,100 @@ class PublishedChannels(unittest.TestCase):
         self.assertEqual((path,body["model"]),("/v1/chat/completions","team/model:trial"))
         self.proxy.reads.clear()
         self.hub.configure_ccswitch({"baseUrl":str(self.proxy.server_port),"apiKey":"manual-auth-key"})
-        self.assertEqual(len(self.choices()),1)
-        self.assertTrue(all(app=="claude" and h["x-api-key"]=="manual-auth-key" for app,_,h in self.proxy.reads))
+        self.assertEqual(len(self.choices()),2)
+        self.assertEqual({(app,h["x-api-key"]) for app,_,h in self.proxy.reads},
+                         {("claude","manual-auth-key"),("codex","local-auth-codex")})
+
+    def test_empty_claude_does_not_mask_codex_for_address_key_or_environment(self):
+        self.proxy.catalogues["claude"] = {"data": [], "has_more": False}
+        port = str(self.proxy.server_port)
+        for fields in [{"baseUrl":port}, {"baseUrl":"", "apiKey":"one-profile"},
+                       {"baseUrl":port, "apiKey":"desktop-secret", "apiKeyProfile":"claude-desktop"}]:
+            with self.subTest(fields=list(fields)):
+                state = self.hub.configure_ccswitch(fields)["gateway"]
+                self.assertEqual(state["localProxyModelCount"],3)
+                self.assertEqual({row["profile"]:row["count"] for row in state["localProxyChannels"]},
+                                 {"claude":0,"codex":1,"gemini":1,"claude-desktop":1})
+                self.assertNotIn(fields.get("apiKey","unpublished-key"),json.dumps(state))
+                selected = next(m for m in self.choices() if "Lab-B/" in m.id)
+                path, _, hdr = self.send(selected)
+                self.assertEqual((path,hdr["Authorization"]),("/v1/responses","Bearer local-auth-codex"))
+        self.assertEqual(self.send(next(m for m in self.choices() if "desktop" in m.id))[2]["x-api-key"],
+                         "desktop-secret")
+        self.hub.configure_ccswitch({"reset":True})
+        with patch.dict(os.environ,SCIAUTO_CC_SWITCH_URL="localhost:"+port):
+            self.assertEqual(len(self.choices()),3)
+
+    def test_current_cc_metadata_is_not_a_credential_and_desktop_can_be_the_only_proxy(self):
+        for cfg in self.apps.values():
+            cfg.update(contract={"version":1,"key":"summary-digest","exclusive":{}},
+                       stack={"enabled":True,"keys":{"short":"private-provider-id"}})
+        self.save()
+        self.assertEqual(len(self.choices()),4)
+        for _,_,h in self.proxy.reads:
+            self.assertFalse({"x-api-key","x-goog-api-key","authorization"} & {k.lower() for k in h})
+        with closing(sqlite3.connect(self.home/"cc-switch.db")) as db, db:
+            db.execute("DELETE FROM proxy_config WHERE app_type='claude-desktop'")
+            db.execute("UPDATE proxy_config SET enabled=0")
+        self.apps = {"claude-desktop": self.apps["claude-desktop"]}
+        self.save()
+        view = self.hub.configure_ccswitch({"apiKey":"desktop-only","apiKeyProfile":"claude-desktop"})["gateway"]
+        self.assertEqual(view["localProxyModelCount"],1)
+        self.assertEqual(self.send(self.choices()[0])[2]["x-api-key"],"desktop-only")
+
+    def test_manual_routes_require_explicit_ids_and_are_revoked_on_removal(self):
+        self.proxy.catalogues["codex"] = {"models":[]}
+        manual = [{"profile":"codex","protocol":"responses","id":"team/custom-v1"}]
+        view = self.hub.configure_ccswitch({"manualModels":manual})["gateway"]
+        self.assertEqual(view["manualModels"],manual)
+        self.assertFalse(self.proxy.sent)
+        selected = next(m for m in self.choices() if "team/custom-v1" in m.id)
+        self.assertIn("手动",selected.display_name)
+        path, body, hdr = self.send(selected)
+        self.assertEqual((path,body["model"],hdr["Authorization"]),
+                         ("/v1/responses","team/custom-v1","Bearer local-auth-codex"))
+        self.proxy.offline.add("codex")
+        self.assertFalse(any("team/custom-v1" in m.id for m in self.choices()))
+        self.proxy.offline.clear()
+        self.hub.configure_ccswitch({"manualModels":[]})
+        with self.assertRaises((ValueError,PermissionError)):
+            self.send(selected)
+        self.assertEqual(len(self.proxy.sent),1)
+
+    def test_antigravity_and_grok_stay_on_their_own_paths(self):
+        for app in ("agy","grokbuild"):
+            self.apps[app] = {"mode":"proxy"}
+            with closing(sqlite3.connect(self.home/"cc-switch.db")) as db, db:
+                db.execute("INSERT INTO proxy_config VALUES (?,1,'127.0.0.1',?)",(app,self.proxy.server_port))
+        self.save()
+        self.proxy.catalogues["agy"] = {"models":[{"name":"models/lab@effort-high"}]}
+        entries = [{"profile":"grokbuild","protocol":"responses","id":"lab-grok"},
+                   {"profile":"agy","protocol":"chat","id":"lab-chat"}]
+        view = self.hub.configure_ccswitch({"manualModels":entries})["gateway"]
+        self.assertEqual(view["localProxyModelCount"],7)
+        expected = {"lab@effort-high":"/agy/v1beta/models/lab@effort-high:streamGenerateContent?alt=sse",
+                    "lab-grok":"/grokbuild/v1/responses","lab-chat":"/agy/v1/chat/completions"}
+        for text,path in expected.items():
+            selected = next(m for m in self.choices() if text in m.id)
+            self.assertEqual(self.send(selected)[0],path)
+        self.assertEqual(len(self.proxy.sent),3)
+
+    def test_bad_row_does_not_erase_other_valid_models_or_make_hidden_ones_selectable(self):
+        self.proxy.catalogues["codex"] = {"models":[None,{},{"slug":"hidden","visibility":"hide"},{"slug":"usable"}]}
+        self.hub.configure_ccswitch({"manualModels":[{"profile":"codex","protocol":"responses","id":"hidden"}]})
+        items = self.choices()
+        self.assertTrue(any("usable" in m.id for m in items))
+        self.assertFalse(any("hidden" in m.id for m in items))
+        self.assertTrue(self.hub.gateway_status()["localProxyIssues"])
+
+    def test_custom_port_without_metadata_can_discover_codex_after_empty_claude(self):
+        self.proxy.catalogues["claude"] = {"data":[],"has_more":False}
+        self.hub._cc_home = self.home/"missing"
+        view = self.hub.configure_ccswitch({"baseUrl":str(self.proxy.server_port)})["gateway"]
+        self.assertIn("codex",[c["profile"] for c in view["localProxyChannels"]])
+        selected = next(m for m in self.choices() if "Lab-B/" in m.id)
+        self.assertEqual(self.send(selected)[0],"/v1/responses")
+        self.assertTrue(all("x-api-key" not in headers for _,_,headers in self.proxy.reads))
 
     def test_minimal_rows_and_same_label_critical_stage_use_exact_route(self):
         from workbench import model_catalog
@@ -229,6 +360,128 @@ class PublishedChannels(unittest.TestCase):
         for app, _, headers in self.proxy.reads:
             self.assertEqual(headers.get("x-api-key"), "local-auth-"+app)
 
+    def test_ordinary_routing_suggests_successful_request_ids_without_auto_admission(self):
+        self.apps = {"claude":{"mode":"proxy","proxy_route":"current","stack":{"enabled":False}}}
+        self.save()
+        self.proxy.catalogues["claude"] = {"data":[],"has_more":False}
+        with closing(sqlite3.connect(self.home/"cc-switch.db")) as db, db:
+            db.execute("CREATE TABLE proxy_request_logs(app_type,provider_id,model,request_model,status_code,created_at)")
+            db.executemany("INSERT INTO proxy_request_logs VALUES(?,?,'mapped',?,?,?)",[
+                ("claude","current","lab/orbit",200,int(time.time())),
+                ("claude","current","lab/orbit",200,int(time.time())),
+                ("claude","current","failed",500,int(time.time())),
+                ("claude","current","old",200,1),
+                ("claude","previous","wrong-provider",200,int(time.time())),
+                ("codex","current","wrong-app",200,int(time.time()))])
+        view = self.hub.gateway_status()
+        self.assertEqual(view["localProxyStatus"], "empty")
+        suggestion, = view["suggestedModels"]
+        self.assertEqual(suggestion["id"], "lab/orbit")
+        self.assertEqual(self.choices(), ())
+        view = self.hub.configure_ccswitch({"manualModels":[suggestion]})["gateway"]
+        self.assertEqual(view["localProxyStatus"],"manual")
+        self.assertFalse(view["localProxyRunning"])
+        self.assertFalse(self.proxy.sent)
+        picked, = self.choices()
+        self.assertEqual(self.send(picked)[1]["model"],"lab/orbit")
+        self.apps["claude"]["proxy_route"] = "other"
+        self.save()
+        self.assertFalse(self.choices())
+        retained = dict(view["manualModels"][0],binding=view["manualBindings"]["claude"])
+        with self.assertRaises(DomainError):
+            self.hub.configure_ccswitch({"apiKey":"different-key","manualModels":[retained]})
+        with self.assertRaises(DomainError):
+            self.hub.configure_ccswitch({"manualModels":[suggestion]})
+        with self.assertRaises((ValueError, PermissionError)):
+            self.send(picked)
+        self.assertEqual(len(self.proxy.sent),1)
+
+    def test_unsupported_listing_allows_explicit_model_but_not_bad_auth(self):
+        self.apps = {"codex":{"mode":"proxy"}}
+        self.save()
+        self.proxy.no_listing = {"codex"}
+        manual = [{"profile":"codex","protocol":"chat","id":"nonlisted"}]
+        view = self.hub.configure_ccswitch({"manualModels":manual})["gateway"]
+        self.assertEqual(view["localProxyStatus"],"manual")
+        self.assertFalse(self.proxy.sent)
+        self.assertEqual(self.send(self.choices()[0])[0], "/v1/chat/completions")
+        self.proxy.no_listing.clear()
+        self.proxy.offline.add("codex")
+        self.assertFalse(self.choices())
+
+    def test_legacy_manual_secret_does_not_migrate_to_another_app(self):
+        self.apps = {"codex":{"mode":"proxy"}}
+        self.save()
+        self.hub._save_store([], {"baseUrl":str(self.proxy.server_port),"apiKey":"old-manual-key"})
+        self.hub.configure_ccswitch({"enabled":True})
+        self.assertTrue(self.proxy.reads)
+        for _, _, headers in self.proxy.reads:
+            self.assertNotIn("old-manual-key",str(headers))
+
+    def test_legacy_key_without_app_binding_never_moves_between_auto_profiles(self):
+        self.hub._save_store([], {"apiKeyBaseUrl":"http://127.0.0.1:"+str(self.proxy.server_port),
+                                  "apiKey":"previous-auto-key"})
+        self.hub.configure_ccswitch({"enabled":True})
+        self.assertTrue(self.proxy.reads)
+        self.assertFalse(any("previous-auto-key" in str(h) for _,_,h in self.proxy.reads))
+
+    def test_legacy_db_without_live_file_uses_each_known_app_and_port(self):
+        home = self.home/"legacy"
+        home.mkdir()
+        self.hub._cc_home = home
+        with closing(sqlite3.connect(home/"cc-switch.db")) as db, db:
+            db.execute("CREATE TABLE proxy_config(app_type,enabled,listen_address,listen_port)")
+            db.executemany("INSERT INTO proxy_config VALUES (?,1,'127.0.0.1',?)",
+                           [(app,self.proxy.server_port) for app in ("codex","gemini")])
+        state = self.hub.gateway_status()
+        self.assertEqual({c["profile"] for c in state["localProxyChannels"]},{"codex","gemini"})
+        self.assertEqual(self.send(next(m for m in self.choices() if "Lab-B" in m.id))[0],"/v1/responses")
+
+    def test_openai_antigravity_does_not_fall_back_to_codex(self):
+        self.apps = {"agy":{"mode":"proxy"}}
+        with closing(sqlite3.connect(self.home/"cc-switch.db")) as db, db:
+            db.execute("INSERT INTO proxy_config VALUES ('agy',1,'127.0.0.1',?)",(self.proxy.server_port,))
+        self.save()
+        self.proxy.catalogues["agy"] = {"models":[]}
+        self.proxy.catalogues["agy-chat"] = {"models":[{"slug":"fresh"}]}
+        self.hub.configure_ccswitch({"manualModels":[{"profile":"agy","id":"extra","protocol":"chat"}]})
+        selected = next(m for m in self.choices() if "fresh" in m.id)
+        self.assertEqual(self.send(selected)[0],"/agy/v1/chat/completions")
+
+    def test_no_metadata_reads_both_official_list_shapes_without_blending_keys(self):
+        self.proxy.catalogues["claude"]["has_more"] = False
+        self.hub._cc_home = self.home/"missing"
+        view = self.hub.configure_ccswitch({"baseUrl":str(self.proxy.server_port), "apiKey":"manual-demo"})["gateway"]
+        self.assertEqual(view["localProxyModelCount"],2)
+        self.assertEqual({a for a,_,_ in self.proxy.reads},{"claude","codex"})
+        self.assertTrue(all("manual-demo" not in str(h) for a,_,h in self.proxy.reads if a=="codex"))
+        self.proxy.catalogues["claude"] = {"data":[]}
+        view = self.hub.configure_ccswitch({"manualModels":[{"profile":"claude","protocol":"messages","id":"manual-id"}]})["gateway"]
+        self.assertEqual(view["localProxyModelCount"],2)
+
+    def test_mismatched_catalogue_never_changes_the_key_protocol(self):
+        self.apps = {"claude":{"mode":"proxy"}}
+        self.save()
+        self.proxy.catalogues["claude"] = {"models":[{"slug":"not-an-anthropic-entry"}]}
+        view = self.hub.configure_ccswitch({"apiKey":"specific-secret"})["gateway"]
+        self.assertEqual(view["localProxyStatus"],"invalid_catalog")
+        self.assertFalse(self.choices())
+        self.assertFalse(self.proxy.sent)
+
+    def test_manual_id_validation_and_provider_only_permissions(self):
+        from workbench.host_pair import paired_catalogue_view
+        entry = {"profile":"gemini","protocol":"gemini","id":"models/custom"}
+        for bad in ([dict(entry,id="../x")], [dict(entry,protocol="chat")],
+                    [entry,dict(entry,id="custom")], [dict(entry,id="k"*390)], ["wrong"]):
+            with self.assertRaises(DomainError):
+                self.hub.configure_ccswitch({"manualModels":bad})
+        self.assertFalse(self.hub.providers_file.exists())
+        self.assertFalse(self.proxy.reads)
+        view = self.hub.configure_ccswitch({"manualModels":[entry]})["gateway"]
+        visible = paired_catalogue_view(view, {"no-grant"})
+        for k in ("manualModels","suggestedModels","apiKeyProfile","localProxyChannels"):
+            self.assertNotIn(k,visible)
+
     def test_no_enabled_listener_does_not_try_a_default_port_with_stale_credentials(self):
         from workbench import cc_switch_client as cc
         with closing(sqlite3.connect(self.home/"cc-switch.db")) as db, db:
@@ -237,8 +490,8 @@ class PublishedChannels(unittest.TestCase):
             self.assertEqual(self.hub.gateway_status()["localProxyModelCount"], 0)
             request.assert_not_called()
             self.hub.configure_ccswitch({"baseUrl":"18888"})
-            self.assertEqual(request.call_count, 1)
-            self.assertEqual(request.call_args.args[0].api_key, "")
+            self.assertEqual([c.args[0].profile for c in request.call_args_list], ["claude","codex"])
+            self.assertTrue(all(c.args[0].port == 18888 and not c.args[0].api_key for c in request.call_args_list))
 
     def test_codex_visibility_and_context_are_respected_with_multiple_providers(self):
         self.proxy.catalogues["codex"]["models"].extend([

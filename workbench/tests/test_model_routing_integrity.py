@@ -129,7 +129,9 @@ class ProxyRoute(TestCase):
         ):
             with self.subTest(app=app):
                 conn = cc.CCSwitchConnection("127.0.0.1", 18282, app_type=app)
-                bound = cc._apply_proxy_override(conn, {"apiKey": "bound", "apiKeyBaseUrl": conn.base_url})
+                bound = cc._apply_proxy_override(conn, {
+                    "apiKey": "bound", "apiKeyBaseUrl": conn.base_url, "apiKeyProfile": app,
+                })
                 with patch.object(cc, "_http_get_models_page", return_value=json.dumps({"models": [row]}).encode()):
                     routes = cc_routes.discover(bound)
                 self.assertEqual(routes.status, "ready")

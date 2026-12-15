@@ -74,9 +74,13 @@ Switch models in chat and track usage and budgets in Settings. Import research s
 
 Start the local proxy in [CC Switch](https://github.com/farion1231/cc-switch/releases/latest). In **Settings → Model services → CC Switch**, choose **Detect and sync**. Pick a model and select **Use in chat**.
 
-SCIAuto combines the models your active proxies publish, regardless of provider.
+**Routing works without Aggregation.** Each application publishes its own catalog. Models shown in a provider's settings or usage history may be absent from that catalog. Detection makes no test chat requests.
 
-For a custom port, enter it in **Connection settings** and choose **Save and check**. SCIAuto does not install CC Switch automatically.
+- **Published models** — Use automatic detection or enter the local port in **Connection settings** and choose **Save and check**. Active apps on that port are checked separately. If authentication is required, select the app and enter its local proxy credential. Keep upstream API keys and account tokens out of this field.
+- **Empty or incomplete list** — In **Connection settings**, fill in a recent candidate or add a proxy model manually. Check the app, protocol and exact request ID, save, then select **Use in chat**. Claude Code uses Messages. For Codex, choose Responses or Chat Completions as supported by the route. Manual entries are unverified. Actual use may incur charges.
+- **Changed provider or port** — Restore the previous route or remove stale entries, save, then add them again after checking the new destination. Older keys with ambiguous scope need to be assigned again. Resetting automatic detection clears manual settings.
+
+Suggestions are limited to 12 recent successful request IDs matching the app and provider of the current local route within 30 days. You can enter an ID without a history. For Direct mode with no local proxy, add a separate provider under **Model services**. SCIAuto does not install CC Switch, change its settings, enable Aggregation or import upstream logins.
 
 </details>
 

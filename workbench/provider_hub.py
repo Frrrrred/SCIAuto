@@ -36,7 +36,7 @@ import uuid
 from sciauto import route_policy
 from sciauto.contracts import DomainError
 from sciauto.json_codec import strict_loads
-from . import cc_switch_client, identity, telemetry
+from . import cc_profiles, cc_switch_client, identity, telemetry
 
 SUPPORTED_PROTOCOLS = ("openai_compatible", "anthropic_compatible", "gemini", "ollama")
 PROTOCOL_LABELS = {
@@ -177,9 +177,35 @@ def _proxy_settings(previous, fields, cc_home):
     before, current = _proxy_urls(previous, fields)
     key, supplied = _proxy_credentials(previous, fields, same_endpoint=current == before)
     updated = {"enabled": bool(fields.get("enabled", True)), "baseUrl": current, "apiKey": key, "updatedAt": _utc_now_iso()}
-    if key and not current:
-        updated["apiKeyBaseUrl"] = cc_switch_client.automatic_proxy_url(cc_home) if supplied else previous.get("apiKeyBaseUrl")
+    bindings = cc_switch_client.proxy_bindings(cc_home, current)
+    default = next(iter(bindings))
+    if key:
+        profile = (fields.get("apiKeyProfile") or default) if supplied else previous.get("apiKeyProfile", "claude" if before else "")
+        if not isinstance(profile, str) or (profile and profile not in cc_profiles.LABELS):
+            raise DomainError("invalid_cc_profile", "请指定代理访问密钥所属的应用。", http_status=400)
+        updated["apiKeyProfile"] = profile
+        updated["apiKeyBaseUrl"] = (bindings.get(profile, bindings[default]).base_url if supplied
+                                    else previous.get("apiKeyBaseUrl"))
+    if "manualModels" in fields:
+        rows = cc_profiles.manual_entries(fields["manualModels"], key)
+        updated["manualModels"] = rows
+        updated["manualBindings"] = _manual_targets(rows, fields["manualModels"], bindings)
+    elif previous.get("manualModels"):
+        updated["manualModels"] = cc_profiles.manual_entries(previous["manualModels"], key)
+        updated["manualBindings"] = previous.get("manualBindings", {})
     return updated
+
+
+def _manual_targets(rows, submitted, bindings):
+    result = {}
+    for row, raw in zip(rows, submitted):
+        profile = row["profile"]
+        conn = bindings.get(profile, next(iter(bindings.values())))
+        token = cc_switch_client.binding_id(conn.port, profile, conn.provider if conn.profile == profile else "")
+        if "binding" in raw and raw["binding"] != token:
+            raise DomainError("stale_cc_route", "CC Switch 的供应商或端口已变化，请重新检测后再确认。", http_status=409)
+        result[profile] = token
+    return result
 
 
 def mask_api_key(api_key: str | None) -> str:
@@ -1291,7 +1317,9 @@ class ProviderHub:
     def _proxy_status(self, override):
         from . import cc_routes
 
-        # One catalogue read verifies both availability and authentication.
+        # Discovery is read-only. A manual entry is not a successful inference.
+        channels = []
+        suggestions = []
         enabled = override.get("enabled", True) is not False
         issues = []
         try:
@@ -1300,14 +1328,26 @@ class ProviderHub:
             catalogue = cc_routes.discover(conn)
             status, rows = catalogue.status if enabled else "disabled", catalogue.rows
             issues = catalogue.issues
+            channels = catalogue.channels
+            suggestions = cc_routes.suggestions(self._cc_home, conn, catalogue)
         except ValueError:
             url, status, rows, conn = "", "invalid_url", [], None
         snapshot = cc_switch_client.traffic_snapshot(cc_switch_client.resolve_cc_switch_home(self._cc_home), conn)
         models = [{"id": r["id"], "label": r["display_name"]} for r in rows]
         custom_key = str(override.get("apiKey") or "").strip()
+        sources = (conn, *conn.peers) if conn else ()
+        profile = override.get("apiKeyProfile")
+        bound = any(c.api_key == custom_key and (not profile or c.profile == profile) for c in sources)
+        manual = override.get("manualModels") or []
+        if enabled and len(manual) > sum(len(c.manual) for c in sources):
+            issues.append("部分手动模型的渠道未启用或供应商、端口已变化。请恢复原渠道，或移除过期项并保存，核对新渠道后重新添加。")
+        if enabled and custom_key and not bound:
+            issues.append("代理密钥未绑定当前渠道或地址，请核对后重新填写。")
         snapshot.update(
             running=status in {"ready", "empty"}, customBaseUrl=url,
-            customKeyMasked=mask_api_key(custom_key) if not enabled or (conn and conn.api_key == custom_key) else "",
+            customKeyMasked=mask_api_key(custom_key) if not enabled or bound else "",
+            apiKeyProfile=profile or "", manualModels=manual, localProxyChannels=channels, suggestedModels=suggestions,
+            manualBindings=override.get("manualBindings", {}),
             localProxyStatus=status, localProxyEnabled=enabled,
             localProxySource=snapshot["source"], localProxyUrl=url if not enabled else snapshot["baseUrl"],
             localProxyModelCount=len(models), localProxyModels=models, localProxyIssues=issues,

@@ -214,10 +214,11 @@ test("the composer keeps an explicit proxy filter during search and disambiguate
   assert.deepEqual(choices,[alternatives[1].id]);
 });
 
-test("manual proxy settings explain the single endpoint and lead back to automatic discovery",async t=>{
+test("custom proxy settings distinguish the local address from the published channels",async t=>{
   for(const custom of [{customBaseUrl:"http://127.0.0.1:17000"},{customKeyMasked:"key••••"}]){
     const v=await panel(t,status({...ready,localProxySource:"custom",...custom}));
-    assert.match(v.card().textContent,/仅同步.*手动.*恢复自动检测/);
+    assert.doesNotMatch(v.card().textContent,/仅同步/);
+    assert.match(v.card().textContent,/手动.*恢复自动检测/);
     await click(v.find("data-toggle-ccswitch-override","true"));
     assert.match(v.find("data-ccswitch-action","reset").textContent,/恢复自动检测/);
     assert.deepEqual(v.events.map(e=>e[1]),["status"]);
@@ -225,6 +226,332 @@ test("manual proxy settings explain the single endpoint and lead back to automat
   const env=await panel(t,status({...ready,localProxySource:"custom"}));
   assert.match(env.card().textContent,/环境变量.*地址.*密钥/);
   assert.doesNotMatch(env.card().textContent,/恢复自动检测/);
+});
+
+const channels=[
+  {profile:"claude",label:"Claude Code",status:"ready",count:2},
+  {profile:"codex",label:"Codex",status:"empty",count:0},
+  {profile:"gemini",label:"Gemini",status:"auth_required",count:0},
+  {profile:"claude-desktop",label:"Claude Desktop",status:"invalid_catalog",count:0},
+];
+
+test("per-channel results explain partial failures and preserve working choices",async t=>{
+  const snap={...ready,customBaseUrl:"http://127.0.0.1:17000",localProxyChannels:channels};
+  const v=await panel(t,status(snap));
+  assert.match(v.card().textContent,/Claude Code · 2 个模型/);
+  assert.match(v.card().textContent,/Codex · 目录为空/);
+  assert.match(v.card().textContent,/Gemini · 请检查代理授权/);
+  assert.match(v.card().textContent,/Claude Desktop · 目录格式异常/);
+  assert.match(v.card().textContent,/聚合/);
+  await click(v.find("data-ccswitch-use","true"));
+  assert.deepEqual(v.events.at(-1),["choose","p-a"]);
+  const empty=await panel(t,status({localProxyStatus:"empty",localProxyChannels:channels.slice(1)}));
+  assert.match(empty.card().textContent,/Codex · 目录为空/);
+  assert.match(empty.card().textContent,/手动补充/);
+  assert.ok(!empty.find("data-ccswitch-use","true"));
+});
+
+test("proxy-only manual entries bind each ID to one supported route and never send test prompts",async t=>{
+  const v=await panel(t,status({...ready,manualModels:[]}));
+  await click(v.find("data-toggle-ccswitch-override","true"));
+  assert.match(v.card().textContent,/手动补充.*未验证/);
+  assert.match(v.card().textContent,/不要填.*上游/);
+  await click(v.find("data-ccswitch-action","add-model"));
+  const save=()=>v.find("data-ccswitch-action","save");
+  assert.ok(save().disabled);
+  await click(v.find("aria-label","代理协议 1"));
+  await click(v.find("data-option-value","codex:responses"));
+  await setText(v.find("aria-label","代理模型 ID 1"),"  lab/query:next  ");
+  assert.ok(!save().disabled);
+  await click(save());
+  assert.deepEqual(v.events,[["model-providers","status",{}],
+    ["model-providers","configure_ccswitch",{enabled:true,baseUrl:"",apiKey:"",
+      manualModels:[{profile:"codex",protocol:"responses",id:"lab/query:next"}]}],["refresh"]]);
+});
+
+test("remove or correct stored entries without leaking edits to other channels",async t=>{
+  const saved={profile:"claude-desktop",protocol:"messages",id:"original"};
+  const v=await panel(t,status({...ready,manualModels:[saved]}));
+  await click(v.find("data-toggle-ccswitch-override","true"));
+  assert.match(v.find("aria-label","代理协议 1").textContent,/Claude Desktop/);
+  await click(v.find("data-ccswitch-action","add-model"));
+  await setText(v.find("aria-label","代理模型 ID 2"),"with space");
+  assert.ok(v.find("data-ccswitch-action","save").disabled);
+  await click(v.find("aria-label","移除代理模型 2"));
+  await click(v.find("aria-label","移除代理模型 1"));
+  await click(v.find("data-ccswitch-action","save"));
+  assert.deepEqual(v.events[1][2].manualModels,[]);
+});
+
+test("duplicate IDs within an app, invalid IDs and cross-endpoint saves are handled explicitly",async t=>{
+  const gemini={profile:"gemini",protocol:"gemini",id:"models/lab-1"};
+  const v=await panel(t,status({...ready,manualModels:[gemini]}));
+  await click(v.find("data-toggle-ccswitch-override","true"));
+  await setText(v.find("data-ccswitch-input","baseUrl"),"18002");
+  assert.match(v.card().textContent,/手动模型.*新地址/);
+  assert.match(v.find("data-ccswitch-action","reset").textContent,/清除.*手动模型/);
+  await click(v.find("data-ccswitch-action","add-model"));
+  const id=()=>v.find("aria-label","代理模型 ID 2"), save=()=>v.find("data-ccswitch-action","save");
+  await setText(id(),"lab-1");
+  assert.ok(!save().disabled);
+  await click(v.find("aria-label","代理协议 2"));
+  await click(v.find("data-option-value","gemini:gemini"));
+  assert.ok(save().disabled);
+  assert.match(v.card().textContent,/重复/);
+  await setText(id(),"x".repeat(385));assert.ok(save().disabled);
+  await setText(id(),"valid-model");assert.ok(!save().disabled);
+  await click(save());
+  assert.deepEqual(v.events[1][2],{baseUrl:"18002",apiKey:"",enabled:true,
+    manualModels:[gemini,{profile:"gemini",protocol:"gemini",id:"valid-model"}]});
+});
+
+test("a new local key can be scoped to exactly one app and is cleared on endpoint change",async t=>{
+  const v=await panel(t,status({...ready,customKeyMasked:"abc•••xyz",apiKeyProfile:"codex"}));
+  const scope=()=>v.find("aria-label","密钥所属渠道"), key=()=>v.find("data-ccswitch-input","apiKey");
+  assert.match(v.card().textContent,/Codex.*abc•••xyz/);
+  await click(v.find("data-toggle-ccswitch-override","true"));
+  assert.ok(!scope());
+  await setText(key(),"local-secret");
+  await click(scope());
+  for(const app of ["codex","claude","claude-desktop","gemini","agy","grokbuild"]) assert.ok(v.find("data-option-value",app));
+  await click(v.find("data-option-value","agy"));
+  await setText(v.find("data-ccswitch-input","baseUrl"),"18000");
+  assert.ok(!scope());
+  await setText(key(),"second-secret");
+  assert.match(scope().textContent,/首个/);
+  await click(scope());
+  await click(v.find("data-option-value","codex"));
+  await click(v.find("data-ccswitch-action","save"));
+  assert.deepEqual(v.events[1][2],{apiKey:"second-secret",apiKeyProfile:"codex",baseUrl:"18000",enabled:true});
+  assert.doesNotMatch(v.box.textContent,/local-secret|second-secret/);
+  assert.ok(!scope());
+});
+
+test("Antigravity and Grok Build manual records preserve their wire protocols",async t=>{
+  const v=await panel(t,status(ready));
+  await click(v.find("data-toggle-ccswitch-override","true"));
+  const rows=[
+    {profile:"agy",protocol:"gemini",id:"lab-v1"},
+    {profile:"agy",protocol:"chat",id:"lab/llm-v2"},
+    {profile:"grokbuild",protocol:"responses",id:"other"},
+  ];
+  for(const [i,{profile,protocol,id}] of rows.entries()){
+    await click(v.find("data-ccswitch-action","add-model"));
+    await click(v.find("aria-label","代理协议 "+(i+1)));
+    await click(v.find("data-option-value",profile+":"+protocol));
+    await setText(v.find("aria-label","代理模型 ID "+(i+1)),id);
+  }
+  await click(v.find("data-ccswitch-action","save"));
+  assert.deepEqual(v.events[1][2].manualModels,rows);
+});
+
+test("manual routes stay explicitly unverified and stale bindings explain how to reconnect even when empty",async t=>{
+  const manualModels=[{profile:"codex",protocol:"responses",id:"lab-v2"}];
+  const configured=await panel(t,status({...ready,manualModels}));
+  assert.match(configured.card().textContent,/手动模型未验证/);
+  assert.doesNotMatch(configured.card().textContent,/已读取 2 个模型/);
+  const stale=await panel(t,status({localProxyStatus:"empty",manualModels,
+    localProxyIssues:["Codex · 端口已变更，请重新保存手动模型"]}));
+  assert.match(stale.card().textContent,/端口已变更，请重新保存/);
+  assert.ok(!stale.find("data-ccswitch-use","true"));
+});
+
+test("a manual-only proxy allows an explicit choice without reporting a confirmed connection",async t=>{
+  const model={id:"ccs-via-responses--lab/test",label:"lab/test · 手动"};
+  const snap={localProxyStatus:"manual",localProxyModels:[model],
+    localProxyChannels:[{profile:"codex",label:"Codex",status:"manual",count:1}]};
+  const v=await panel(t,status(snap),{catalogItems:[model]});
+  assert.equal(proxyReady(snap),false);
+  assert.match(v.card().textContent,/手动 · 未验证/);
+  assert.match(v.card().textContent,/Codex · 手动 · 未验证.*1 个模型/);
+  assert.doesNotMatch(v.card().textContent,/已读取|已连接|在线/);
+  assert.ok(!v.card().all().some(el=>/\bis-ok\b/.test(el.attrs.class || el.className || "")));
+  await click(v.find("data-ccswitch-use","true"));
+  assert.deepEqual(v.events.at(-1),["choose",model.id]);
+  v.root.render(h(GatewayComposerSummaryBar,{gateway:snap}));
+  assert.ok(v.find("data-ccswitch-online","false"));
+  assert.match(v.box.textContent,/手动 · 未验证/);
+  const retry=await panel(t,status(snap),{catalogItems:[model],onCatalogChanged:async()=>false});
+  await click(retry.find("data-provider-refresh-live","true"));
+  assert.ok(retry.find("data-provider-retry-catalog","true"));
+  assert.ok(!retry.find("data-ccswitch-use","true"));
+});
+
+test("Gemini and Antigravity generation entries accept the same model IDs and effort suffix",async t=>{
+  for(const profile of ["gemini","agy"]){
+    const v=await panel(t,status({...ready,manualModels:[{profile,protocol:"gemini",id:"models/engine@effort-high"}]}));
+    await click(v.find("data-toggle-ccswitch-override","true"));
+    const save=()=>v.find("data-ccswitch-action","save");
+    assert.ok(!save().disabled);
+    for(const bad of ["models/_invalid","models/other/model","@effort-default"]) {
+      await setText(v.find("aria-label","代理模型 ID 1"),bad);
+      assert.ok(save().disabled);
+    }
+    await setText(v.find("aria-label","代理模型 ID 1"),"engine:2@effort-low");
+    assert.ok(!save().disabled);
+  }
+});
+
+const recentModel={profile:"codex",protocol:"responses",id:"lab/recent:small",binding:"abc1".repeat(16)};
+test("recent IDs fill drafts only, both with and without a published directory",async t=>{
+  for(const gateway of [ready,{localProxyStatus:"empty"},{localProxyStatus:"invalid_catalog"}]){
+    const v=await panel(t,status({...gateway,suggestedModels:[{...recentModel,unused:"secret-field"}]}));
+    assert.match(v.card().textContent,/连接设置.*近期使用/);
+    assert.doesNotMatch(v.card().textContent,/lab\/recent|abc1|secret-field/);
+    assert.ok(!v.find("data-ccswitch-suggestion","0"));
+    await click(v.find("data-toggle-ccswitch-override","true"));
+    assert.match(v.card().textContent,/近期使用 · 待确认/);
+    assert.match(v.card().textContent,/可能已失效.*核对模型与协议.*保存后/);
+    assert.match(v.card().textContent,/Codex · Responses.*lab\/recent:small/);
+    assert.doesNotMatch(v.card().textContent,/abc1|secret-field/);
+    await click(v.find("data-ccswitch-suggestion","0"));
+    assert.equal(v.find("aria-label","代理模型 ID 1").value,recentModel.id);
+    assert.match(v.find("aria-label","代理协议 1").textContent,/Codex · Responses/);
+    assert.ok(v.find("data-ccswitch-suggestion","0").disabled);
+    assert.deepEqual(v.events,[["model-providers","status",{}]]);
+    await click(v.find("data-ccswitch-action","save"));
+    assert.deepEqual(v.events,[["model-providers","status",{}],["model-providers","configure_ccswitch",
+      {enabled:true,apiKey:"",baseUrl:"",manualModels:[recentModel]}],["refresh"]]);
+  }
+});
+
+test("changing the proxy address drops old suggestions and their draft bindings, not regular edits",async t=>{
+  const original={profile:"claude",protocol:"messages",id:"manual-entry"};
+  const v=await panel(t,status({...ready,manualModels:[original],suggestedModels:[recentModel]}));
+  await click(v.find("data-toggle-ccswitch-override","true"));
+  await click(v.find("data-ccswitch-suggestion","0"));
+  await setText(v.find("data-ccswitch-input","baseUrl"),"12341");
+  assert.ok(!v.find("data-ccswitch-suggestion","0"));
+  assert.ok(!v.find("aria-label","代理模型 ID 2"));
+  assert.doesNotMatch(v.card().textContent,/lab\/recent|abc1/);
+  await click(v.find("data-ccswitch-action","save"));
+  assert.deepEqual(v.events[1][2],{enabled:true,apiKey:"",baseUrl:"12341",manualModels:[original]});
+});
+
+test("pending bindings follow same-app protocol corrections but never move to other apps or IDs",async t=>{
+  for (const [route,id,bound] of [["codex:chat",recentModel.id,true],["claude:messages",recentModel.id,false],
+      ["codex:responses","a-new-model",false]]) {
+    const v=await panel(t,status({...ready,suggestedModels:[recentModel]}));
+    await click(v.find("data-toggle-ccswitch-override","true"));
+    await click(v.find("data-ccswitch-suggestion","0"));
+    await click(v.find("aria-label","代理协议 1"));
+    await click(v.find("data-option-value",route));
+    await setText(v.find("aria-label","代理模型 ID 1"),id);
+    await click(v.find("data-ccswitch-action","save"));
+    const [profile,protocol]=route.split(":");
+    assert.deepEqual(v.events[1][2].manualModels,[{profile,protocol,id,...(bound?{binding:recentModel.binding}:{})}]);
+  }
+});
+
+test("stored routes stay pinned on key or address changes, including when a recent draft is discarded",async t=>{
+  const first={profile:"claude",protocol:"messages",id:"lab/first"};
+  const second={profile:"codex",protocol:"responses",id:"lab/second"};
+  const manualBindings={claude:"e1".repeat(32),codex:"f2".repeat(32)};
+  const gateway={...ready,manualModels:[first,second],manualBindings,suggestedModels:[recentModel]};
+  for(const name of ["apiKey","baseUrl"]){
+    const v=await panel(t,status(gateway));
+    await click(v.find("data-toggle-ccswitch-override","true"));
+    if(name==="baseUrl") await click(v.find("data-ccswitch-suggestion","0"));
+    await setText(v.find("data-ccswitch-input",name),name==="baseUrl"?"18081":"local-key");
+    if(name==="baseUrl") assert.match(v.card().textContent,/先移除.*手动模型.*新地址.*重新添加/);
+    assert.doesNotMatch(v.card().textContent,/e1e1|f2f2|local-key/);
+    await click(v.find("data-ccswitch-action","save"));
+    assert.deepEqual(v.events[1][2].manualModels,[{...first,binding:manualBindings.claude},{...second,binding:manualBindings.codex}]);
+  }
+});
+
+test("saved bindings survive same-app protocol and whitespace changes, never an actual ID or app edit",async t=>{
+  const entry={profile:"codex",protocol:"responses",id:"lab/known"};
+  const binding="e4".repeat(32);
+  for(const [route,id,pinned] of [["codex:chat"," lab/known ",true],["claude:messages",entry.id,false],
+    ["codex:responses","lab/changed",false]]){
+    const v=await panel(t,status({...ready,manualModels:[entry],manualBindings:{codex:binding}}));
+    await click(v.find("data-toggle-ccswitch-override","true"));
+    await click(v.find("aria-label","代理协议 1"));
+    await click(v.find("data-option-value",route));
+    await setText(v.find("aria-label","代理模型 ID 1"),id);
+    await click(v.find("data-ccswitch-action","save"));
+    const [profile,protocol]=route.split(":");
+    assert.deepEqual(v.events[1][2].manualModels,[{profile,protocol,id:id.trim(),...(pinned?{binding}:{})}]);
+  }
+});
+
+test("a missing or malformed route stamp cannot silently rebind a stored ID",async t=>{
+  const entry={profile:"codex",protocol:"responses",id:"lab/known"};
+  for(const manualBindings of [{},{codex:"invalid-binding"}]){
+    const v=await panel(t,status({...ready,manualModels:[entry],manualBindings}));
+    await click(v.find("data-toggle-ccswitch-override","true"));
+    assert.ok(v.find("data-ccswitch-action","save").disabled);
+    assert.match(v.card().textContent,/移除过期项并保存/);
+    assert.doesNotMatch(v.card().textContent,/invalid-binding/);
+    await click(v.find("aria-label","移除代理模型 1"));
+    await click(v.find("data-ccswitch-action","save"));
+    assert.deepEqual(v.events[1][2].manualModels,[]);
+  }
+});
+
+test("stale routes and invalid entries show local recovery advice without replaying or echoing backend text",async t=>{
+  for (const [code,expected] of [["stale_cc_route",/供应商或端口.*移除过期项并保存.*核对新渠道后重新添加/],
+    ["invalid_cc_model",/手动模型.*协议.*ID/],["invalid_cc_profile",/密钥所属渠道/]]) {
+    const v=await panel(t,null,{reply:p=>{
+      if (p.op==="status") return status({...ready,suggestedModels:[recentModel]});
+      if (code==="invalid_cc_profile") return {ok:false,code,error:"private-error"};
+      throw Object.assign(new Error("private-error"),{code});
+    }});
+    await click(v.find("data-toggle-ccswitch-override","true"));
+    await click(v.find("data-ccswitch-suggestion","0"));
+    await click(v.find("data-ccswitch-action","save"));
+    assert.match(v.find("data-provider-banner","error").textContent,expected);
+    assert.doesNotMatch(v.box.textContent,/private-error|abc1/);
+    assert.deepEqual(v.events.map(e=>e[1]),["status","configure_ccswitch"]);
+  }
+});
+
+test("manual rows never source a binding from untrusted inline fields",async t=>{
+  const v=await panel(t,status({localProxyStatus:"empty",manualModels:[{...recentModel,pending:true}]}));
+  assert.match(v.card().textContent,/非聚合.*连接设置.*手动补充/);
+  await click(v.find("data-toggle-ccswitch-override","true"));
+  await click(v.find("data-ccswitch-action","save"));
+  const {id,profile,protocol}=recentModel;
+  assert.deepEqual(v.events[1][2].manualModels,[{profile,protocol,id}]);
+});
+
+test("the recent list is bounded and rejects malformed bindings and unsupported routes",async t=>{
+  const other=Array.from({length:15},(_,i)=>({profile:"agy",protocol:"chat",id:"recent-"+i}));
+  const suggestedModels=[{...recentModel,id:"wrong-key",binding:"broken"},
+    {...recentModel,id:"wrong-protocol",protocol:"messages"},...other];
+  const v=await panel(t,status({...ready,suggestedModels}));
+  await click(v.find("data-toggle-ccswitch-override","true"));
+  assert.doesNotMatch(v.card().textContent,/wrong-key|wrong-protocol|recent-12/);
+  assert.ok(v.find("data-ccswitch-suggestion","11"));
+  assert.ok(!v.find("data-ccswitch-suggestion","12"));
+  await click(v.find("data-ccswitch-suggestion","0"));
+  await click(v.find("data-ccswitch-action","save"));
+  assert.deepEqual(v.events[1][2].manualModels,[other[0]]);
+});
+
+test("manually supplied models stay filterable without changing the gateway health indicator",async t=>{
+  const snap={localProxyStatus:"manual",localProxyModels:[items[0]]};
+  const v=mount(t);
+  v.root.render(h(StudioModelPicker,{items,request:async()=>status(snap),onManageModels:()=>{}}));
+  await click(v.find("data-composer-model-trigger","true"));
+  await click(v.find("data-filter-proxy","true"));
+  assert.ok(!v.find("data-model-choice","direct"));
+  assert.ok(v.find("data-model-choice","p-a"));
+  assert.ok(v.find("data-ccswitch-online","false"));
+  assert.match(v.box.textContent,/手动 · 未验证/);
+  await click(v.find("data-filter-proxy","true"));
+  assert.ok(v.find("data-model-choice","direct"));
+});
+
+test("restricted host views omit diagnostics, private endpoint, manual entries and masked key",async t=>{
+  const hostGateway={...ready,catalogOnly:true,models:[items[0]],localProxyChannels:channels,
+    manualModels:[{id:"hidden-id",profile:"claude",protocol:"messages"}],customKeyMasked:"private-mask",
+    suggestedModels:[recentModel]};
+  const v=await panel(t,{...status(ready),hostGateway,hostPairReadOnly:true,hostPairActive:true});
+  assert.doesNotMatch(v.card().textContent,/Claude Code|Gemini|15721|hidden-id|private-mask|手动补充|近期使用|lab\/recent/);
+  assert.ok(!v.find("data-toggle-ccswitch-override","true"));
+  assert.ok(v.find("data-ccswitch-use","true"));
 });
 
 test("long provider IDs stay searchable in full and only the visible label is abbreviated",async t=>{

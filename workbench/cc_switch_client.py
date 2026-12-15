@@ -13,6 +13,7 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import http.client
 import json
 import os
@@ -27,6 +28,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from sciauto.catalog import MAX_CATALOG_BYTES, CatalogError, PublishedModel
+from . import cc_profiles
 
 DEFAULT_CC_SWITCH_HOST = "127.0.0.1"
 DEFAULT_CC_SWITCH_PORT = 15721
@@ -54,18 +56,27 @@ class CCSwitchConnection:
     source: str = "auto"
     peers: tuple["CCSwitchConnection", ...] = field(default=(), repr=False)
 
-    # A key bound to the discovered endpoint changes authorization, not the app protocol.
-    key_only: bool = False
+    manual: tuple[tuple[str, str], ...] = ()
+    unknown_profiles: bool = False
+    provider: str = field(default="", repr=False)
+    explicit_key: bool = False
+
+    @property
+    def binding(self):
+        # Compute before a Docker loopback rewrite. Never store a provider credential.
+        return binding_id(self.port, self.profile, self.provider)
 
     @property
     def profile(self) -> str:
-        if (self.source == "auto" or self.key_only) and self.mode == "proxy":
-            return self.app_type
-        return "claude"
+        return self.app_type
 
     @property
     def base_url(self) -> str:
         return f"http://{self.host}:{self.port}"
+
+
+def binding_id(port, profile, provider):
+    return sha256(json.dumps([port, profile, provider]).encode()).hexdigest()
 
 
 def resolve_cc_switch_home(explicit: str | Path | None = None) -> Path:
@@ -208,16 +219,18 @@ def normalize_proxy_url(value: str) -> str:
     return f"http://{host}:{parsed.port or DEFAULT_CC_SWITCH_PORT}"
 
 
-def _enabled_endpoints(rows):
+def _enabled_endpoints(rows, desktop_active=False):
     active = [(str(row["app_type"]), int(row["listen_port"])) for row in rows if row["active"] == 1]
     # Desktop shares the listener on releases without a separate proxy_config row.
     ports = {port for _, port in active}
-    if len(ports) == 1 and not any(row["app_type"] == "claude-desktop" for row in rows):
+    if not ports and desktop_active:
+        ports = {int(row["listen_port"]) for row in rows}
+    if desktop_active and len(ports) == 1 and not any(row["app_type"] == "claude-desktop" for row in rows):
         active.append(("claude-desktop", ports.pop()))
     return active
 
 
-def _proxy_endpoints(home: Path, app: str) -> list[tuple[str, int]] | None:
+def _proxy_endpoints(home: Path, app: str, desktop_active=False) -> list[tuple[str, int]] | None:
     path = home / "cc-switch.db"
     if not path.is_file():
         return None
@@ -230,57 +243,45 @@ def _proxy_endpoints(home: Path, app: str) -> list[tuple[str, int]] | None:
                 "WHERE listen_address IN ('localhost','127.0.0.1','0.0.0.0') AND listen_port BETWEEN 1 AND 65535 "
                 "ORDER BY active DESC, (app_type=?) DESC, (app_type='claude') DESC, app_type", (app,)
             ).fetchall()
-            return _enabled_endpoints(rows)
+            return _enabled_endpoints(rows, desktop_active)
     except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
         return None
 
 
-def _first_stack_key(keys) -> str:
-    if isinstance(keys, dict):
-        keys = list(keys.values())
-    if not isinstance(keys, list):
-        return ""
-    return next((key.strip() for key in keys if isinstance(key, str) and key.strip()), "")
-
-
 def _app_contract(cfg: dict) -> str:
+    # CC Switch v4 Contract.key is a config digest. Stack.keys maps short names to
+    # provider IDs. Only legacy bridge formats carry literal proxy credentials.
     contract = cfg.get("contract")
-    key = str(contract.get("key") or "").strip() if isinstance(contract, dict) else ""
+    if isinstance(contract, dict):
+        legacy = "version" not in contract or isinstance(contract.get("exclusive"), bool)
+        key = contract.get("key")
+        if legacy and isinstance(key, str) and not re.fullmatch(r"[a-fA-F0-9]{64}", key):
+            return key.strip()
     stack = cfg.get("stack")
-    if not key and cfg.get("mode") == "proxy" and isinstance(stack, dict):
-        key = _first_stack_key(stack.get("keys"))
-    return key
-
-
-def _app_endpoints(home, apps):
-    candidates = [name for name, cfg in apps.items() if isinstance(cfg, dict) and _app_contract(cfg)]
-    preferred = max(candidates, key=lambda name: (apps[name].get("mode") == "proxy", name == "claude"), default="claude")
-    endpoints = _proxy_endpoints(home, preferred)
-    if endpoints is None:
-        endpoints = [(preferred, DEFAULT_CC_SWITCH_PORT)]
-        if not (home / "cc-switch.db").is_file():
-            endpoints.extend((app, DEFAULT_CC_SWITCH_PORT) for app in sorted(apps) if app != preferred)
-    return endpoints
+    keys = stack.get("keys") if isinstance(stack, dict) else None
+    if isinstance(keys, list):
+        return next((k.strip() for k in keys if isinstance(k, str) and k.strip()), "")
+    return ""
 
 
 def _discovered_proxy(home: Path) -> CCSwitchConnection:
     live = _read_json_safe(home / "live-state.json")
     apps = live.get("apps") if isinstance(live, dict) else None
     apps = apps if isinstance(apps, dict) else {}
-    endpoints = _app_endpoints(home, apps)
-    if not endpoints:
-        return CCSwitchConnection(DEFAULT_CC_SWITCH_HOST, DEFAULT_CC_SWITCH_PORT, mode="disabled")
-    active = []
-    for app, port in endpoints:
-        cfg = apps.get(app)
-        if (isinstance(cfg, dict) and cfg.get("mode") == "proxy"
-                and app in ("claude", "claude-desktop", "codex", "gemini")):
-            active.append(_connection_for_app(app, port, cfg))
-    if active:
-        return replace(active[0], peers=tuple(active[1:]))
-    # Older single-endpoint installations may have no live-state file.
-    app, port = endpoints[0]
-    return _connection_for_app(app, port, {})
+    active = {name: cfg for name, cfg in apps.items() if name in cc_profiles.LABELS
+              and isinstance(cfg, dict) and cfg.get("mode") == "proxy"}
+    preferred = "claude" if "claude" in active else next(iter(active), "claude")
+    endpoints = _proxy_endpoints(home, preferred, "claude-desktop" in active)
+    if endpoints is None and not apps:
+        return CCSwitchConnection(DEFAULT_CC_SWITCH_HOST, DEFAULT_CC_SWITCH_PORT, mode="direct", unknown_profiles=True)
+    if endpoints is None:
+        endpoints = [(name, DEFAULT_CC_SWITCH_PORT) for name in active]
+    if not apps:
+        active = {name: {"mode":"proxy"} for name, _ in endpoints if name in cc_profiles.LABELS}
+    sources = [_connection_for_app(app, port, active[app]) for app, port in endpoints if app in active]
+    if sources:
+        return replace(sources[0], peers=tuple(sources[1:]))
+    return CCSwitchConnection(DEFAULT_CC_SWITCH_HOST, DEFAULT_CC_SWITCH_PORT, mode="disabled")
 
 
 def _connection_for_app(app: str, port: int, cfg: dict) -> CCSwitchConnection:
@@ -290,31 +291,96 @@ def _connection_for_app(app: str, port: int, cfg: dict) -> CCSwitchConnection:
     return CCSwitchConnection(
         host=DEFAULT_CC_SWITCH_HOST, port=port, api_key=_app_contract(cfg),
         app_type=app, mode=str(cfg.get("mode") or "direct"),
+        provider=cfg.get("proxy_route") if isinstance(cfg.get("proxy_route"), str) else "",
         stack_enabled=bool(stack.get("enabled")),
         stack_members=tuple(m for m in members if isinstance(m, str) and m),
     )
 
 
+def _target_profiles(discovered, custom_url):
+    sources = (replace(discovered, peers=()), *discovered.peers)
+    if not custom_url:
+        return sources
+    matched = tuple(c for c in sources if c.base_url == custom_url and c.mode != "disabled")
+    if matched:
+        return matched
+    parsed = urlsplit(custom_url)
+    return (CCSwitchConnection(parsed.hostname, parsed.port, mode="direct", unknown_profiles=True),)
+
+
+def proxy_bindings(home, address):
+    target = address or normalize_proxy_url(os.environ.get("SCIAUTO_CC_SWITCH_URL", ""))
+    sources = _target_profiles(_discovered_proxy(resolve_cc_switch_home(home)), target)
+    return {c.profile: c for c in sources}
+
+
+def _manual_bindings(override, sources):
+    by_app = {}
+    bound = override.get("manualBindings") or {}
+    if not isinstance(bound, dict):
+        return by_app
+    entries = cc_profiles.manual_entries(override.get("manualModels", []), override.get("apiKey"))
+    for item in entries:
+        app = item["profile"]
+        conn = next((c for c in sources if c.profile == app), sources[0])
+        if bound.get(app) == binding_id(conn.port, app, conn.provider if app == conn.profile else ""):
+            by_app.setdefault(app, []).append((item["id"], item["protocol"]))
+    return by_app
+
+
 def _apply_proxy_override(discovered: CCSwitchConnection, override: dict) -> CCSwitchConnection:
     supplied_url = str(override.get("baseUrl") or "").strip()
     custom_url = normalize_proxy_url(supplied_url or os.environ.get("SCIAUTO_CC_SWITCH_URL", ""))
-    target = custom_url or discovered.base_url
-    parsed = urlsplit(target)
+    sources = _target_profiles(discovered, custom_url)
+    first = sources[0]
+    # Old custom URLs always used Claude, even if Codex now owns this port.
+    primary = override.get("apiKeyProfile") or ("claude" if override.get("apiKey") else first.profile)
+    target = next((c.base_url for c in sources if c.profile == primary), first.base_url)
     supplied_key = _proxy_key(override, target, custom_url, supplied_url)
     source = "custom" if custom_url or supplied_key else "auto"
-    key = _contract_for_endpoint(discovered, target, supplied_key)
-    host = "host.docker.internal" if os.environ.get("SCIAUTO_CONTAINER_MODE") == "1" else parsed.hostname
-    peers = ()
-    if source == "auto":
-        peers = tuple(replace(peer, host=host, api_key=_contract_for_endpoint(peer, peer.base_url, ""))
-                      for peer in discovered.peers)
-    return replace(discovered, host=host, port=parsed.port, api_key=key, source=source, peers=peers,
-                   key_only=bool(supplied_key and not custom_url))
+    manual = _manual_bindings(override, sources)
+    if first.unknown_profiles:
+        # A separately named app is an explicit choice. Never fan out a key
+        # or discover extra ports on unrecognized endpoints.
+        extra = set(manual)
+        if supplied_key and primary in cc_profiles.LABELS:
+            extra.add(primary)
+        sources += tuple(replace(first, app_type=p, unknown_profiles=False)
+                         for p in sorted(extra - {first.profile}))
+    resolved = []
+    for conn in sources:
+        key = _contract_for_endpoint(conn, conn.base_url, supplied_key if primary == conn.profile else "")
+        host = "host.docker.internal" if os.environ.get("SCIAUTO_CONTAINER_MODE") == "1" else conn.host
+        resolved.append(replace(conn, host=host, source=source, api_key=key,
+                                explicit_key=bool(supplied_key and primary == conn.profile),
+                                manual=tuple(manual.get(conn.profile, ()))))
+    return replace(resolved[0], peers=tuple(resolved[1:]))
 
 
 def _contract_for_endpoint(discovered: CCSwitchConnection, target: str, supplied_key: str) -> str:
     key = supplied_key or (discovered.api_key if target == discovered.base_url else "")
     return key if re.fullmatch(r"[!-~]{1,4096}", key) else ""
+
+
+def recent_requests(home, sources):
+    """Suggest only successful request IDs from the same app and ordinary route."""
+    path = resolve_cc_switch_home(home) / "cc-switch.db"
+    if not sources or not path.is_file():
+        return []
+    try:
+        with _open_ro_sqlite(path) as db:
+            columns = _table_columns(db, "proxy_request_logs")
+            if not columns:
+                return []
+            mid = "COALESCE(NULLIF(request_model,''),model)" if "request_model" in columns else "model"
+            now = int(time.time())
+            return db.execute(
+                f"SELECT app_type,provider_id,{mid} AS mid FROM proxy_request_logs "
+                "WHERE created_at BETWEEN ? AND ? AND status_code BETWEEN 200 AND 299 "
+                "ORDER BY created_at DESC LIMIT 512", (now - 30 * 86400, now)
+            ).fetchall()
+    except (OSError, sqlite3.DatabaseError):
+        return []
 
 
 def automatic_proxy_url(cc_home: str | Path | None) -> str:
@@ -328,6 +394,8 @@ def _proxy_key(override: dict, target: str, custom_url: str, supplied_url: str) 
     key = str(override.get("apiKey") or "").strip()
     if key:
         bound = custom_url if supplied_url else override.get("apiKeyBaseUrl")
+        if not supplied_url and not override.get("apiKeyProfile"):
+            return ""
         return key if target == bound else ""
     if supplied_url:
         return ""
@@ -348,7 +416,7 @@ def resolve_cc_switch_connection(
         return None
     home = resolve_cc_switch_home(cc_home)
     conn = _apply_proxy_override(_discovered_proxy(home), override)
-    if conn.mode == "disabled" and conn.source == "auto":
+    if conn.mode == "disabled":
         return None
     if conn.source == "custom" or (home / "live-state.json").is_file() or (home / "cc-switch.db").is_file():
         return conn
@@ -434,10 +502,15 @@ def _http_get_models_page(conn_info: CCSwitchConnection, path: str, *, timeout: 
         "anthropic-version": "2023-06-01",
         "Connection": "close",
     }
-    if conn_info.profile in ("codex", "gemini"):
+    if conn_info.profile not in ("claude", "claude-desktop"):
         headers.pop("anthropic-version")
     if conn_info.api_key:
-        headers["x-goog-api-key" if conn_info.profile == "gemini" else "x-api-key"] = conn_info.api_key
+        if (conn_info.profile == "codex" and conn_info.explicit_key) or conn_info.profile == "grokbuild" or path.startswith("/agy/v1/"):
+            headers["Authorization"] = "Bearer " + conn_info.api_key
+        elif conn_info.profile in ("gemini", "agy"):
+            headers["x-goog-api-key"] = conn_info.api_key
+        else:
+            headers["x-api-key"] = conn_info.api_key
     conn = http.client.HTTPConnection(conn_info.host, conn_info.port, timeout=timeout)
     try:
         conn.request("GET", path, headers=headers)

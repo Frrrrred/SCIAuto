@@ -2,7 +2,7 @@
 // Effort Reconciler, and Self-Contained Multi-Protocol Model Gateway & Budget Ledger Settings Hub.
 import * as jsxRt from "./sciauto-jsx-runtime.js";
 import * as iconsMod from "./sciauto-icons.js";
-import { LocalProxyCard, PROXY_NAME, PROXY_KEYWORDS, HOST_CATALOG_NAME, compactModelId, proxyProblem, proxyReady, proxyView, usePickerGateway } from "./local-proxy.js";
+import { LocalProxyCard, PROXY_NAME, PROXY_KEYWORDS, HOST_CATALOG_NAME, compactModelId, proxyProblem, proxyReady, proxySelectable, proxyView, usePickerGateway } from "./local-proxy.js";
 
 const React = jsxRt.n(),
   h = React.createElement;
@@ -285,10 +285,10 @@ export function GatewayComposerSummaryBar({ gateway, ccSwitch, hostPairActive = 
         "span",
         { className: "sciauto-ccs-status-pill" },
         h("span", { className: `sciauto-led ${problem ? "sciauto-led-warn" : hasModels ? "sciauto-led-ok" : "sciauto-led-idle"}` }),
-        isLocalProxy && filterProxy
-          ? h("button",{type:"button","data-filter-proxy":"true","aria-pressed":filtered,
-              onClick:filterProxy,className:"sciauto-proxy-filter"},filtered?"显示全部模型":"只看 "+PROXY_NAME)
-          : h("strong", null, statusText),
+        (!isLocalProxy || !filterProxy) && h("strong", null, statusText),
+        proxySelectable(snap) && filterProxy &&
+          h("button",{type:"button","data-filter-proxy":"true","aria-pressed":filtered,
+            onClick:filterProxy,className:"sciauto-proxy-filter"},filtered?"显示全部模型":"只看 "+PROXY_NAME),
         snap.stackEnabled && h("span", { className: "sciauto-ccs-mini-tag" }, "多渠道容灾"),
       ),
       (snap.today || snap.month) &&
@@ -368,6 +368,15 @@ export function GatewayComposerSummaryBar({ gateway, ccSwitch, hostPairActive = 
 export const CCSwitchComposerSummaryBar = GatewayComposerSummaryBar;
 
 const providerBase = value => (value || "").trim().replace(/\/+$/, "");
+
+function proxySaveError(code) {
+  switch (code) {
+    case "stale_cc_route": return "供应商或端口已变化。请移除过期项并保存，核对新渠道后重新添加。";
+    case "invalid_cc_model": return "请核对手动模型的渠道、协议和 ID。同一渠道的 ID 不可重复。";
+    case "invalid_cc_profile": return "请检查代理访问密钥所属渠道。";
+    default: return "未能保存，请检查本机 HTTP 地址、端口和密钥。";
+  }
+}
 
 export function GatewayAndQuotaSettingsPanel(props) {
   return h(ProviderSettings,{...props,key:props.projectId || ""});
@@ -565,7 +574,7 @@ function ProviderSettings({
     if (!beginOperation("refresh",onReturn)) return;
     try {
       const data = await loadStatus(true);
-      if (onReturn && !proxyReady(proxyView(data))) return;
+      if (onReturn && !proxySelectable(proxyView(data))) return;
       if (data && writable && !data.hostPairNotice) await syncProxy();
     } catch {
       setBanner({tone:"error",text:"当前会话的模型列表未同步。"});
@@ -579,7 +588,7 @@ function ProviderSettings({
     try {
       const result = await request("model-providers",{project:projectId || "",op:"configure_ccswitch",args});
       if (version!==statusVersion.current) return false;
-      if (result?.ok!==true) throw Error();
+      if (result?.ok!==true) throw Object.assign(Error(),{code:result?.code});
       saved=true;
       let snap = proxyView(result);
       if (snap?.localProxyStatus) {
@@ -592,8 +601,8 @@ function ProviderSettings({
       }
       await syncProxy();
       if (proxyReady(snap)) setBanner({tone:"ok",text:args.reset?"已恢复自动检测。":"已保存连接设置。"});
-    } catch {
-      setBanner({tone:"error",text:saved?"连接设置已保存，当前会话的模型列表未同步。":"未能保存，请检查本机 HTTP 地址、端口和密钥。"});
+    } catch (error) {
+      setBanner({tone:"error",text:saved?"连接设置已保存，当前会话的模型列表未同步。":proxySaveError(error?.code)});
     } finally { finishOperation(); }
     return saved;
   }
@@ -1676,7 +1685,8 @@ export function StudioModelPicker({
   };
 
   const effectiveGateway = !problem && !refreshing && (proxyView(liveProviderSnap) || suppliedGateway);
-  const disconnected = problem || (effectiveGateway && proxyProblem(effectiveGateway));
+  const selectableProxy = proxySelectable(effectiveGateway);
+  const disconnected = problem || (effectiveGateway && !selectableProxy && proxyProblem(effectiveGateway));
   const choicesLocked = Boolean(disabled || !writable || refreshing || syncFailed);
   React.useEffect(()=>{
     if (disconnected) {
@@ -1684,7 +1694,7 @@ export function StudioModelPicker({
       setSearch(value=>value===PROXY_NAME ? "" : value);
     }
   },[disconnected]);
-  const proxyIds = new Set(proxyReady(effectiveGateway) ? effectiveGateway.localProxyModels?.map(row=>row.id) : []);
+  const proxyIds = new Set(selectableProxy ? effectiveGateway.localProxyModels?.map(row=>row.id) : []);
   const gwProviders = Array.isArray(effectiveGateway?.providers) ? effectiveGateway.providers : [];
 
   const q = search.trim().toLowerCase();

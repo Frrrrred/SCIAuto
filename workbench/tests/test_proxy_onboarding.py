@@ -146,11 +146,11 @@ class GatewayAccess(unittest.TestCase):
         self.assertFalse(self.hub.providers_file.exists())
         self.http.assert_not_called()
 
-    def write_endpoint(self, port):
+    def write_endpoint(self, port, app="claude"):
         with closing(sqlite3.connect(self.home / "cc-switch.db")) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS proxy_config(app_type,enabled,listen_address,listen_port)")
             db.execute("DELETE FROM proxy_config")
-            db.execute("INSERT INTO proxy_config VALUES ('codex',1,'127.0.0.1',?)", (port,))
+            db.execute("INSERT INTO proxy_config VALUES (?,1,'127.0.0.1',?)", (app,port))
 
     def test_key_saved_with_auto_discovery_is_bound_to_the_original_endpoint(self):
         self.write_endpoint(18181)
@@ -183,7 +183,7 @@ class GatewayAccess(unittest.TestCase):
         self.assertEqual(self.http.return_value.request.call_args.kwargs["headers"]["x-api-key"], "env-fixture")
 
     def test_active_application_uses_its_own_contract_only(self):
-        self.write_endpoint(18282)
+        self.write_endpoint(18282, "codex")
         apps = {"claude": {"mode": "proxy", "contract": {"key": "other-app"}},
                 "codex": {"mode": "proxy", "stack": {"keys": ["active-contract"]}}}
         (self.home / "live-state.json").write_text(json.dumps({"apps": apps}), encoding="utf-8")
@@ -192,8 +192,9 @@ class GatewayAccess(unittest.TestCase):
         self.assertEqual(self.http.return_value.request.call_args.kwargs["headers"]["x-api-key"], "active-contract")
         apps.pop("codex")
         (self.home / "live-state.json").write_text(json.dumps({"apps": apps}), encoding="utf-8")
-        self.proxy()
-        self.assertNotIn("x-api-key", self.http.return_value.request.call_args.kwargs["headers"])
+        self.http.reset_mock()
+        self.assertEqual(self.proxy()["localProxyStatus"], "not_found")
+        self.http.assert_not_called()
 
     def test_picker_ids_match_the_real_gateway_and_paired_catalogues(self):
         from workbench import host_pair, models

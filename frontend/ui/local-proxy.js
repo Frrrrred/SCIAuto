@@ -10,19 +10,23 @@ const messages = {
   disabled: ["已停用", "确认代理地址后保存，即可重新启用本机代理。"],
   not_found: ["未检测到", "请先开启本地代理，再检测。使用其他端口时可在连接设置中填写。"],
   unreachable: ["无法连接", "请检查本地代理是否已启动，端口是否一致。"],
-  auth_required: ["需要密钥", "请填写本地代理的访问密钥，然后保存并检测。"],
+  auth_required: ["需要密钥", "请检查 CC Switch 本地代理授权和访问密钥。"],
   empty: ["目录为空", "代理已响应，请检查渠道和模型配置。"],
-  invalid_catalog: ["目录格式异常", "请确认端口指向本地代理，且支持 /v1/models。"],
+  invalid_catalog: ["目录格式异常", "请核对代理地址和所选渠道的模型目录接口。"],
   invalid_url: ["地址无效", "请在连接设置中填写本机 HTTP 地址或端口。"],
   not_checked: ["尚未检测", "检测后可查看本地代理提供的模型。"],
   host_error: ["宿主机连接中断", "请检查宿主机配对连接后重新检测。"],
   ready: ["已读取目录", ""],
+  manual: ["手动 · 未验证", "代理目录未提供可用模型。请选择已知可用的手动模型，使用时才会发起请求。"],
 };
 
 // Older snapshots only distinguished a running local listener by its port.
 export function proxyReady(snap) {
   if (snap?.localProxyStatus) return snap.localProxyStatus === "ready";
   return Boolean(snap?.localProxyRunning ?? (snap?.running && snap.listenPort && snap.mode !== "standalone"));
+}
+export function proxySelectable(snap) {
+  return snap?.localProxyStatus==="manual" || proxyReady(snap);
 }
 export function proxyView(data) {
   if (!data) return null;
@@ -83,12 +87,146 @@ export function usePickerGateway(props) {
   return {...state,refresh:()=>read(true)};
 }
 
-function ProxyEditor({snap, busy, save}) {
+const keyProfiles = {
+  claude:"Claude Code","claude-desktop":"Claude Desktop",codex:"Codex",gemini:"Gemini",agy:"Antigravity",grokbuild:"Grok Build",
+};
+const proxyRoutes = {
+  "claude:messages":"Claude Code · Messages",
+  "claude-desktop:messages":"Claude Desktop · Messages",
+  "codex:responses":"Codex · Responses",
+  "codex:chat":"Codex · Chat Completions",
+  "gemini:gemini":"Gemini · GenerateContent",
+  "agy:gemini":"Antigravity · GenerateContent",
+  "agy:chat":"Antigravity · Chat Completions",
+  "grokbuild:responses":"Grok Build · Responses",
+};
+const maxManualModels = 64;
+
+function validBinding(value) {
+  return typeof value==="string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function savedModels(snap) {
+  return (snap.manualModels || []).map(({profile,protocol,id})=>{
+    const row={profile,protocol,id};
+    if (snap.manualBindings===undefined) return row;
+    const token=snap.manualBindings?.[profile];
+    return {...row,binding:validBinding(token)?token:null};
+  });
+}
+
+function manualKey({profile,protocol,id}) {
+  const name=id.trim();
+  return profile+":"+(protocol==="gemini" ? "models/"+name.replace(/^models\//,"") : name);
+}
+
+function manualProblem(rows) {
+  const seen = new Set();
+  for (const {profile,protocol,id,binding} of rows) {
+    if (binding===null) return "手动模型绑定信息不完整。请移除过期项并保存，核对新渠道后重新添加。";
+    if (!proxyRoutes[profile+":"+protocol]) return "请选择支持的代理协议。";
+    if (!id || /[\s\p{C}]/u.test(id) || [...id].length>384)
+      return "请填写 1 至 384 个可打印字符的模型 ID，不含空格。";
+    const name = protocol==="gemini" ? id.replace(/^models\//,"") : id;
+    if (protocol==="gemini" && !/^[a-zA-Z0-9][a-zA-Z0-9_.:@-]{0,376}$/.test(name))
+      return "请使用 Gemini 模型名，可带 models/ 前缀。";
+    const key = manualKey({profile,protocol,id});
+    if (seen.has(key)) return "同一代理应用下的模型 ID 不能重复。";
+    seen.add(key);
+  }
+  return "";
+}
+
+function suggestionsFor(snap) {
+  const suggestions=[];
+  if (!Array.isArray(snap.suggestedModels)) return suggestions;
+  for (const row of snap.suggestedModels) {
+    if (typeof row?.id!=="string" || typeof row.profile!=="string" || typeof row.protocol!=="string") continue;
+    const {profile,protocol,id,binding}=row;
+    if (binding!==undefined && !validBinding(binding)) continue;
+    if (manualProblem([row])) continue;
+    suggestions.push({profile,protocol,id,binding,pending:true});
+    if (suggestions.length===12) break;
+  }
+  return suggestions;
+}
+
+function SuggestedModels({suggestions,rows,setRows,busy}) {
+  if (!suggestions.length) return null;
+  const staged=new Set(rows.map(manualKey));
+  return h("div",{className:"sciauto-provider-probed-box"},
+    h("strong",null,"近期使用 · 待确认"),
+    h("div",{className:"sciauto-provider-subline"},"来自当前路由的近期记录，可能已失效。请核对模型与协议，保存后才可选用。"),
+    suggestions.map((entry,i)=>{
+      const added=staged.has(manualKey(entry));
+      return h("div",{key:i,className:"flex flex-wrap items-center gap-2"},
+        h("span",{className:"sciauto-provider-subline"},proxyRoutes[entry.profile+":"+entry.protocol]),
+        h("code",{className:"min-w-0 flex-1",style:{overflowWrap:"anywhere"}},entry.id),
+        h("button",{type:"button",className:"sciauto-provider-outline-btn","data-ccswitch-suggestion":String(i),
+          disabled:busy || added || rows.length>=maxManualModels,onClick:()=>setRows([...rows,entry])},
+          added?"已填入":"填入"));
+    }));
+}
+
+function editedModel(row,changes) {
+  const next={...row,...changes};
+  if (row.profile===next.profile && (row.id===next.id || manualKey(row)===manualKey(next))) return next;
+  return {profile:next.profile,protocol:next.protocol,id:next.id};
+}
+
+function ManualModels({rows,setRows,busy}) {
+  function update(index,changes) {
+    setRows(rows.map((row,i)=>i===index ? editedModel(row,changes) : row));
+  }
+  return h(React.Fragment,null,
+    h("div",{className:"sciauto-provider-actions"},
+      h("button",{type:"button",className:"sciauto-provider-outline-btn","data-ccswitch-action":"add-model",
+        disabled:busy || rows.length>=maxManualModels,
+        onClick:()=>setRows([...rows,{profile:"claude",protocol:"messages",id:""}])},"手动补充代理模型")),
+    h("div",{className:"sciauto-provider-subline"},
+      "仅填写已知受代理支持但目录未列出的模型 ID。手动模型未验证，保存时不发对话请求。"),
+    rows.map(({profile,protocol,id},i)=>h("div",{key:i,className:"sciauto-provider-actions"},
+      h(StudioSelect,{"aria-label":"代理协议 "+(i+1),disabled:busy,value:profile+":"+protocol,
+        onChange:e=>{
+          const [profile,protocol]=e.target.value.split(":");
+          update(i,{profile,protocol});
+        }},Object.entries(proxyRoutes).map(([value,title])=>h("option",{key:value,value},title))),
+      h("label",{className:"sciauto-provider-field",style:{flex:"1 1 12rem"}},
+        h("input",{type:"text","aria-label":"代理模型 ID "+(i+1),placeholder:"模型 ID",autoComplete:"off",
+          disabled:busy,value:id,onInput:e=>update(i,{id:e.target.value})})),
+      h("button",{type:"button",className:"sciauto-provider-ghost-btn",disabled:busy,"aria-label":"移除代理模型 "+(i+1),
+        onClick:()=>setRows(rows.filter((_,index)=>index!==i))},"移除"))));
+}
+
+function ProxyEditor({snap, busy, save, suggestions}) {
   const [address,setAddress] = React.useState(snap.customBaseUrl || "");
   const [key,setKey] = React.useState("");
+  const [profile,setProfile] = React.useState("");
+  function changeKey(value) {
+    setKey(value);
+    if (!value.trim()) setProfile("");
+  }
+  const [draft,setDraft] = React.useState(null);
+  const rows=draft ?? savedModels(snap);
+  const manualModels=rows.map(({profile,protocol,id,binding})=>({
+    profile,protocol,id:id.trim(),...(binding!==undefined ? {binding} : {}),
+  }));
+  const problem=manualProblem(manualModels);
   const changed = address.trim() !== (snap.customBaseUrl || "");
+  async function apply(reset=false) {
+    if (!reset && problem) return;
+    const args={enabled:true,baseUrl:address.trim(),apiKey:key.trim()};
+    if (args.apiKey && profile) args.apiKeyProfile=profile;
+    if (draft || rows.length) args.manualModels=manualModels;
+    if (!await save(reset ? {reset:true} : args)) return;
+    changeKey("");
+    setDraft(null);
+    if (reset) setAddress("");
+  }
   function changeAddress(e) {
-    if (address !== e.target.value) setKey("");
+    if (address !== e.target.value) changeKey("");
+    if (e.target.value.trim()!==(snap.customBaseUrl || "") && draft)
+      setDraft(draft.filter(row=>!row.pending));
     setAddress(e.target.value);
   }
   return h("div",{"data-ccswitch-override-drawer":"true",className:"sciauto-ccs-override-box"},
@@ -98,23 +236,35 @@ function ProxyEditor({snap, busy, save}) {
         h("input",{type:"text",autoComplete:"off","data-ccswitch-input":"baseUrl",disabled:busy,
           value:address,placeholder:"15721 或 http://127.0.0.1:15721",onInput:changeAddress,onChange:changeAddress})),
       h("label",{className:"sciauto-provider-field"},
-        h("span",null,"访问密钥",snap.customKeyMasked && !changed ? "（留空沿用）" : "（可选）"),
+        h("span",null,"本地代理访问密钥",snap.customKeyMasked && !changed ? "（留空沿用）" : "（可选）"),
         h("input",{type:"password",autoComplete:"off","data-ccswitch-input":"apiKey",disabled:busy,
-          value:key,placeholder:"仅在本地代理要求验证时填写",onInput:e=>setKey(e.target.value),onChange:e=>setKey(e.target.value)}))),
+          value:key,placeholder:"仅在本地代理要求验证时填写",onInput:e=>changeKey(e.target.value),onChange:e=>changeKey(e.target.value)}))),
+    key.trim() && h("div",{className:"sciauto-provider-field"},
+      h("span",null,"密钥所属渠道"),
+      h(StudioSelect,{"aria-label":"密钥所属渠道",disabled:busy,value:profile,onChange:e=>setProfile(e.target.value)},
+        h("option",{value:""},"默认 · 首个启用的渠道"),
+        Object.entries(keyProfiles).map(([value,label])=>h("option",{key:value,value},label)))),
     changed && snap.customKeyMasked && h("div",{className:"sciauto-provider-subline"},"切换端口后需重新填写密钥。"),
-    h(EditorActions,{snap,busy,save,address,keyValue:key,setKey,setAddress}));
+    h("div",{className:"sciauto-provider-subline"},"手填地址时只检测该端口的渠道。不要填写上游服务商的 API 密钥。"),
+    !changed && h(SuggestedModels,{suggestions,rows,setRows:setDraft,busy}),
+    h(ManualModels,{rows,setRows:setDraft,busy}),
+    rows.length>0 && h("div",{className:"sciauto-provider-subline"},changed
+      ? "请先移除旧手动模型并保存，核对新地址和渠道后重新添加。"
+      : "手动模型绑定到原代理。端口或供应商变化时，请移除过期项并保存，核对新渠道后重新添加。"),
+    problem && h("div",{role:"alert",className:"sciauto-provider-subline"},problem),
+    h(EditorActions,{snap,busy,apply,problem}));
 }
 
-function EditorActions({snap,busy,save,address,keyValue,setKey,setAddress}) {
+function EditorActions({snap,busy,apply,problem}) {
+  const resetLabel=snap.manualModels?.length
+    ? (snap.customKeyMasked?"清除密钥和手动模型":"清除手动模型")+"并恢复自动检测"
+    : snap.customKeyMasked?"清除密钥并恢复自动检测":"恢复自动检测";
   return h("div",{className:"sciauto-provider-actions"},
-      (snap.customBaseUrl || snap.customKeyMasked || snap.localProxyEnabled===false) &&
+      (snap.customBaseUrl || snap.customKeyMasked || snap.localProxyEnabled===false || !!snap.manualModels?.length) &&
         h("button",{type:"button","data-ccswitch-action":"reset",className:"sciauto-provider-ghost-btn",
-          disabled:busy,onClick:async()=>{
-            if (await save({reset:true})) {setKey("");setAddress("");}
-          }},snap.customKeyMasked?"清除密钥并恢复自动检测":"恢复自动检测"),
-      h("button",{type:"button","data-ccswitch-action":"save",className:"sciauto-provider-primary-btn",disabled:busy,
-        onClick:async()=>{if (await save({enabled:true,baseUrl:address.trim(),apiKey:keyValue.trim()})) setKey("");}},
-        "保存并检测"));
+          disabled:busy,onClick:()=>apply(true)},resetLabel),
+      h("button",{type:"button","data-ccswitch-action":"save",className:"sciauto-provider-primary-btn",
+        disabled:busy||!!problem,onClick:()=>apply()},"保存并检测"));
 }
 
 export function compactModelId(id) {
@@ -159,7 +309,7 @@ function statusOf(data, snap, failed) {
 }
 
 function ProxyHeader({live,label,count,canEdit,editing,toggle,busy,refresh,loading,writable,catalogOnly,retry}) {
-  const status = retry ? "待同步" : live && count ? "已读取 "+count+" 个模型" : label;
+  const status = retry ? "待同步" : live && count ? "共 "+count+" 个模型" : label;
   return h("div",{className:"sciauto-provider-section-head"},
     h("div",{className:"flex flex-wrap items-center gap-2"},
       h("strong",null,catalogOnly?HOST_CATALOG_NAME:PROXY_NAME),
@@ -179,7 +329,8 @@ function ProxyAddress({snap,host}) {
   if (!endpoint) return null;
   return h("div",{className:"sciauto-provider-subline"},
     host?"宿主机":"本机",isManual(snap)?" · 自定义连接 ":" · 自动检测 ",endpoint,
-    snap.customKeyMasked && h("code",{"data-ccswitch-masked-key":"true",className:"sciauto-provider-mono-tag"},snap.customKeyMasked));
+    snap.customKeyMasked && h("code",{"data-ccswitch-masked-key":"true",className:"sciauto-provider-mono-tag"},
+      keyProfiles[snap.apiKeyProfile] ? keyProfiles[snap.apiKeyProfile]+" · " : "",snap.customKeyMasked));
 }
 
 function ProxySetup({snap,status,busy,refresh}) {
@@ -196,7 +347,7 @@ function ProxySetup({snap,status,busy,refresh}) {
       href:"https://github.com/farion1231/cc-switch/releases/latest",target:"_blank",rel:"noopener noreferrer"},
       "官方下载 CC Switch ↗"),
     h("span",{className:"sciauto-provider-subline"},
-      status==="empty"?"代理已响应。请在 CC Switch 中配置渠道和模型，返回后自动检测。":
+      status==="empty"?"代理已响应。请在 CC Switch 中配置渠道和模型。非聚合模式下若没有目录，可在「连接设置」手动补充已知模型。":
         "在 CC Switch 中选好渠道并开启本地代理，回到此页会自动检测。"));
 }
 
@@ -204,18 +355,35 @@ function isManual(snap) {
   return snap.localProxySource==="custom" || snap.customBaseUrl || snap.customKeyMasked;
 }
 
-function catalogHint(snap) {
-  if (snap.customBaseUrl || snap.customKeyMasked)
-    return "仅同步手动指定的代理入口。要使用其他入口，请在「连接设置」中恢复自动检测。";
-  if (isManual(snap)) return "仅同步环境变量指定的代理入口。请检查代理地址和密钥的环境变量设置。";
-  if (Array.isArray(snap.localProxyIssues) && snap.localProxyIssues.length)
-    return snap.localProxyIssues.join("，")+"。修复后点「检测并同步」。";
-  return "模型来自 CC Switch 当前发布的目录。缺少模型时，请在 CC Switch 中启用对应渠道，再点「检测并同步」。";
+function channelText({label,status,count}) {
+  if (status==="manual") return label+" · "+messages.manual[0]+" · "+count+" 个模型";
+  const text=status==="ready" ? count+" 个模型" :
+    status==="auth_required" ? "请检查代理授权" : messages[status]?.[0] || "状态未知";
+  return label+" · "+text;
+}
+
+function ChannelSummary({snap,editing}) {
+  const channels=Array.isArray(snap.localProxyChannels) ? snap.localProxyChannels : [];
+  const manual=snap.customBaseUrl || snap.customKeyMasked;
+  const details=new Set(channels.map(channelText));
+  const issues=(snap.localProxyIssues || []).filter(issue=>!details.has(issue));
+  return h(React.Fragment,null,
+    channels.length>0 && h("div",{className:"flex flex-wrap items-center gap-2"},
+      channels.map(row=>h("span",{key:row.profile,className:"sciauto-provider-chip"+(row.status==="ready"?" is-ok":"")},
+        channelText(row)))),
+    issues.length>0 && h("div",{className:"sciauto-provider-subline"},issues.join("，")),
+    !editing && snap.localProxyStatus!=="manual" && !!snap.manualModels?.length && h("div",{className:"sciauto-provider-subline"},
+      "检测仅查询目录，手动模型未验证。"),
+    isManual(snap) && h("div",{className:"sciauto-provider-subline"},manual
+      ? "已手动设置代理。如需恢复自动检测，请打开「连接设置」。"
+      : "正在使用环境变量指定的代理，请核对地址和密钥。"));
 }
 
 function ProxyHint({data,canEdit,editing,hint,...setup}) {
   if (canEdit && setup.status==="ready")
-    return h("div",{className:"sciauto-provider-subline"},catalogHint(setup.snap));
+    return h("div",{className:"sciauto-provider-subline"},setup.snap.localProxyIssues?.length
+      ? "修复后点「检测并同步」。"
+      : "请在 CC Switch 中启用对应渠道，核对已发布的目录，再点「检测并同步」。非聚合模式下可在「连接设置」补充未列出的模型。");
   if (canEdit && !data.hostPairActive && !data.hostGateway && !editing &&
       ["not_found","unreachable","not_checked","empty"].includes(setup.status))
     return h(ProxySetup,setup);
@@ -223,31 +391,36 @@ function ProxyHint({data,canEdit,editing,hint,...setup}) {
 }
 
 function ProxyConnection({data,canEdit,editing,hint,status,snap,busy,refresh,save,failed}) {
+  const suggestions=canEdit && !failed ? suggestionsFor(snap) : [];
   return h(React.Fragment,null,
-    h(ProxyAddress,{snap,host:data?.hostPairActive}),
+    !snap.catalogOnly && !data?.hostPairReadOnly && h(ProxyAddress,{snap,host:data?.hostPairActive}),
+    canEdit && h(ChannelSummary,{snap,editing}),
     h(ProxyHint,{data,canEdit,editing,hint,snap,status,busy,refresh}),
-    canEdit && editing && h(ProxyEditor,{key:snap.customBaseUrl || "auto",snap,busy:busy || !!failed,save}));
+    !editing && suggestions.length>0 && h("div",{className:"sciauto-provider-subline"},
+      "在「连接设置」查看近期使用的模型，核对后可手动补充。"),
+    canEdit && editing && h(ProxyEditor,{key:snap.customBaseUrl || "auto",snap,busy:busy || !!failed,save,suggestions}));
 }
 
 function proxyOptions(data,items,writable,failed,choose) {
   const snap = proxyView(data) || {};
   const [status,label,hint] = statusOf(data,snap,failed);
   const live = status==="ready";
+  const selectable = live || status==="manual";
   const canEdit = writable && data && !data.hostPairReadOnly && !snap.catalogOnly && status!=="host_error";
   const catalog = snap.catalogOnly ? snap.models : snap.localProxyModels;
   const ids = new Set((catalog || []).map(m=>m.id));
-  const models = live && writable && choose && Array.isArray(catalog)
+  const models = selectable && writable && choose && Array.isArray(catalog)
     ? items.filter(m=>ids.has(m.id)) : null;
-  return {snap,status,live,label,hint,canEdit,models,count:ids.size};
+  return {snap,status,live,selectable,label,hint,canEdit,models,count:ids.size};
 }
 
 export function LocalProxyCard({data,loading,failed,busy,writable,items,refresh,save,choose,retrySync}) {
   const [expanded,setExpanded] = React.useState(null);
-  const {snap,status,live,label,hint,canEdit,models,count} = proxyOptions(data,items,writable,failed,choose);
+  const {snap,status,live,selectable,label,hint,canEdit,models,count} = proxyOptions(data,items,writable,failed,choose);
   const editing = expanded ?? ["auth_required","invalid_url","disabled"].includes(status);
   const locked = busy || loading;
   return h("section",{"data-ccswitch-gateway-card":"true",className:"sciauto-provider-section"},
-    h(ProxyHeader,{live,label,count,canEdit,editing,toggle:()=>setExpanded(!editing),busy:locked,refresh,loading,writable,catalogOnly:snap.catalogOnly,retry:live && writable && retrySync}),
+    h(ProxyHeader,{live,label,count,canEdit,editing,toggle:()=>setExpanded(!editing),busy:locked,refresh,loading,writable,catalogOnly:snap.catalogOnly,retry:selectable && writable && retrySync}),
     h(ProxyConnection,{data,canEdit,editing,hint,status,snap,busy:locked,refresh,save,failed}),
     models && !retrySync && h(ProxyChoice,{models,busy:locked,choose,catalogOnly:snap.catalogOnly}));
 }

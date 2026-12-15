@@ -879,8 +879,8 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
                             "label": r["display_name"],
                             "description": r.get("description", ""),
                             "group": _extract_cc_group(r.get("description", "")),
-                            "catalogState": "verified",
-                            "source": "本机聚合网关实时激活路由",
+                            "catalogState": "manual" if r.get("manual") else "verified",
+                            "source": "用户指定 · 调用能力未验证" if r.get("manual") else "本机聚合网关实时激活路由",
                             "status": "admitted",
                         }
                     )

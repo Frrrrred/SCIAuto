@@ -27,7 +27,7 @@ from local_backend import Library
 from release.desktop import local_setup
 from sciauto import messages
 from sciauto.contracts import DomainError
-from workbench import host_pair, models, provider_hub, telemetry
+from workbench import host_pair, models, provider_hub, telemetry, wire
 from workbench.project import AccessDenied
 
 
@@ -580,30 +580,16 @@ class ProviderHubAndHostBridgeTests(unittest.TestCase):
                 self.assertIn("hub-container-ollama--qwen2.5-coder:14b", merged_ids)
 
                 with models.Manager().connect(cont_ep) as owner:
-                    svc = messages.LocalMessages(owner, lambda: None)
-                    raw_host = svc.post(
-                        {
-                            "model": "ccs-claude-openai--gpt-6.2-sol",
-                            "stream": True,
-                            "max_tokens": 128,
-                            "messages": [{"role": "user", "content": "hi host"}],
-                        },
-                        messages.Round(),
-                    )
-                    _, b_host = messages.parse_reply(raw_host, "ccs-claude-openai--gpt-6.2-sol")
-                    self.assertIn("Paired host CC Switch unified reply", "".join(x.get("text", "") for x in b_host))
+                    def ask(mid, prompt):
+                        # Exercise the same selected route and revision as a real turn.
+                        model = next(m for m in merged_cat.items if m.id == mid)
+                        body = models.message_body(model, [{"role":"user", "content":prompt}])
+                        return wire.answer(owner, body, model, lambda write: write(), messages.Round())
 
-                    raw_cont = svc.post(
-                        {
-                            "model": "hub-container-ollama--qwen2.5-coder:14b",
-                            "stream": True,
-                            "max_tokens": 128,
-                            "messages": [{"role": "user", "content": "hi ollama"}],
-                        },
-                        messages.Round(),
-                    )
-                    _, b_cont = messages.parse_reply(raw_cont, "hub-container-ollama--qwen2.5-coder:14b")
-                    self.assertIn("Ollama local reply OK", "".join(x.get("text", "") for x in b_cont))
+                    self.assertIn("Paired host CC Switch unified reply",
+                                  ask("ccs-claude-openai--gpt-6.2-sol", "hi host"))
+                    self.assertIn("Ollama local reply OK",
+                                  ask("hub-container-ollama--qwen2.5-coder:14b", "hi ollama"))
             finally:
                 pair_srv.shutdown()
                 pair_thread.join(3)
