@@ -1521,6 +1521,26 @@ function ReviewerChoices({models,primary,selected,auto,onSelect,disabled}){
       rows.map(m=>h(ReviewerChoice,{key:m.id,id:m.id,title:m.label||m.id,selected,onSelect,disabled}))));
 }
 
+function teamPicker(title, value, choices, disabled, change) {
+  return h("label",{className:"sciauto-composer-menu-row"},
+    h("span",{className:"shrink-0"},title),
+    h("select",{"aria-label":title,value,disabled,onChange:e=>change(e.target.value),
+      className:"min-w-0 flex-1 truncate bg-transparent text-xs"},
+      h("option",{value:""},title==="分析模型"?"按任务自动分派":"请选择独立审校模型"),
+      choices.map(m=>h("option",{key:m.id,value:m.id},m.label && m.label!==m.id ? m.label+" · "+m.id : m.id))));
+}
+
+function TeamChoices({models, primary, selected, reviewer, disabled, onSelect}) {
+  return h(React.Fragment,null,
+    h("div",{className:"sciauto-composer-menu-section"},"多模型并行"),
+    teamPicker("分析模型",selected,models,disabled,id=>onSelect?.(id,id && reviewer!==id ? reviewer : "")),
+    teamPicker("审校模型",reviewer,models.filter(m=>m.id!==primary && m.id!==selected),disabled,
+      id=>onSelect?.(selected || (id ? primary : ""),id)),
+    h("div",{className:"px-2 text-xs text-muted-foreground"},
+      selected ? "先向两路并行发送本次目标，再由主模型综合。可能产生额外费用。" :
+        "指定审校后，默认由主模型同时承担独立分析。可另选分析模型。"));
+}
+
 function modelHint(catalog,sessionModel) {
   if (catalog.error) return "模型列表读取失败，草稿已保留。";
   if (!catalog.items?.length) return "没有可用模型，请先配置连接。";
@@ -1647,6 +1667,8 @@ export function ResearchComposerDock({
   effortLevel = "high",
   agentMode = "single",
   reviewerModel = "",
+  teamSelection = null,
+  onSelectTeam,
   sessionId = "",
   sessionModel = "",
   catalog = null,
@@ -1769,7 +1791,9 @@ export function ResearchComposerDock({
       (draftTokens >= 1000 || extraCalls || stagedFiles.length || nearLimit ||
        ["auto_edit", "sandbox_auto", "custom"].includes(permPreset) || /@(skill|mcp)\b/i.test(draft))) {
     preview.push("草稿约 " + draftTokens + " Token（未计入历史、附件和工具）", "权限 " + permShort);
-    if (extraCalls) preview.push(agentRow[1] + "可能产生额外调用");
+    if (teamSelection && effectiveAgentMode==="multi") {
+      preview.push("并行分析 "+shortModelDisplay(teamSelection.analyst,allModels)+" · 审校 "+(reviewerShort||"待选择")+" · 可能产生额外调用");
+    } else if (extraCalls) preview.push(agentRow[1] + "可能产生额外调用");
     if (nearLimit) preview.push("上下文已用 " + Math.round(utilPct) + "%");
   }
   const activeStyleRow = RESPONSE_STYLES.find(([id]) => id === craft.style) || null;
@@ -1975,6 +1999,9 @@ export function ResearchComposerDock({
                     ),
                   ),
                 ),
+                effectiveAgentMode === "multi" && onSelectTeam ?
+                  h(TeamChoices,{models:allModels,primary:activeModelId,selected:teamSelection?.analyst||"",
+                    reviewer:teamSelection?reviewerModel:"",disabled:!writable||!catalogReady,onSelect:onSelectTeam}) :
                 (effectiveAgentMode === "dual" || effectiveAgentMode === "multi") &&
                   h(ReviewerChoices,{models:allModels,primary:activeModelId,selected:reviewerModel,auto:autoPairedId,
                     disabled:!writable,onSelect:onChangeReviewer}),

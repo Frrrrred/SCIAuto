@@ -870,7 +870,8 @@ def run_single_subagent(ctx, spec, *, max_rounds=4, index_hint=0, overview=None,
             from . import skill_router
 
             hay_sub = f"{role} {objective}".casefold()
-            for sk_item in skill_router.discover_all_available_skills(ctx.project_path, include_host=False):
+            skills = () if data_level == "none" else skill_router.discover_all_available_skills(ctx.project_path, include_host=False)
+            for sk_item in skills:
                 sk_words = [w for w in re.split(r"[-_\s]+", sk_item["slug"].casefold()) if len(w) >= 4]
                 if sk_words and any(w in hay_sub for w in sk_words):
                     skill_contract_block = f"\n\n【自动挂载领域审查规范 (`{sk_item['slug']}`)】\n{sk_item['body'][:900]}"
@@ -1147,7 +1148,7 @@ def run_parallel_subagents(ctx, specs, *, max_workers=None):
     ctx.guard()
     folded=evaluate_host_multiagent_gate(ctx,specs,is_parallel_call=True)
     if folded:return dict(folded,results=[],consensusMatrix={},totalRejectedWrites=0)
-    overview = "" if all(s.get("review_inputs") for s in specs) else _workspace_overview(ctx)
+    overview = "" if all(s.get("review_inputs") or resolve_data_access_level(s) == "none" for s in specs) else _workspace_overview(ctx)
     profiles = subagent_profiles.load_profiles(ctx.project_path)
     base_index = len(ctx.delegations)
     workers = len(specs) if max_workers is None else min(int(max_workers), len(specs))

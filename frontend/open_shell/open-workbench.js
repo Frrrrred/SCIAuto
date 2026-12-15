@@ -10,7 +10,7 @@ import * as eventStreamMod from "./sciauto-event-stream.js";
 import { useProjectDownloads } from "./components/project-downloads.js";
 import { bootstrapWindowAuth, rpcRequest, stageAttachments, createScopedRpcClient } from "./api/rpc-client.js";
 import { createWorkbenchLoader, loadInitialSelection, projectActions } from "./api/workbench-loader.js";
-import { chooseComposerModel, createConversation, changePermissionPreset, dispatchWorkbenchPrompt, openRewind, requiresModelCatalog, readOnlyPrompt, sendModel, supportsModelEffort, saveSessionOptions, stopPhase, stopTurn } from "./api/turn-submit.js";
+import { agentControls, chooseComposerModel, createConversation, changePermissionPreset, dispatchWorkbenchPrompt, openRewind, requiresModelCatalog, readOnlyPrompt, sendModel, supportsModelEffort, saveSessionOptions, stopPhase, stopTurn } from "./api/turn-submit.js";
 import { subscribeSession } from "./api/sse-sync.js";
 import { createWorkbenchStore, computeContextBreakdown } from "./store/workbench-store.js";
 import { createDraftStore, draftKey } from "./store/draft-store.js";
@@ -167,7 +167,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
   const { inboxCount } = state;
   const {
     theme, themeVer, routeState, projects, activeProject, session, railSnap, attentionQueue, catalog, watermarks,
-    sealedPaths, rightTab, rightWidthPx, leftCollapsed, rightCollapsed, chatFilter, chatSearch, permPreset, homeModel, effortLevel, agentMode, reviewerModel,
+    sealedPaths, rightTab, rightWidthPx, leftCollapsed, rightCollapsed, chatFilter, chatSearch, permPreset, homeModel, effortLevel, agentMode,
     sideChatOpen, sideChatSeed, sideChatContextFile, procModalOpen, procSummary, cmdPaletteOpen,
     manuscriptVerified, termOpen, termHeight, tourOpen, tourStep, tourSpotlight,
   } = state;
@@ -260,7 +260,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
     if (requiresModelCatalog(raw, session, decisionPayload) && !canSendModel()) return;
     await dispatchWorkbenchPrompt({
       rawText: raw, overrideText, decisionPayload, curPid, curCid, activeProject, session, catalog,
-      stagedFiles, stagedFolder, homeModel, effortLevel, agentMode, reviewerModel, req, store, draftStore, setStagedFiles, loadSession, followProject, ownsSelection,
+      stagedFiles, stagedFolder, homeModel, effortLevel, agentMode, ...agents, req, store, draftStore, setStagedFiles, loadSession, followProject, ownsSelection,
     });
   }
 
@@ -295,6 +295,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
   };
   const lock = React.useMemo(()=>({current:false}), [view,curPid,curCid]);
   const settings = {writable,ownsSelection,curPid,curCid,session,store,lock,canUseCatalog,catalog,req,loadSession};
+  const agents = agentControls(settings, state);
   const modelActions = {
     catalogItems: catalog?.items || [],
     onCatalogChanged: async () => {
@@ -307,11 +308,6 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
       if (selected && store.getSnapshot().routeState === routeState) jumpSurface("/");
       return selected;
     },
-  };
-  const handleChangeAgentMode = nextMode => {
-    const mode = nextMode==="plan"?"plan":"research";
-    const keepReviewer = nextMode==="dual"||nextMode==="multi";
-    return saveSessionOptions(settings,{mode},{agentMode:nextMode,reviewerModel:keepReviewer?reviewerModel:""});
   };
   const handleChangeEffort = nextEffort => {
     const model = session?.model || homeModel || catalog?.recommended;
@@ -431,7 +427,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
         mentionOwner: view, mentionClient: !initialSnapshot && view?.verified && ownsSelection() ? rpcClient : null,
         effortLevel: session?.options?.effort || effortLevel,
         agentMode: session?.options?.mode === "plan" ? "plan" : agentMode,
-        reviewerModel,
+        ...agents,
         sessionModel: session?.model || homeModel || "", catalog, catalogReady: writable && canUseCatalog(), catalogItems: catalog?.items || [],
         utilPct, softPct, hardPct,
         sessionActive: Boolean(session?.active), sessionStopId: session?.stopId, sending, writable, spotlight: tourSpotlight === "composer",
@@ -439,7 +435,6 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
         onStageLocalFile: async (ev) => { const files = Array.from(ev.target?.files || []); if (ev.target) ev.target.value = ""; await stageFileBatch(files); },
         onDropFiles: stageFileBatch,
         onChooseModel: model=>chooseComposerModel(settings,model), request: req, projectId: curPid, onReloadModels: modelActions.onCatalogChanged,
-        onChangeAgentMode: handleChangeAgentMode,
         onChangePreset: (preset) => writable && changePermissionPreset(req, store, curPid, session, preset, ownsSelection)
           .catch(err => { if (ownsSelection()) store.patch({ errorBanner: err.message }); }),
         onChangeEffort: handleChangeEffort,
@@ -485,7 +480,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
       }),
       rightTab === "memory" && h(ErrorBoundary, { fallbackTitle: "研究记忆与假设面板加载异常" },
         h(HypothesisThoughtTreeCard, { project: activeProject, request: req }),
-        h(LiveMemoryCard, { memory: railSnap?.memory || {}, evolution: railSnap?.evolution || {}, project: activeProject, session, request: req, writable, onMutated: () => loadRail(curPid, curCid) }),
+        h(LiveMemoryCard, { memory: railSnap?.memory || {}, evolution: railSnap?.evolution || {}, project: activeProject, session, request: req, writable, onInsertPrompt: jumpWithPrompt, onMutated: () => loadRail(curPid, curCid) }),
       ),
     ),
     h(SideChatDrawer, { open: sideChatOpen, initialQuestion: sideChatSeed, contextFile: sideChatContextFile, project: activeProject, session, request: req, onClose: () => store.patch({ sideChatOpen: false }), onClearContextFile: () => store.patch({ sideChatContextFile: "" }), onInsertToMain: (txt) => setDraft((d) => (d ? `${d}\n${txt}` : txt)) }),

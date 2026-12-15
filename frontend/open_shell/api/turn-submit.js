@@ -497,13 +497,46 @@ function turnOptions({ catalog, curCid, session, effortLevel }, model, isPlan) {
   };
 }
 
-function turnBody({ curPid, catalog, decisionPayload, stagedFiles, reviewerModel, agentMode, store }, model, prompt) {
+export function agentControls(ctx, state) {
+  const {curPid,curCid,writable,ownsSelection,canUseCatalog,session,catalog,store} = ctx;
+  const {teamSelection: saved,agentMode,homeModel,reviewerModel} = state;
+  const teamSelection = saved && saved.project===curPid && saved.chat===curCid ? saved : null;
+  function onSelectTeam(analyst, review) {
+    if (!writable || !ownsSelection() || !canUseCatalog()) return;
+    const primary = sendModel(session, catalog, homeModel);
+    store.patch({teamSelection:analyst ? {
+      analyst,review,primary,project:curPid,chat:curCid,version:catalog.version,
+    } : null});
+  }
+  function onChangeAgentMode(nextMode) {
+    const mode = nextMode==="plan" ? "plan" : "research";
+    return saveSessionOptions(ctx,{mode},{agentMode:nextMode,
+      reviewerModel:nextMode==="dual" ? reviewerModel : "",
+      teamSelection:nextMode==="multi" ? teamSelection : null});
+  }
+  return {teamSelection,onSelectTeam,onChangeAgentMode,
+    reviewerModel:agentMode==="multi" ? teamSelection?.review||"" : reviewerModel};
+}
+
+function selectedTeam({teamSelection: team, curPid, curCid, catalog}, primary, reviewer) {
+  if (!team) return null;
+  if (team.project !== curPid || team.chat !== curCid || team.version !== catalog.version ||
+      team.primary !== primary || !catalog.items.some(m => m.id === team.analyst))
+    throw Error("会话或模型渠道已改变，请重新选择分析与审校模型。");
+  if (!reviewer || reviewer === team.analyst)
+    throw Error("请为审校选择不同于主模型和分析模型的独立渠道。");
+  return {mode:"team",analyst:team.analyst,model:reviewer};
+}
+
+function turnBody(input, model, prompt, mode) {
+  const {curPid, catalog, decisionPayload, stagedFiles, reviewerModel, agentMode, store} = input;
   const reviewer = resolveReviewerModel(model, catalog, reviewerModel, agentMode);
+  const team = mode === "multi" && selectedTeam(input, model, reviewer);
   if (reviewer && !reviewerModel && agentMode === "dual") store.patch?.({ reviewerModel: reviewer });
   return {
     project: curPid, version: catalog.version, model, prompt,
     files: decisionPayload ? [] : stagedFiles.map(file => file.ref),
-    ...(reviewer && { reviewer: { mode: "model", model: reviewer } }),
+    ...(reviewer && { reviewer: team || { mode: "model", model: reviewer } }),
   };
 }
 
@@ -525,7 +558,7 @@ async function sendPrompt(input, raw, model) {
   const { curCid: chat, stagedFolder: folder, decisionPayload: decision } = input;
   const { mode, prompt } = promptMode(input, raw);
   const isGoal = mode === "multi";
-  const common = turnBody(input, model, prompt);
+  const common = turnBody(input, model, prompt, mode);
   if (chat && isGoal) {
     await submit(input, "start-goal", { ...common, chat }, result => hasReceiptId(result) && result.status === "accepted");
     return chat;
@@ -540,6 +573,10 @@ async function sendPrompt(input, raw, model) {
   const receipt = await submit(input, "start-home-turn", {
     ...common, prompt: isGoal ? "/goal " + prompt : prompt, folder, options, stage: "locked", trackReceipt:true,
   }, confirmsFirstTurn);
+  if (common.reviewer?.mode==="team" && input.ownsSelection() &&
+      input.store.getSnapshot().teamSelection===input.teamSelection) {
+    input.store.patch({teamSelection:{...input.teamSelection,chat:receipt.id}});
+  }
   return receipt.id;
 }
 

@@ -567,7 +567,8 @@ def status(project,lease,intent,expected_chat=None):
 
 def enqueue_home(library,project,lease,jobs,revision,model,intent,text,folder,files,options,stage="locked",reviewer=None,track=False):
     from workbench.parallel_subagents import reviewer_policy
-    policy=reviewer_policy(reviewer)
+    from local_goal_team import selection
+    policy=selection(reviewer, model)
     response_style = ""
     core_options = options
     if options is not None:
@@ -604,6 +605,8 @@ def enqueue_home(library,project,lease,jobs,revision,model,intent,text,folder,fi
             return status(project,lease,intent),None
         local_goals.resume(library,project.id,chat,key)
         return receipt(project.id,chat,"running"),None
+    if policy["mode"] == "team":
+        raise ValueError("指定并行模型仅适用于多智能体目标")
     sources=[]
     explicit=[]
     snapshots,prompt=prepare_turn(project,lease,library.member_key,text,folder,files,library=library,sources=sources,memory_sources=explicit)

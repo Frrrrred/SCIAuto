@@ -756,6 +756,15 @@ function HandoffCard({ session, project, handoffBoot, onDismissBootstrap, onRefr
       );
 }
 
+function TeamResults({team}) {
+  return h("section",{"aria-label":"多模型协作结果",className:"space-y-2 text-sm"},
+    team.summary && h("div",{className:"whitespace-pre-wrap break-words"},
+      h("strong",null,"综合意见",team.lead?" · "+team.lead:""),"\n",team.summary),
+    team.opinions.map(o=>h("details",{key:o.role,className:"break-words"},
+      h("summary",{className:"cursor-pointer text-xs",title:o.model},o.role+" · "+o.label),
+      h("div",{className:"whitespace-pre-wrap"},o.summary))));
+}
+
 export function ConversationWorkspace({
   downloads,
   activeProject,
@@ -847,6 +856,7 @@ export function ConversationWorkspace({
             h("strong", { className: "text-foreground" }, `工作流 · ${goal.objective || goal.id}`),
             h(GoalControls, { goal, session, project:activeProject?.id, writable, request, onRefreshSession }),
           ),
+          goal.team && h(TeamResults,{team:goal.team}),
           h(DagTopologyGraph, {
             goal,
             topology: goal.topology,

@@ -102,6 +102,7 @@ export function createWorkbenchStore(initialSnapshot = null, initialRoute = null
     effortLevel: initialSnapshot?.session?.options?.effort || "high",
     agentMode: initialSnapshot?.session?.options?.mode === "plan" ? "plan" : "single",
     reviewerModel: "",
+    teamSelection: null,
     sendingKeys: [],
     errorBanner: "",
     noticeBanner: null,

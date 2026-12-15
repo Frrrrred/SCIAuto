@@ -40,8 +40,11 @@ def dispatch(run, send, child=None):
 
 
 def infer(library, run, body, receipt, *, child=None):
+    import local_goal_team as team
     catalogue = library.manager.catalogue(library.endpoint)
     with run.edit(owned=True) as state:
+        if not team.routes_match(state, catalogue, body.get("model")):
+            raise ChoiceError(team.CHANGED)
         model = catalogue.match(state["model"],state["label"])
         if body.get("model") != model.id:
             if not child:

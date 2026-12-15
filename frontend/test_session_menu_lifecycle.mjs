@@ -92,6 +92,35 @@ async function dock(t,props={}) {
   return {draw,find};
 }
 
+test("multi-agent selectors submit distinct analyst and review channels even with identical labels",async t=>{
+  const choices=[];
+  const props={agentMode:"multi",catalogReady:true,sessionModel:"lead",
+    catalog:{items:["lead","first","second"].map(id=>({id,label:"demo"}))},
+    onSelectTeam:(...args)=>choices.push(args)};
+  const ui=await dock(t,props);
+  const analyst=ui.find("aria-label","分析模型");
+  assert.match(analyst.textContent,/demo · first/);
+  analyst.fire("change",{target:{value:"first"}});
+  props.teamSelection={analyst:"first"};
+  await ui.draw();
+  const reviewer=ui.find("aria-label","审校模型");
+  assert.doesNotMatch(reviewer.textContent,/demo · (lead|first)/);
+  reviewer.fire("change",{target:{value:"second"}});
+  assert.deepEqual(choices,[["first",""],["first","second"]]);
+});
+
+test("team opinions and the synthesis are visible in the conversation",async t=>{
+  const [{ConversationWorkspace}]=await loadShell("workspaces/conversation-workspace.js");
+  const {root,box}=mount(t);
+  const team={summary:"综合意见",opinions:[
+    {model:"first",role:"独立分析",label:"渠道一",summary:"分析结论"},
+    {model:"second",role:"独立审校",label:"渠道二",summary:"审校结论"}]};
+  root.render(h(ConversationWorkspace,{activeProject:{id:"p"},session:{project:"p",id:"chat",messages:[]},
+    goals:[{id:"goal",status:"complete",objective:"独立对照",team}]}));
+  await tick();
+  for(const text of ["综合意见","分析结论","审校结论","渠道一","渠道二"]) assert.ok(box.textContent.includes(text),text);
+});
+
 test("open composer excludes its primary from reviewers and closes options on session change",async t=>{
   const ui=await dock(t);
   assert.equal(ui.find("data-session-opt-reviewer","a"),undefined);

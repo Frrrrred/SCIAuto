@@ -23,6 +23,37 @@ function composer(cid = "c") {
   return { data, draft, send: req => submit({ ...data, rawText: draft(), req }) };
 }
 
+test("a multi-agent goal binds the selected analyst and reviewer on home and in chat",async()=>{
+  for(const cid of ["","c"]){
+    const {data,send}=composer(cid);
+    data.agentMode="multi";
+    data.catalog.items.push({id:"other"});
+    data.reviewerModel="b";
+    data.teamSelection={analyst:"other",review:"b",primary:"a",version:"v",project:"p",chat:cid};
+    data.store.patch({teamSelection:data.teamSelection});
+    const calls=[];
+    await send(async (action,body)=>{
+      calls.push([action,body]);
+      return {status:cid?"accepted":"running",project:"p",id:"goal"};
+    });
+    assert.equal(calls[0][0],cid?"start-goal":"start-home-turn");
+    assert.deepEqual(calls[0][1].reviewer,{mode:"team",analyst:"other",model:"b"});
+    assert.equal(data.store.getSnapshot().teamSelection.chat,cid||"goal");
+  }
+});
+
+test("a stale team selection keeps the draft and never silently sends on another channel",async()=>{
+  const {data,send,draft}=composer("c");
+  data.agentMode="multi";
+  data.reviewerModel="b";
+  data.teamSelection={analyst:"a",primary:"a",version:"old",project:"p",chat:"c"};
+  let sent=false;
+  await send(async()=>{sent=true;});
+  assert.equal(sent,false);
+  assert.equal(draft(),"my prompt");
+  assert.match(data.store.getSnapshot().errorBanner,/重新选择/);
+});
+
 test("an answer or approval continues the same turn without sending the pending draft, its files or a new goal", async () => {
   for (const kind of ["answer","proceed"]) {
     const {data, draft, send} = composer();

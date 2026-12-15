@@ -11,6 +11,7 @@ import local_goal_files as files
 import local_goal_graph as graph
 import local_goal_model as model_runner
 import local_goal_store as store
+import local_goal_team as team
 import local_home
 import local_joint_research as joint
 import local_tool_permissions as consent
@@ -130,8 +131,7 @@ def _choose_goal_inputs(project, lease, secret, prompt, selected, *, staged_inpu
 
 def create(library, scope, chat, identity, prompt, selected, model, version, reviewer=None, *, open_chat=None):
     project, lease, jobs = scope
-    from workbench.parallel_subagents import reviewer_policy
-    supplied=reviewer_policy(reviewer)
+    supplied=team.selection(reviewer, model)
     request_hash = local_models.submission(chat,identity,model,[prompt,selected]+([supplied] if reviewer is not None else []))[1]
     with project.transaction() as db:
         project.authorize(db, lease, "write")
@@ -162,7 +162,7 @@ def create(library, scope, chat, identity, prompt, selected, model, version, rev
         state = store.make(identity,prompt,spec,refs,choice.id,choice.display_name)
         state["stagedInputs"] = staged_inputs
         from workbench import turns
-        policy=reviewer_policy(reviewer if reviewer is not None else turns.reviewer_choice(db,chat),catalogue)
+        policy=team.configure(state, supplied if reviewer is not None else turns.reviewer_choice(db,chat), catalogue)
         state["reviewerPolicy"]=policy
         state["requestHash"] = request_hash
         if action := spec.get("researchAction"):
@@ -173,7 +173,9 @@ def create(library, scope, chat, identity, prompt, selected, model, version, rev
             state["pending"] = [{"id":action,"tool":tool,"args":args}]
         for old in previous:
             if old["id"] == identity:
-                if any(old[k]!=state[k] for k in ("inputs","objective","model","spec")) or old.get("reviewerPolicy",{"mode":"auto"})!=policy:
+                if (old.get("requestHash",request_hash) != request_hash or
+                        any(old[k]!=state[k] for k in ("inputs","objective","model","spec")) or
+                        old.get("reviewerPolicy",{"mode":"auto"})!=policy):
                     raise Busy("同一意图的输入已改变")
                 return
             if store.public(old)["blockingNewGoal"]:
@@ -185,7 +187,7 @@ def create(library, scope, chat, identity, prompt, selected, model, version, rev
                 raise Busy("会话所选模型已改变")
             from workbench.models import check_routing_choice
             check_routing_choice(catalogue, project.path, choice.id, turns.routing_stage(db, chat, choice.id))
-        if reviewer is not None:
+        if reviewer is not None and supplied["mode"] != "team":
             db.execute("CREATE TABLE IF NOT EXISTS chat_review_choice (chat TEXT PRIMARY KEY, policy TEXT)")
             db.execute("INSERT OR REPLACE INTO chat_review_choice VALUES (?, ?)", (chat, json.dumps(policy)))
         db.execute("INSERT INTO research_goals VALUES(?,?,?,?,?)",
@@ -385,7 +387,7 @@ def reserve_step(run):
         if "preparedFile" in state:
             return "prepared", None
         if not state["pending"]:
-            if "failed" in state.get("nodeStates", {}).values():
+            if team.incomplete(state) or "failed" in state.get("nodeStates", {}).values():
                 state["status"] = "blocked"
                 return "halt", None
             return "model", None
@@ -446,7 +448,7 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
         child = uuid4().hex
         with run.edit(owned=True) as state:
             used = state.get("reviewRequests",0)
-            if used >= 80:
+            if used >= team.REQUEST_LIMIT:
                 raise ValueError("独立评审请求额度已用尽")
             state["reviewRequests"] = used + 1
         def settled():
@@ -485,6 +487,7 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
             ctx.read_staged = _staged_reader(run, state)
             bound = state["spec"].get("contract") or state["spec"].get("researchAction")
             ctx.reviewer_policy=state.get("reviewerPolicy",pairing)
+            dispatch_error = team.dispatch_error(state, step, ctx.catalogue, model_id)
             if bound and step["tool"] in ("sciauto_idea_challenger","sciauto_specialist_review"):
                 ctx.review_versions = flow.versions(state)
         from contextlib import nullcontext
@@ -504,7 +507,8 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
             for name in declared:
                 path, rel = agent_tools.resolve_workspace_path(ctx.project_path,name)
                 before[rel] = flow.inspect_file(ctx.project_path,rel)["sha"] if path.exists() else None
-            parsed = json.loads(agent_tools.execute_tool(ctx,step["tool"],step.get("args",{})))
+            parsed = ({"ok":False, "error":dispatch_error} if dispatch_error else
+                      json.loads(agent_tools.execute_tool(ctx,step["tool"],step.get("args",{}))))
             if parsed.get("ok") and declared:
                 for rel,old in before.items():
                     path,_ = agent_tools.resolve_workspace_path(ctx.project_path,rel)
@@ -536,6 +540,7 @@ def perform_agent_step(run, single, *, library=None, model_id=""):
                 flow.tool_receipt(current,step,call_id,ctx,parsed)
                 if parsed.get("ok") and observed:
                     current.setdefault("contractArtifacts",{}).update(observed)
+            team.collect(current, step, parsed)
             _record_step(current, step, call_id, parsed, executionInputs=execution_inputs)
             current["toolInflight"] = None
             tool_permissions.complete(db, guarded.who, ticket)
@@ -618,6 +623,8 @@ def _finish_agent_goal(run, state, item):
     evidence = item.get("evidence")
     if not isinstance(evidence, list) or not evidence or not set(evidence) <= set(state["done"]):
         raise ValueError("终稿缺少有效的已执行子任务依据")
+    if team.incomplete(state) or ("teamRoutes" in state and "team" not in evidence):
+        raise ValueError("独立分析与审校必须均成功，并在终稿中引用 team")
     summary = str(item.get("summary") or "").strip()[:2000]
     if not summary:
         raise ValueError("请提供目标完成总结")
@@ -684,6 +691,8 @@ def _finish_agent_goal(run, state, item):
         "",
         "## 已验证子任务与证据链",
     ]
+    for opinion in state.get("teamOpinions", ()):
+        lines.extend([f"### {opinion['role']} · {opinion['label']} (`{opinion['model']}`)", opinion["summary"], ""])
     for ev in state["events"]:
         if ev["kind"] == "工具" and ev["detail"].get("id") in evidence:
             lines.append(f"- **{ev['detail']['id']}** (`{ev['detail']['tool']}`): `{json.dumps(ev['detail']['result'], ensure_ascii=False)[:600]}`")
@@ -708,6 +717,8 @@ def _finish_agent_goal(run, state, item):
             raise ContractExportError("复现包发布失败："+str(exc)) from exc
         state["outputs"]["evidenceBundle"] = bundle
     state["outputs"]["report"] = saved
+    if state.get("teamOpinions"):
+        state["teamSummary"] = summary
     state["checked"] = True
     unused = [k for k in state["tasks"] if k not in state["done"]]
     state["status"] = "complete"
