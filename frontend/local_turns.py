@@ -149,11 +149,12 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
         refs,connector=research_selection(project,lease,core_options,files,library.connector_trust)
         sources=[]
         explicit=[]
+        inputs = [] if model.startswith("ccs-via-official--") else None
         if relay is not None:
             # Stored handoff text can quote @file: syntax. It has no authority to expand attachments.
             attachments,text=[],prompt
         else:
-            attachments,text=local_home.prepare_turn(project,lease,library.member_key,prompt,None,refs,library=library,sources=sources,chat=chat,memory_sources=explicit)
+            attachments,text=local_home.prepare_turn(project,lease,library.member_key,prompt,None,refs,library=library,sources=sources,chat=chat,memory_sources=explicit,official_inputs=inputs)
         text=local_delegation.with_role(project,lease,jobs,chat,text)
         cat = library.manager.catalogue(library.endpoint)
         choice = local_models.published(cat,version,model)
@@ -170,6 +171,8 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
             "reviewerPolicy": reviewer_policy(policy, cat),
             "handoffPolicy": effective_policy,
         }
+        if inputs:
+            turn["officialInputs"] = inputs
         if tracked:
             turn["receiptIntent"] = tracked
         if response_style:

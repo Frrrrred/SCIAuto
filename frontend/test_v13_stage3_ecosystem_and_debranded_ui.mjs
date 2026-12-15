@@ -167,7 +167,7 @@ test("V13 Stage 3.1: Only the optional proxy integration names CC Switch. Standa
 
   // Must support all standalone direct protocols
   const protoKeys = pickerMod.PROVIDER_PROTOCOLS.map(([k]) => k);
-  assert.deepEqual(protoKeys, ["anthropic_compatible", "openai_compatible", "openai_responses", "gemini", "ollama"]);
+  assert.deepEqual(protoKeys, ["anthropic_compatible", "openai_compatible", "openai_responses", "gemini", "ollama", "deepseek_harness"]);
 
   const { doc } = createFakeDom();
   const prevDoc = globalThis.document;

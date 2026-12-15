@@ -104,6 +104,7 @@ export function createWorkbenchStore(initialSnapshot = null, initialRoute = null
     reviewerModel: "",
     teamSelection: null,
     sendingKeys: [],
+    stagingBatches: [],
     errorBanner: "",
     noticeBanner: null,
     sideChatOpen: false,

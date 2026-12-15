@@ -149,6 +149,10 @@ def _provider_status(hub, pair, live):
     if pair is not None:
         try:
             status.update(_read_paired_provider_status(pair, live))
+            if not status.get("hostPairReadOnly", True):
+                managed = [p for p in status.get("hostCustomProviders", ()) if p.get("protocol") == "deepseek_harness"]
+                if managed:
+                    status["customProviders"] = [*status.get("customProviders", ()), *managed]
         except Exception:
             status["hostPairActive"] = False
             status["hostPairNotice"] = "无法读取宿主机代理状态，请检查配对连接后重试。"
@@ -647,7 +651,19 @@ class Library(DesktopApi):
             with self.profile_scope(None) as (p_proj, p_lease):
                 p_proj.check(p_lease, "write")
 
-        if safe_op == "configure_ccswitch":
+        from workbench import dsh_channel
+        if safe_op in dsh_channel.ACTIONS and (
+                str(safe_args.get("protocol", "")).strip().lower() == dsh_channel.PROTOCOL or
+                dsh_channel.owns_id(safe_args.get("id"))):
+            if pair is not None:
+                if "*" not in getattr(pair, "allowed", ()):
+                    raise DomainError("host_read_only", "当前配对不允许管理宿主机渠道。", http_status=403)
+                res = pair.host_providers_action("dsh_" + safe_op, safe_args)
+            elif os.getenv("SCIAUTO_CONTAINER_MODE") == "1":
+                raise DomainError("dsh_host_missing", "请先连接宿主机再配置 Harness。", http_status=409)
+            else:
+                res = dsh_channel.manage(hub, safe_op, safe_args)
+        elif safe_op == "configure_ccswitch":
             if pair is not None and "*" not in getattr(pair, "allowed", ()):
                 raise DomainError("host_read_only", "当前配对仅允许使用已授权模型，请在宿主机修改连接设置。", http_status=403)
             res = pair.host_providers_action("configure_ccswitch", safe_args) if pair is not None else hub.configure_ccswitch(safe_args)

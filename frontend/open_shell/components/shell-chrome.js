@@ -5,6 +5,7 @@ import { ProcessMonitorTrigger } from "./sciauto-process-monitor.js";
 import { checkPendingHome, checkPendingTurn, supportsModelEffort, resolveReviewerModel, taskStatusLabel } from "../api/turn-submit.js";
 import { makeIntent } from "../api/rpc-client.js";
 import { StudioModelPicker } from "../../ui/model-picker.js";
+import { isOfficialModel, officialName, officialOptionLabel } from "../../ui/local-proxy.js";
 import { ReleaseBadgeModalTrigger } from "../../ui/release-center.js";
 import {
   PlusSvg,
@@ -81,6 +82,7 @@ function TaskStatusGlyph({ chat, isSelected = false, className = "size-3.5 shrin
 
 function shortModelDisplay(modelId = "", items = []) {
   const found = items.find((m) => m.id === modelId);
+  if (isOfficialModel(found)) return officialName(found);
   let raw = String(found?.label || modelId || "Auto Model").trim();
   if (!found?.label && raw.includes("--")) raw = raw.split("--").pop() || raw;
   if (raw.length <= 18) return raw;
@@ -1518,7 +1520,7 @@ function ReviewerChoices({models,primary,selected,auto,onSelect,disabled}){
     h("div",{className:"sciauto-session-opt-reviewer-list"},
       rows.length?h(ReviewerChoice,{id:"",title,selected,onSelect,disabled}):
         h("span",{className:"text-xs text-muted-foreground"},"当前目录没有其他可用模型，将仅使用主模型"),
-      rows.map(m=>h(ReviewerChoice,{key:m.id,id:m.id,title:m.label||m.id,selected,onSelect,disabled}))));
+      rows.map(m=>h(ReviewerChoice,{key:m.id,id:m.id,title:officialOptionLabel(m)||m.label||m.id,selected,onSelect,disabled}))));
 }
 
 function teamPicker(title, value, choices, disabled, change) {
@@ -1527,7 +1529,7 @@ function teamPicker(title, value, choices, disabled, change) {
     h("select",{"aria-label":title,value,disabled,onChange:e=>change(e.target.value),
       className:"min-w-0 flex-1 truncate bg-transparent text-xs"},
       h("option",{value:""},title==="分析模型"?"按任务自动分派":"请选择独立审校模型"),
-      choices.map(m=>h("option",{key:m.id,value:m.id},m.label && m.label!==m.id ? m.label+" · "+m.id : m.id))));
+      choices.map(m=>h("option",{key:m.id,value:m.id},officialOptionLabel(m) || (m.label && m.label!==m.id ? m.label+" · "+m.id : m.id)))));
 }
 
 function TeamChoices({models, primary, selected, reviewer, disabled, onSelect}) {
@@ -1545,6 +1547,15 @@ function modelHint(catalog,sessionModel) {
   if (catalog.error) return "模型列表读取失败，草稿已保留。";
   if (!catalog.items?.length) return "没有可用模型，请先配置连接。";
   return sessionModel ? "当前模型不可用，请在下方重新选择。" : "请在下方选择一个模型后发送。";
+}
+
+function officialAttachmentPreview(files) {
+  const parts=[];
+  if (files.some(file=>/\.(png|jpe?g|webp)$/i.test(file.name))) parts.push("图片");
+  if (files.some(file=>/\.(pdf|docx)$/i.test(file.name))) parts.push("提取的论文正文");
+  if (files.some(file=>/\.(tex|typ|md)$/i.test(file.name))) parts.push("论文源码");
+  if (files.some(file=>/\.bib$/i.test(file.name))) parts.push("参考文献文本");
+  return parts.length ? "文件名、"+parts.join("、")+"将发送给所选模型" : "";
 }
 
 function ComposerGuidance({catalog, writable, sessionModel, onManageModels, onReloadModels}) {
@@ -1705,6 +1716,7 @@ export function ResearchComposerDock({
   onStopTurn,
   onSubmitPrompt,
   submitBlocked,
+  preparingFiles,
   showSetup = false,
 }) {
   const [dragOver, setDragOver] = React.useState(false);
@@ -1791,6 +1803,8 @@ export function ResearchComposerDock({
       (draftTokens >= 1000 || extraCalls || stagedFiles.length || nearLimit ||
        ["auto_edit", "sandbox_auto", "custom"].includes(permPreset) || /@(skill|mcp)\b/i.test(draft))) {
     preview.push("草稿约 " + draftTokens + " Token（未计入历史、附件和工具）", "权限 " + permShort);
+    const attachmentNote = isOfficialModel(activeModelObj) && officialAttachmentPreview(stagedFiles);
+    if (attachmentNote) preview.push(attachmentNote);
     if (teamSelection && effectiveAgentMode==="multi") {
       preview.push("并行分析 "+shortModelDisplay(teamSelection.analyst,allModels)+" · 审校 "+(reviewerShort||"待选择")+" · 可能产生额外调用");
     } else if (extraCalls) preview.push(agentRow[1] + "可能产生额外调用");
@@ -1837,6 +1851,7 @@ export function ResearchComposerDock({
         },
         className: "sciauto-composer-box sciauto-composer",
       },
+      preparingFiles ? h("div",{className:"sciauto-compose-guidance",role:"status"},"正在准备附件…") :
       switchingModel ? h("div",{className:"sciauto-compose-guidance",role:"status"},"正在切换模型…") :
         (showSetup || Boolean(draft.trim())) && !sending && !stopping && (submitBlocked || writable === false) &&
         h(ComposerGuidance,{catalog,writable,sessionModel,onManageModels,onReloadModels}),
@@ -1870,6 +1885,13 @@ export function ResearchComposerDock({
         "aria-expanded": choices.expanded,
         rows: 1,
         value: draft,
+        onPaste: (event) => {
+          if (!writable || !onDropFiles) return;
+          // Let the browser insert any accompanying text normally.
+          const images = Array.from(event.clipboardData?.files || [])
+            .filter(file=>["image/png","image/jpeg","image/webp"].includes(file.type));
+          if (images.length) onDropFiles(images);
+        },
         onChange: (e) => {
           const val = e.target?.value ?? "";
           if (e.target?.style && Number.isFinite(e.target.scrollHeight)) {

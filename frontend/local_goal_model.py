@@ -8,6 +8,14 @@ MAX_REQUESTS = 12
 ELASTIC_MAX_REQUESTS = 128
 
 
+def planning_body(state):
+    """Codex progress is not part of the JSON decision consumed by the planner."""
+    body = goal_plan.model_body(state, state["model"])
+    if state["model"].startswith("ccs-via-official--"):
+        body["sciautoFinalOnly"] = True
+    return body
+
+
 def reserve(run):
     with run.edit(owned=True) as state:
         requested = state["spec"].get("maxRequests")
@@ -16,7 +24,7 @@ def reserve(run):
             state["status"] = "budget"
             event(state, "额度耗尽", {"requests":state["requests"]})
             return None
-        body = goal_plan.model_body(state, state["model"])
+        body = planning_body(state)
         state["requests"] += 1
         event(state,"请求",{"number":state["requests"],"maxOutputTokens":1024})
         return body

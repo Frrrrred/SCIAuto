@@ -79,7 +79,7 @@ export function emptyCatalogReason(snap) {
 }
 
 export const OFFICIAL_LABEL="Codex 默认 · ChatGPT Official";
-export const OFFICIAL_LIMIT="沿用本机 Codex 的全局指令。仅文本，不支持调用工具和附件。";
+export const OFFICIAL_NOTE="沿用本机 Codex 的全局指令。图片需模型支持，论文附件按提取的正文发送。工具、Skills 和 MCP 遵循 SCIAuto 权限设置。";
 const officialActions=new Map([
   ["login_required","请在运行 CC Switch 的电脑上登录 Codex，选择 ChatGPT 账号。"],
   ["route_mismatch","请在 CC Switch 检查 Codex 聚合模式的默认路由和代理端口。"],
@@ -101,10 +101,14 @@ export function officialName(row) {
   return row.label?.replace(/ · ChatGPT Official(?: · Codex)?$/,"") || row.id.slice("ccs-via-official--".length);
 }
 
+export function officialOptionLabel(row) {
+  return isOfficialModel(row) ? officialName(row)+" · ChatGPT Official" : "";
+}
+
 export function OfficialStatus({official}) {
   if (!official) return null;
   const ready=official.status==="ready" && Number.isSafeInteger(official.count) && official.count>0;
-  const detail=ready ? official.count+" 个模型 · "+OFFICIAL_LIMIT : officialActions.get(official.status) || "请重新检测模型目录。";
+  const detail=ready ? official.count+" 个模型 · "+OFFICIAL_NOTE : officialActions.get(official.status) || "请重新检测模型目录。";
   return h("div",{role:"status",className:"sciauto-provider-banner"},
     h("span",null,h("strong",null,OFFICIAL_LABEL)," · ",detail));
 }
@@ -214,10 +218,8 @@ export function compactModelId(id) {
 }
 
 function proxyOption(model) {
-  if (isOfficialModel(model))
-    return h("option",{key:model.id,value:model.id},officialName(model)+" · ChatGPT Official");
   const id=compactModelId(model.id);
-  const label=model.label && model.label!==model.id ? model.label+" · "+id : id;
+  const label=officialOptionLabel(model) || (model.label && model.label!==model.id ? model.label+" · "+id : id);
   return h("option",{key:model.id,value:model.id},label);
 }
 

@@ -4963,3 +4963,12 @@ form.bg-chat-input .sciauto-studio-model-trigger {
   top: calc(100% + 0.38rem) !important;
   bottom: auto !important;
 }
+
+.sciauto-inline-pdf-frame {
+  width: 100%;
+  min-height: 28rem;
+  height: 100%;
+  border-radius: var(--radius-lg, 0.625rem);
+  border: 1px solid var(--border);
+  background-color: #ffffff;
+}

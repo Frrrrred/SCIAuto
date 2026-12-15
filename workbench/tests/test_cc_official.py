@@ -32,7 +32,7 @@ class Official(AggregationFixture):
         return [sys.executable,"-I","-B",str(self.client)],self.environ.copy(),None
 
     def calls(self):
-        return [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [json.loads(line) for line in self.log.read_text(encoding="utf8").splitlines()]
 
     def test_default_without_members_streams_through_gateway(self):
         state = self.hub.gateway_status()
@@ -115,6 +115,18 @@ class Official(AggregationFixture):
     def test_early_delta_and_completed_tail_across_items(self):
         self.assertEqual(self.run_stream("early"), "working\n\nsuccess")
 
+    def test_delayed_output_keeps_paired_stream_alive_without_polluting_answer(self):
+        from workbench import cc_official, provider_hub
+        route, = cc_routes.discover(self.conn).routes.values()
+        self.environ["MODE"] = "early"
+        chunks = []
+        reply = provider_hub._ModelReply(route.row["id"], chunks.append)
+        with patch.object(cc_official, "_PING_SECONDS", 0, create=True):
+            cc_official.stream(route, {"messages":[{"role":"user","content":"x"}], "sciautoFinalOnly":True}, reply, lambda:False)
+        self.assertTrue(any(c.startswith(b"event: ping\r\n") for c in chunks))
+        self.assertIn(b"success", b"".join(chunks))
+        self.assertNotIn(b"working", b"".join(chunks))
+
     def test_never_commit_commentary_or_rerouted_reply(self):
         for mode in ("commentary","rerouted","approval"):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
@@ -130,15 +142,15 @@ class Official(AggregationFixture):
             official._check_provider({"openai_base_url":self.url}, self.conn)
 
     def test_text_history_retained_and_attachments_never_silently_removed(self):
-        from workbench import cc_official as official
+        from workbench.official_inputs import turn_input
         history = [{"role":"user","content":"first"},{"role":"assistant","content":"answer"},
                    {"role":"user","content":[{"type":"text","text":"second"}]}]
-        text = official._prompt({"messages":history})
+        text = turn_input({"messages":history})[0]["text"]
         self.assertLess(text.index("first"),text.index("answer"))
         self.assertLess(text.index("answer"),text.index("second"))
         history[-1]["content"].append({"type":"image","source":{}})
         with self.assertRaises(ValueError):
-            official._prompt({"messages":history})
+            turn_input({"messages":history})
 
 
 FAKE = r'''
@@ -149,7 +161,7 @@ def emit(**obj):
 for line in sys.stdin:
     obj=json.loads(line)
     if "id" not in obj:continue
-    with open(os.environ["LOG"],"a") as f:f.write(line)
+    with open(os.environ["LOG"],"a",encoding="utf8") as f:f.write(line)
     m=obj["method"]
     payload={}
     if m=="getAuthStatus":payload={"authMethod":"apiKey" if mode=="logout" else "chatgpt"}

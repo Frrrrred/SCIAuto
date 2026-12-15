@@ -92,7 +92,8 @@ def _is_transient_capacity_error(exc: BaseException) -> bool:
 
 def select_admitted_failover_models(primary_model_id: str, catalogue: Any) -> list[str]:
     """Return ordered fallback model IDs strictly from the admitted non-paid CCSwitch catalogue."""
-    if catalogue is None or not getattr(catalogue, "items", None):
+    # Neither authenticated CLI route grants permission to forward data to another account.
+    if primary_model_id.startswith(("ccs-via-official--", "hub-scidsh-")) or not getattr(catalogue, "items", None):
         return []
     from sciauto import route_policy
 

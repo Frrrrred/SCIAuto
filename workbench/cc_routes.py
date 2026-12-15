@@ -216,7 +216,7 @@ def stream_compatible(route, body, handler):
             cc_official.stream(route, body, reply, handler._socket_closed)
             telemetry.record_gateway_round(host="cc_switch", model=route.row["id"],
                 input_tokens=reply.usage.get("input_tokens"), output_tokens=reply.usage.get("output_tokens"),
-                cache_read_tokens=0, thinking="", tool_count=0, stream_mode="live")
+                cache_read_tokens=0, thinking="", tool_count=reply.tool_count, stream_mode="live")
             return
         path, headers, payload = _request(route, body)
         headers.update({"Content-Type":"application/json","Accept":"text/event-stream, application/json","Connection":"close"})
@@ -233,8 +233,17 @@ def stream_compatible(route, body, handler):
                 _convert(route, resp, send, handler._socket_closed)
     except (ConnectionAbortedError, BrokenPipeError):
         return
-    except (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError, IndexError):
-        error = {"type":"error","error":{"type":"api_error","message":"CC Switch 渠道没有返回完整回复，请检查所选模型和代理连接。"}}
+    except (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError) as exc:
+        message = "CC Switch 渠道没有返回完整回复，请检查所选模型和代理连接。"
+        if route.protocol == "official":
+            message = {
+                "invalid_image":"图片格式或大小不符合要求，请检查 PNG、JPEG 或 WebP 图片。",
+                "image_unavailable":"当前官方模型未声明图片能力，请刷新目录或改选支持图片的模型。",
+                "invalid_tool":"官方模型返回的工具请求未通过检查，未执行该工具。",
+                "route_mismatch":"Codex 路由或隔离设置已变化，请重新检测 ChatGPT Official。",
+                "login_required":"请先在宿主机 Codex 中登录 ChatGPT。",
+            }.get(getattr(exc, "status", None), message)
+        error = {"type":"error","error":{"type":"api_error","message":message}}
         if started:
             send(provider_hub._sse_bytes("error", error))
         else:

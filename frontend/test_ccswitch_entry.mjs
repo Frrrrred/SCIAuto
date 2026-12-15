@@ -350,6 +350,13 @@ const channels=[
 ];
 
 const officialRow={id:"ccs-via-official--gpt-demo",label:"GPT Demo · ChatGPT Official · Codex"};
+function checkOfficialCapabilities(text) {
+  assert.match(text,/沿用本机 Codex 的全局指令/);
+  assert.match(text,/图片.*模型支持/);
+  assert.match(text,/论文.*提取.*正文/);
+  assert.match(text,/工具.*Skills.*MCP.*SCIAuto.*权限/);
+  assert.doesNotMatch(text,/仅文本|不支持调用工具和附件/);
+}
 function officialGateway(state,rows=[]) {
   const official={status:state,count:state==="ready"?1:0};
   const codex={...channels[1],official};
@@ -390,7 +397,7 @@ test("an official login issue does not block another channel, and refreshing res
   await click(ui.find("data-refresh-model-catalog","true"));
   assert.doesNotMatch(ui.box.textContent,/登录/);
   const group=ui.find("data-model-group","ccs-codex-official");
-  assert.match(group.textContent,/沿用本机 Codex 的全局指令.*仅文本.*工具.*附件/);
+  checkOfficialCapabilities(group.textContent);
   assert.equal(group.textContent.split("ChatGPT Official").length,2);
   assert.match(ui.find("data-model-choice",officialRow.id).textContent,/GPT Demo/);
   assert.deepEqual(events,["sync"]);
@@ -402,7 +409,7 @@ test("a missing official model triggers one editable host sync even with another
   const gateway=officialGateway("ready",[items[0],officialRow]);
   const ui=await panel(t,{...status(ready),hostPairActive:true,hostGateway:gateway});
   assert.match(ui.card().textContent,/ChatGPT Official.*1 个模型/);
-  assert.match(ui.card().textContent,/沿用本机 Codex 的全局指令.*仅文本.*工具.*附件/);
+  checkOfficialCapabilities(ui.card().textContent);
   assert.deepEqual(ui.events.map(row=>row[1] || row[0]),["status","refresh"]);
   assert.doesNotMatch(ui.card().textContent,/GPT Demo/);
   const v=mount(t);
@@ -417,7 +424,7 @@ test("the default official channel works on its own, with no duplicate status or
   const ui=await panel(t,status(gateway),{catalogItems:[officialRow]});
   const text=ui.card().textContent;
   assert.doesNotMatch(text,/Codex · 1 个模型|ccs-via-official|同步目录|检查聚合/);
-  assert.equal(text.split("仅文本").length,2);
+  assert.equal(text.split("全局指令").length,2);
   assert.deepEqual(ui.events.map(e=>e[1]),["status"]);
   await click(ui.find("data-ccswitch-use","true"));
   assert.deepEqual(ui.events.at(-1),["choose",officialRow.id]);

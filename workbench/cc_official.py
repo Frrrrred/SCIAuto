@@ -9,7 +9,7 @@ import time
 import tomllib
 
 from sciauto.catalog import PublishedModel
-from . import cc_switch_client as cc, codex_stdio
+from . import cc_switch_client as cc, codex_stdio, official_inputs, official_tools
 from .codex_stdio import Unavailable
 
 _ENV = frozenset("LOCALAPPDATA APPDATA PROGRAMDATA USERPROFILE TEMP TMP PATH SYSTEMROOT SYSTEMDRIVE WINDIR "
@@ -74,14 +74,14 @@ def _visible(row):
     return PublishedModel(slug, slug+" · ChatGPT Official")
 
 
-def _models(client, deadline):
+def _models(client, deadline, *, images=False):
     found = {}
     params = {"limit":100, "includeHidden":False, "modelProvider":"openai"}
     for _ in range(10):
         page = client.call("model/list", params, deadline)
         for row in page["data"]:
             model = _visible(row)
-            if model:
+            if model and (not images or "image" in row.get("inputModalities", [])):
                 found[model.id] = model
         if not page.get("nextCursor"):
             return tuple(found.values())
@@ -122,17 +122,6 @@ def _text(content):
     return "\n".join(block["text"] for block in content)
 
 
-def _prompt(body):
-    history = body["messages"]
-    if not history or history[-1]["role"] != "user":
-        raise Unavailable()
-    text = _text(history[-1]["content"])
-    if len(history) > 1:
-        prior = [{"role":m["role"], "text":_text(m["content"])} for m in history[:-1]]
-        return "Earlier messages (JSON):\n"+json.dumps(prior,ensure_ascii=False)+"\nCurrent user:\n"+text
-    return text
-
-
 def isolated(result):
     home = _codex_home()
     sources = [Path(p) for p in result["instructionSources"]]
@@ -141,13 +130,13 @@ def isolated(result):
             result.get("approvalPolicy") == "never" and result["sandbox"]["type"] == "readOnly")
 
 
-def _start(client, slug, body, deadline):
+def _start(client, slug, body, deadline, tools):
     base = _text(body.get("system") or "Answer the user's message directly.")
     result = client.call("thread/start", {
         "cwd":client.cwd, "ephemeral":True, "modelProvider":"openai", "model":slug,
         "allowProviderModelFallback":False, "approvalPolicy":"never", "sandbox":"read-only",
-        "environments":[], "selectedCapabilityRoots":[], "useSearchMcp":False, "dynamicTools":[],
-        "baseInstructions":base, "developerInstructions":"Text replies only. Do not use tools or access files.",
+        "environments":[], "selectedCapabilityRoots":[], "useSearchMcp":False, "dynamicTools":tools.specs,
+        "baseInstructions":base, "developerInstructions":tools.guidance(),
     }, deadline)
     if result["model"] != slug or result["modelProvider"] != "openai" or not isolated(result):
         raise Unavailable("route_mismatch")
@@ -155,23 +144,28 @@ def _start(client, slug, body, deadline):
 
 
 class _Text:
-    def __init__(self, reply):
+    def __init__(self, reply, final_only):
         self.reply = reply
         self.parts = {}
         self.commentary = False
+        self.final_only = final_only
+        self.final = []
 
     def append(self, key, text):
         if not text:
             return
-        if self.parts and key not in self.parts:
+        if not self.final_only and self.parts and key not in self.parts:
             self.reply.append("text", "\n\n")
         self.parts.setdefault(key, []).append(text)
-        self.reply.append("text", text)
+        if not self.final_only:
+            self.reply.append("text", text)
 
     def complete(self, item):
         if item["type"] != "agentMessage":
             return
         self.commentary = item.get("phase") == "commentary"
+        if item.get("phase") == "final_answer":
+            self.final.append(item["id"])
         key = item["id"]
         prior = "".join(self.parts.get(key, []))
         if not item["text"].startswith(prior):
@@ -181,6 +175,11 @@ class _Text:
     def finish(self, turn):
         if turn["status"] != "completed" or self.commentary:
             raise Unavailable()
+        if self.final_only:
+            keys = self.final or list(self.parts)
+            if len(keys) != 1:
+                raise Unavailable()
+            self.reply.append("text","".join(self.parts[keys[0]]))
         self.reply.finish(True)
 
 
@@ -189,6 +188,9 @@ def _events(client, thread, turn):
     while True:
         frame = client.notification(deadline)
         data = frame.get("params") or {}
+        if frame.get("method") == "item/tool/call":
+            if data.get("threadId") != thread or data.get("turnId") != turn:
+                raise Unavailable("invalid_tool")
         if data.get("threadId") != thread or data.get("turnId",turn) != turn:
             continue
         yield frame.get("method"), data
@@ -196,10 +198,24 @@ def _events(client, thread, turn):
             deadline = time.monotonic()+110
 
 
-def _output(client, thread, turn, reply):
-    output = _Text(reply)
+_PING_SECONDS = 30
+
+
+def _output(client, thread, turn, reply, tools, final_only):
+    # Keep the host bridge alive even while a plan buffers its final JSON.
+    sent = time.monotonic()
+    def heartbeat():
+        nonlocal sent
+        now = time.monotonic()
+        if now - sent >= _PING_SECONDS:
+            reply.emit("ping")
+            sent = now
+    client.heartbeat = heartbeat
+    output = _Text(reply, final_only)
     for event, data in _events(client, thread, turn):
-        if event == "item/agentMessage/delta":
+        if event == "item/tool/call":
+            return tools.resolve(data)
+        elif event == "item/agentMessage/delta":
             output.append(data["itemId"], data["delta"])
         elif event == "item/completed":
             output.complete(data["item"])
@@ -207,6 +223,8 @@ def _output(client, thread, turn, reply):
             usage = data["tokenUsage"]["last"]
             reply.tokens(usage.get("inputTokens"), usage.get("outputTokens"))
         elif event == "turn/completed" and data["turn"]["id"] == turn:
+            if tools.required:
+                raise Unavailable("invalid_tool")
             output.finish(data["turn"])
             return
 
@@ -219,19 +237,28 @@ def _still_current(conn):
 
 def stream(route, body, reply, cancelled):
     from . import telemetry
-    prompt = _prompt(body)
+    inputs = official_inputs.turn_input(body)
+    images = any(part["type"] == "image" for part in inputs)
+    tools = official_tools.Offered(body)
     conn = route.connection
     command, env, _ = runtime(conn)
     deadline = time.monotonic()+25
     with codex_stdio.session(command, env, conn.base_url+"/v1", deadline, cancelled) as client:
-        if route.upstream not in {m.id for m in _models(client,deadline)} or not _still_current(conn):
-            raise Unavailable()
-        thread = _start(client, route.upstream, body, deadline)
+        if route.upstream not in {m.id for m in _models(client,deadline,images=images)}:
+            raise Unavailable("image_unavailable" if images else "no_models")
+        if not _still_current(conn):
+            raise Unavailable("route_mismatch")
+        thread = _start(client, route.upstream, body, deadline, tools)
         if not _still_current(conn) or cancelled():
             raise Unavailable("route_mismatch")
         turn = client.call("turn/start", {
             "threadId":thread, "environments":[], "model":route.upstream,
-            "input":[{"type":"text","text":prompt}],
+            "input":inputs,
         }, deadline)
         telemetry.record_dispatch("cc_switch", route.row["id"])
-        _output(client,thread,turn["turn"]["id"],reply)
+        call = _output(client,thread,turn["turn"]["id"],reply,tools,body.get("sciautoFinalOnly") is True)
+    if call:
+        if cancelled() or not _still_current(conn):
+            raise Unavailable("route_mismatch")
+        reply.tool(*call)
+        reply.finish(True)

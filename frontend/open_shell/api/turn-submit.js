@@ -1,5 +1,5 @@
 // Command router & turn submission service for SCIAuto Open Workbench.
-import { initializeResearchFiles, makeIntent } from "./rpc-client.js";
+import { initializeResearchFiles, makeIntent, stageAttachments } from "./rpc-client.js";
 import { draftKey } from "../store/draft-store.js";
 import { navigateWorkspace } from "../router/spa-router.js";
 import { reconcileEffortForModel } from "../../ui/chat-state.mjs";
@@ -244,6 +244,20 @@ export async function dispatchWorkbenchPrompt(input) {
 function openManuscript({ store }) {
   store.patch(s => ({ routeState: { ...s.routeState, surface: "/manuscript" } }));
   navigateWorkspace("/manuscript", store);
+}
+
+export async function stageDraftFiles({req,store,curPid,attachmentKey,writable,ownsSelection,setStagedFiles}, files=[]) {
+  if (!curPid || !files.length || !writable || !ownsSelection()) return;
+  // Two batches in one draft can finish in either order. Each owns its own pending marker.
+  const batch={key:attachmentKey};
+  store.patch(({stagingBatches})=>({stagingBatches:[...stagingBatches,batch]}));
+  try {
+    const {uploaded,failed}=await stageAttachments(req,curPid,files);
+    if (failed.length && ownsSelection()) store.patch({errorBanner:"以下附件未确认，请核对后补传 "+failed.join("、")});
+    if (uploaded.length) setStagedFiles((prev) => [...prev, ...uploaded]);
+  } finally {
+    store.patch(({stagingBatches})=>({stagingBatches:stagingBatches.filter(item=>item!==batch)}));
+  }
 }
 
 function removeSubmittedFiles({ setStagedFiles, stagedFiles }) {

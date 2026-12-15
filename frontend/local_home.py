@@ -404,7 +404,7 @@ def context_prompt(project, lease, secret, text, folder, files, *, max_prompt_by
     return prepare_turn(project, lease, secret, text, folder, files, max_prompt_bytes=max_prompt_bytes)[1]
 
 
-def prepare_turn(project, lease, secret, text, folder, files, *, library=None, sources=None, max_prompt_bytes=None, chat="",memory_sources=None):
+def prepare_turn(project, lease, secret, text, folder, files, *, library=None, sources=None, max_prompt_bytes=None, chat="",memory_sources=None, official_inputs=None):
     eff_limit = max_prompt_bytes or (DEFAULT_TURN_PROMPT_BYTES if project is not None else local_members.LIMIT)
     validate_draft(text, files, max_draft_bytes=max_prompt_bytes, max_text_bytes=eff_limit)
     blocks = [text.strip()]
@@ -413,7 +413,16 @@ def prepare_turn(project, lease, secret, text, folder, files, *, library=None, s
         blocks.append("【工程目录】\n" + selected)
     items, skills = selections(files)
     snapshots = [attachment(project, lease, secret, item) for item in items]
-    blocks.extend(f"【附件 {item['name']}】\n{item['text']}" for item in snapshots)
+    if official_inputs is not None and snapshots:
+        import local_official_inputs as official
+        refs = {item["stagedPath"]: item for item in snapshots if official.supported(item)}
+        official_inputs.extend(official.official_blocks(refs.values(),
+            lambda path: staged_bytes(project, lease, refs[path]), root=project.path))
+    else:
+        refs = {}
+    for item in snapshots:
+        detail = item["text"].split("\n",1)[0] if item.get("stagedPath") in refs else item["text"]
+        blocks.append(f"【附件 {item['name']}】\n{detail}")
     import local_host_skills
 
     @cache
@@ -609,7 +618,8 @@ def enqueue_home(library,project,lease,jobs,revision,model,intent,text,folder,fi
         raise ValueError("指定并行模型仅适用于多智能体目标")
     sources=[]
     explicit=[]
-    snapshots,prompt=prepare_turn(project,lease,library.member_key,text,folder,files,library=library,sources=sources,memory_sources=explicit)
+    inputs = [] if model.startswith("ccs-via-official--") else None
+    snapshots,prompt=prepare_turn(project,lease,library.member_key,text,folder,files,library=library,sources=sources,memory_sources=explicit,official_inputs=inputs)
     catalog=library.manager.catalogue(library.endpoint)
     choice=local_models.published(catalog,revision,model)
     import local_host_desktop
@@ -626,6 +636,8 @@ def enqueue_home(library,project,lease,jobs,revision,model,intent,text,folder,fi
         "handoffPolicy":policy_snapshot,
     }
     db_prompt = prompt
+    if inputs:
+        turn["officialInputs"] = inputs
     if len(prompt.encode("utf-8")) > 60000:
         turn["expandedContext"] = prompt
         db_prompt = prompt.encode("utf-8")[:58000].decode("utf-8", errors="ignore") + "\n\n[完整附件与脉络已挂载至本轮上下文]"

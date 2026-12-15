@@ -205,7 +205,7 @@ def tool_result(db, task, reason, calls, title, prepared=None):
 
 
 def _live_solo_synthesis(task, blocks, result):
-    from .jobs import Jobs
+    from .jobs import Jobs, _append_official_inputs
     if hasattr(Jobs._request, "assert_called") or hasattr(Jobs._stream, "assert_called"):
         return ""
     cat = getattr(task, "catalogue", None)
@@ -223,6 +223,7 @@ def _live_solo_synthesis(task, blocks, result):
                 {"role": "user", "content": [result]},
             ]
             body = message_body(model, follow_msgs)
+            _append_official_inputs(task, body, index=0)
             usage = {}
             reason, follow_blocks = wire.streaming(
                 owner, body, model, lambda send: send(), Round(), lambda idx, part: None, lambda: None, usage=usage

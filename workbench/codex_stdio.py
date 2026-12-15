@@ -21,7 +21,8 @@ class Unavailable(ValueError):
 def _receive(pipe, messages, stop):
     try:
         while not stop.is_set():
-            line = pipe.readline(2**21)
+            # turn/start can echo the complete inline image inputs.
+            line = pipe.readline(32 << 20)
             if not line.endswith(b"\n"):
                 break
             value = json.loads(line)
@@ -40,6 +41,8 @@ class Client:
         self.stop = threading.Event()
         self.queue = Queue(64)
         self.seq = 0
+        self.awaiting_tool = False
+        self.heartbeat = None
         self.pending = deque()
         self.reader = threading.Thread(target=_receive, args=(proc.stdout, self.queue, self.stop), daemon=True)
         self.reader.start()
@@ -56,14 +59,19 @@ class Client:
         while time.monotonic() < deadline:
             if self.cancelled():
                 raise ConnectionAbortedError()
+            if self.heartbeat:
+                self.heartbeat()
             try:
                 msg = self.queue.get(timeout=0.15)
             except Empty:
                 if self.stop.is_set() and self.queue.empty():
                     break
                 continue
-            # No interactive approvals, dynamic tools, login or token refresh requests.
-            if ("method" in msg and "id" in msg) or msg.get("method") == "model/rerouted":
+            if msg.get("method") == "item/tool/call":
+                self.awaiting_tool = True
+                if type(msg.get("id")) not in (int,str):
+                    raise Unavailable("invalid_tool")
+            elif ("method" in msg and "id" in msg) or msg.get("method") == "model/rerouted":
                 raise Unavailable()
             return msg
         raise Unavailable("unavailable")
@@ -76,7 +84,9 @@ class Client:
         self.send({"id": self.seq, "method": method, "params": params})
         while True:
             msg = self.next_message(deadline)
-            if "id" not in msg:
+            if "id" not in msg or "method" in msg:
+                if "id" in msg and method != "turn/start":
+                    raise Unavailable("invalid_tool")
                 if method == "turn/start":
                     if len(self.pending) >= 64:
                         raise Unavailable()
@@ -114,11 +124,10 @@ def session(command, env, url, deadline, cancelled=lambda: False):
             yield client
         finally:
             client.stop.set()
-            with suppress(OSError):
-                proc.stdin.close()
-            try:
-                proc.wait(timeout=0.65)
-            except subprocess.TimeoutExpired:
-                pass
+            # A client-disconnect response to a pending tool can cause a second model call.
+            if not client.awaiting_tool:
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    proc.stdin.close()
+                    proc.wait(timeout=0.65)
             terminate_process_tree(proc, job_ctx=job)
             client.reader.join(timeout=1)

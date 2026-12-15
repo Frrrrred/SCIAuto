@@ -725,20 +725,59 @@ def _finish_agent_goal(run, state, item):
     store.event(state, "完成", {"summary": summary[:500], "evidence": evidence, "report": saved, "unexecuted": unused})
 
 
-def decide_agent(library, run):
+def _planner_inputs(body, state, read_staged, root):
+    """Only the selected lead may receive staged attachments. Delegates remain objective-only."""
+    from local_official_inputs import official_blocks
+    remaining = set(state["stagedInputs"])
+
+    def checked(path):
+        data = read_staged(path)
+        remaining.discard(path)
+        return data
+
+    blocks = official_blocks(list(state["stagedInputs"].values()), checked, root=root)
+    if blocks:
+        message = body["messages"][-1]
+        message["content"] = [{"type":"text", "text":message["content"]}, *blocks]
+    # Keep receipt checks for every attachment, including formats consumed only by tools.
+    for path in remaining:
+        read_staged(path)
+
+
+def _reserve_decision(state, body):
+    state["requests"] += 1
+    store.event(state, "请求", {"number": state["requests"], "maxOutputTokens": body["max_tokens"]})
+
+
+def _prepare_decision(run):
     with run.edit(owned=True) as state:
         limit = int(state["spec"].get("maxRequests", 16))
         if state["requests"] >= limit:
             state["status"] = "budget"
             store.event(state, "额度耗尽", {"requests": state["requests"]})
-            return "budget"
+            return None
         read_staged = _staged_reader(run, state)
-        if read_staged:
-            for rel in state["stagedInputs"]:
-                read_staged(rel)
-        body = goal_plan.model_body(state, state["model"])
-        state["requests"] += 1
-        store.event(state, "请求", {"number": state["requests"], "maxOutputTokens": body["max_tokens"]})
+        body = model_runner.planning_body(state)
+        extract = read_staged and body.get("sciautoFinalOnly")
+        if not extract:
+            if read_staged:
+                for rel in state["stagedInputs"]:
+                    read_staged(rel)
+            _reserve_decision(state, body)
+    if extract:
+        # Do not hold a SQLite write lock while parsing papers. Re-check before dispatch.
+        _planner_inputs(body, state, read_staged, run.project.path)
+        with run.edit(owned=True) as current:
+            if current != state:
+                raise Busy("附件解析期间目标已变更，请核对后重试")
+            _reserve_decision(current, body)
+    return body
+
+
+def decide_agent(library, run):
+    body = _prepare_decision(run)
+    if body is None:
+        return "budget"
     receipt = Round()
     receipt.usage = {}
     try:

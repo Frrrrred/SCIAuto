@@ -109,6 +109,28 @@ test("multi-agent selectors submit distinct analyst and review channels even wit
   assert.deepEqual(choices,[["first",""],["first","second"]]);
 });
 
+test("the official default channel keeps three team roles distinct without exposing route IDs in labels",async t=>{
+  const choices=[];
+  const items=["gpt-main","gpt-analysis","gpt-check"].map(slug=>({
+    id:"ccs-via-official--"+slug,label:slug+" · ChatGPT Official · Codex",
+  }));
+  const [primary,analyst,reviewer]=items.map(row=>row.id);
+  const props={agentMode:"multi",catalogReady:true,sessionModel:primary,catalog:{items},
+    onSelectTeam:(...args)=>choices.push(args)};
+  const ui=await dock(t,props);
+  const select=ui.find("aria-label","分析模型");
+  assert.match(select.textContent,/gpt-analysis · ChatGPT Official/);
+  assert.doesNotMatch(select.textContent,/ccs-via-official|Official · Codex/);
+  select.fire("change",{target:{value:analyst}});
+  props.teamSelection={analyst};
+  await ui.draw();
+  const review=ui.find("aria-label","审校模型");
+  assert.doesNotMatch(review.textContent,/gpt-main|gpt-analysis|ccs-via-official/);
+  assert.match(review.textContent,/gpt-check · ChatGPT Official/);
+  review.fire("change",{target:{value:reviewer}});
+  assert.deepEqual(choices,[[analyst,""],[analyst,reviewer]]);
+});
+
 test("team opinions and the synthesis are visible in the conversation",async t=>{
   const [{ConversationWorkspace}]=await loadShell("workspaces/conversation-workspace.js");
   const {root,box}=mount(t);

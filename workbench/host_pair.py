@@ -558,6 +558,9 @@ class _PairHandler(BaseHTTPRequestHandler):
                         "nativeHosts": st["nativeHosts"],
                         "customProviders": st["customProviders"],
                     }
+                elif op in ("dsh_probe", "dsh_save", "dsh_toggle", "dsh_delete"):
+                    from . import dsh_channel
+                    res = dsh_channel.manage(hub, op[4:], args)
                 elif op == "configure_ccswitch":
                     res = hub.configure_ccswitch(args)
                 else:

@@ -36,7 +36,7 @@ import uuid
 from sciauto import route_policy
 from sciauto.contracts import DomainError
 from sciauto.json_codec import strict_loads
-from . import cc_profiles, cc_switch_client, identity, telemetry
+from . import cc_profiles, cc_switch_client, dsh_channel, identity, telemetry
 
 PROTOCOL_LABELS = {
     "openai_compatible": "OpenAI 兼容渠道 (OpenAI / DeepSeek / vLLM)",
@@ -44,6 +44,7 @@ PROTOCOL_LABELS = {
     "anthropic_compatible": "Anthropic 兼容渠道 (Claude Messages API)",
     "gemini": "Google Gemini 渠道 (Generative Language API)",
     "ollama": "Ollama / 本地开源推理渠道",
+    dsh_channel.PROTOCOL: "DeepSeek Harness (dsh)",
 }
 SUPPORTED_PROTOCOLS = tuple(PROTOCOL_LABELS)
 
@@ -288,6 +289,8 @@ def validate_provider_url(base_url: str, *, protocol: str = "ollama") -> str:
     if protocol not in SUPPORTED_PROTOCOLS:
         raise DomainError("invalid_protocol", f"不支持的模型渠道协议类型: {protocol}", http_status=400)
     clean = str(base_url or "").strip().rstrip("/")
+    if protocol == dsh_channel.PROTOCOL and clean != dsh_channel.URL:
+        raise DomainError("invalid_url", "Harness 仅支持 DeepSeek 官方端点。", http_status=400)
     if not clean or len(clean) > 1024:
         raise DomainError("invalid_url", "请填写有效的模型服务 Base URL。", http_status=400)
     _ensure_not_bare_external_paid_relay(clean)
@@ -500,36 +503,44 @@ def _iter_sse_lines(resp: http.client.HTTPResponse, is_cancelled: Callable[[], b
             yield line
 
 
-def _normalize_model_entries(raw_models: Any) -> list[dict[str, Any]]:
+def _deployment_model(item, slug, protocol):
+    response_model = _text_field(item, "responseModel")
+    if protocol not in (None, "openai_compatible") or not all(
+            _MODEL_SLUG_RE.fullmatch(value) for value in (slug, response_model)):
+        raise DomainError("invalid_response_model", "请核对 OpenAI 兼容渠道的部署名和返回模型 ID。", http_status=400)
+    _ensure_not_bare_external_paid_relay(response_model)
+    return response_model
+
+
+def _model_entry(item, protocol):
+    slug = _text_field(item, "slug") or _text_field(item, "id")
+    label = _text_field(item, "label") or _text_field(item, "display_name") or slug
+    _ensure_not_bare_external_paid_relay(slug, label)
+    entry = {"slug": slug, "label": label[:160]}
+    if "responseModel" in item:
+        entry["responseModel"] = _deployment_model(item, slug, protocol)
+    elif not _MODEL_SLUG_RE.fullmatch(slug):
+        return None
+    win = item.get("contextWindow")
+    if isinstance(win, int) and 1024 <= win <= 20_000_000:
+        entry["contextWindow"] = win
+    return entry
+
+
+def _normalize_model_entries(raw_models: Any, *, protocol=None) -> list[dict[str, Any]]:
     if isinstance(raw_models, str):
-        tokens = [s.strip() for s in re.split(r"[,;\r\n]+", raw_models) if s.strip()]
-        raw_list: list[Any] = [{"slug": t, "label": t} for t in tokens]
-    elif isinstance(raw_models, (list, tuple)):
-        raw_list = list(raw_models)
-    else:
-        raw_list = []
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for item in raw_list:
+        raw_models = re.split(r"[,;\r\n]+", raw_models)
+    if not isinstance(raw_models, (list, tuple)):
+        return []
+    entries = {}
+    for item in raw_models:
         if isinstance(item, str):
-            slug, label, win = item.strip(), item.strip(), None
-        elif isinstance(item, dict):
-            slug = str(item.get("slug") or item.get("id") or "").strip()
-            label = str(item.get("label") or item.get("display_name") or slug).strip()
-            win = item.get("contextWindow")
-        else:
-            continue
-        if not slug or slug in seen:
-            continue
-        _ensure_not_bare_external_paid_relay(slug, label)
-        if not _MODEL_SLUG_RE.fullmatch(slug):
-            continue
-        seen.add(slug)
-        entry: dict[str, Any] = {"slug": slug, "label": label[:160]}
-        if isinstance(win, int) and 1024 <= win <= 20_000_000:
-            entry["contextWindow"] = win
-        out.append(entry)
-    return out
+            item = {"slug": item}
+        if isinstance(item, dict):
+            entry = _model_entry(item, protocol)
+            if entry:
+                entries.setdefault(entry["slug"], entry)
+    return list(entries.values())
 
 
 def _provider_key(fields, existing, base_url, protocol):
@@ -552,12 +563,18 @@ def _probe_headers(protocol, key):
     return {"Authorization": f"Bearer {key}"} if key else {}
 
 
+def _openai_root(base, protocol):
+    if protocol == "ollama":
+        return base.removesuffix("/v1") + "/v1"
+    if protocol == "openai_compatible" and base.lower() == "https://api.deepseek.com":
+        return base
+    return base if re.search(r"/v\d+$", base) else base + "/v1"
+
+
 def _probe_url(base, protocol):
     if protocol == "gemini":
         return base.removesuffix("/v1beta") + "/v1beta/models"
-    if protocol == "ollama":
-        return base.removesuffix("/v1") + "/v1/models"
-    return base + ("/models" if re.search(r"/v\d+$", base) else "/v1/models")
+    return _openai_root(base, protocol) + "/models"
 
 
 def _catalogue_rows(protocol, doc):
@@ -579,8 +596,8 @@ def _probe_listing(base, protocol, key, allow_manual):
             return "tags", tags
     code, doc = _http_json_get(_probe_url(base, protocol), headers)
     # Single-purpose endpoints may omit a model list. Never mask authentication errors.
-    if protocol in ("anthropic_compatible", "openai_responses") and allow_manual and code in (404, 405):
-        return protocol, []
+    if protocol in ("anthropic_compatible", "openai_responses", "openai_compatible") and allow_manual and code in (404, 405):
+        return protocol, None
     rows = _catalogue_rows(protocol, doc) if code == 200 else None
     if not isinstance(rows, list):
         raise DomainError("probe_failed", f"模型服务返回 HTTP {code}，未获得有效的模型列表。", http_status=502)
@@ -758,6 +775,36 @@ def _build_openai_chat_payload(slug: str, body: dict[str, Any]) -> dict[str, Any
     return oa_body
 
 
+_DASHSCOPE_HOSTS = {
+    "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com",
+    "dashscope-us.aliyuncs.com", "cn-hongkong.dashscope.aliyuncs.com",
+}
+
+
+def _has_tool_turn(payload):
+    return bool(payload.get("tools")) or any(msg.get("tool_calls") for msg in payload["messages"])
+
+
+def _native_openai_chat(host, base):
+    return host == "api.openai.com" or (host.endswith(".openai.azure.com") and base.endswith("/openai/v1"))
+
+
+def _cloud_chat_payload(base, slug, body):
+    payload = _build_openai_chat_payload(slug, body)
+    host = urlsplit(base).hostname or ""
+    openai = _native_openai_chat(host, base)
+    if openai or host == "api.deepseek.com" or host in _DASHSCOPE_HOSTS:
+        payload["stream_options"] = {"include_usage": True}
+    if host == "api.deepseek.com":
+        # DeepSeek requires replaying private reasoning for thinking-mode tool calls.
+        # Keep tool turns and their continuations stateless instead.
+        if _has_tool_turn(payload):
+            payload["thinking"] = {"type": "disabled"}
+    elif openai:
+        payload["max_completion_tokens"] = payload.pop("max_tokens")
+    return payload
+
+
 def _build_gemini_payload(body: dict[str, Any]) -> dict[str, Any]:
     contents: list[dict[str, Any]] = []
     tool_id_to_name: dict[str, str] = {}
@@ -840,9 +887,10 @@ class _UpstreamBudgetOrStatusError(RuntimeError):
 class _ModelReply:
     """Normalize provider frames, keeping exactly one text or thinking block open."""
 
-    def __init__(self, model, send):
+    def __init__(self, model, send, *, expose_thinking=True):
         self.model = model
         self.send = send
+        self.expose_thinking = expose_thinking
         self.usage = {}
         self.tools = {}
         self.tool_count = self.cache = 0
@@ -909,9 +957,12 @@ class _ModelReply:
         if not choices:
             return
         item = choices[0]
+        if item.get("finish_reason") == "content_filter":
+            raise ValueError("上游模型已中止内容生成")
         self.reason = item.get("finish_reason") or self.reason
         delta = item.get("delta") or item.get("message") or {}
-        self.append("thinking", delta.get("reasoning_content"))
+        if self.expose_thinking:
+            self.append("thinking", delta.get("reasoning_content"))
         self.append("text", delta.get("content"))
         for pos, call in enumerate(delta.get("tool_calls") or ()):
             index = call.get("index", pos)
@@ -1004,10 +1055,34 @@ def _read_model_document(resp, is_cancelled):
     return _model_frame(bulk)
 
 
+class _ResponseModelMismatch(ValueError):
+    pass
+
+
+def _filter_annotation(frame):
+    # Azure can interleave metadata-only frames with a blank model, including
+    # after content. Never skip a content, tool, error or terminal event.
+    if frame.get("model") != "":
+        return False
+    choices = frame.get("choices")
+    if choices == []:
+        return "prompt_filter_results" in frame or "prompt_annotations" in frame
+    fields = {"index", "finish_reason", "content_filter_results", "content_filter_offsets"}
+    return bool(choices) and all("content_filter_results" in item and not item.get("finish_reason")
+                                 and set(item) <= fields for item in choices)
+
+
 def _verify_reply_model(frame, protocol, expected_slug):
     from .cc_responses import _verify_model
 
-    _verify_model(frame, expected_slug)
+    try:
+        _verify_model(frame, expected_slug)
+    except ValueError as exc:
+        if protocol != "openai_compatible":
+            raise
+        raise _ResponseModelMismatch(
+            "上游返回的模型与所选模型不匹配，请核对云平台部署详情，必要时填写「部署名=返回模型 ID」。"
+        ) from exc
     if protocol == "anthropic_compatible" and isinstance(frame.get("message"), dict):
         _verify_model(frame["message"], expected_slug)
     if protocol == "gemini" and "modelVersion" in frame:
@@ -1023,6 +1098,8 @@ def _read_model_reply(resp, reply, protocol, is_cancelled, *, expected_slug=None
     forward = reply.gemini if protocol == "gemini" else reply.openai
 
     def consume(frame, event=None):
+        if protocol == "openai_compatible" and _filter_annotation(frame):
+            return
         if expected_slug:
             _verify_reply_model(frame, protocol, expected_slug)
         if native:
@@ -1067,10 +1144,22 @@ def _read_stream_events(resp, reply, is_cancelled, native, consume):
     reply.finish(False)
 
 
-def _route_digest(provider, slug):
+def _response_model(provider, slug, model=None):
+    if provider.get("protocol") != "openai_compatible":
+        return slug
+    if model is None:
+        model = next((m for m in provider.get("models") or ()
+                      if isinstance(m, dict) and m.get("slug") == slug), {})
+    return _text_field(model, "responseModel") or slug
+
+
+def _route_digest(provider, slug, model=None):
     # Bind the destination, never credentials, budget counters or display preferences.
     endpoint = str(provider.get("baseUrl") or "").strip().rstrip("/")
     identity = [provider["id"], slug, provider.get("protocol") or "ollama", endpoint]
+    expected = _response_model(provider, slug, model)
+    if expected != slug:
+        identity.append(expected)
     return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -1141,7 +1230,7 @@ class ProviderHub:
         out_p = _safe_opt_float(provider.get("outputPricePerM"))
         cost = estimate_round_cost_usd(
             protocol=proto,
-            slug=slug,
+            slug=_response_model(provider, slug),
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cache_read_tokens=cache_read_tokens,
@@ -1574,16 +1663,20 @@ class ProviderHub:
         protocol = str(fields.get("protocol") or "ollama").strip().lower()
         base_url = validate_provider_url(str(fields.get("baseUrl") or ""), protocol=protocol)
         _ensure_not_bare_external_paid_relay(str(fields.get("name") or ""), str(fields.get("id") or ""))
+        if protocol == dsh_channel.PROTOCOL:
+            dsh_channel.require()
         key = self._probe_key(fields, base_url, protocol)
-        manual = _normalize_model_entries(fields.get("models"))
+        manual = _normalize_model_entries(fields.get("models"), protocol=protocol)
         try:
             source, rows = _probe_listing(resolve_outbound_url(base_url), protocol, key, bool(manual))
         except (OSError, http.client.HTTPException) as exc:
             raise DomainError("probe_unreachable", "无法连接到模型服务端点，请检查网络和服务状态。", http_status=502) from exc
         manual_ids = {m["slug"] for m in manual}
-        merged_by_slug = {m["slug"]: m for m in _probe_models(source, rows, manual_ids)}
+        merged_by_slug = {m["slug"]: m for m in _probe_models(source, rows or [], manual_ids)}
         for m in manual:
-            merged_by_slug.setdefault(m["slug"], m)
+            entry = merged_by_slug.setdefault(m["slug"], m)
+            if m.get("responseModel"):
+                entry.update(m)
         final_models = list(merged_by_slug.values())
         if not final_models:
             raise DomainError("empty_models", "端点连通但未返回可用模型，请手动补充至少一个模型标识。", http_status=400)
@@ -1593,6 +1686,7 @@ class ProviderHub:
             "baseUrl": base_url,
             "modelCount": len(final_models),
             "models": final_models,
+            **({"manualOnly": True} if not rows else {}),
         }
 
     def save_provider(self, fields: dict[str, Any]) -> dict[str, Any]:
@@ -1603,7 +1697,10 @@ class ProviderHub:
         raw_id = str(fields.get("id") or "").strip()
         _ensure_not_bare_external_paid_relay(name, raw_id)
         base_url = validate_provider_url(str(fields.get("baseUrl") or ""), protocol=protocol)
-        models_norm = _normalize_model_entries(fields.get("models"))
+        models_norm = _normalize_model_entries(fields.get("models"), protocol=protocol)
+        if protocol == dsh_channel.PROTOCOL:
+            dsh_channel.require()
+            dsh_channel.check_models(models_norm)
 
         with self._lock:
             store = self._load_store()
@@ -1613,9 +1710,14 @@ class ProviderHub:
             else:
                 pid, name = _new_channel(name, protocol, providers)
             existing = next((p for p in providers if p.get("id") == pid), None)
+            if (dsh_channel.owns_id(pid) != (protocol == dsh_channel.PROTOCOL)
+                    or existing and (existing.get("protocol") == dsh_channel.PROTOCOL) != (protocol == dsh_channel.PROTOCOL)):
+                raise DomainError("invalid_protocol", "请为 Harness 新建独立渠道。", http_status=400)
 
             api_key = _provider_key(fields, existing, base_url, protocol)
 
+            # A manually supplied selection does not attest to the endpoint or key.
+            verified_at = ""
             if not models_norm:
                 probed = self.probe_provider(
                     {
@@ -1627,6 +1729,9 @@ class ProviderHub:
                     }
                 )
                 models_norm = probed["models"]
+                verified_at = _utc_now_iso()
+                if protocol == dsh_channel.PROTOCOL:
+                    dsh_channel.check_models(models_norm)
 
             prev = existing or {}
             d_lim = _safe_opt_float(fields["limitDailyUsd"]) if "limitDailyUsd" in fields else _safe_opt_float(prev.get("limitDailyUsd"))
@@ -1639,7 +1744,7 @@ class ProviderHub:
                 prio = max(1, min(9999, int(prio_raw)))
             except (TypeError, ValueError):
                 prio = 100
-            in_fo = bool(fields.get("inFailoverQueue", prev.get("inFailoverQueue", True)))
+            in_fo = protocol != dsh_channel.PROTOCOL and bool(fields.get("inFailoverQueue", prev.get("inFailoverQueue", True)))
 
             record = {
                 "id": pid,
@@ -1656,7 +1761,7 @@ class ProviderHub:
                 "priority": prio,
                 "inFailoverQueue": in_fo,
                 "models": models_norm,
-                "verifiedAt": _utc_now_iso(),
+                "verifiedAt": verified_at,
             }
             replaced = False
             for idx, item in enumerate(providers):
@@ -1750,7 +1855,7 @@ class ProviderHub:
                     continue
                 slug = str(m.get("slug") or "").strip()
                 label = str(m.get("label") or slug).strip()
-                if not slug or route_policy.paid(slug, label, allow_ccswitch_managed=False):
+                if not slug or route_policy.paid(slug, f"{label} {_response_model(p, slug, m)}", allow_ccswitch_managed=False):
                     continue
                 full_id = f"hub-{pid}--{slug}"
                 if full_id in seen:
@@ -1767,7 +1872,7 @@ class ProviderHub:
                     {
                         "type": "model",
                         "id": full_id,
-                        "sciautoRouteSha256": _route_digest(p, slug),
+                        "sciautoRouteSha256": _route_digest(p, slug, m),
                         "display_name": display[:500],
                         "description": desc[:500],
                     }
@@ -1793,10 +1898,15 @@ class ProviderHub:
             if slug not in known_slugs:
                 continue
             if p.get("id") == pid:
+                if p.get("protocol") == dsh_channel.PROTOCOL:
+                    return [(p, slug)]
                 primary = (p, slug)
-            elif bool(p.get("inFailoverQueue", True)):
+            elif p.get("protocol") != dsh_channel.PROTOCOL and bool(p.get("inFailoverQueue", True)):
                 failovers.append((p, slug))
-        return ([primary] if primary is not None else []) + failovers
+        if primary is None:
+            return []
+        expected = _response_model(*primary)
+        return [primary] + [candidate for candidate in failovers if _response_model(*candidate) == expected]
 
     def _resolve_provider_and_slug(self, model_id: str) -> tuple[dict[str, Any], str] | None:
         cands = self._resolve_provider_candidates(model_id)
@@ -1881,7 +1991,8 @@ class ProviderHub:
         for idx, (provider, slug) in enumerate(eligible):
             protocol = str(provider.get("protocol") or "ollama")
             base_url = validate_provider_url(str(provider.get("baseUrl") or ""), protocol=protocol)
-            _ensure_not_bare_external_paid_relay(base_url, str(provider.get("name") or ""), slug)
+            _ensure_not_bare_external_paid_relay(base_url, str(provider.get("name") or ""), slug,
+                                                _response_model(provider, slug))
             outbound_base = resolve_outbound_url(base_url)
             api_key = str(provider.get("apiKey") or "").strip()
             host_tag = f"hub:{provider['id']}"
@@ -1906,6 +2017,8 @@ class ProviderHub:
 
     def _stream_provider(self, *, protocol, provider, outbound_base, api_key, slug,
                          returned_model, host_tag, body, send, is_cancelled):
+        if protocol == dsh_channel.PROTOCOL:
+            return dsh_channel.infer(slug, api_key, body, _ModelReply(returned_model, send), is_cancelled)
         if protocol == "openai_responses":
             from .cc_responses import build_payload
             url = outbound_base + ("/responses" if re.search(r"/v\d+$", outbound_base) else "/v1/responses")
@@ -1924,18 +2037,21 @@ class ProviderHub:
             headers = {"x-goog-api-key": api_key}
             payload = _build_gemini_payload(body)
         else:
-            versioned = outbound_base.endswith("/v1") if protocol == "ollama" else re.search(r"/v\d+$", outbound_base)
-            url = outbound_base + ("/chat/completions" if versioned else "/v1/chat/completions")
+            url = _openai_root(outbound_base, protocol) + "/chat/completions"
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-            payload = _build_openai_chat_payload(slug, body)
+            payload = (_cloud_chat_payload(outbound_base, slug, body) if protocol == "openai_compatible"
+                       else _build_openai_chat_payload(slug, body))
 
         conn, resp = _open_streaming_post(url, headers, payload)
         with closing(conn):
             if resp.status != 200:
                 raise _UpstreamBudgetOrStatusError(resp.status, f"上游模型服务返回 HTTP {resp.status}")
-            reply = _ModelReply(returned_model, send)
+            deepseek = protocol == "openai_compatible" and urlsplit(outbound_base).hostname == "api.deepseek.com"
+            reply = _ModelReply(returned_model, send, expose_thinking=not deepseek)
             try:
-                _read_model_reply(resp, reply, protocol, is_cancelled, expected_slug=slug)
+                _read_model_reply(resp, reply, protocol, is_cancelled, expected_slug=_response_model(provider, slug))
+            except _ResponseModelMismatch:
+                raise
             except (TypeError, ValueError, AttributeError, IndexError, KeyError) as exc:
                 raise ValueError("上游模型响应无效或未完整结束，请检查模型渠道") from exc
             tokens = {key: reply.usage.get(key) for key in ("input_tokens", "output_tokens")}

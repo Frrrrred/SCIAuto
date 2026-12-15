@@ -23,6 +23,24 @@ test("routine or blocked drafts have no extra prompt",async t=>{
   assert.equal(await dock(t,{draft:"",permPreset:"sandbox_auto"}),undefined);
 });
 
+test("official attachment preview names only the content to be sent and never includes filenames",async t=>{
+  const id="ccs-via-official--gpt-demo";
+  const model={sessionModel:id,catalog:{items:[{id}]}};
+  const images=[{name:"confidential-figure.jpeg"}];
+  const papers=[{name:"confidential-manuscript.PDF"}];
+  const both=[...papers,...images];
+  const preview=await dock(t,{...model,stagedFiles:both});
+  assert.match(preview,/文件名.*图片.*论文正文.*发送给所选模型/);
+  const sources=await dock(t,{...model,stagedFiles:[{name:"private.tex"},{name:"private.BIB"}]});
+  assert.match(sources,/文件名.*源码.*参考文献.*发送给所选模型/);
+  assert.doesNotMatch(sources,/private|论文正文/);
+  assert.doesNotMatch(preview,/confidential/);
+  assert.doesNotMatch(await dock(t,{...model,stagedFiles:images}),/论文正文/);
+  assert.doesNotMatch(await dock(t,{...model,stagedFiles:papers}),/图片/);
+  assert.doesNotMatch(await dock(t,{...model,stagedFiles:[{name:"data.csv"}]}),/发送给所选模型/);
+  assert.doesNotMatch(await dock(t,{stagedFiles:both}),/发送给所选模型/);
+});
+
 test("before sending, label only the draft estimate and warn on automatic permissions or extra calls",async t=>{
   const preview=await dock(t,{draft:"数".repeat(2000),agentMode:"dual",permPreset:"sandbox_auto",
     stagedFiles:[{name:"sensitive.csv"}]});

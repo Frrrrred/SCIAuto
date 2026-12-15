@@ -41,6 +41,18 @@ class Task:
     tool_offer_recorded: Event = field(default_factory=Event, compare=False, repr=False)
 
 
+def _append_official_inputs(task, body, *, index=-1):
+    # Keep image bytes and long paper text out of the persisted conversation and routing prompt.
+    blocks = (task.turn or {}).get("officialInputs")
+    if blocks:
+        if not body["model"].startswith("ccs-via-official--") or body["model"] != task.model.id:
+            raise RoutingChanged("附件对应的官方渠道已变化，请重新选择。")
+        message = body["messages"][index]
+        text = message["content"]
+        prefix = [{"type":"text", "text":text}] if isinstance(text,str) else text
+        message["content"] = [*prefix, *blocks]
+
+
 def _verified_choice(selected, catalogue, *, label="模型"):
     current = catalogue.match(selected.id, selected.display_name)
     if getattr(selected, "route_sha256", "") != getattr(current, "route_sha256", ""):
@@ -384,6 +396,7 @@ class Jobs:
     def _answer(self, task, owner, body):
         if "options" not in (task.turn or {}):
             usage = {}
+            _append_official_inputs(task, body)
             text = wire.answer(owner,body,task.model,lambda send:self._send(task,send,business=True),task.receipt, usage=usage)
             telemetry.record_model_reply(task, task.model.id, usage)
             return text
@@ -417,6 +430,7 @@ class Jobs:
                     response_style=resp_style,
                 ),
             }
+        _append_official_inputs(task, body)
         answer = self._stream(task, owner, body)
         if answer[0] == "tool_use":
             call = research_turn.single_call(*answer)
@@ -428,6 +442,7 @@ class Jobs:
             self._check(db, task)
             if not research_turn._is_turn_plan_mode(task):
                 agent_exchange.configure(db, task, body)
+        _append_official_inputs(task, body)
         return research_turn.run(task,body,lambda data:self._stream(task,owner,data),
                                  lambda:self._guard(task),self.science_connector,lambda:self.next_supplements(task),
                                  lambda call:turn_permission.wait(self,task,call,body),

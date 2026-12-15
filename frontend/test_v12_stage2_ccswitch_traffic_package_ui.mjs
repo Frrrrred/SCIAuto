@@ -134,7 +134,7 @@ test("V12 Stage 2.1: StudioModelPicker renders CC Switch traffic/package summary
   // Keep Chat Completions and Responses explicit and independently selectable.
   assert.deepEqual(
     pickerMod.PROVIDER_PROTOCOLS.map(([k]) => k),
-    ["anthropic_compatible", "openai_compatible", "openai_responses", "gemini", "ollama"],
+    ["anthropic_compatible", "openai_compatible", "openai_responses", "gemini", "ollama", "deepseek_harness"],
   );
 
   // Threshold & countdown helpers

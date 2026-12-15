@@ -8,9 +8,9 @@ import { ProcessMonitorModal } from "./sciauto-process-monitor.js";
 import { TerminalDrawer } from "./sciauto-terminal-drawer.js";
 import * as eventStreamMod from "./sciauto-event-stream.js";
 import { useProjectDownloads } from "./components/project-downloads.js";
-import { bootstrapWindowAuth, rpcRequest, stageAttachments, createScopedRpcClient } from "./api/rpc-client.js";
+import { bootstrapWindowAuth, rpcRequest, createScopedRpcClient } from "./api/rpc-client.js";
 import { createWorkbenchLoader, loadInitialSelection, projectActions } from "./api/workbench-loader.js";
-import { agentControls, chooseComposerModel, createConversation, changePermissionPreset, dispatchWorkbenchPrompt, openRewind, requiresModelCatalog, readOnlyPrompt, sendModel, supportsModelEffort, saveSessionOptions, stopPhase, stopTurn } from "./api/turn-submit.js";
+import { agentControls, chooseComposerModel, createConversation, changePermissionPreset, dispatchWorkbenchPrompt, openRewind, requiresModelCatalog, readOnlyPrompt, sendModel, stageDraftFiles, supportsModelEffort, saveSessionOptions, stopPhase, stopTurn } from "./api/turn-submit.js";
 import { subscribeSession } from "./api/sse-sync.js";
 import { createWorkbenchStore, computeContextBreakdown } from "./store/workbench-store.js";
 import { createDraftStore, draftKey } from "./store/draft-store.js";
@@ -181,13 +181,15 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
   const {settingsView,fileView} = React.useMemo(() => ({settingsView:createSettingsView(),fileView:{path:""}}),[store,req,curPid]);
   const { editorCid, attachmentKey, draft, setDraft, stagedFiles, stagedFolder, setStagedFiles, sending } =
     useComposerDraft(loader, draftStore, state.sendingKeys);
+  const hasPendingFiles = () => store.getSnapshot().stagingBatches.some(batch=>batch.key===attachmentKey);
+  const preparingFiles = hasPendingFiles();
   const conversationScroll = useConversationScroll(state,attachmentKey);
   const views = React.useMemo(()=>({images:{},hosts:{},lab:{},editor:{}}), [store,req,attachmentKey,activeProject?.role]);
   const stopping = stopPhase(state);
   const activeArtifact = selection?.scope === attachmentKey ? selection.item : null;
   const setActiveArtifact = item => selectArtifact({scope:attachmentKey, item});
   const liveRef = React.useRef({ pid: curPid, cid: curCid });
-  liveRef.current = { pid: curPid, cid: curCid, editing:Boolean(stagedFiles.length || draft || sending) };
+  liveRef.current = { pid: curPid, cid: curCid, editing:Boolean(stagedFiles.length || draft || sending || preparingFiles) };
 
   const applyThemeDom = React.useCallback((nextTheme) => {
     store.patch({ theme: nextTheme });
@@ -247,14 +249,13 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
     });
   }, [curPid, curCid, loader]);
 
-  async function stageFileBatch(fileList = []) {
-    if (!curPid || !fileList.length || !writable) return;
-    const {uploaded,failed}=await stageAttachments(req,curPid,fileList);
-    if (failed.length && ownsSelection()) store.patch({errorBanner:"以下附件未确认，请核对后补传 "+failed.join("、")});
-    if (uploaded.length) setStagedFiles((prev) => [...prev, ...uploaded]);
+  function stageFileBatch(files) {
+    return stageDraftFiles({req,store,curPid,attachmentKey,writable,ownsSelection,setStagedFiles},files);
   }
 
   async function handleSubmitPrompt(overrideText = null, decisionPayload = null) {
+    // A drop/paste and Enter can arrive before the next render.
+    if (!decisionPayload && hasPendingFiles()) return;
     const raw = (overrideText !== null ? overrideText : draft).trim();
     if (!raw || !curPid || store.getSnapshot().switchingModel || stopPhase(store.getSnapshot()) || !ownsSelection() || (!writable && !readOnlyPrompt(raw))) return;
     if (requiresModelCatalog(raw, session, decisionPayload) && !canSendModel()) return;
@@ -421,7 +422,8 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
       ),
       routeState.surface === "/" && h(ResearchComposerDock, { // Scope [data-mention-popover] to the verified selection.
         showSetup: isHomeEmpty && !!curPid && !!catalog && writable,
-        submitBlocked: Boolean(stopping || state.switchingModel) || (requiresModelCatalog(draft, session) && !canSendModel()),
+        submitBlocked: Boolean(stopping || state.switchingModel || preparingFiles) || (requiresModelCatalog(draft, session) && !canSendModel()),
+        preparingFiles,
         switchingModel: Boolean(state.switchingModel),
         draft, stagedFiles, contextBreakdown, permPreset,
         mentionOwner: view, mentionClient: !initialSnapshot && view?.verified && ownsSelection() ? rpcClient : null,

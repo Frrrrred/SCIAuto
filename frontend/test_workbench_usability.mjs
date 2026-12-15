@@ -136,6 +136,86 @@ test("when some attachment receipts are missing, keep successful files and name 
   assert.match(box.textContent,/incomplete\.txt.*missing\.doc/);
 });
 
+test("official paper and image turns wait for all attachment receipts, even on an immediate Enter",async t=>{
+  const {root,box,find}=mount(t);
+  const model="ccs-via-official--gpt-synthetic";
+  const initialSnapshot={activeProject:{id:"p",chats:[{id:"c"}]},
+    session:{id:"c",model,messages:[]},catalog:{version:"v",items:[{id:model}]}};
+  const pending=new Map(["paper.pdf","figure.png"].map(name=>[name,Promise.withResolvers()]));
+  const sent=[];
+  root.render(h(OpenWorkbenchApp,{initialSnapshot,customRequest:async (op,args)=>{
+    if(op==="stage-attachment")return pending.get(args.name).promise;
+    if(op==="send-turn")sent.push(args);
+    return {status:"done"};
+  }}));
+  const text=()=>find("aria-label","研究指令输入框");
+  text().value="图与论文是否一致？";
+  text().fire("input");
+  await tick();
+  for(const name of pending.keys())
+    find("data-tour-anchor","composer").fire("drop",{dataTransfer:{files:[{name,arrayBuffer:async()=>new ArrayBuffer(1)}]}});
+  text().fire("keydown",{key:"Enter"});
+  await tick();
+  assert.equal(sent.length,0);
+  assert.match(box.textContent,/正在准备附件/);
+  assert.doesNotMatch(box.textContent,/当前模型不可用/);
+  pending.get("figure.png").resolve({attachment:{stagedReceipt:"figure"}});
+  await tick();
+  assert.ok("disabled" in find("data-composer-send","true").attrs);
+  text().fire("keydown",{key:"Enter"});
+  await tick();
+  assert.equal(sent.length,0);
+  pending.get("paper.pdf").resolve({attachment:{stagedReceipt:"paper"}});
+  await tick();
+  assert.doesNotMatch(box.textContent,/正在准备附件/);
+  assert.equal(text().value,"图与论文是否一致？");
+  text().fire("keydown",{key:"Enter"});
+  await tick();
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].model,model);
+  assert.deepEqual(sent[0].files.map(ref=>ref.stagedReceipt).sort(),["figure","paper"]);
+});
+
+test("pasting a screenshot stages only image files and preserves native mixed-text paste",async t=>{
+  const {root,box,find}=mount(t),calls=[];
+  const initialSnapshot={activeProject:{id:"p",chats:[]},catalog:{version:"1",items:[]}};
+  root.render(h(OpenWorkbenchApp,{initialSnapshot,customRequest:async (op,args)=>{
+    if (op==="stage-attachment")calls.push(args.name);
+    return {attachment:{stagedReceipt:"figure"}};
+  }}));
+  const files=[{name:"figure.png",type:"image/png"},{name:"other.txt",type:"text/plain"}]
+    .map(f=>({...f,arrayBuffer:async()=>new ArrayBuffer(1)}));
+  const editor=find("aria-label","研究指令输入框");
+  const forbid=()=>assert.fail("native text paste belongs to the editor");
+  editor.fire("paste",{clipboardData:{files,getData:forbid},preventDefault:forbid});
+  editor.fire("paste",{clipboardData:{files:[],getData:forbid},preventDefault:forbid});
+  await tick();
+  assert.deepEqual(calls,["figure.png"]);
+  assert.match(box.textContent,/figure\.png/);
+});
+
+test("a late paper receipt stays with its original draft across a chat change",async t=>{
+  const {root,box,find}=mount(t);
+  const wait=Promise.withResolvers();
+  const request=async op=>op==="stage-attachment"?wait.promise:{};
+  async function open(id) {
+    const initialSnapshot={activeProject:{id:"p",chats:[{id:"one"},{id:"two"}]},session:{id,messages:[]}};
+    root.render(h(OpenWorkbenchApp,{initialSnapshot,customRequest:request}));
+    await tick();
+  }
+  await open("one");
+  find("data-tour-anchor","composer").fire("drop",{dataTransfer:{files:[{name:"paper.pdf",arrayBuffer:async()=>new ArrayBuffer(1)}]}});
+  await tick();
+  assert.match(box.textContent,/正在准备附件/);
+  await open("two");
+  assert.doesNotMatch(box.textContent,/正在准备附件/);
+  wait.resolve({attachment:{stagedReceipt:"paper"}});
+  await tick();
+  assert.doesNotMatch(box.textContent,/paper\.pdf/);
+  await open("one");
+  assert.ok(find("aria-label","移除附件 paper.pdf"));
+});
+
 test("global search takes a concrete need to the right setting or inspector",async t=>{
   const {root,find}=mount(t), actions=[];
   root.render(h(CommandPaletteModal,{open:true,onSelectSurface:p=>actions.push(p),onRunQuickAction:a=>actions.push(a)}));
