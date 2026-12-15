@@ -1322,7 +1322,7 @@ class ProviderHub:
     # Backward-compatible method alias
     configure_ccswitch = configure_local_proxy
 
-    def _proxy_status(self, override):
+    def _proxy_status(self, override, *, live_probe=False):
         from . import cc_routes
 
         # The picker and dispatch use the same live aggregation catalogue.
@@ -1334,7 +1334,7 @@ class ProviderHub:
         try:
             url = cc_switch_client.normalize_proxy_url(str(override.get("baseUrl") or ""))
             conn = cc_switch_client.resolve_cc_switch_connection(cc_home=self._cc_home, override=override, apps=apps)
-            catalogue = cc_routes.discover(conn)
+            catalogue = cc_routes.discover(conn, refresh=live_probe)
             status, rows = catalogue.status if enabled else "disabled", catalogue.rows
             issues = catalogue.issues
             channels = catalogue.channels
@@ -1365,7 +1365,7 @@ class ProviderHub:
 
     def gateway_status(self, *, live_probe: bool = False) -> dict[str, Any]:
         override = self.cc_switch_override()
-        proxy_snap, proxy_models = self._proxy_status(override)
+        proxy_snap, proxy_models = self._proxy_status(override, live_probe=live_probe)
 
         with self._lock:
             direct_provs = [dict(p) for p in self._load_store()["providers"] if isinstance(p, dict)]

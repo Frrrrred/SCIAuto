@@ -349,6 +349,96 @@ const channels=[
   {profile:"claude-desktop",label:"Claude Desktop",status:"invalid_catalog",count:0},
 ];
 
+const officialRow={id:"ccs-via-official--gpt-demo",label:"GPT Demo · ChatGPT Official · Codex"};
+function officialGateway(state,rows=[]) {
+  const official={status:state,count:state==="ready"?1:0};
+  const codex={...channels[1],official};
+  if (official.count) Object.assign(codex,{count:1,status:"ready"});
+  return {localProxyStatus:rows.length?"ready":"empty",localProxyModels:rows,localProxyChannels:[codex]};
+}
+
+test("the default official Codex provider has specific recovery guidance, with no fabricated choices",async t=>{
+  for (const [state,action] of [
+    ["login_required",/登录/],["route_mismatch",/CC Switch.*路由/],["unavailable",/Codex CLI/],
+    ["unsupported",/版本/],["no_models",/模型权限/],
+  ]) {
+    const gateway=officialGateway(state);
+    const data={...status(ready),hostPairActive:true,hostGateway:gateway};
+    const ui=await panel(t,data);
+    const v=mount(t);
+    v.root.render(h(StudioModelPicker,{items:[officialRow],request:async()=>data}));
+    await click(v.find("data-composer-model-trigger","true"));
+    for(const surface of [ui.card(),v.box]){
+      assert.match(surface.textContent,/Codex 默认.*ChatGPT Official/);
+      assert.match(surface.textContent,action);
+      assert.doesNotMatch(surface.textContent,/配置渠道和模型|添加直连渠道|GPT Demo|需要密钥/);
+    }
+    assert.ok(!ui.find("data-ccswitch-use","true"));
+    assert.ok(!v.find("data-model-choice",officialRow.id));
+  }
+});
+
+test("an official login issue does not block another channel, and refreshing restores a separate official group",async t=>{
+  const ui=mount(t),events=[];
+  const getData=live=>status(live ? officialGateway("ready",[officialRow,items[0]]) : officialGateway("login_required",[items[0]]));
+  ui.root.render(h(StudioModelPicker,{items:[officialRow,items[0]],request:async(_,p)=>getData(p.op==="status_live"),
+    onManageModels:()=>{},onReloadModels:()=>events.push("sync"),onChooseModel:id=>events.push(id)}));
+  await click(ui.find("data-composer-model-trigger","true"));
+  assert.match(ui.box.textContent,/ChatGPT Official.*登录/);
+  assert.ok(!ui.find("data-model-choice",officialRow.id));
+  assert.ok(!ui.find("data-model-choice",items[0].id).disabled);
+  await click(ui.find("data-refresh-model-catalog","true"));
+  assert.doesNotMatch(ui.box.textContent,/登录/);
+  const group=ui.find("data-model-group","ccs-codex-official");
+  assert.match(group.textContent,/沿用本机 Codex 的全局指令.*仅文本.*工具.*附件/);
+  assert.equal(group.textContent.split("ChatGPT Official").length,2);
+  assert.match(ui.find("data-model-choice",officialRow.id).textContent,/GPT Demo/);
+  assert.deepEqual(events,["sync"]);
+  await click(ui.find("data-model-choice",officialRow.id));
+  assert.deepEqual(events,["sync",officialRow.id]);
+});
+
+test("a missing official model triggers one editable host sync even with another matching model",async t=>{
+  const gateway=officialGateway("ready",[items[0],officialRow]);
+  const ui=await panel(t,{...status(ready),hostPairActive:true,hostGateway:gateway});
+  assert.match(ui.card().textContent,/ChatGPT Official.*1 个模型/);
+  assert.match(ui.card().textContent,/沿用本机 Codex 的全局指令.*仅文本.*工具.*附件/);
+  assert.deepEqual(ui.events.map(row=>row[1] || row[0]),["status","refresh"]);
+  assert.doesNotMatch(ui.card().textContent,/GPT Demo/);
+  const v=mount(t);
+  v.root.render(h(StudioModelPicker,{items:[],request:async()=>status(gateway),onReloadModels:()=>true}));
+  await click(v.find("data-composer-model-trigger","true"));
+  assert.match(v.box.textContent,/ChatGPT Official.*1 个模型.*会话/);
+  assert.ok(!v.find("data-model-choice",officialRow.id));
+});
+
+test("the default official channel works on its own, with no duplicate status or automatic choice",async t=>{
+  const gateway=officialGateway("ready",[officialRow]);
+  const ui=await panel(t,status(gateway),{catalogItems:[officialRow]});
+  const text=ui.card().textContent;
+  assert.doesNotMatch(text,/Codex · 1 个模型|ccs-via-official|同步目录|检查聚合/);
+  assert.equal(text.split("仅文本").length,2);
+  assert.deepEqual(ui.events.map(e=>e[1]),["status"]);
+  await click(ui.find("data-ccswitch-use","true"));
+  assert.deepEqual(ui.events.at(-1),["choose",officialRow.id]);
+});
+
+test("disabled aggregation suppresses stale official channel reports",async t=>{
+  const gateway={...officialGateway("ready",[officialRow]),localProxyStatus:"aggregation_required"};
+  const ui=await panel(t,status(gateway));
+  assert.doesNotMatch(ui.card().textContent,/ChatGPT Official|GPT Demo/);
+  assert.ok(!ui.find("data-ccswitch-use","true"));
+});
+
+test("a restricted pair never shows official login details in settings or the composer",async t=>{
+  const data={...status(ready),hostPairActive:true,hostPairReadOnly:true,hostGateway:officialGateway("login_required")};
+  const ui=await panel(t,data);
+  const v=mount(t);
+  v.root.render(h(StudioModelPicker,{items:[],request:async()=>data}));
+  await click(v.find("data-composer-model-trigger","true"));
+  for (const surface of [ui.card(),v.box]) assert.doesNotMatch(surface.textContent,/ChatGPT Official|登录/);
+});
+
 test("per-channel results explain partial failures and preserve working choices",async t=>{
   const snap={...ready,customBaseUrl:"http://127.0.0.1:17000",localProxyChannels:channels};
   const v=await panel(t,status(snap));

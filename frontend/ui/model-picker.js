@@ -2,7 +2,11 @@
 // Effort Reconciler, and Self-Contained Multi-Protocol Model Gateway & Budget Ledger Settings Hub.
 import * as jsxRt from "./sciauto-jsx-runtime.js";
 import * as iconsMod from "./sciauto-icons.js";
-import { LocalProxyCard, PROXY_NAME, PROXY_KEYWORDS, HOST_CATALOG_NAME, compactModelId, proxyProblem, proxyReady, proxyView, usePickerGateway, aggregationRequired, sessionModels, emptyCatalogReason, missingAggregate } from "./local-proxy.js";
+import {
+  LocalProxyCard, PROXY_NAME, PROXY_KEYWORDS, HOST_CATALOG_NAME, compactModelId, proxyProblem, proxyReady,
+  proxyView, usePickerGateway, aggregationRequired, sessionModels, emptyCatalogReason, missingAggregate,
+  codexOfficial, OfficialStatus, OFFICIAL_LABEL, OFFICIAL_LIMIT, isOfficialModel, officialName,
+} from "./local-proxy.js";
 
 const React = jsxRt.n(),
   h = React.createElement;
@@ -93,6 +97,9 @@ export function classifyModelGroup(item = {}) {
   const desc = rawDesc.toLowerCase();
   const rawGroup = String(item?.group || "").trim();
 
+  if (isOfficialModel(item)) {
+    return {key:"ccs-codex-official",label:OFFICIAL_LABEL,badge:"CX",channelName:"ChatGPT Official",note:OFFICIAL_LIMIT};
+  }
   if (id.startsWith("ccs-")) {
     const descParts = rawDesc
       .split("·")
@@ -1573,6 +1580,7 @@ export function ModelProviderConnectModal({
 }
 
 function modelName(m) {
+  if (isOfficialModel(m)) return officialName(m);
   return String(m.label || m.id).replace(/（[^（）]+）$/, "").trim() || m.id;
 }
 
@@ -1711,6 +1719,7 @@ export function StudioModelPicker({
 
   const emptyReason=!refreshing && writable && !liveProviderSnap?.hostPairReadOnly && emptyCatalogReason(snapshot);
   const effectiveGateway = !problem && !refreshing && snapshot;
+  const official=writable && !liveProviderSnap?.hostPairReadOnly && codexOfficial(effectiveGateway);
   const selectableProxy = proxyReady(effectiveGateway);
   const disconnected = problem || (effectiveGateway && !selectableProxy && proxyProblem(effectiveGateway,safeItems.length));
   const choicesLocked = Boolean(disabled || !writable || refreshing || syncFailed);
@@ -1762,6 +1771,7 @@ export function StudioModelPicker({
         style: panelStyle || undefined,
         className: `sciauto-studio-model-popover ${panelStyle ? "is-portaled" : ""}`.trim(),
       },
+      official && !safeItems.some(isOfficialModel) && h(OfficialStatus,{official}),
       emptyReason && h("div",{role:"alert",className:"sciauto-provider-banner is-error"},emptyReason),
       problem && h("div",{role:"alert",className:"sciauto-provider-banner is-error"},problem),
       refreshing && h("div",{role:"status",className:"sciauto-ccs-summary-bar"},"检测中…"),
@@ -1844,7 +1854,7 @@ export function StudioModelPicker({
                   "div",
                   { className: "sciauto-studio-model-group-title" },
                   h("span", { className: "sciauto-studio-vendor-badge" }, grp.badge),
-                  h("span", null, grp.label),
+                  h("span", null, grp.label,grp.note && h("small",{className:"block sciauto-provider-subline"},grp.note)),
                 ),
                 grp.rows.map((m) => {
                   const isSelected = m.id === activeModelId;
@@ -1898,9 +1908,9 @@ export function StudioModelPicker({
           : h(
               "div",
               { "data-model-picker-empty": "true", className: "sciauto-studio-model-empty" },
-              safeItems.length === 0
-                ? "还没有可用模型。点击下方「管理模型」检查模型目录或添加直连渠道。"
-                : "没有匹配的模型名称或渠道。",
+              safeItems.length ? "没有匹配的模型名称或渠道。"
+                : official ? "当前会话暂无可用模型，点「重新检测」同步目录。"
+                : "还没有可用模型。点击下方「管理模型」检查模型目录或添加直连渠道。",
             ),
       ),
 

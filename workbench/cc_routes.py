@@ -109,16 +109,19 @@ def _selected_profile(model_id):
     if not model_id.startswith("ccs-via-"):
         return "claude"
     name = model_id.removeprefix("ccs-via-").partition("--")[0]
-    if name in ("chat", "responses"):
+    if name in ("chat", "responses", "official"):
         return "codex"
     return name.removesuffix("-responses").removesuffix("-chat").removesuffix("-gemini")
 
 
-def _collect(result, conn, timeout):
+def _collect(result, conn, timeout, refresh):
     warnings = set()
     status, routes = _channel(conn, timeout, warnings)
     label = _LABELS.get(conn.profile, conn.profile)
-    result.channels.append(dict(profile=conn.profile, label=label, status=status, count=len(routes)))
+    channel = dict(profile=conn.profile, label=label)
+    if conn.official_home and conn.stack_enabled and conn.profile == "codex" and not conn.explicit_key:
+        status, routes = _with_official(conn, status, routes, channel, refresh)
+    result.channels.append(dict(channel, status=status, count=len(routes)))
     if status in _PROBLEMS:
         result.issues.append(f"{label} · {_PROBLEMS[status]}")
     result.issues.extend(f"{label} · {w}" for w in sorted(warnings))
@@ -127,14 +130,26 @@ def _collect(result, conn, timeout):
     _merge(result, routes)
 
 
-def discover(connection, *, timeout=3.0, selected=None):
+def _with_official(conn, status, routes, channel, refresh):
+    from . import cc_official
+    state, choices = "unavailable", ()
+    if status in ("ready", "empty"):
+        state, choices = cc_official.discover(conn, refresh=refresh)
+    channel["official"] = {"status":state, "count":len(choices)}
+    # Only reserved Stack names are independently callable over HTTP on an official default route.
+    admitted = [r for r in routes if cc_profiles.published_stack("codex", [r])]
+    admitted.extend(_route(conn, model, "official", "ChatGPT Official · Codex") for model in choices)
+    return ("ready" if admitted else "empty" if status == "ready" else status), admitted
+
+
+def discover(connection, *, timeout=3.0, selected=None, refresh=False):
     result = Catalogue()
     if connection is None:
         return result
     wanted = _selected_profile(selected) if selected else None
     for conn in (connection, *connection.peers):
         if wanted is None or conn.profile == wanted:
-            _collect(result, conn, timeout)
+            _collect(result, conn, timeout, refresh)
     if result.routes:
         result.status = "ready"
     return result
@@ -195,6 +210,14 @@ def stream_compatible(route, body, handler):
 
     conn = route.connection
     try:
+        if route.protocol == "official":
+            from . import cc_official
+            reply = provider_hub._ModelReply(route.row["id"], send)
+            cc_official.stream(route, body, reply, handler._socket_closed)
+            telemetry.record_gateway_round(host="cc_switch", model=route.row["id"],
+                input_tokens=reply.usage.get("input_tokens"), output_tokens=reply.usage.get("output_tokens"),
+                cache_read_tokens=0, thinking="", tool_count=0, stream_mode="live")
+            return
         path, headers, payload = _request(route, body)
         headers.update({"Content-Type":"application/json","Accept":"text/event-stream, application/json","Connection":"close"})
         with closing(HTTPConnection(conn.host, conn.port, timeout=10)) as client:

@@ -78,6 +78,37 @@ export function emptyCatalogReason(snap) {
   return snap.localProxyIssues.filter(issue=>typeof issue==="string" && issue.trim()).join(" ");
 }
 
+export const OFFICIAL_LABEL="Codex 默认 · ChatGPT Official";
+export const OFFICIAL_LIMIT="沿用本机 Codex 的全局指令。仅文本，不支持调用工具和附件。";
+const officialActions=new Map([
+  ["login_required","请在运行 CC Switch 的电脑上登录 Codex，选择 ChatGPT 账号。"],
+  ["route_mismatch","请在 CC Switch 检查 Codex 聚合模式的默认路由和代理端口。"],
+  ["unavailable","请检查运行 CC Switch 的电脑能否启动 Codex CLI。"],
+  ["unsupported","请检查 Codex CLI 版本是否支持模型目录。"],
+  ["no_models","当前账户没有返回可用模型，请检查模型权限。"],
+]);
+
+export function codexOfficial(snap) {
+  if (snap?.catalogOnly || !["ready","empty"].includes(snap?.localProxyStatus) || !Array.isArray(snap.localProxyChannels)) return null;
+  return snap.localProxyChannels.find(row=>row?.profile==="codex")?.official;
+}
+
+export function isOfficialModel(row) {
+  return row?.id?.startsWith("ccs-via-official--");
+}
+
+export function officialName(row) {
+  return row.label?.replace(/ · ChatGPT Official(?: · Codex)?$/,"") || row.id.slice("ccs-via-official--".length);
+}
+
+export function OfficialStatus({official}) {
+  if (!official) return null;
+  const ready=official.status==="ready" && Number.isSafeInteger(official.count) && official.count>0;
+  const detail=ready ? official.count+" 个模型 · "+OFFICIAL_LIMIT : officialActions.get(official.status) || "请重新检测模型目录。";
+  return h("div",{role:"status",className:"sciauto-provider-banner"},
+    h("span",null,h("strong",null,OFFICIAL_LABEL)," · ",detail));
+}
+
 export function missingAggregate(snap,items) {
   if (!proxyReady(snap) || !snap.localProxyModels?.length) return false;
   const ids=new Set(items.map(row=>row.id));
@@ -183,6 +214,8 @@ export function compactModelId(id) {
 }
 
 function proxyOption(model) {
+  if (isOfficialModel(model))
+    return h("option",{key:model.id,value:model.id},officialName(model)+" · ChatGPT Official");
   const id=compactModelId(model.id);
   const label=model.label && model.label!==model.id ? model.label+" · "+id : id;
   return h("option",{key:model.id,value:model.id},label);
@@ -278,7 +311,9 @@ function channelText({label,status,count}) {
 }
 
 function ChannelSummary({snap}) {
-  const channels=Array.isArray(snap.localProxyChannels) ? snap.localProxyChannels : [];
+  const official=codexOfficial(snap);
+  const channels=!aggregationRequired(snap) && Array.isArray(snap.localProxyChannels)
+    ? snap.localProxyChannels.filter(row=>!official || row.profile!=="codex" || row.count!==official.count) : [];
   const manual=snap.customBaseUrl || snap.customKeyMasked;
   const details=new Set(channels.map(channelText));
   const reason=emptyCatalogReason(snap);
@@ -287,6 +322,7 @@ function ChannelSummary({snap}) {
     channels.length>0 && h("div",{className:"flex flex-wrap items-center gap-2"},
       channels.map(row=>h("span",{key:row.profile,className:"sciauto-provider-chip"+(row.status==="ready"?" is-ok":"")},
         channelText(row)))),
+    h(OfficialStatus,{official}),
     reason ? h("div",{role:"alert",className:"sciauto-provider-banner is-error"},reason)
       : issues.length>0 && h("div",{className:"sciauto-provider-subline"},issues.join("，")),
     isManual(snap) && h("div",{className:"sciauto-provider-subline"},manual
@@ -295,11 +331,13 @@ function ChannelSummary({snap}) {
 }
 
 function ProxyHint({data,canEdit,editing,hint,...setup}) {
-  if (canEdit && setup.status==="ready")
+  const official=canEdit && codexOfficial(setup.snap);
+  if (canEdit && !official && setup.status==="ready")
     return h("div",{className:"sciauto-provider-subline"},setup.snap.localProxyIssues?.length
       ? "请检查聚合模式中提示异常的渠道，再点「检测并同步」。"
       : "只显示 CC Switch 聚合模式发布的模型。缺少模型时请启用对应渠道，再点「检测并同步」。");
-  if (canEdit && emptyCatalogReason(setup.snap)) hint="处理后点「检测并同步」重新读取目录。";
+  if (canEdit && (emptyCatalogReason(setup.snap) || (official && official.status!=="ready")))
+    hint="处理后点「检测并同步」重新读取目录。";
   if (canEdit && !data.hostPairActive && !data.hostGateway && !editing &&
       ["not_found","unreachable","not_checked","empty","aggregation_required","inactive"].includes(setup.status))
     return h(ProxySetup,{...setup,hint});
@@ -337,9 +375,11 @@ export function LocalProxyCard({data,loading,failed,busy,writable,items,refresh,
   React.useEffect(()=>{
     if (!data || inspected.current || locked) return;
     inspected.current=true;
-    if (canEdit && !data.hostPairNotice && count && models?.length===0)
+    const official=codexOfficial(snap);
+    const missingDefault=official?.status==="ready" && official.count>models?.filter(isOfficialModel).length;
+    if (canEdit && !data.hostPairNotice && count && (models?.length===0 || missingDefault))
       initialSync?.();
-  },[data,locked,canEdit,count,models,initialSync]);
+  },[data,locked,canEdit,count,models,snap,initialSync]);
   return h("section",{"data-ccswitch-gateway-card":"true",className:"sciauto-provider-section"},
     h(ProxyHeader,{live,label,count,matched:models?.length,canEdit,editing,toggle:()=>setExpanded(!editing),busy:locked,refresh,loading,writable,catalogOnly:snap.catalogOnly,retry:live && writable && retrySync}),
     h(ProxyConnection,{data,canEdit,editing,hint,status,snap,busy:locked,refresh,save,failed}),

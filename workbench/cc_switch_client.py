@@ -59,6 +59,7 @@ class CCSwitchConnection:
     unknown_profiles: bool = False
     provider: str = field(default="", repr=False)
     explicit_key: bool = False
+    official_home: Path | None = field(default=None, repr=False)
 
     @property
     def binding(self):
@@ -312,7 +313,10 @@ def empty_catalogue_issues(home, connection, channels):
         missing, official = summary
         if missing:
             yield (f"{label} 聚合名单中有 {missing} 个成员未匹配到当前供应商。"
-                   f"请在 CC Switch 的 {label} 聚合页核对名单，重新添加有效供应商并发布模型。")
+                   f"请在 CC Switch 的 {label} 聚合页核对名单，重新添加有效供应商并发布模型。"
+                   + ("附加成员与默认官方渠道分别检测。" if official else ""))
+        if official and any(row.get("official") for row in channels if row["profile"] == conn.profile):
+            continue
         if official:
             yield ("Codex 默认渠道为官方账号，代理没有返回模型。官方目录可能仅对已登录的 Codex 客户端开放。"
                    "SCIAuto 不读取登录令牌，请检查是否有可独立发布模型的聚合成员。")
@@ -333,24 +337,29 @@ def _discovered_proxy(home: Path, apps=None) -> CCSwitchConnection:
         if not has_state:
             return replace(disabled, mode="proxy", unknown_profiles=True)
         endpoints = [(name, DEFAULT_CC_SWITCH_PORT) for name in cc_profiles.LABELS if name in active]
-    sources = [_connection_for_app(app, port, active.get(app, {"mode":"proxy"}))
+    sources = [_connection_for_app(app, port, active.get(app, {"mode":"proxy"}), home)
                for app, port in endpoints if app in (active or cc_profiles.LABELS)]
     if not sources:
         return disabled
     return replace(sources[0], peers=tuple(sources[1:]))
 
 
-def _connection_for_app(app: str, port: int, cfg: dict) -> CCSwitchConnection:
+def _connection_for_app(app: str, port: int, cfg: dict, home=None) -> CCSwitchConnection:
     stack = cfg.get("stack") if isinstance(cfg.get("stack"), dict) else {}
     members = stack.get("members")
     members = members if isinstance(members, list) else []
-    return CCSwitchConnection(
+    conn = CCSwitchConnection(
         host=DEFAULT_CC_SWITCH_HOST, port=port, api_key=_app_contract(cfg),
         app_type=app, mode=str(cfg.get("mode") or "direct"),
         provider=cfg.get("proxy_route") if isinstance(cfg.get("proxy_route"), str) else "",
         stack_enabled=stack.get("enabled") is True,
         stack_members=tuple(m for m in members if isinstance(m, str) and m),
     )
+    if app == "codex" and home and conn.stack_enabled and conn.provider:
+        summary = _stack_summary(home, conn)
+        if summary and summary[1]:
+            return replace(conn, official_home=home)
+    return conn
 
 
 def _target_profiles(discovered, custom_url):
