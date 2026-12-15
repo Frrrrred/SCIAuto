@@ -243,3 +243,67 @@ test("leaving aggregation hides previously published choices but leaves independ
   for (const row of older) assert.ok(!ui.find("data-model-choice",row.id));
   assert.ok(ui.find("data-model-choice","direct"));
 });
+
+test("opening settings fills a missing session once and never chooses a model automatically",async t=>{
+  const ui=mount(t),calls=[];
+  const request=async(api,{op})=>{calls.push(op);return ready;};
+  const show=catalogItems=>ui.root.render(h(Manager,{projectId:"p",request,catalogItems,
+    onCatalogChanged:()=>{calls.push("sync");show(items);return true;},onQuickSelectModel:id=>calls.push(id)}));
+  show([items[1]]);await tick();await tick();
+  assert.deepEqual(calls,["status","sync"]);
+  assert.ok(ui.find("data-ccswitch-use","true"));
+  assert.doesNotMatch(ui.box.textContent,/未同步|没有匹配的模型/);
+  show(items.slice());await tick();
+  assert.deepEqual(calls,["status","sync"]);
+});
+
+test("an empty versioned session remains visibly unmatched after one sync and cannot trigger a refresh loop",async t=>{
+  const ui=mount(t),calls=[];
+  const request=async(api,{op})=>{calls.push(op);return ready;};
+  const show=()=>ui.root.render(h(Manager,{projectId:"p",request,catalogItems:[],
+    onCatalogChanged:()=>{calls.push("sync");if(calls.length<4)show();return true;},onQuickSelectModel:id=>calls.push(id)}));
+  show();await tick();await tick();
+  assert.deepEqual(calls,["status","sync"]);
+  assert.match(ui.box.textContent,/没有匹配的模型.*检测并同步/);
+  assert.ok(!ui.find("data-ccswitch-use","true"));
+  assert.ok(!ui.find("data-provider-banner","ok"));
+  await click(ui.find("data-toggle-ccswitch-override","true"));
+  await click(ui.find("data-ccswitch-action","save"));
+  assert.ok(!ui.find("data-provider-banner","ok"));
+  assert.deepEqual(calls,["status","sync","configure_ccswitch","sync"]);
+});
+
+test("partial settings catalogs explain the discrepancy but keep matching selections usable",async t=>{
+  const ui=await manager(t,()=>status("ready",[items[0],{id:"new",label:"Private"}]));
+  assert.match(ui.box.textContent,/当前会话.*1.*检测并同步/);
+  assert.doesNotMatch(ui.box.textContent,/Private/);
+  await click(ui.find("data-ccswitch-use","true"));
+  assert.equal(ui.calls.at(-1),"proxy");
+});
+
+test("a previously synchronized session cannot claim a successful save after its new catalog turns empty",async t=>{
+  const ui=mount(t),calls=[];
+  const request=async(api,{op})=>{calls.push(op);return ready;};
+  const show=rows=>ui.root.render(h(Manager,{projectId:"p",request,catalogItems:rows,
+    onCatalogChanged:()=>{calls.push("sync");show([]);return true;},onQuickSelectModel:id=>calls.push(id)}));
+  show(items);await tick();await tick();
+  await click(ui.find("data-toggle-ccswitch-override","true"));
+  await click(ui.find("data-ccswitch-action","save"));
+  assert.deepEqual(calls,["status","configure_ccswitch","sync"]);
+  assert.ok(!ui.find("data-provider-banner","ok"));
+  assert.match(ui.box.textContent,/没有匹配的模型/);
+  assert.doesNotMatch(ui.find("role","status").attrs.class || "",/is-ok/);
+});
+
+test("Docker settings sync the active host catalog once without selecting a model",async t=>{
+  for (const readOnly of [false,true]) {
+    const ui=mount(t),calls=[];
+    const response={...offline,hostPairActive:true,hostPairReadOnly:readOnly,hostGateway:ready.gateway};
+    const request=async(api,{op})=>{calls.push(op);return response;};
+    const show=catalogItems=>ui.root.render(h(Manager,{projectId:"p",request,catalogItems,
+      onCatalogChanged:()=>{calls.push("sync");show(items);return true;},onQuickSelectModel:id=>calls.push(id)}));
+    show([]);await tick();await tick();
+    assert.deepEqual(calls,readOnly?["status"]:["status","sync"]);
+    assert.equal(Boolean(ui.find("data-ccswitch-use","true")),!readOnly);
+  }
+});

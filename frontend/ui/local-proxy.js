@@ -8,6 +8,7 @@ export const PROXY_KEYWORDS = [PROXY_NAME, "CCSwitch", "CC-Switch", "本机代�
 
 const messages = {
   aggregation_required: ["需开启聚合模式", "请在 CC Switch 开启聚合模式并启动本地代理，再点「检测并同步」。"],
+  inactive: ["未找到代理端口", "已检测到聚合配置。请在 CC Switch 启动本地代理，核对监听端口，再点「检测并同步」。"],
   disabled: ["已停用", "确认代理地址后保存，即可重新启用本机代理。"],
   not_found: ["未检测到", "请在 CC Switch 开启聚合模式并启动本地代理。端口可在「连接设置」中填写。"],
   unreachable: ["无法连接", "请检查聚合模式的本地代理是否已启动，端口是否一致。"],
@@ -36,6 +37,7 @@ export function proxyView(data) {
 // Older paired hosts may still report non-aggregate modes.
 function proxyStatus(snap) {
   const status=snap?.localProxyStatus;
+  if (status==="inactive" && snap.localProxyDetected && !snap.localProxyProfiles) return "inactive";
   return ["direct","inactive","manual"].includes(status) ? "aggregation_required" : status;
 }
 
@@ -71,7 +73,12 @@ async function readGateway(request,project,live) {
   return data;
 }
 
-function missingAggregate(snap,items) {
+export function emptyCatalogReason(snap) {
+  if (snap?.catalogOnly || snap?.localProxyStatus!=="empty" || !Array.isArray(snap.localProxyIssues)) return "";
+  return snap.localProxyIssues.filter(issue=>typeof issue==="string" && issue.trim()).join(" ");
+}
+
+export function missingAggregate(snap,items) {
   if (!proxyReady(snap) || !snap.localProxyModels?.length) return false;
   const ids=new Set(items.map(row=>row.id));
   return snap.localProxyModels.some(row=>!row.manual && !ids.has(row.id));
@@ -91,7 +98,7 @@ async function inspectPicker({request,projectId,onReloadModels,suppliedGateway,i
     if (await onReloadModels?.()===false) throw Error();
     return {data};
   } catch {
-    return {problem:"模型列表未同步，请重新检测。",syncFailed:true};
+    return {data,problem:"模型列表未同步，请重新检测。",syncFailed:true};
   }
 }
 
@@ -181,15 +188,17 @@ function proxyOption(model) {
   return h("option",{key:model.id,value:model.id},label);
 }
 
-function ProxyChoice({models,busy,choose,catalogOnly}) {
+function ProxyChoice({models,busy,choose,catalogOnly,count}) {
   const [id,setId] = React.useState("");
   const [query,setQuery] = React.useState("");
   if (!models.length) return h("div",{className:"sciauto-provider-subline"},
-    "当前会话没有匹配的模型，请同步目录或检查模型授权。");
+    "当前会话没有匹配的模型。请点「检测并同步」或检查模型授权。");
   const q=models.length>1 && query.trim().toLowerCase();
   const matches=q ? models.filter(m=>[m.id,m.label].some(v=>String(v||"").toLowerCase().includes(q))) : models;
   const selected=matches.find(m=>m.id===id) || matches[0];
   return h(React.Fragment,null,
+    models.length<count && h("div",{role:"status",className:"sciauto-provider-subline"},
+      "当前会话仅匹配 "+models.length+" 个模型。请点「检测并同步」或检查模型授权。"),
     models.length>1 && h("label",{className:"sciauto-provider-field"},
       h("input",{type:"search","aria-label":catalogOnly?"搜索宿主机授权模型":"搜索代理模型",
         placeholder:"搜索模型名称或 ID",value:query,disabled:busy,onInput:e=>setQuery(e.target.value)})),
@@ -212,12 +221,14 @@ function statusOf(data, snap, failed) {
   return [status,label,hint];
 }
 
-function ProxyHeader({live,label,count,canEdit,editing,toggle,busy,refresh,loading,writable,catalogOnly,retry}) {
-  const status = retry ? "待同步" : live && count ? "共 "+count+" 个模型" : label;
+function ProxyHeader({live,label,count,matched,canEdit,editing,toggle,busy,refresh,loading,writable,catalogOnly,retry}) {
+  const partial = matched<count;
+  const status = retry ? "待同步" : partial ? "目录 "+count+" 个 · 会话匹配 "+matched+" 个" :
+    live && count ? "共 "+count+" 个模型" : label;
   return h("div",{className:"sciauto-provider-section-head"},
     h("div",{className:"flex flex-wrap items-center gap-2"},
       h("strong",null,catalogOnly?HOST_CATALOG_NAME:PROXY_NAME),
-      h("span",{role:"status",className:"sciauto-provider-chip"+(live && !retry?" is-ok":"")},status)),
+      h("span",{role:"status",className:"sciauto-provider-chip"+(live && !retry && !partial?" is-ok":"")},status)),
     h("div",{className:"sciauto-provider-actions"},
       canEdit && h("button",{type:"button","data-toggle-ccswitch-override":"true","aria-expanded":editing,
         disabled:busy,onClick:toggle,className:"sciauto-provider-ghost-btn"},editing?"收起设置":"连接设置"),
@@ -229,7 +240,7 @@ function ProxyHeader({live,label,count,canEdit,editing,toggle,busy,refresh,loadi
 }
 
 function ProxyAddress({snap,host}) {
-  if (!isManual(snap) && ["aggregation_required","not_found"].includes(proxyStatus(snap))) return null;
+  if (!isManual(snap) && ["aggregation_required","inactive","not_found"].includes(proxyStatus(snap))) return null;
   const endpoint = snap.localProxyUrl || snap.customBaseUrl || (snap.listenPort ? "127.0.0.1:"+snap.listenPort : "");
   if (!endpoint) return null;
   return h("div",{className:"sciauto-provider-subline"},
@@ -238,7 +249,7 @@ function ProxyAddress({snap,host}) {
       keyProfiles[snap.apiKeyProfile] ? keyProfiles[snap.apiKeyProfile]+" · " : "",snap.customKeyMasked));
 }
 
-function ProxySetup({snap,status,busy,refresh}) {
+function ProxySetup({snap,status,busy,refresh,hint}) {
   React.useLayoutEffect(()=>{
     const target=globalThis.window;
     if (busy || !target?.addEventListener) return;
@@ -252,7 +263,7 @@ function ProxySetup({snap,status,busy,refresh}) {
       href:"https://github.com/farion1231/cc-switch/releases/latest",target:"_blank",rel:"noopener noreferrer"},
       "官方下载 CC Switch ↗"),
     h("span",{className:"sciauto-provider-subline"},
-      status==="empty" ? messages.empty[1] :
+      ["empty","inactive"].includes(status) ? hint :
         "在 CC Switch 开启聚合模式并启动本地代理，返回此页会自动检测。也可点「检测并同步」。"));
 }
 
@@ -270,12 +281,14 @@ function ChannelSummary({snap}) {
   const channels=Array.isArray(snap.localProxyChannels) ? snap.localProxyChannels : [];
   const manual=snap.customBaseUrl || snap.customKeyMasked;
   const details=new Set(channels.map(channelText));
-  const issues=(snap.localProxyIssues || []).filter(issue=>!details.has(issue));
+  const reason=emptyCatalogReason(snap);
+  const issues=Array.isArray(snap.localProxyIssues) ? snap.localProxyIssues.filter(issue=>!details.has(issue)) : [];
   return h(React.Fragment,null,
     channels.length>0 && h("div",{className:"flex flex-wrap items-center gap-2"},
       channels.map(row=>h("span",{key:row.profile,className:"sciauto-provider-chip"+(row.status==="ready"?" is-ok":"")},
         channelText(row)))),
-    issues.length>0 && h("div",{className:"sciauto-provider-subline"},issues.join("，")),
+    reason ? h("div",{role:"alert",className:"sciauto-provider-banner is-error"},reason)
+      : issues.length>0 && h("div",{className:"sciauto-provider-subline"},issues.join("，")),
     isManual(snap) && h("div",{className:"sciauto-provider-subline"},manual
       ? "已手动设置代理。如需恢复自动检测，请打开「连接设置」。"
       : "正在使用环境变量指定的代理，请核对地址和密钥。"));
@@ -286,9 +299,10 @@ function ProxyHint({data,canEdit,editing,hint,...setup}) {
     return h("div",{className:"sciauto-provider-subline"},setup.snap.localProxyIssues?.length
       ? "请检查聚合模式中提示异常的渠道，再点「检测并同步」。"
       : "只显示 CC Switch 聚合模式发布的模型。缺少模型时请启用对应渠道，再点「检测并同步」。");
+  if (canEdit && emptyCatalogReason(setup.snap)) hint="处理后点「检测并同步」重新读取目录。";
   if (canEdit && !data.hostPairActive && !data.hostGateway && !editing &&
-      ["not_found","unreachable","not_checked","empty","aggregation_required"].includes(setup.status))
-    return h(ProxySetup,setup);
+      ["not_found","unreachable","not_checked","empty","aggregation_required","inactive"].includes(setup.status))
+    return h(ProxySetup,{...setup,hint});
   return hint && h("div",{className:"sciauto-provider-subline"},hint);
 }
 
@@ -312,13 +326,22 @@ function proxyOptions(data,items,writable,failed,choose) {
   return {snap,status,live,label,hint,canEdit,models,count:ids.size};
 }
 
-export function LocalProxyCard({data,loading,failed,busy,writable,items,refresh,save,choose,retrySync}) {
+export function LocalProxyCard({data,loading,failed,busy,writable,items,refresh,save,choose,retrySync,initialSync}) {
   const [expanded,setExpanded] = React.useState(null);
   const {snap,status,live,label,hint,canEdit,models,count} = proxyOptions(data,items,writable,failed,choose);
   const editing = expanded ?? ["auth_required","invalid_url","disabled"].includes(status);
   const locked = busy || loading;
+  // Only the first editable local or paired snapshot can initiate a sync. A session may intentionally
+  // authorize fewer models than the proxy, so never poll it until the sets match.
+  const inspected=React.useRef(false);
+  React.useEffect(()=>{
+    if (!data || inspected.current || locked) return;
+    inspected.current=true;
+    if (canEdit && !data.hostPairNotice && count && models?.length===0)
+      initialSync?.();
+  },[data,locked,canEdit,count,models,initialSync]);
   return h("section",{"data-ccswitch-gateway-card":"true",className:"sciauto-provider-section"},
-    h(ProxyHeader,{live,label,count,canEdit,editing,toggle:()=>setExpanded(!editing),busy:locked,refresh,loading,writable,catalogOnly:snap.catalogOnly,retry:live && writable && retrySync}),
+    h(ProxyHeader,{live,label,count,matched:models?.length,canEdit,editing,toggle:()=>setExpanded(!editing),busy:locked,refresh,loading,writable,catalogOnly:snap.catalogOnly,retry:live && writable && retrySync}),
     h(ProxyConnection,{data,canEdit,editing,hint,status,snap,busy:locked,refresh,save,failed}),
-    models && !retrySync && h(ProxyChoice,{models,busy:locked,choose,catalogOnly:snap.catalogOnly}));
+    models && !retrySync && h(ProxyChoice,{models,count,busy:locked,choose,catalogOnly:snap.catalogOnly}));
 }

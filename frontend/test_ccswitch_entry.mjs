@@ -585,3 +585,42 @@ test("the active stack does not promise failover",async t=>{
   assert.match(ui.box.textContent,/聚合模式/);
   assert.doesNotMatch(ui.box.textContent,/多渠道容灾/);
 });
+
+test("a published but empty Codex catalog shows the backend explanation and never implies a successful save or setup",async t=>{
+  const reason="Codex · 聚合模式已开启，但本地目录返回 0 个模型。请检查已加入的渠道。";
+  const data=status({localProxyStatus:"empty",localProxyDetected:true,stackEnabled:true,localProxyModels:[],
+    localProxyChannels:[{profile:"codex",label:"Codex",status:"empty",count:0}],localProxyIssues:[reason]});
+  const ui=await panel(t,data);
+  const verify=()=>{
+    assert.equal(ui.find("role","alert")?.textContent,reason);
+    assert.equal(ui.card().textContent.split(reason).length,2);
+    assert.doesNotMatch(ui.card().textContent,/需开启聚合|开启聚合模式|配置渠道和模型|已保存|已读取目录/);
+    assert.ok(!ui.find("data-ccswitch-download","true"));
+    assert.ok(!ui.find("data-ccswitch-use","true"));
+    assert.ok(!ui.find("data-provider-banner","ok"));
+  };
+  verify();
+  await click(ui.find("data-provider-refresh-live","true"));
+  verify();
+  await click(ui.find("data-toggle-ccswitch-override","true"));
+  await click(ui.find("data-ccswitch-action","save"));
+  verify();
+  const view=mount(t);
+  view.root.render(h(StudioModelPicker,{items:[],request:async()=>data,onManageModels:()=>{}}));
+  await click(view.find("data-composer-model-trigger","true"));
+  assert.equal(view.find("role","alert")?.textContent,reason);
+  assert.ok(view.find("data-ccswitch-online","false"));
+  assert.doesNotMatch(view.box.textContent,/开启聚合模式|接入 CC Switch 聚合模式/);
+});
+
+test("an active aggregate profile without a listener prompts a port check, including after window focus",async t=>{
+  const focus=activateWindow(t);
+  const inactive=status({localProxyDetected:true,localProxyStatus:"inactive",localProxyModels:[],listenPort:15721});
+  const ui=await panel(t,null,{reply:p=>p.op==="status"?inactive:status(ready)});
+  assert.match(ui.card().textContent,/代理.*端口/);
+  assert.doesNotMatch(ui.card().textContent,/开启聚合模式|官方下载|15721/);
+  assert.ok(!ui.find("data-ccswitch-use","true"));
+  focus();await tick();await tick();
+  assert.deepEqual(ui.events.map(e=>e[1] || e[0]),["status","status_live","refresh"]);
+  assert.ok(ui.find("data-ccswitch-use","true"));
+});

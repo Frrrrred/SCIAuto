@@ -2,7 +2,7 @@
 // Effort Reconciler, and Self-Contained Multi-Protocol Model Gateway & Budget Ledger Settings Hub.
 import * as jsxRt from "./sciauto-jsx-runtime.js";
 import * as iconsMod from "./sciauto-icons.js";
-import { LocalProxyCard, PROXY_NAME, PROXY_KEYWORDS, HOST_CATALOG_NAME, compactModelId, proxyProblem, proxyReady, proxyView, usePickerGateway, aggregationRequired, sessionModels } from "./local-proxy.js";
+import { LocalProxyCard, PROXY_NAME, PROXY_KEYWORDS, HOST_CATALOG_NAME, compactModelId, proxyProblem, proxyReady, proxyView, usePickerGateway, aggregationRequired, sessionModels, emptyCatalogReason, missingAggregate } from "./local-proxy.js";
 
 const React = jsxRt.n(),
   h = React.createElement;
@@ -606,7 +606,7 @@ function ProviderSettings({
         snap=proxyView(data);
       }
       if (!aggregationRequired(snap)) await syncProxy();
-      if (proxyReady(snap)) setBanner({tone:"ok",text:args.reset?"已恢复自动检测。":"已保存连接设置。"});
+      if (proxyReady(snap)) setBanner({tone:"ok",proxySaved:true,text:args.reset?"已恢复自动检测。":"已保存连接设置。"});
     } catch (error) {
       setBanner({tone:"error",text:saved?"连接设置已保存，当前会话的模型列表未同步。":proxySaveError(error?.code)});
     } finally { finishOperation(); }
@@ -806,7 +806,7 @@ function ProviderSettings({
       "data-ccswitch-unified-settings": "true",
       className: "sciauto-provider-manager",
     },
-    banner &&
+    banner && (!banner.proxySaved || (proxyRunning && !missingAggregate(gwSnap,catalogItems || []))) &&
       h(
         "div",
         {
@@ -840,7 +840,7 @@ function ProviderSettings({
         onClick:()=>loadStatus(false)},"重新读取")),
 
     h(LocalProxyCard,{data:statusData,loading,failed:loadError,busy:!!busyKey,writable,
-      retrySync:syncNeeded && retrySync,
+      retrySync:syncNeeded && retrySync,initialSync:onCatalogChanged && retrySync,
       items:catalogItems || [],refresh:refreshProxy,save:saveProxy,choose:onQuickSelectModel && useModel}),
 
     h("details",{className:"sciauto-provider-usage",onToggle:e=>setShowUsage(e.currentTarget.open)},
@@ -1617,7 +1617,8 @@ export function StudioModelPicker({
   const popoverRef = React.useRef(null);
   const searchRef = React.useRef(null);
 
-  const safeItems = sessionModels(items,proxyView(liveProviderSnap) || suppliedGateway,suppliedGateway);
+  const snapshot=proxyView(liveProviderSnap) || suppliedGateway;
+  const safeItems = sessionModels(items,snapshot,suppliedGateway);
   const activeItem = safeItems.find((m) => m.id === activeModelId) || null;
   const displayLabel = activeModelId
     ? activeItem?.label || activeLabel || activeModelId
@@ -1708,7 +1709,8 @@ export function StudioModelPicker({
     }
   };
 
-  const effectiveGateway = !problem && !refreshing && (proxyView(liveProviderSnap) || suppliedGateway);
+  const emptyReason=!refreshing && writable && !liveProviderSnap?.hostPairReadOnly && emptyCatalogReason(snapshot);
+  const effectiveGateway = !problem && !refreshing && snapshot;
   const selectableProxy = proxyReady(effectiveGateway);
   const disconnected = problem || (effectiveGateway && !selectableProxy && proxyProblem(effectiveGateway,safeItems.length));
   const choicesLocked = Boolean(disabled || !writable || refreshing || syncFailed);
@@ -1760,6 +1762,7 @@ export function StudioModelPicker({
         style: panelStyle || undefined,
         className: `sciauto-studio-model-popover ${panelStyle ? "is-portaled" : ""}`.trim(),
       },
+      emptyReason && h("div",{role:"alert",className:"sciauto-provider-banner is-error"},emptyReason),
       problem && h("div",{role:"alert",className:"sciauto-provider-banner is-error"},problem),
       refreshing && h("div",{role:"status",className:"sciauto-ccs-summary-bar"},"检测中…"),
       effectiveGateway &&
@@ -1896,7 +1899,7 @@ export function StudioModelPicker({
               "div",
               { "data-model-picker-empty": "true", className: "sciauto-studio-model-empty" },
               safeItems.length === 0
-                ? "还没有可用模型。点击下方「管理模型」接入 "+PROXY_NAME+" 聚合模式或添加直连渠道。"
+                ? "还没有可用模型。点击下方「管理模型」检查模型目录或添加直连渠道。"
                 : "没有匹配的模型名称或渠道。",
             ),
       ),

@@ -91,7 +91,7 @@ def _read_json_safe(path: Path, max_bytes: int = 2 * 1024 * 1024) -> Any:
     try:
         if not path.is_file() or path.stat().st_size > max_bytes:
             return None
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, UnicodeError):
         return None
 
@@ -277,6 +277,47 @@ def live_apps(home: Path) -> dict:
         return {}
     # A malformed app must not trigger legacy discovery of unrelated ports.
     return {k: v if isinstance(v, dict) else {} for k, v in apps.items()}
+
+
+def _stack_summary(home: Path, conn: CCSwitchConnection):
+    """Only count current app memberships. Never consult private account or model caches."""
+    path = home / "cc-switch.db"
+    if not path.is_file():
+        return None
+    try:
+        with _open_ro_sqlite(path) as db:
+            columns = _table_columns(db, "providers")
+            category = "category" if "category" in columns else "NULL"
+            rows = db.execute(f"SELECT id,{category} FROM providers WHERE app_type=?", (conn.profile,))
+            providers = {row[0]:row[1] for row in rows}
+    except (OSError, sqlite3.DatabaseError):
+        return None
+    missing = len(set(conn.stack_members).difference(providers))
+    official = conn.profile == "codex" and providers.get(conn.provider) == "official"
+    return missing, official
+
+
+def empty_catalogue_issues(home, connection, channels):
+    """Explain an empty live response without admitting inferred or unbound models."""
+    if not connection:
+        return
+    empty = {row["profile"] for row in channels if row["status"] == "empty"}
+    for conn in (connection, *connection.peers):
+        if not conn.stack_enabled or conn.profile not in empty:
+            continue
+        label = cc_profiles.LABELS[conn.profile]
+        summary = _stack_summary(home, conn)
+        if summary is None:
+            continue
+        missing, official = summary
+        if missing:
+            yield (f"{label} 聚合名单中有 {missing} 个成员未匹配到当前供应商。"
+                   f"请在 CC Switch 的 {label} 聚合页核对名单，重新添加有效供应商并发布模型。")
+        if official:
+            yield ("Codex 默认渠道为官方账号，代理没有返回模型。官方目录可能仅对已登录的 Codex 客户端开放。"
+                   "SCIAuto 不读取登录令牌，请检查是否有可独立发布模型的聚合成员。")
+        elif not missing:
+            yield f"{label} 聚合已开启，代理未返回可用模型。请检查成员的模型发布设置，保存后重新检测。"
 
 
 def _discovered_proxy(home: Path, apps=None) -> CCSwitchConnection:

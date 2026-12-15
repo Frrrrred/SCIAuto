@@ -1338,6 +1338,7 @@ class ProviderHub:
             status, rows = catalogue.status if enabled else "disabled", catalogue.rows
             issues = catalogue.issues
             channels = catalogue.channels
+            issues.extend(cc_switch_client.empty_catalogue_issues(home, conn, channels))
         except ValueError:
             url, status, rows, conn = "", "invalid_url", [], None
         snapshot = cc_switch_client.traffic_snapshot(home, conn, apps=apps)

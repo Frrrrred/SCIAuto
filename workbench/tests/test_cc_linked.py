@@ -107,3 +107,55 @@ class AggregateOnly(fixture.AggregationFixture):
         self.assertEqual(self.hub.gateway_status()["localProxyStatus"], "aggregation_required")
         self.assertFalse(self.choices())
         self.assertFalse(self.proxy.reads)
+
+    def test_empty_official_codex_and_orphaned_members_report_the_cause_not_cached_choices(self):
+        from workbench.host_pair import paired_catalogue_view
+        self.apps = {"codex":{"mode":"proxy","proxy_route":"current-official",
+                             "stack":{"enabled":True,"members":["old-alpha","old-beta"]}}}
+        self.save()
+        self.proxy.catalogues["codex"] = {"models":[]}
+        with closing(sqlite3.connect(self.home/"cc-switch.db")) as db, db:
+            db.execute("CREATE TABLE providers (id,app_type,category,settings_config)")
+            db.executemany("INSERT INTO providers VALUES (?,?,?,?)",[
+                ("current-official","codex","official","private-never-show"),
+                ("old-alpha","claude","custom","private-never-show")])
+        cache = self.home / "codex-official-models.json"
+        cache.write_text(json.dumps({"private-account":{"models":[{"slug":"cached-only"}]}}))
+        view = self.hub.gateway_status()
+        self.assertEqual(view["localProxyStatus"],"empty")
+        reason = " ".join(view["localProxyIssues"])
+        self.assertIn("Codex",reason)
+        self.assertIn("2 个",reason)
+        self.assertIn("官方",reason)
+        self.assertIn("重新添加",reason)
+        self.assertNotRegex(json.dumps(view),"private-|old-alpha|old-beta|current-official|cached-only")
+        self.assertFalse(self.choices())
+        self.assertFalse(self.proxy.sent)
+        self.assertEqual(paired_catalogue_view(view, {"*"})["localProxyIssues"], view["localProxyIssues"])
+        self.assertNotIn("localProxyIssues", paired_catalogue_view(view, {"allowed-only"}))
+        with closing(sqlite3.connect(self.home/"cc-switch.db")) as db, db:
+            db.execute("INSERT INTO providers VALUES ('old-alpha','codex','custom','private-never-show')")
+        self.proxy.catalogues["codex"] = {"models":[{"slug":self.codex}]}
+        restored = self.hub.gateway_status()
+        self.assertEqual(restored["localProxyStatus"], "ready")
+        self.assertFalse(restored["localProxyIssues"])
+        self.assertEqual(self.send(self.choices()[0])[1]["model"],self.codex)
+
+    def test_active_member_with_empty_catalog_is_not_misreported_as_deleted(self):
+        self.apps = {"codex":{"mode":"proxy","proxy_route":"default",
+                             "stack":{"enabled":True,"members":["existing"]}}}
+        self.save()
+        with closing(sqlite3.connect(self.home/"cc-switch.db")) as db, db:
+            db.execute("CREATE TABLE providers (id,app_type,category)")
+            db.execute("INSERT INTO providers VALUES ('existing','codex','custom')")
+        self.proxy.catalogues["codex"] = {"models":[]}
+        view = self.hub.gateway_status()
+        self.assertEqual(view["localProxyStatus"],"empty")
+        self.assertIn("发布"," ".join(view["localProxyIssues"]))
+        self.assertNotRegex(str(view["localProxyIssues"]),"官方|重新添加")
+        self.assertFalse(self.proxy.sent)
+
+    def test_bom_live_state_preserves_enabled_aggregation(self):
+        path = self.home/"live-state.json"
+        path.write_text(json.dumps({"apps":self.apps}), encoding="utf-8-sig")
+        self.assertEqual(self.hub.gateway_status()["localProxyModelCount"],2)
