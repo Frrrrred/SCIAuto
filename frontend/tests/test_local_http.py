@@ -19,7 +19,9 @@ from local_server import server_for, WorkbenchHandler
 
 class DesktopHTTPTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # macOS can alias /var to /private/var. Serve the real test directory
+        # so inventory() can still reject links in and above the site.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve(strict=True)
         site = root / "site"
         site.mkdir()
         (site / "index.html").write_text("fixture")
