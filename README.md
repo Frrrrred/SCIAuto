@@ -10,11 +10,11 @@
 
 把图和生成它的数据、脚本放在一起，返修时随时可以重画。
 
-<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r3"><img alt="Windows v1.0.0-r3" src="https://img.shields.io/badge/Windows-v1.0.0--r3-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r4"><img alt="Windows v1.0.0-r4" src="https://img.shields.io/badge/Windows-v1.0.0--r4-2563eb"></a>
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Linux amd64" src="https://img.shields.io/badge/Linux-amd64-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r3/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac 预览版](release/desktop/MACOS.md) · [所有版本](https://github.com/Frrrrred/SCIAuto/releases) · [English](README_EN.md)
+**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac 预览版](release/desktop/MACOS.md) · [所有版本](https://github.com/Frrrrred/SCIAuto/releases) · [English](README_EN.md)
 
 [快速开始](#快速开始) · [工作流](#科研工作流) · [模型与扩展](#模型与扩展) · [安装指南](#安装与配置)
 
@@ -33,7 +33,7 @@
 
 ## 快速开始
 
-1. **打开工作台。** 运行 [Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r3/SCIAuto-1.0.0-windows-x64-offline.exe)，选择「本机 Python」，点击「一键配置」。
+1. **打开工作台。** 运行 [Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline.exe)，选择「本机 Python」，核对项目目录。使用内置 Python 时点击「一键配置」，使用已有 Python 3.11+ 时选择解释器并点击「保存并配置」。
 2. **连接模型。** 在「设置 → 模型服务 · 套餐」中添加服务，或使用本机 Ollama、[CC Switch](#模型与扩展)。
 3. **试跑一次分析。** 在项目对话的「会话选项」里选择「单智能体 · 直接执行」，用下面的虚构数据试一试。
 
@@ -58,6 +58,8 @@ B 组：6, 8, 7, 9, 10
 - **查原文**　用题名或 DOI 找到论文，对照图注和方法段，列出待确认的参数。
 - **审方案**　用 `/plan` 拟定分析方案，批注修改后再批准执行。
 - **跑分析**　查看 Python 或 R 的运行进度。分批任务中断后，可[从已保存的断点继续](docs/program-checkpoints.md)。
+- **核对变更**　在「科研成果」中核对数据、图件与稿件的关联。打开原流程，预览受影响的步骤，确认后再重算。先比较新旧结果，采用时再备份并替换工作文件。可从「成果版本」恢复原件。
+- **比对样本**　按样本 ID、分组和时间点对齐新旧表格。需要跨进程恢复时，逐次确认「保存本地进度」。默认不保存恢复记录。
 - **用服务器跑大任务**　通过 SSH 同步项目，按需传输有变化的数据块。在远程工作站或 Slurm 集群上提交任务，查看进度和日志，再把结果取回项目。
 - **改论文**　调整脚本重新出图，预览 SVG，再用 LaTeX 或 Typst 编译论文。
 
@@ -80,18 +82,21 @@ SCIAuto 会汇总已启用的代理提供的模型，不限厂商。
 
 | 下载安装包 | 适用场景 |
 | --- | --- |
-| **[Windows x64 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r3/SCIAuto-1.0.0-windows-x64-offline.exe)** | 首次安装推荐，内含 Python。 |
-| [Windows x64 轻量版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r3/SCIAuto-1.0.0-windows-x64.exe) | 使用已有的 Python 3.11+，或在安装时联网下载。 |
-| [Windows x64 免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r3/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | 解压后运行 `SCIAuto.exe`。 |
+| **[Windows x64 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline.exe)** | 首次安装推荐，内含 Python 3.13.17。 |
+| [Windows x64 轻量版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64.exe) | 选择已有的 Python 3.11+。缺少解释器时，可点击「下载并配置」。 |
+| [Windows x64 离线免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | 内含 Python。解压到空目录后运行 `SCIAuto/SCIAuto.exe`。 |
+| [Windows x64 轻量免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-quick.zip) | 使用已有的 Python 3.11+ 或联网配置。解压后运行 `SCIAuto/SCIAuto.exe`。 |
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | 需要 Python 3.11+ 和 venv。 |
 
-**[Windows v1.0.0-r3](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r3)** 需要 WebView2。离线版可在断网时完成本机配置，云模型和在线检索仍需联网。[校验 Windows 下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r3/SHA256SUMS)
+**[Windows v1.0.0-r4](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r4)** 需要 WebView2。离线版可在断网时完成本机配置，云模型和在线检索仍需联网。[校验 Windows 下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SHA256SUMS)
 
 **连接远程服务器**　Windows 本机模式下，密码登录无需 Git。缺少 OpenSSH 时，可在主机设置中点击「离线补充并复检」。首次连接请向管理员核对主机指纹。使用分批脚本的远程任务中断后，可检查进度并[确认续算](docs/program-checkpoints.md#在远程工作站或-slurm-上续算)。
 
 **使用 M 系列 Mac？** [下载 Apple Silicon 预览版并查看安装说明](release/desktop/MACOS.md)。DMG 自带 Python，把应用拖入「应用程序」即可安装。预览版通过 GitHub Actions 提供，尚未经过 Apple 公证，系统可能阻止打开。
 
-**从旧版升级**　先备份项目和配置，在托盘菜单选择「停止服务并退出」，再运行新版安装包。免安装版请解压到新目录。[旧版与 Linux 下载](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2)
+**升级与回退**　备份项目和配置，在托盘菜单选择「停止服务并退出」，再运行新版安装包。免安装版请解压到新目录。需要回退时，保留新版项目副本，使用 [Windows v1.0.0-r3](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r3) 和升级前的备份。
+
+**重新安装**　卸载会保留项目和修改过的 Docker 配置 `desktop.env`。只有确认文件来源可信时才选择「是」沿用。选择「否」会停止安装，保留原文件。静默重装如需沿用，请先独立核对该文件的 SHA-256，再传入 `--quiet --keep-desktop-env=<64位十六进制摘要>`。
 
 <details>
 <summary><strong>在 Linux 上安装并启动</strong></summary>

@@ -19,6 +19,30 @@ FILES = {"ssh.exe", "ssh-keyscan.exe", "libcrypto.dll", "LICENSE.txt", "NOTICE.t
 
 
 class Bundle(TestCase):
+    def test_pinned_client_bundle_is_rechecked_before_reuse(self):
+        from frontend import windows_ssh_client as client
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        output = folder / "build"
+        output.mkdir()
+        bundle = folder / client.BUNDLE
+        with ZipFile(bundle, "w") as archive:
+            for name in FILES:
+                archive.writestr(name, name)
+        with self.assertRaisesRegex(ValueError, "SHA256"):
+            windows_package.openssh_payload(bundle, output)
+        pinned = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        expected = {n: hashlib.sha256(n.encode()).hexdigest() for n in FILES}
+        with patch.object(windows_package, "CLIENT_BUNDLE_SHA256", pinned, create=True):
+            with self.assertRaisesRegex(ValueError, "SHA256"):
+                windows_package.openssh_payload(bundle, output)
+            with patch.object(client, "HASHES", expected):
+                [payload] = windows_package.openssh_payload(bundle, output)
+                self.assertEqual(payload.read_bytes(), bundle.read_bytes())
+                with ZipFile(bundle, "a") as archive:
+                    archive.writestr("sshd.exe", b"unexpected")
+                with self.assertRaisesRegex(ValueError, "SHA256"):
+                    windows_package.openssh_payload(bundle, output)
+
     def test_non_windows_host_inventory_does_not_advertise_offline_windows_setup(self):
         from frontend import windows_ssh_client as client
         with patch.object(client, "os") as platform:

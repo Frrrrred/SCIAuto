@@ -1,6 +1,7 @@
 """Produce a lightweight per-user MSI and Windows setup executable without bundled OCI archives."""
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,11 +9,20 @@ import shutil
 import struct
 import subprocess as sp
 import sys
+import tempfile
 import uuid
 import zipfile
 
+if __package__:
+    from . import runtime_payload
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import runtime_payload
+
 HERE = Path(__file__).resolve().parent
 FAMILY = uuid.UUID("07e68a26-09eb-4f98-9a5c-f52a23c622ec")
+# Client-only payload from v1.0.0-r3. The upstream file list and hashes still apply.
+CLIENT_BUNDLE_SHA256 = "9f76cf29a3736b5b4b7d5dc428193221270e8d710422c104fa47b3c17e74985b"
 
 
 def guid(s: str) -> str:
@@ -69,6 +79,19 @@ def openssh_payload(archive: Path | None, work: Path) -> list[Path]:
     from frontend import windows_ssh_client as client
 
     target = work / client.BUNDLE
+    if archive.name == client.BUNDLE:
+        data = archive.read_bytes()
+        if hashlib.sha256(data).hexdigest() != CLIENT_BUNDLE_SHA256:
+            raise ValueError("OpenSSH client bundle SHA256 mismatch")
+        with zipfile.ZipFile(io.BytesIO(data)) as source:
+            if sorted(source.namelist()) != sorted(client.HASHES):
+                raise ValueError("Unexpected OpenSSH client bundle members")
+            for name, expected in client.HASHES.items():
+                if hashlib.sha256(source.read(name)).hexdigest() != expected:
+                    raise ValueError(f"OpenSSH SHA256 mismatch: {name}")
+        with target.open("xb") as dest:
+            dest.write(data)
+        return [target]
     with archive.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != client.SOURCE_HASH:
             raise ValueError("OpenSSH archive SHA256 mismatch")
@@ -139,6 +162,17 @@ def compile_exe(
 
 
 def build(args) -> None:
+    raw = json.loads((args.runtime / "components.json").read_bytes())
+    if raw["platform"] != "linux/amd64":
+        raise ValueError("Required Linux x64 runtime")
+    files = runtime_payload.slim_payload(args.runtime, raw, windows=True)
+    with tempfile.TemporaryDirectory(prefix="sciauto-payload-") as folder:
+        runtime = Path(folder)
+        runtime_payload.materialize(runtime, files)
+        _build_snapshot(args, runtime, raw)
+
+
+def _build_snapshot(args, runtime: Path, raw: dict) -> None:
     try:
         import msilib
         from msilib import schema, sequence
@@ -146,18 +180,13 @@ def build(args) -> None:
         raise RuntimeError("Building the MSI requires Windows Python 3.11 or 3.12 with msilib.") from exc
 
     python_files = python_payload(getattr(args, "python_archive", None))
-    raw = json.loads((args.runtime / "components.json").read_bytes())
     version = raw["version"]
-    if raw["platform"] != "linux/amd64":
-        raise ValueError("Required Linux x64 runtime")
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     args.out.mkdir(parents=True, exist_ok=True)
 
     csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    tray_ico = args.runtime / "SCIAutoTray.ico"
-    if not tray_ico.is_file():
-        raise FileNotFoundError(f"Runtime missing SCIAutoTray.ico: {tray_ico}")
+    tray_ico = runtime / "SCIAutoTray.ico"
 
     wv2_src = args.runtime / "third_party/webview2"
     if not (wv2_src / "Microsoft.Web.WebView2.Core.dll").is_file():
@@ -232,13 +261,13 @@ def build(args) -> None:
         *wv2_staged,
         tray_ico,
         work / "desktop.env",
-        args.runtime / "components.json",
-        args.runtime / "LICENSE",
-        args.runtime / "THIRD_PARTY_NOTICES.md",
-        args.runtime / raw["wheel"],
-        args.runtime / "local_setup.py",
-        args.runtime / "install_runtime.py",
-        args.runtime / ".dockerignore",
+        runtime / "components.json",
+        runtime / "LICENSE",
+        runtime / "THIRD_PARTY_NOTICES.md",
+        runtime / raw["wheel"],
+        runtime / "local_setup.py",
+        runtime / "install_runtime.py",
+        runtime / ".dockerignore",
         *python_files,
         *openssh_payload(getattr(args, "openssh_archive", None), work),
     ]
@@ -257,13 +286,13 @@ def build(args) -> None:
     # the compound file, otherwise the wrapper includes an untrimmed MSI.
     del file_version, record
 
-    recipe_src = args.runtime / "docker-recipe"
-    for r_idx, df_path in enumerate(sorted(recipe_src.glob("Dockerfile.*"))):
+    recipes = sorted(runtime / row["dockerfile"] for row in raw["roles"].values())
+    for r_idx, df_path in enumerate(recipes):
         comp = "PayloadRecipe" + str(r_idx)
         recipedir.start_component(comp, feat, 0, keyfile=df_path.name, uuid=guid("component-docker-recipe-" + df_path.name))
         recipedir.add_file(df_path.name, src=str(df_path.resolve()))
 
-    hacl_lic = args.runtime / "third_party/hacl/CPython-LICENSE"
+    hacl_lic = runtime / "third_party/hacl/CPython-LICENSE"
     hacldir.start_component(
         "PayloadHaclLicense", feat, 0, keyfile=hacl_lic.name, uuid=guid("component-third_party-hacl-" + hacl_lic.name)
     )
@@ -295,7 +324,7 @@ def build(args) -> None:
     variant = "-offline" if python_files else ""
     quick = args.out / f"SCIAuto-{version}-windows-x64{variant}-quick.zip"
     payload = {path.name: path for path in root_files}
-    payload.update({"docker-recipe/" + path.name: path for path in sorted(recipe_src.glob("Dockerfile.*"))})
+    payload.update({"docker-recipe/" + path.name: path for path in recipes})
     payload["third_party/hacl/CPython-LICENSE"] = hacl_lic
     if wv2_lic.is_file():
         payload["third_party/webview2/LICENSE.txt"] = wv2_lic
@@ -336,5 +365,5 @@ if __name__ == "__main__":
     for key in ("runtime", "work", "out"):
         p.add_argument("--" + key, type=Path, required=True)
     p.add_argument("--python-archive", type=Path, help="Bundle the pinned official PythonCore x64 ZIP for offline setup")
-    p.add_argument("--openssh-archive", type=Path, help="Stage only the verified Windows x64 OpenSSH client and notices")
+    p.add_argument("--openssh-archive", type=Path, help="Pinned OpenSSH-Win64.zip or verified SCIAutoOpenSSH.zip from the previous offline package")
     build(p.parse_args())

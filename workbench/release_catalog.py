@@ -14,6 +14,15 @@ from typing import Any
 
 
 PRODUCT_VERSION = "1.0.0"
+WINDOWS_TAG = f"v{PRODUCT_VERSION}-r4"
+_WINDOWS_BASE = f"https://github.com/Frrrrred/SCIAuto/releases/download/{WINDOWS_TAG}/"
+_WINDOWS_ASSETS = (
+    (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline.exe", "离线安装包（含 Python）", "Offline installer with Python"),
+    (f"SCIAuto-{PRODUCT_VERSION}-windows-x64.exe", "轻量安装包", "Lightweight installer"),
+    (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline-quick.zip", "离线免安装包", "Offline portable ZIP"),
+    (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-quick.zip", "轻量免安装包", "Lightweight portable ZIP"),
+    ("SHA256SUMS", "SHA256SUMS", "SHA256SUMS"),
+)
 RELEASE_CHANNEL = "desktop-stable"
 BILINGUAL_SPLIT_MARKER = "<!-- lang:zh -->"
 
@@ -73,6 +82,70 @@ def validate_distribution_whitelist(candidate_paths: list[str] | tuple[str, ...]
         extra = sorted(actual - expected)
         raise ValueError(f"Distribution tree drifted from 14-file whitelist (missing={missing}, extra={extra}).")
     return sorted(actual)
+
+
+_WINDOWS_UPDATE = {
+    "version": PRODUCT_VERSION,
+    "tag": WINDOWS_TAG,
+    "date": "2026-12-15",
+    "channel": "stable",
+    "zh": {
+        "title": f"SCIAuto {WINDOWS_TAG} — 科研成果追溯与 Windows 重装",
+        "tagline": "从变更的数据找到受影响的图件和稿件，核对新旧结果后再决定是否采用。",
+        "highlights": [
+            "按样本 ID、分组和时间点核对表格。图件、论文附件与引用链分页显示，可单独重试未完成的核对。",
+            "预览受影响的步骤并确认本机脚本后再重算。可以标记人工修正，采用新结果前备份原件。",
+            "再次安装时，可确认沿用卸载保留的 desktop.env。仅在信任该 Docker 配置的来源时同意。",
+        ],
+        "breakthroughs": [
+            dict(title="跟踪数据变化", pain="源数据更新后，较早的图件容易漏查。",
+                 mechanism="逐批读取图件记录并匹配稿件附件。", result="可定位受影响的图件和多重匹配。",
+                 route="chat", routeLabel="返回项目会话"),
+            dict(title="保护人工修正", pain="手工修改可能与脚本输出不同。",
+                 mechanism="保留新旧表格和修正标记，采用时先备份。", result="可以从成果版本恢复原件。",
+                 route="settings", routeLabel="打开工作台设置"),
+        ],
+        "benchmarks": [
+            dict(scenario="合成工程图件核对", before="仅扫描前 100 张", after="核对 101 张图件", change="找到最早图件"),
+            dict(scenario="合成表格备份恢复", before="人工修正为 700", after="采用 9，再恢复为 700", change="原件逐字节一致"),
+        ],
+        "securityAndDataSafety": [
+            "本地保存核对进度默认关闭，每次保存都需确认。",
+            "静默重装沿用配置需使用 --quiet --keep-desktop-env=<SHA-256>，摘要必须与现有文件一致。",
+        ],
+        "limitations": ["Windows x64 需要 WebView2。轻量包需要 Python 3.11 或更高版本。图件版本或字节数超过上限时会提示核对不完整。"],
+    },
+    "en": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Research results and Windows reinstallation",
+        "tagline": "Trace changed inputs to figures and manuscripts, then compare outputs before adopting them.",
+        "highlights": [
+            "Compare tables by sample ID, group and time point. Page through figures and attachments and retry incomplete checks.",
+            "Review the affected steps and approve local scripts before rerunning. Flag manual corrections and back up originals before adoption.",
+            "Reinstallation asks before reusing desktop.env. Accept only if you trust the retained Docker configuration.",
+        ],
+        "breakthroughs": [
+            dict(title="Trace data changes", pain="Older figures can be missed after inputs change.",
+                 mechanism="Scan figure records in batches and match manuscript attachments.",
+                 result="Review affected figures and ambiguous matches.", route="chat", routeLabel="Return to chat"),
+            dict(title="Protect manual corrections", pain="Edited files can differ from script outputs.",
+                 mechanism="Keep both tables and correction flags, then back up originals on adoption.",
+                 result="Restore originals from version history.", route="settings", routeLabel="Open settings"),
+        ],
+        "benchmarks": [
+            dict(scenario="Synthetic figure check", before="First 100 only", after="101 figures checked", change="Oldest figure located"),
+            dict(scenario="Synthetic table recovery", before="Edited to 700", after="Adopted 9, restored 700", change="Byte-identical original"),
+        ],
+        "securityAndDataSafety": [
+            "Saving local progress is off by default and requires confirmation each time.",
+            "Quiet reinstallation with retained settings requires --quiet --keep-desktop-env=<SHA-256> matching the existing file.",
+        ],
+        "limitations": ["Windows x64 requires WebView2. Lightweight packages require Python 3.11 or later. Checks report partial results when version or byte limits are reached."],
+    },
+}
+
+
+def _windows_links(lang: str) -> str:
+    return " · ".join(f"[{zh if lang == 'zh' else en}]({_WINDOWS_BASE}{name})" for name, zh, en in _WINDOWS_ASSETS)
 
 
 _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (
@@ -571,11 +644,14 @@ _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (
 
 def list_releases() -> list[dict[str, Any]]:
     """Return a deep copy of all structured bilingual release records (newest first)."""
-    return copy.deepcopy(list(_RELEASE_LEDGER))
+    # The app filters by product version. Keep the original 1.0.0 entry in the changelog.
+    return copy.deepcopy([_WINDOWS_UPDATE, *(r for r in _RELEASE_LEDGER if r["version"] != PRODUCT_VERSION)])
 
 
 def get_release(version: str = PRODUCT_VERSION) -> dict[str, Any]:
     target = str(version or PRODUCT_VERSION).strip().lstrip("vV")
+    if target in (PRODUCT_VERSION, WINDOWS_TAG[1:]):
+        return copy.deepcopy(_WINDOWS_UPDATE)
     for item in _RELEASE_LEDGER:
         if item["version"] == target:
             return copy.deepcopy(item)
@@ -695,15 +771,17 @@ def _render_single_lang_release(
         lines.append(f"- {_md_escape_inline(lim)}")
     lines.append("")
 
-    lines.append(f"## {'下载安装、无损升级与 SHA-256 校验单' if is_zh else 'Download, Lossless Upgrade & SHA-256 Verification'}")
+    lines.append(f"## {'下载安装、升级与 SHA-256 校验' if is_zh else 'Download, Upgrade & SHA-256 Verification'}")
     lines.append("")
+    if entry.get("tag") == WINDOWS_TAG:
+        lines.extend([_windows_links(lang), ""])
     if is_zh:
         lines.append(
-            "直接运行新版安装程序即可在保留全部既有课题文件与 35 个本地 Docker 命名数据卷的前提下完成无损覆盖热升级。安装前可执行以下命令核验附件 SHA-256："
+            "先备份工程和配置，从托盘停止服务并退出。将下方示例中的文件名换成实际下载的安装包，核对同一版本 SHA256SUMS 中对应的摘要。免安装包请解压到新目录。"
         )
     else:
         lines.append(
-            "Run the installer directly for an in-place upgrade that preserves 100% of existing projects and all local named Docker volumes. Verify download integrity before installing:"
+            "Back up projects and settings, then stop the service and exit from the tray. Use the downloaded filename in the example and compare its digest with the matching SHA256SUMS entry. Extract portable ZIPs into a new directory."
         )
     lines.append("")
     lines.append("```powershell")
@@ -718,11 +796,11 @@ def _render_single_lang_release(
     lines.append("")
 
     if deliverables:
+        windows = [(name, zh if is_zh else en) for name, zh, en in _WINDOWS_ASSETS if name != "SHA256SUMS"]
+        if ver != PRODUCT_VERSION:
+            windows = [(f"SCIAuto-{ver}-windows-x64.exe", "Windows x64")]
         asset_order = (
-            (
-                f"SCIAuto-{ver}-windows-x64.exe",
-                "Windows x64 原生 WebView2 桌面与托盘安装程序" if is_zh else "Windows x64 Native WebView2 Desktop & Tray Installer",
-            ),
+            *windows,
             (
                 f"sciauto_{ver}_amd64.deb",
                 "Debian / Ubuntu x86-64 桌面软件包" if is_zh else "Debian / Ubuntu x86-64 Desktop Package",
@@ -849,12 +927,14 @@ def render_changelog_markdown() -> str:
         "---",
         "",
     ]
-    for entry in list_releases():
+    for entry in (_WINDOWS_UPDATE, *_RELEASE_LEDGER):
         ver = entry["version"]
         dt = entry["date"]
         zh = entry["zh"]
         en = entry["en"]
-        lines.append(f"## [{ver}] - {dt}")
+        lines.append(f"## [{entry.get('tag', ver)}] - {dt}")
+        if entry.get("tag") == WINDOWS_TAG:
+            lines.extend(["", _windows_links("zh")])
         lines.append("")
         lines.append(f"### {_md_escape_inline(zh['title'])}")
         lines.append(f"*{_md_escape_inline(en['title'])}*")

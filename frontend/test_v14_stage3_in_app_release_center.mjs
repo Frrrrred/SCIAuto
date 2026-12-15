@@ -332,6 +332,12 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
     assert.equal(box.findAll((n) => n.hasAttribute?.("title")).length, 0, "Must render 0 raw title attributes");
 
     // Runtime integrity badges & Chinese content
+    const links = box.findAll(n => n.tagName === "A").map(n => n.getAttribute("href"));
+    for (const suffix of [".exe", "-offline.exe", "-quick.zip", "-offline-quick.zip"]) {
+      assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64" + suffix));
+    }
+    assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SHA256SUMS"));
+    assert.match(box.textContent, /desktop\.env/);
     assert.match(box.textContent, /1\.0\.0/);
     assert.match(box.textContent, /2c84924c15ce/);
     assert.match(box.textContent, /离线零遥测/);
@@ -356,6 +362,8 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
     assert.ok(enBtn, "Must render English language toggle button");
     enBtn.dispatchEvent({ type: "click" });
     await tick();
+    assert.match(box.textContent, /Lightweight portable ZIP/);
+    assert.equal(externalFetchCalls, 0);
     assert.match(box.textContent, /Self-Contained Multi-Protocol Budget Gateway/);
     assert.match(box.textContent, /0 external tool dependencies/);
   } finally {

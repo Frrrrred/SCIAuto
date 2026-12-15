@@ -87,35 +87,38 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
             self.assertGreaterEqual(doc.count("<details"), 3, f"{label} should use collapsible <details> install/FAQ accordions")
             self.assertIn(f"v{release_catalog.PRODUCT_VERSION}", doc)
 
-            # Every relative file link MUST exist AND belong to CONTROLLED_DISTRIBUTION_WHITELIST (0 dead links on GitHub!)
+            # The source repository includes two guides outside the standalone distribution.
+            guides = {"docs/program-checkpoints.md", "release/desktop/MACOS.md"}
             refs = _extract_relative_file_refs(doc)
             self.assertGreaterEqual(len(refs), 8)
+            self.assertTrue(guides.issubset(refs), f"Missing setup or checkpoint guide in {label}")
             for ref in refs:
-                norm = ref.replace("\\", "/").lstrip("./")
-                self.assertIn(
-                    norm,
-                    release_catalog.CONTROLLED_DISTRIBUTION_WHITELIST,
-                    f"{label} links to non-whitelisted path '{norm}' which would 404 on the private distribution repo!",
-                )
+                norm = ref.replace("\\", "/").removeprefix("./")
+                self.assertIn(norm, set(release_catalog.CONTROLLED_DISTRIBUTION_WHITELIST) | guides)
                 self.assertTrue((REPO_ROOT / norm).is_file(), f"Broken relative link '{norm}' in {label}")
 
-        # Keep onboarding and real release targets stable across wording changes.
-        version = release_catalog.PRODUCT_VERSION
-        base = f"https://github.com/Frrrrred/SCIAuto/releases/download/v{version}/"
-        for doc in (readme_zh, readme_en):
-            for asset in (f"SCIAuto-{version}-windows-x64-offline.exe",
-                          f"SCIAuto-{version}-windows-x64.exe",
-                          f"SCIAuto-{version}-windows-x64-offline-quick.zip",
-                          f"sciauto_{version}_amd64.deb", "SHA256SUMS"):
-                self.assertIn(base + asset, doc)
-            for topic in ("CC Switch", "Docker Desktop", "WSL 2", "Python 3.11"):
-                self.assertIn(topic, doc)
-            guide = "docs/program-checkpoints.md"
-            self.assertIn(f"](https://github.com/Frrrrred/SCIAuto/blob/v{version}/{guide})", doc)
-            self.assertTrue((REPO_ROOT / guide).is_file())
         self.assertIn("一键配置", readme_zh)
         self.assertIn("安装 Docker Desktop", readme_zh)
         self.assertIn("does not install CC Switch", readme_en)
+
+    def test_windows_and_linux_downloads_track_their_own_revisions(self) -> None:
+        version = release_catalog.PRODUCT_VERSION
+        releases = "https://github.com/Frrrrred/SCIAuto/releases"
+        windows = f"v{version}-r4"
+        prefix = f"{windows}/SCIAuto-{version}-windows-x64"
+        downloads = {
+            prefix + "-offline.exe", prefix + ".exe", prefix + "-offline-quick.zip", prefix + "-quick.zip",
+            f"{windows}/SHA256SUMS", f"v{version}-r2/sciauto_{version}_amd64.deb",
+        }
+        for label in ("README.md", "README_EN.md"):
+            with self.subTest(label=label):
+                doc = (REPO_ROOT / label).read_text("utf-8")
+                targets = re.findall(r"\]\(" + re.escape(releases) + r"/download/([^)]+)\)", doc)
+                self.assertEqual(set(targets), downloads)
+                self.assertIn(f'{releases}/tag/{windows}"', doc)
+                self.assertIn(f"]({releases}/tag/v{version}-r3)", doc)
+                for topic in ("CC Switch", "Docker Desktop", "WSL 2", "Python 3.11", "desktop.env", "WebView2"):
+                    self.assertIn(topic, doc)
 
     def test_03_changelog_md_tracks_all_release_catalog_versions_with_governance_sections(self) -> None:
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text("utf-8")

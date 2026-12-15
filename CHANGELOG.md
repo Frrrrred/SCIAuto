@@ -6,6 +6,50 @@
 
 ---
 
+## [v1.0.0-r4] - 2026-12-15
+
+[离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/SHA256SUMS)
+
+### SCIAuto v1.0.0-r4 — 科研成果追溯与 Windows 重装
+*SCIAuto v1.0.0-r4 — Research results and Windows reinstallation*
+
+> 从变更的数据找到受影响的图件和稿件，核对新旧结果后再决定是否采用。
+
+#### 核心亮点 (Highlights)
+
+- 按样本 ID、分组和时间点核对表格。图件、论文附件与引用链分页显示，可单独重试未完成的核对。
+- 预览受影响的步骤并确认本机脚本后再重算。可以标记人工修正，采用新结果前备份原件。
+- 再次安装时，可确认沿用卸载保留的 desktop.env。仅在信任该 Docker 配置的来源时同意。
+
+#### 关键能力演进（痛点 → 机制 → 可核对收益）
+
+1. **跟踪数据变化**
+   - **科研痛点**：源数据更新后，较早的图件容易漏查。
+   - **核心机制**：逐批读取图件记录并匹配稿件附件。
+   - **可核对结果**：可定位受影响的图件和多重匹配。
+2. **保护人工修正**
+   - **科研痛点**：手工修改可能与脚本输出不同。
+   - **核心机制**：保留新旧表格和修正标记，采用时先备份。
+   - **可核对结果**：可以从成果版本恢复原件。
+
+#### 实测基线 (Measured Baseline)
+
+| 实测场景 | 优化前 / 传统方案 | 当前实测表现 | 关键变化 |
+| :--- | :--- | :--- | :--- |
+| 合成工程图件核对 | 仅扫描前 100 张 | 核对 101 张图件 | **找到最早图件** |
+| 合成表格备份恢复 | 人工修正为 700 | 采用 9，再恢复为 700 | **原件逐字节一致** |
+
+#### 安全加固、数据保护与溯源保证 (Security, Data Protection & Provenance)
+
+- 本地保存核对进度默认关闭，每次保存都需确认。
+- 静默重装沿用配置需使用 --quiet --keep-desktop-env=`<SHA-256>`，摘要必须与现有文件一致。
+
+#### 适用边界与已知限制 (Scope & Limitations)
+
+- Windows x64 需要 WebView2。轻量包需要 Python 3.11 或更高版本。图件版本或字节数超过上限时会提示核对不完整。
+
+---
+
 ## [1.0.0] - 2026-12-09
 
 ### SCIAuto v1.0.0 — 自包含多协议模型预算网关、跨端生态扩展中心与原生科研桌面工作台

@@ -16,6 +16,28 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class TestV14Stage1ReleaseCatalogAndWhitelist(unittest.TestCase):
+    def test_windows_revision_keeps_binary_version_and_publishes_all_checked_assets(self):
+        from workbench import release_catalog as catalog
+
+        payload = catalog.build_release_center_payload()
+        self.assertEqual(payload["productVersion"], "1.0.0")
+        self.assertEqual(payload["releases"][0]["tag"], "v1.0.0-r4")
+        self.assertEqual(catalog.get_release("v1.0.0-r4"), payload["releases"][0])
+        self.assertNotIn("tag", catalog.get_release("0.9.5"))
+        filenames = ["SCIAuto-1.0.0-windows-x64" + suffix for suffix in
+                     (".exe", "-offline.exe", "-quick.zip", "-offline-quick.zip")] + ["SHA256SUMS"]
+        assets = {name: {"bytes": 400, "sha256": "a" * 64} for name in filenames}
+        notes = catalog.render_github_release_markdown(deliverables=assets)
+        log = catalog.render_changelog_markdown()
+        self.assertIn("2026-12-09", log)
+        for text in catalog.parse_bilingual_release_markdown(notes).values():
+            self.assertIn("desktop.env", text)
+            for name in filenames:
+                self.assertIn("a" * 64 + "  " + name, text)
+                link = "https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r4/" + name
+                self.assertIn(link, text)
+                self.assertIn(link, log)
+
     def test_01_product_version_matches_pyproject_and_controlled_14_file_whitelist_blocks_source_leaks(self) -> None:
         from workbench import release_catalog
 
@@ -122,7 +144,7 @@ class TestV14Stage1ReleaseCatalogAndWhitelist(unittest.TestCase):
             "## Measured Quality & Performance Baseline",
             "## Security, Data Protection & Provenance",
             "## Scope & Limitations",
-            "## Download, Lossless Upgrade & SHA-256 Verification",
+            "## Download, Upgrade & SHA-256 Verification",
             "Get-FileHash",
             "sha256sum -c SHA256SUMS",
             "SCIAuto-1.0.0-windows-x64.exe",
@@ -136,7 +158,7 @@ class TestV14Stage1ReleaseCatalogAndWhitelist(unittest.TestCase):
             "## 质量、性能与体积实测基线",
             "## 安全加固、数据保护与溯源保证",
             "## 适用边界与已知限制",
-            "## 下载安装、无损升级与 SHA-256 校验单",
+            "## 下载安装、升级与 SHA-256 校验",
             "Get-FileHash",
             "sha256sum -c SHA256SUMS",
             "SCIAuto-1.0.0-windows-x64.exe",

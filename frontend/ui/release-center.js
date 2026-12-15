@@ -33,6 +33,15 @@ function maybePortal(vnode, anchorEl) {
   return vnode;
 }
 
+const WINDOWS_TAG = "v1.0.0-r4";
+const WINDOWS_DOWNLOADS = [
+  {"name": "SCIAuto-1.0.0-windows-x64-offline.exe", "zh": "离线安装包（含 Python）", "en": "Offline installer with Python"},
+  {"name": "SCIAuto-1.0.0-windows-x64.exe", "zh": "轻量安装包", "en": "Lightweight installer"},
+  {"name": "SCIAuto-1.0.0-windows-x64-offline-quick.zip", "zh": "离线免安装包", "en": "Offline portable ZIP"},
+  {"name": "SCIAuto-1.0.0-windows-x64-quick.zip", "zh": "轻量免安装包", "en": "Lightweight portable ZIP"},
+  {"name": "SHA256SUMS", "zh": "SHA256SUMS", "en": "SHA256SUMS"},
+];
+
 const OFFLINE_FALLBACK_PAYLOAD = {
   ok: true,
   productVersion: "1.0.0",
@@ -56,133 +65,18 @@ const OFFLINE_FALLBACK_PAYLOAD = {
   releases: [
     {
       version: "1.0.0",
-      date: "2026-12-09",
+      tag: WINDOWS_TAG,
+      date: "2026-12-15",
       channel: "stable",
       zh: {
-        title: "SCIAuto v1.0.0 — 自包含多协议模型预算网关、跨端生态扩展中心与原生科研桌面工作台",
-        tagline: "把文献核验、Python/R 可复现实验、LaTeX/Typst 实时排版与逐行审阅收进同一张本地桌面 —— 手稿、盲法数据与 API 密钥 100% 留在你的电脑里。",
-        highlights: [
-          "内置原生四协议模型直连网关（Anthropic 兼容、OpenAI 兼容、Google Gemini、本地 Ollama）与 0600 私密 SQLite 日/月美元预算账本，纯净新机器 100% 开箱即用。",
-          "原生跨端技能、复合插件与 MCP 扩展中心：支持只读自动发现并一键迁移 Claude、Codex、Antigravity 与通用技能库（敏感凭据自动剥离进 0600 凭据库），支持可视化创建与零密钥 .zip 导出。",
-          "新增桌面端双轨共享离线「版本与更新中心」（零开机外网请求、零后台遥测），全站下拉框与悬浮提示 100% 统一为 StudioSelect 与 StudioTooltip。",
-        ],
-        breakthroughs: [
-          {
-            title: "自包含四协议模型网关与日/月流量预算熔断账本",
-            pain: "科研长实验与多智能体并发巡检极易导致 API 账单失控，而依赖外部代理工具又会增加团队分发门槛。",
-            mechanism: "内置四协议直连路由、优先级自动故障转移与 0600 SQLite 30 天消费账本，支持按渠道设定日/月美元上限与成本倍率。",
-            result: "纯净新机器无需任何外部辅助软件即可直接治理预算；输入框下方单点秒切模型并实时查看消费进度条。",
-            route: "settings",
-            routeTab: "providers",
-            routeLabel: "配置模型网关与预算",
-          },
-          {
-            title: "Claude / Codex / Antigravity 跨端生态只读迁移与在线创建导出",
-            pain: "跨多个 AI 编程工具重复配置科研技能与 MCP 耗时费力，且直接拷贝配置文件极易泄露明文 API 密钥。",
-            mechanism: "只读扫描四端目录（外部 0 字节写回），将敏感凭据自动剥离进 0600 凭据库，并提供可视化 SKILL.md 与全协议 MCP 编辑器。",
-            result: "一键勾选迁移既有资产，新建技能立即可在对话中通过 @ 调用，并可安全导出零密钥 .zip 插件包。",
-            route: "skills",
-            routeTab: "ecosystem",
-            routeLabel: "打开跨端扩展中心",
-          },
-          {
-            title: "实验数值与引文键不变量护栏（Ctrl+I）及双栏逐块审阅",
-            pain: "大模型润色论文段落时可能悄无声息篡改实验测得的 p 值、均值标准差或删改引文键。",
-            mechanism: "内置选区重构引擎与确定性数值/引文键不变量校验门禁，叠加双栏词级差异高亮与逐块采纳回退。",
-            result: "任何触碰实验数值或引文键的改写均立即高亮告警拦截。",
-            route: "manuscript",
-            routeTab: "editor",
-            routeLabel: "体验文稿与引文工作区",
-          },
-          {
-            title: "多课题总控台、SSE 待办收件箱与四层透明引文巡检",
-            pain: "多课题并行推进难以追踪卡点，且传统引文检查易把未外核的本地条目混充为真实文献。",
-            mechanism: "结合总控墙、SSE 实时审批收件箱与单规则互斥定时巡检，严格区分权威外核通过、仅本地匹配、元数据冲突与缺失引文键四层。",
-            result: "投稿前即可在本地排查幻觉引文与元数据偏差。",
-            route: "automations",
-            routeTab: "rules",
-            routeLabel: "查看定时科研巡检",
-          },
-        ],
-        benchmarks: [
-          {
-            scenario: "纯净新机器模型网关与扩展中心启动前置条件",
-            before: "需额外部署外部回环代理或手写 JSON/TOML",
-            after: "100% 内置四协议网关、SQLite 预算账本与可视化创建器",
-            change: "0 外部工具依赖",
-          },
-          {
-            scenario: "桌面客户端安装包分发体积",
-            before: "传统捆绑运行时桌面包通常 150–300+ MiB",
-            after: "Windows 原生 WebView2 安装包约 2.85 MiB，Ubuntu .deb 约 2.32 MiB",
-            change: "体积缩减 >98%",
-          },
-          {
-            scenario: "热态桌面与四角色 Docker 栈启动自检（SCIAuto.exe --check）",
-            before: "每次启动重复校验构建镜像约 45–90 秒",
-            after: "OCI 镜像提交指纹精准比对免重建热启动约 3.3 秒",
-            change: "提速 >13 倍",
-          },
-        ],
-        securityAndDataSafety: [
-          "凭据 0600 物理隔离与零明文回显：前端接口、日志与导出的插件压缩包保持 0 明文密钥字节。",
-          "既有科研工程与 35 个 Docker 命名数据卷 100% 无损升级：覆盖安装或热更新容器栈绝不执行破坏性清卷。",
-        ],
-        limitations: [
-          "容器模式宿主 stdio MCP 跨桥调用仅对用户在扩展中心显式勾选导入的服务放行。",
-          "应用内版本与更新中心完全离线运行，不会在后台静默联网轮询或自动替换二进制文件。",
-        ],
+        title: "SCIAuto v1.0.0-r4 — 科研成果追溯与 Windows 重装",
+        tagline: "从变更的数据找到受影响的图件和稿件，核对新旧结果后再决定是否采用。",
+        highlights: ["按样本 ID、分组和时间点核对表格。图件、论文附件与引用链分页显示，可单独重试未完成的核对。", "预览受影响的步骤并确认本机脚本后再重算。可以标记人工修正，采用新结果前备份原件。", "再次安装时，可确认沿用卸载保留的 desktop.env。仅在信任该 Docker 配置的来源时同意。"],
       },
       en: {
-        title: "SCIAuto v1.0.0 — Self-Contained Multi-Protocol Budget Gateway, Cross-IDE Ecosystem Hub & Native Research Desktop",
-        tagline: "Unify literature verification, reproducible Python/R experiments, live LaTeX/Typst typesetting, and line-by-line diff review on one local-first desktop.",
-        highlights: [
-          "Built-in 4-protocol direct model gateway (Anthropic, OpenAI, Gemini, local Ollama) with a 0600 SQLite daily/monthly USD budget ledger — 100% ready out of the box.",
-          "Native Cross-IDE Skills, Composite Plugins & MCP Hub with read-only auto-discovery across Claude, Codex, Antigravity, and universal directories plus secret-free .zip export.",
-          "Zero-telemetry offline in-app Release & What's New Center shared across both UI tracks with 100% StudioSelect and StudioTooltip primitives.",
-        ],
-        breakthroughs: [
-          {
-            title: "Self-Contained 4-Protocol Model Gateway & Daily/Monthly USD Budget Ledger",
-            pain: "Long autonomous research sweeps can burn API budgets, while requiring external proxy tools adds friction when onboarding lab members.",
-            mechanism: "Integrates direct 4-protocol routing, automatic priority failover, and a 0600 SQLite 30-day spend ledger directly into SCIAuto.",
-            result: "Works immediately on a clean OS with zero external proxy dependencies and 1-click composer model switching.",
-            route: "settings",
-            routeTab: "providers",
-            routeLabel: "Open Model Gateway & Quotas",
-          },
-          {
-            title: "Read-Only Claude / Codex / Antigravity Ecosystem Sync & Visual Authoring",
-            pain: "Re-configuring hundreds of skills and MCP servers manually across coding agents wastes hours and risks leaking API tokens.",
-            mechanism: "Scans external agent directories strictly read-only, vaults MCP secrets into 0600 storage, and ships visual SKILL.md + MCP creators.",
-            result: "Migrate existing extensions in one click and export 0-secret .zip plugin packs for lab sharing.",
-            route: "skills",
-            routeTab: "ecosystem",
-            routeLabel: "Open Cross-IDE Ecosystem Hub",
-          },
-        ],
-        benchmarks: [
-          {
-            scenario: "Clean-machine model routing & extension management prerequisites",
-            before: "External loopback proxy or manual JSON/TOML editing",
-            after: "100% built-in 4-protocol gateway, SQLite budget ledger & visual creators",
-            change: "0 external tool dependencies",
-          },
-          {
-            scenario: "Native desktop installer download size",
-            before: "150–300+ MiB for typical bundled desktop apps",
-            after: "~2.85 MiB Windows WebView2 .exe / ~2.32 MiB Ubuntu .deb",
-            change: ">98% smaller package",
-          },
-        ],
-        securityAndDataSafety: [
-          "0600 Credential Isolation & Zero Plaintext Echo across APIs, logs, and exported plugin archives.",
-          "100% Lossless Project & Docker Volume Upgrades preserving all 35 named Docker volumes in place.",
-        ],
-        limitations: [
-          "Host-side stdio MCP execution in Docker mode is permitted strictly for connectors explicitly imported by the user.",
-          "Offline Zero-Telemetry Update Center makes zero background network requests.",
-        ],
+        title: "SCIAuto v1.0.0-r4 — Research results and Windows reinstallation",
+        tagline: "Trace changed inputs to figures and manuscripts, then compare outputs before adopting them.",
+        highlights: ["Compare tables by sample ID, group and time point. Page through figures and attachments and retry incomplete checks.", "Review the affected steps and approve local scripts before rerunning. Flag manual corrections and back up originals before adoption.", "Reinstallation asks before reusing desktop.env. Accept only if you trust the retained Docker configuration."],
       },
     },
   ],
@@ -197,7 +91,7 @@ const UI_COPY = {
     hostPairActive: "HostPair TLS 配对桥已连通",
     hostPairDirect: "本机原生直连",
     zeroTelemetry: "离线零遥测 (0 Telemetry)",
-    volumesSafe: "科研数据卷 100% 无损保护",
+    volumesSafe: "保留项目数据卷",
     zeroExtDep: "0 外部代理依赖",
     commitLabel: "构建指纹",
     wheelLabel: "轮子 SHA-256",
@@ -221,9 +115,9 @@ const UI_COPY = {
     colChange: "关键变化",
     secTitle: "安全加固、数据保护与溯源保证",
     limTitle: "适用边界与已知限制",
-    verifyTitle: "安装包完整性校验与无损升级向导",
-    verifyDesc: "下载新版安装包后直接覆盖安装或运行自检即可平滑升级，既有课题目录与全部 Docker 命名数据卷均原地无损保留。",
-    cmdSelfCheck: "桌面与容器栈热态健康自检",
+    verifyTitle: "Windows x64 下载与校验",
+    verifyDesc: "升级前备份工程和配置，从托盘停止服务并退出。用实际下载的文件名替换示例，核对同一版本的 SHA256SUMS。重装时只沿用可信的 desktop.env。",
+    cmdSelfCheck: "启动并检查已配置的本地服务",
     cmdPowershell: "Windows 安装包 SHA-256 校验 (PowerShell)",
     cmdPosix: "Linux / macOS 校验清单核对 (POSIX)",
     copyBtn: "复制命令",
@@ -243,7 +137,7 @@ const UI_COPY = {
     hostPairActive: "HostPair TLS Bridge Connected",
     hostPairDirect: "Direct Local Loopback",
     zeroTelemetry: "Offline Zero-Telemetry",
-    volumesSafe: "100% Lossless Volume Protection",
+    volumesSafe: "Project volumes retained",
     zeroExtDep: "0 External Proxy Dependencies",
     commitLabel: "Build Commit",
     wheelLabel: "Wheel SHA-256",
@@ -267,9 +161,9 @@ const UI_COPY = {
     colChange: "Change",
     secTitle: "Security, Data Protection & Provenance",
     limTitle: "Scope & Known Limitations",
-    verifyTitle: "Installer Integrity Verification & Lossless Upgrade Guide",
-    verifyDesc: "Install new releases directly over your existing setup; all local research projects and named Docker volumes remain 100% intact.",
-    cmdSelfCheck: "Warm Desktop & Container Stack Self-Check",
+    verifyTitle: "Windows x64 downloads and verification",
+    verifyDesc: "Back up projects and settings, then stop the service and exit from the tray. Use the actual filename in the example and compare with SHA256SUMS from the same release. Reuse desktop.env only if trusted.",
+    cmdSelfCheck: "Start and check the configured local service",
     cmdPowershell: "Windows Installer SHA-256 Check (PowerShell)",
     cmdPosix: "Linux / macOS Checksum Manifest Verify (POSIX)",
     copyBtn: "Copy",
@@ -397,7 +291,7 @@ export function ReleaseCenterPanel({
 
   const versionOptions = [
     ["all", copy.filterAll],
-    ...releases.map((r) => [String(r.version), `v${r.version} (${r.date})`]),
+    ...releases.map((r) => [String(r.version), `${r.tag || `v${r.version}`} (${r.date})`]),
   ];
 
   const handleJump = (route, routeTab) => {
@@ -577,7 +471,7 @@ export function ReleaseCenterPanel({
             h(
               "div",
               { className: "sciauto-release-card-meta" },
-              h("span", { className: "sciauto-release-ver-tag" }, `v${entry.version}`),
+              h("span", { className: "sciauto-release-ver-tag" }, entry.tag || `v${entry.version}`),
               h("time", { dateTime: entry.date, className: "sciauto-release-date" }, entry.date),
               entry.channel && h("span", { className: "sciauto-release-channel-tag" }, entry.channel),
             ),
@@ -745,7 +639,7 @@ export function ReleaseCenterPanel({
       }),
     ),
 
-    // 3. Installer Integrity Verification & Lossless Upgrade Card
+    // All links are pinned locally. No network request until the user opens one.
     h(
       "div",
       { "data-release-verify-card": "true", className: "sciauto-release-verify-card" },
@@ -754,7 +648,12 @@ export function ReleaseCenterPanel({
         { className: "sciauto-release-verify-head" },
         h(TerminalSvg, { className: "sciauto-release-icon-accent" }),
         h("div", null,
-          h("h3", { className: "sciauto-release-verify-title" }, copy.verifyTitle),
+          h("h3", { className: "sciauto-release-verify-title" }, copy.verifyTitle + " · " + WINDOWS_TAG),
+          h("div", { className: "flex flex-wrap gap-2" },
+            WINDOWS_DOWNLOADS.map(({name, zh, en}) => h("a", {
+              key:name, href:`https://github.com/Frrrrred/SCIAuto/releases/download/${WINDOWS_TAG}/${name}`,
+              target:"_blank", rel:"noopener noreferrer", className:"underline",
+            }, lang === "en" ? en : zh))),
           h("p", { className: "sciauto-release-subheading" }, copy.verifyDesc),
         ),
       ),
