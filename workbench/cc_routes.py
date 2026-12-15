@@ -43,35 +43,48 @@ def _page_path(profile, path):
     return path
 
 
+def _routed_id(profile, protocol, upstream):
+    via = profile if protocol == "messages" else protocol
+    if profile != "codex" and protocol != "messages":
+        via = profile + "-" + protocol
+    prefix = f"ccs-via-{via}--"
+    # Only the UI identifier is bounded here. Dispatch retains the literal upstream ID.
+    if len(prefix + upstream) > 512 or upstream.startswith("~sha256-"):
+        return prefix + "~sha256-" + sha256(upstream.encode()).hexdigest()
+    return prefix + upstream
+
+
 def _route(conn, model, protocol, description):
     row = cc._catalogue_row(model, description, conn.api_key)
     profile = conn.profile
     # Keep existing IDs. Additional profiles must keep their own identity even
     # when an identically named model disappears from a different catalogue.
     if profile == "claude-desktop" or protocol != "messages" or model.id.startswith(("hub-", "ccs-via-")):
-        via = profile if protocol == "messages" else protocol
-        if profile != "codex" and protocol != "messages":
-            via = profile + "-" + protocol
-        row["id"] = f"ccs-via-{via}--{model.id}"
+        row["id"] = _routed_id(profile, protocol, model.id)
         label = _LABELS[profile]
         row["display_name"] = f"{model.display_name[:475]} · {label}"
         row["description"] = f"{label} · {row['description']}"
-        if len(row["id"]) > 512:
-            raise CatalogError("oversize routed identifier")
     # Bind the effective destination, not the key, label or discovery method.
     identity = ["cc-switch-v1", conn.host, conn.port, profile, protocol, model.id]
     if conn.provider:
         identity.append(conn.binding)
+    if conn.stack_revision and protocol != "official":
+        identity.append(cc_profiles.member_revision(conn, model.id) or conn.stack_revision)
     row["sciautoRouteSha256"] = sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
     return Route(conn, protocol, model.id, row)
 
 
 def _read_routes(conn, timeout, warnings, profile):
     descriptions, protocols = {}, {}
+    cursor_page = False
 
     def fetch(path):
+        nonlocal cursor_page
+        if cursor_page:
+            path = path.replace("?after_id=", "?cursor=", 1)
         raw = cc._http_get_models_page(conn, _page_path(profile, path), timeout=timeout)
         page = cc_linked.catalogue_page(raw, profile, protocols, warnings)
+        cursor_page = page.pop("cursor_page", False)
         return cc._catalogue_page(page, descriptions)
 
     for model in paged_catalog(fetch):
@@ -136,8 +149,10 @@ def _with_official(conn, status, routes, channel, refresh):
     if status in ("ready", "empty"):
         state, choices = cc_official.discover(conn, refresh=refresh)
     channel["official"] = {"status":state, "count":len(choices)}
-    # Only reserved Stack names are independently callable over HTTP on an official default route.
-    admitted = [r for r in routes if cc_profiles.published_stack("codex", [r])]
+    # Plain default models require Codex login. An explicit live member binding
+    # also admits new short-name formats without broadening detached discovery.
+    admitted = [r for r in routes if cc_profiles.published_stack("codex", [r])
+                or cc_profiles.member_revision(conn, r.upstream)]
     admitted.extend(_route(conn, model, "official", "ChatGPT Official · Codex") for model in choices)
     return ("ready" if admitted else "empty" if status == "ready" else status), admitted
 

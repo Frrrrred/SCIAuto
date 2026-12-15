@@ -60,6 +60,8 @@ class CCSwitchConnection:
     provider: str = field(default="", repr=False)
     explicit_key: bool = False
     official_home: Path | None = field(default=None, repr=False)
+    stack_revision: str = field(default="", repr=False)
+    member_revisions: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
     @property
     def binding(self):
@@ -344,16 +346,31 @@ def _discovered_proxy(home: Path, apps=None) -> CCSwitchConnection:
     return replace(sources[0], peers=tuple(sources[1:]))
 
 
+def _stack_revisions(stack, members):
+    # Provider aliases can be reassigned without changing either model ID or
+    # default provider. Ignore legacy credential lists and unrelated fields.
+    keys = stack.get("keys")
+    ids = set(members)
+    aliases = sorted((key, value) for key, value in keys.items()
+                     if isinstance(value, str) and value in ids) if isinstance(keys, dict) else []
+    if not ids:
+        return "", ()
+    revision = sha256(json.dumps([sorted(ids), aliases]).encode()).hexdigest()
+    return revision, tuple((name, sha256(json.dumps(value).encode()).hexdigest()) for name, value in aliases)
+
+
 def _connection_for_app(app: str, port: int, cfg: dict, home=None) -> CCSwitchConnection:
     stack = cfg.get("stack") if isinstance(cfg.get("stack"), dict) else {}
     members = stack.get("members")
     members = members if isinstance(members, list) else []
+    ids = tuple(m for m in members if isinstance(m, str) and m)
+    revision, bindings = _stack_revisions(stack, ids)
     conn = CCSwitchConnection(
         host=DEFAULT_CC_SWITCH_HOST, port=port, api_key=_app_contract(cfg),
         app_type=app, mode=str(cfg.get("mode") or "direct"),
         provider=cfg.get("proxy_route") if isinstance(cfg.get("proxy_route"), str) else "",
         stack_enabled=stack.get("enabled") is True,
-        stack_members=tuple(m for m in members if isinstance(m, str) and m),
+        stack_members=ids, stack_revision=revision, member_revisions=bindings,
     )
     if app == "codex" and home and conn.stack_enabled and conn.provider:
         summary = _stack_summary(home, conn)

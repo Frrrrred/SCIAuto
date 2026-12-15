@@ -50,9 +50,11 @@ test("moving to a new URL clears saved model selections and key, keeping explici
 test("switching protocol clears a key even across a keyless local provider", async t => {
   const ui = await edit(t);
   await ui.set("apiKey","previous-key");
-  await ui.click("provider-protocol","ollama");
+  await ui.click("provider-input","protocol");
+  await ui.click("option-value","ollama");
   assert.equal(ui.list(),undefined);
-  await ui.click("provider-protocol","gemini");
+  await ui.click("provider-input","protocol");
+  await ui.click("option-value","gemini");
   assert.equal(ui.input("apiKey").value,"");
   assert.doesNotMatch(ui.box.textContent, /API Key（留空/);
 });

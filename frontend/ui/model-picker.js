@@ -27,63 +27,17 @@ const GaugeMeterSvg = iconsMod.GaugeMeterSvg || SparklesSvg;
 
 const VALID_EFFORTS = new Set(["default", "low", "medium", "high", "xhigh", "max"]);
 
+// New direct connections choose a wire protocol. Existing host-only records stay editable.
 export const PROVIDER_PROTOCOLS = [
-  [
-    "anthropic_compatible",
-    "Anthropic 兼容直连",
-    "https://api.anthropic.com",
-    "Claude 官方或兼容 /v1/messages 标准直连渠道",
-  ],
-  [
-    "openai_compatible",
-    "OpenAI 兼容直连",
-    "https://api.deepseek.com",
-    "Chat Completions · DeepSeek / OpenAI / vLLM",
-  ],
-  [
-    "openai_responses",
-    "OpenAI Responses",
-    "https://api.openai.com/v1",
-    "使用 /v1/responses 的 API 服务",
-  ],
-  [
-    "gemini",
-    "Google Gemini 直连",
-    "https://generativelanguage.googleapis.com/v1beta",
-    "Gemini 原生多模态与百万上下文直连渠道",
-  ],
-  [
-    "ollama",
-    "本地 Ollama 推理",
-    "http://127.0.0.1:11434",
-    "本机或局域网免密钥 Ollama / LM Studio（容器自动桥接宿主机）",
-  ],
-  [
-    "deepseek_harness",
-    "DeepSeek Harness",
-    "https://api.deepseek.com/v1",
-    "本机 dsh · 独立文本会话 · 需另装兼容版本",
-  ],
+  ["openai_compatible", "OpenAI 兼容 · Chat Completions", "https://example.org/v1"],
+  ["openai_responses", "OpenAI 兼容 · Responses", "https://example.org/v1"],
+  ["anthropic_compatible", "Anthropic 兼容 · Messages", "https://example.org/v1"],
+  ["gemini", "Gemini · GenerateContent", "https://example.org/v1beta"],
+  ["ollama", "Ollama", "http://127.0.0.1:11434"],
 ];
-
-// Shortcuts only fill a new form. The provider record contains the chosen URL, never a preset ID.
-const CLOUD_PRESETS = [
-  ["custom", "自定义地址", ""],
-  ["deepseek", "DeepSeek API", "https://api.deepseek.com"],
-  ["bailian", "阿里云百炼 · 北京", "https://dashscope.aliyuncs.com/compatible-mode/v1"],
-  ["bailian-sg", "阿里云百炼 · 新加坡", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"],
-  ["bailian-us", "阿里云百炼 · 弗吉尼亚", "https://dashscope-us.aliyuncs.com/compatible-mode/v1"],
-  ["bailian-hk", "阿里云百炼 · 香港", "https://cn-hongkong.dashscope.aliyuncs.com/compatible-mode/v1"],
-  ["ark", "火山方舟 · 北京", "https://ark.cn-beijing.volces.com/api/v3"],
-  ["hunyuan", "腾讯云混元", "https://api.hunyuan.cloud.tencent.com/v1"],
-  ["siliconflow", "硅基流动", "https://api.siliconflow.cn/v1"],
-  ["moonshot", "Moonshot · Kimi", "https://api.moonshot.cn/v1"],
-  ["bigmodel", "智谱开放平台", "https://open.bigmodel.cn/api/paas/v4"],
-  ["zai", "Z.ai", "https://api.z.ai/api/paas/v4"],
-  ["openrouter", "OpenRouter", "https://openrouter.ai/api/v1"],
-  ["openai", "OpenAI API", "https://api.openai.com/v1"],
-  ["azure", "Azure OpenAI v1", ""],
-].map(([value, label, url]) => ({value, label, url}));
+const defaultProtocol = PROVIDER_PROTOCOLS[0][0];
+const protocolOptions = PROVIDER_PROTOCOLS.map(([value, label]) => ({value, label}));
+const isOpenAI = protocol => protocol === "openai_compatible" || protocol === "openai_responses";
 
 const STAGE_LABELS = {
   idea_exploration: "选题与文献探索",
@@ -116,73 +70,48 @@ export function reconcileEffortForModel(modelObj, currentOptions) {
   };
 }
 
+function aggregateSource(id, item) {
+  // Route labels are supplied by the aggregate. A member's model can itself
+  // contain slashes, double hyphens or a name shared with another provider.
+  const codex = /^ccs-via-(?:chat|responses)--(?:ccs-([^/]+)\/)?/.exec(id);
+  if (codex) return {name:codex[1] || "Codex", badge:"CX"};
+  const agy = /^ccs-via-agy-(?:chat|gemini)--(?:models\/)?(?:ccs-(.+?)--)?/.exec(id);
+  if (agy) return {name:agy[1] || "Antigravity", badge:"AG"};
+  if (id.startsWith("ccs-via-claude-desktop--")) return {name:"Claude Desktop", badge:"GW"};
+  const parts = String(item.description || "").split("·").map(s=>s.trim()).filter(Boolean);
+  const published = parts.length >= 3 ? parts.slice(0,-2).join(" · ") : "";
+  const suffix = /（([^（）]+)）$/.exec(String(item.label || ""));
+  const member = /^ccs-claude-(.+?)--/.exec(id);
+  const group = String(item.group || "").replace(/^(?:本机聚合网关|聚合网关|统一模型网关)(?:\s*·\s*)?/, "").trim();
+  return {name:published || suffix?.[1]?.trim() || member?.[1] || group || "", badge:"GW"};
+}
+
 export function classifyModelGroup(item = {}) {
   const rawId = String(item?.id || "");
   const id = rawId.toLowerCase();
-  const rawDesc = String(item?.description || item?.source || "");
-  const desc = rawDesc.toLowerCase();
-  const rawGroup = String(item?.group || "").trim();
-
   if (isOfficialModel(item)) {
-    return {key:"ccs-codex-official",label:OFFICIAL_LABEL,badge:"CX",channelName:"ChatGPT Official",note:OFFICIAL_NOTE};
-  }
-  if (id.startsWith("ccs-")) {
-    const descParts = rawDesc
-      .split("·")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    let channelName = "";
-    if (descParts.length >= 3) {
-      channelName = descParts.slice(0, descParts.length - 2).join(" · ");
-    } else if (rawGroup && rawGroup !== "本机聚合网关" && rawGroup !== "统一模型网关") {
-      channelName = rawGroup.replace(/^本机聚合网关\s*·\s*/i, "");
-    }
-    const parenMatch = /（([^（）]+)）$/.exec(String(item?.label || ""));
-    if (!channelName && parenMatch) channelName = parenMatch[1].trim();
-    if (!channelName) {
-      if (id.includes("openai--") || desc.includes("codex")) channelName = "Codex";
-      else if (id.includes("a6api--")) channelName = "A6API";
-      else if (id.includes("gemini--")) channelName = "Gemini";
-    }
-    const badge = /codex|openai/i.test(channelName || id)
-      ? "CX"
-      : /antigravity|agy|gemini/i.test(channelName || id)
-        ? "AG"
-        : "GW";
-    const cleanKey = (channelName || "stack").toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "-");
-    return {
-      key: `ccs-${cleanKey}`,
-      label: channelName ? `聚合网关 · ${channelName}` : "本机聚合网关栈",
-      badge,
-      channelName,
-    };
-  }
-
-  if (id.startsWith("codex--") || id.startsWith("codex-oauth--") || id.startsWith("codex:") || desc.includes("codex")) {
-    return { key: "codex", label: "聚合渠道 · Codex", badge: "CX", channelName: "Codex" };
-  }
-  if (id.startsWith("agy--") || id.startsWith("agy-") || id.startsWith("antigravity") || desc.includes("antigravity")) {
-    return { key: "antigravity", label: "聚合渠道 · Antigravity", badge: "AG", channelName: "Antigravity" };
+    return {key:"ccs-codex-official", label:OFFICIAL_LABEL, badge:"CX", channelName:"ChatGPT Official", note:OFFICIAL_NOTE};
   }
   if (id.startsWith("hub-")) {
-    const rest = id.slice(4);
-    const pid = rest.split("--")[0] || "custom";
-    if (pid.includes("ollama") || desc.includes("ollama") || desc.includes("本地")) {
-      return { key: `hub-${pid}`, label: "本地推理渠道 (Ollama)", badge: "LO", channelName: pid };
-    }
-    const parenMatch = /（([^（）]+)）$/.exec(String(item?.label || ""));
-    const groupTitle = parenMatch ? parenMatch[1] : "内置直连渠道";
-    const badge = /claude|anthropic/i.test(groupTitle + rawDesc)
-      ? "CL"
-      : /gemini/i.test(groupTitle + rawDesc)
-        ? "GM"
-        : "API";
-    return { key: `hub-${pid}`, label: groupTitle, badge, channelName: groupTitle };
+    const pid = id.slice(4).split("--")[0] || "custom";
+    const channelName = /（([^（）]+)）$/.exec(String(item.label || ""))?.[1] || pid;
+    return {key:"hub-"+pid,label:channelName,badge:"API",channelName};
   }
-  if (id.startsWith("cc-")) {
-    return { key: "local-gateway", label: "本机聚合网关", badge: "GW", channelName: "" };
+  if (id.startsWith("ccs-")) {
+    const {name, badge} = aggregateSource(rawId, item);
+    const key = (name || "stack").toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "-");
+    return {key:"ccs-"+key, label:name ? "聚合网关 · "+name : "本机聚合网关", badge, channelName:name};
   }
-  return { key: "connected", label: "已连接模型", badge: "AI", channelName: "" };
+  if (/^codex(?:--|-oauth--|:)/.test(id)) {
+    return {key:"codex",label:"聚合渠道 · Codex",badge:"CX",channelName:"Codex"};
+  }
+  if (/^(?:agy-|antigravity)/.test(id)) {
+    return {key:"antigravity",label:"聚合渠道 · Antigravity",badge:"AG",channelName:"Antigravity"};
+  }
+  if (id.startsWith("cc-") || item?.source === PROXY_NAME+" 聚合目录") {
+    return {key:"local-gateway",label:"本机聚合网关",badge:"GW",channelName:""};
+  }
+  return {key:"connected",label:"已连接模型",badge:"AI",channelName:""};
 }
 
 function maybeBodyPortal(vnode, anchorEl) {
@@ -409,17 +338,34 @@ export const CCSwitchComposerSummaryBar = GatewayComposerSummaryBar;
 
 const providerBase = value => (value || "").trim().replace(/\/+$/, "");
 // Match the gateway's model-ID boundary before it can omit a malformed manual entry.
-const modelId = /^[A-Za-z0-9][A-Za-z0-9._:\[\]/-]{0,160}$/;
+const openAIId = /^(?:[A-Za-z0-9]|@(?=[A-Za-z0-9]))[A-Za-z0-9._:\[\]/@+-]{0,160}$/;
+const standardId = /^[A-Za-z0-9][A-Za-z0-9._:\[\]/-]{0,160}$/;
+const validModelId = (id, pattern) => pattern.test(id) && id.split("/").every(s=>s && s!=="." && s!=="..");
+
+function keyLabel(reuseKey, protocol, baseUrl) {
+  if (reuseKey) return "API Key（留空沿用该渠道的已保存密钥）";
+  if (isOpenAI(protocol) && /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(baseUrl.trim()))
+    return "API Key（本机服务无鉴权时可留空）";
+  return "API Key（请输入当前服务的密钥）";
+}
+
+function manualModel(entry, protocol) {
+  const parts = entry.split("=").map(s=>s.trim());
+  const [slug,responseModel] = parts;
+  if (!validModelId(slug, isOpenAI(protocol) ? openAIId : standardId)) return null;
+  if (parts.length===1) return {slug,label:slug};
+  if (parts.length!==2 || !isOpenAI(protocol) || !validModelId(responseModel,openAIId)) return null;
+  return {slug,label:slug + " → " + responseModel,responseModel};
+}
 
 function manualModels(value, protocol) {
   const models = new Map();
   for (const entry of value.split(/[,;\n]+/).map(s=>s.trim()).filter(Boolean)) {
-    const [slug, responseModel, extra] = protocol === "openai_compatible"
-      ? entry.split("=").map(s=>s.trim()) : [entry];
-    if (protocol === "openai_compatible" && (!modelId.test(slug) || extra !== undefined ||
-        (responseModel !== undefined && !modelId.test(responseModel)) ||
-        (models.has(slug) && models.get(slug).responseModel !== responseModel))) return null;
-    models.set(slug, responseModel ? {slug, label:slug + " → " + responseModel, responseModel} : {slug, label:slug});
+    const model = manualModel(entry,protocol);
+    if (!model) return null;
+    const previous = models.get(model.slug);
+    if (previous && previous.responseModel !== model.responseModel) return null;
+    models.set(model.slug,model);
   }
   return [...models.values()];
 }
@@ -457,13 +403,12 @@ function ProviderSettings({
   const [removeId, setRemoveId] = React.useState("");
   const statusVersion = React.useRef(0);
   const channelEditor = React.useRef(null);
-  const [protocol, setProtocol] = React.useState("anthropic_compatible");
-  const [cloud, setCloud] = React.useState(null);
+  const [protocol, setProtocol] = React.useState(defaultProtocol);
   const harness = protocol === "deepseek_harness";
-  const azure = cloud?.value === "azure";
+  const currentProtocol = PROVIDER_PROTOCOLS.find(([k])=>k===protocol);
   const [editId, setEditId] = React.useState("");
   const [name, setName] = React.useState("");
-  const [baseUrl, setBaseUrl] = React.useState("https://api.anthropic.com");
+  const [baseUrl, setBaseUrl] = React.useState("");
   const [apiKey, setApiKey] = React.useState("");
   const [manualSlug, setManualSlug] = React.useState("");
   const [limitDailyUsd, setLimitDailyUsd] = React.useState("");
@@ -518,10 +463,14 @@ function ProviderSettings({
     return ()=>{ ++statusVersion.current; };
   }, [loadStatus]);
 
-  const invalidateProbe = () => {
+  const cancelProbe = () => {
     probeVersion.current++;
     if (operation.current === "probe") finishOperation();
     setBanner(null);
+  };
+
+  const invalidateProbe = () => {
+    cancelProbe();
     setProbedModels([]);
     setSelectedSlugs({});
   };
@@ -532,13 +481,6 @@ function ProviderSettings({
     if (providerBase(next) !== providerBase(baseUrl)) {
       invalidateProbe();
       setApiKey("");
-      if (cloud) {
-        setManualSlug("");
-        if (!azure) {
-          if (name === cloud.label) setName("");
-          setCloud(null);
-        }
-      }
     }
     setBaseUrl(next);
   };
@@ -548,43 +490,21 @@ function ProviderSettings({
     setApiKey(event.target.value);
   };
 
-  const selectCloud = (id) => {
-    const next = CLOUD_PRESETS.find(p=>p.value === id);
-    if (editId || editorLocked || !next || next === cloud) return;
-    invalidateProbe();
-    setApiKey("");
-    setManualSlug("");
-    setProtocol("openai_compatible");
-    const custom = id === "custom";
-    if (!name.trim() || name === cloud?.label) setName(custom ? "" : next.label);
-    setBaseUrl(next.url);
-    setCloud(custom ? null : next);
-  };
-
-  const protocolLocked = nextProto => editorLocked || Boolean(editId && harness !== (nextProto === "deepseek_harness"));
   const selectProtocol = (nextProto) => {
-    if (nextProto === protocol || protocolLocked(nextProto)) return;
+    if (nextProto === protocol || harness || editorLocked || !protocolOptions.some(p=>p.value===nextProto)) return;
     invalidateProbe();
     setApiKey("");
     setManualSlug("");
-    if (name === cloud?.label) setName("");
-    setCloud(null);
     setProtocol(nextProto);
-    const meta = PROVIDER_PROTOCOLS.find(([k]) => k === nextProto);
-    const knownDefaults = new Set([...PROVIDER_PROTOCOLS.map(r=>r[2]), ...CLOUD_PRESETS.map(p=>p.url)]);
-    if (cloud || harness || nextProto === "deepseek_harness" || knownDefaults.has(providerBase(baseUrl))) {
-      setBaseUrl(meta ? meta[2] : "");
-    }
   };
 
   function clearChannel() {
     invalidateProbe();
-    setCloud(null);
     setEditId("");
     setApiKey("");
     setName("");
-    setProtocol("anthropic_compatible");
-    setBaseUrl("https://api.anthropic.com");
+    setProtocol(defaultProtocol);
+    setBaseUrl("");
     setManualSlug("");
     setLimitDailyUsd("");
     setLimitMonthlyUsd("");
@@ -601,11 +521,10 @@ function ProviderSettings({
     }
     setRemoveId("");
     invalidateProbe();
-    setCloud(null);
     setManualSlug("");
     setEditId(prov.id);
     setShowChannelForm(true);
-    setProtocol(prov.protocol || "anthropic_compatible");
+    setProtocol(prov.protocol || defaultProtocol);
     setName(prov.name || "");
     setBaseUrl(prov.baseUrl || "");
     setApiKey("");
@@ -701,11 +620,20 @@ function ProviderSettings({
   }
 
   const manual = manualModels(manualSlug, protocol);
-  const formProblem = !manual ? "请核对模型 ID 或「部署名=返回模型 ID」，每个部署名只能对应一个模型。"
-    : azure && !/^https:\/\/[a-z0-9-]+\.openai\.azure\.com\/openai\/v1$/i.test(providerBase(baseUrl))
-      ? "请填写 Azure 资源的完整接口地址，格式为 https://资源名.openai.azure.com/openai/v1。"
-    : azure && !manual.length ? "请填写 Azure 资源中的部署名称。"
-    : "";
+  const formProblem = manual ? "" : isOpenAI(protocol)
+    ? "请核对模型 ID 或「部署名=返回模型 ID」，每个部署名只能对应一个模型。"
+    : "请填写有效的模型 ID，多个 ID 用逗号分隔。";
+
+  const changeManual = e => {
+    if (manualSlug === e.target.value) return;
+    cancelProbe();
+    // Probes merge typed IDs into the remote list. Keep other directory choices intact.
+    if (manual?.length && probedModels.length) {
+      const previous = new Set(manual.map(m=>m.slug));
+      setProbedModels(list=>list.filter(m=>!previous.has(m.slug)));
+    }
+    setManualSlug(e.target.value);
+  };
 
   const buildCandidateModels = (forProbe = false) => {
     const bySlug = new Map();
@@ -743,7 +671,7 @@ function ProviderSettings({
       const sel = {};
       const explicit = new Set(requested.map(m=>m.slug));
       list.forEach((m, idx) => {
-        sel[m.slug] = explicit.has(m.slug) || (idx < 24 && !(cloud && explicit.size));
+        sel[m.slug] = explicit.size ? explicit.has(m.slug) : idx < 24;
       });
       setSelectedSlugs(sel);
       setBanner({
@@ -792,7 +720,7 @@ function ProviderSettings({
         op: "save",
         args: {
           ...(editId ? { id: editId } : {}),
-          name: name.trim() || (PROVIDER_PROTOCOLS.find(([k]) => k === protocol)?.[1] || "模型直连渠道"),
+          name: name.trim() || currentProtocol?.[1] || "模型直连渠道",
           protocol,
           baseUrl: baseUrl.trim(),
           apiKey: apiKey.trim(),
@@ -1188,7 +1116,7 @@ function ProviderSettings({
           { className: "flex flex-wrap items-center gap-2" },
           h(ServerNodeSvg, { className: "size-3.5 text-muted-foreground" }),
           h("strong", null, `直连渠道 (${statusData ? customProviders.length : "—"})`),
-          h("span", { className: "sciauto-provider-subline" }, "内置多渠道网关 · 云平台、兼容接口与本地工具"),
+          h("span", { className: "sciauto-provider-subline" }, "内置多渠道网关 · 云端或本机服务"),
         ),
         writable &&
           h(
@@ -1226,7 +1154,7 @@ function ProviderSettings({
                   { className: "flex flex-wrap items-center gap-1.5" },
                   h("span", { className: `sciauto-led ${prov.enabled ? "sciauto-led-ok" : "sciauto-led-idle"}` }),
                   h("strong", { className: "truncate" }, prov.name || prov.id),
-                  h("code", { className: "sciauto-provider-mono-tag" }, prov.protocol),
+                  h("code", { className: "sciauto-provider-mono-tag" }, prov.protocolLabel || prov.protocol),
                   prov.limitDailyUsd != null &&
                     h("code", { className: "sciauto-provider-mono-tag tabular-nums" }, `日限 ${formatUsd(prov.limitDailyUsd)}`),
                   prov.limitMonthlyUsd != null &&
@@ -1296,42 +1224,8 @@ function ProviderSettings({
         h(
           "div",
           { "data-fallback-provider-form": "true", className: "space-y-2.5 pt-1" },
-          h(
-            "div",
-            { role: "radiogroup", "aria-label": "模型渠道协议类型", className: "sciauto-provider-proto-grid" },
-            PROVIDER_PROTOCOLS.map(([protoKey, protoLabel, , protoDesc]) =>
-              h(
-                "button",
-                {
-                  key: protoKey,
-                  type: "button",
-                  role: "radio",
-                  "aria-checked": protocol === protoKey,
-                  "data-provider-protocol": protoKey,
-                  "data-active": String(protocol === protoKey),
-                  disabled: protocolLocked(protoKey),
-                  onClick: () => selectProtocol(protoKey),
-                  className: "sciauto-provider-proto-card",
-                },
-                h("strong", null, protoLabel),
-                h("span", null, protoDesc),
-              ),
-            ),
-          ),
-          !editId && h("div", {className:"sciauto-provider-field"},
-            h("span", null, "云平台快捷设置"),
-            h(StudioSelect, {
-              "aria-label":"云平台快捷设置", "data-provider-input":"cloudPreset",
-              value:cloud?.value || "", placeholder:"选择平台以填入 OpenAI 兼容地址",
-              options:CLOUD_PRESETS, disabled:editorLocked, onChange:e=>selectCloud(e.target.value),
-            }),
-            h("span", {className:"sciauto-provider-subline"},
-              cloud?.value === "deepseek" ? "DeepSeek API 使用平台密钥。如需本机 dsh，请选择上方的 DeepSeek Harness。"
-              : cloud?.value.startsWith("bailian") ? "请使用对应地域的密钥。业务空间专属地址可在下方粘贴。"
-              : "切换平台会清空本次填写的密钥和模型。"),
-          ),
           harness && h("div", {className:"sciauto-provider-subline"},
-            "Docker 环境通过已配对的宿主机运行 dsh，由宿主机保存专用密钥。该渠道独立运行，不参与自动故障转移。"),
+            "已有 DeepSeek Harness 渠道由宿主机运行和保存专用密钥，不参与自动故障转移。"),
           h(
             "div",
             { className: "sciauto-provider-form-grid" },
@@ -1344,29 +1238,29 @@ function ProviderSettings({
                 "data-provider-input": "name",ref:channelEditor,
                 disabled: editorLocked,
                 value: name,
-                placeholder:
-                  !protocol ? "渠道名称" : protocol === "ollama"
-                    ? "本机 Ollama"
-                    : harness ? "DeepSeek Harness"
-                    : protocol === "gemini"
-                      ? "Gemini 科研直连"
-                      : protocol === "anthropic_compatible"
-                        ? "Claude 科研直连"
-                        : "DeepSeek / OpenAI 兼容渠道",
+                placeholder: "便于辨认的名称（可选）",
                 onInput: (e) => setName(e.target.value),
                 onChange: (e) => setName(e.target.value),
+              }),
+            ),
+            !harness && h("div", {className:"sciauto-provider-field"},
+              h("span", null, "接口协议"),
+              h(StudioSelect, {
+                "aria-label":"接口协议", "data-provider-input":"protocol",
+                value:protocol, options:protocolOptions, disabled:editorLocked,
+                onChange:e=>selectProtocol(e.target.value),
               }),
             ),
             h(
               "label",
               { className: "sciauto-provider-field" },
-              h("span", null, "接口地址 (Base URL)"),
+              h("span", null, "服务地址（Base URL）"),
               h("input", {
                 type: "url",
                 "data-provider-input": "baseUrl",
                 disabled: editorLocked || harness,
                 value: baseUrl,
-                placeholder: azure ? "https://资源名.openai.azure.com/openai/v1" : PROVIDER_PROTOCOLS.find(([k]) => k === protocol)?.[2],
+                placeholder: currentProtocol?.[2],
                 onInput: changeBase,
                 onChange: changeBase,
                 className: "font-mono",
@@ -1376,14 +1270,14 @@ function ProviderSettings({
               h(
                 "label",
                 { className: "sciauto-provider-field" },
-                h("span", null, reuseKey ? "API Key（留空沿用该渠道的已保存密钥）" : "API Key（请输入当前服务的密钥）"),
+                h("span", null, keyLabel(reuseKey, protocol, baseUrl)),
                 h("input", {
                   type: "password",
                   autoComplete: "off",
                   "data-provider-input": "apiKey",
                   disabled: editorLocked,
                   value: apiKey,
-                  placeholder: protocol === "gemini" ? "AIza..." : "当前服务的 API Key",
+                  placeholder: "当前服务的 API Key",
                   onInput: changeKey,
                   onChange: changeKey,
                   className: "font-mono",
@@ -1392,34 +1286,25 @@ function ProviderSettings({
             h(
               "label",
               { className: "sciauto-provider-field" },
-              h("span", null, azure ? "部署名称（必填，逗号分隔）" : "指定或补充模型标识（逗号分隔）"),
+              h("span", null, isOpenAI(protocol) ? "模型 ID 或部署名（可选，逗号分隔）" : "模型 ID（可选，逗号分隔）"),
               h("input", {
                 type: "text",
                 "data-provider-input": "manualModels",
                 disabled: editorLocked,
                 value: manualSlug,
-                placeholder:
-                  azure ? "部署名称" : cloud?.value === "ark" ? "模型 ID 或推理接入点 ID"
-                    : harness || protocol === "openai_compatible" ? "填写服务中可用的模型 ID"
-                    : protocol === "ollama"
-                    ? "qwen2.5:14b, llama3.3:8b"
-                    : protocol === "gemini"
-                      ? "gemini-2.5-pro, gemini-2.5-flash"
-                      : protocol === "anthropic_compatible"
-                        ? "claude-sonnet-4-5, claude-opus-4-5"
-                        : "deepseek-reasoner, gpt-4.1",
-                onInput: (e) => setManualSlug(e.target.value),
-                onChange: (e) => setManualSlug(e.target.value),
+                placeholder: "留空可从服务目录选择",
+                onInput: changeManual,
+                onChange: changeManual,
                 className: "font-mono",
               }),
-              protocol === "openai_compatible" && h("span", {className:"sciauto-provider-subline"},
-                "名称不一致时，请核对云平台的部署详情，填写「部署名=返回模型 ID」。"),
+              isOpenAI(protocol) && h("span", {className:"sciauto-provider-subline"},
+                "服务返回的模型 ID 不同时，填写「部署名=返回模型 ID」。"),
               formProblem && h("span", {role:"status", className:"sciauto-provider-subline"}, formProblem),
             ),
             h(
               "label",
               { className: "sciauto-provider-field" },
-              h("span", null, "日预算上限 USD（可选，达限自动切换容灾）"),
+              h("span", null, "日预算上限 USD（可选）"),
               h("input", {
                 type: "number",
                 step: "0.01",
@@ -1634,7 +1519,7 @@ export function ModelProviderConnectModal({
           h(
             "p",
             { className: "sciauto-provider-modal-sub" },
-            "配置 Anthropic、OpenAI、Gemini、Ollama 多协议直连渠道与日/月美元预算限额，或无感复用本机聚合网关。",
+            "使用聚合网关中的模型，或填写接口地址直连云端和本机服务。",
           ),
         ),
         h(
@@ -2057,7 +1942,7 @@ export function StudioModelPicker({
         "aria-label": "切换模型",
         "aria-expanded": open,
         disabled,
-        "data-sciauto-tip": isEmpty ? `接入 ${PROXY_NAME} 聚合模式、直连渠道或本地 Ollama`
+        "data-sciauto-tip": isEmpty ? `连接 ${PROXY_NAME} 聚合目录或添加通用直连渠道`
           : activeItem ? `当前模型：${activeDetail}` : "请选择可用模型后发送",
         onClick: toggleOpen,
         className: `sciauto-model-pill-trigger sciauto-studio-model-trigger shrink-0 ${isEmpty ? "is-empty" : ""}`.trim(),

@@ -167,7 +167,7 @@ test("V13 Stage 3.1: Only the optional proxy integration names CC Switch. Standa
 
   // Must support all standalone direct protocols
   const protoKeys = pickerMod.PROVIDER_PROTOCOLS.map(([k]) => k);
-  assert.deepEqual(protoKeys, ["anthropic_compatible", "openai_compatible", "openai_responses", "gemini", "ollama", "deepseek_harness"]);
+  assert.deepEqual(protoKeys, ["openai_compatible", "openai_responses", "anthropic_compatible", "gemini", "ollama"]);
 
   const { doc } = createFakeDom();
   const prevDoc = globalThis.document;
@@ -237,6 +237,12 @@ test("V13 Stage 3.1: Only the optional proxy integration names CC Switch. Standa
     }
     assert.match(box.textContent, /内置多渠道网关|统一模型网关/, "Standalone mode must display built-in gateway status");
 
+    const protocol = box.findAll((el) => el.getAttribute("data-provider-input") === "protocol")[0];
+    protocol.dispatchEvent({ type: "click" });
+    await tick();
+    const messages = box.findAll((el) => el.getAttribute("data-option-value") === "anthropic_compatible")[0];
+    messages.dispatchEvent({ type: "click" });
+    await tick();
     const dailyInput = box.findAll((el) => el.getAttribute("data-provider-input") === "limitDailyUsd")[0];
     const monthlyInput = box.findAll((el) => el.getAttribute("data-provider-input") === "limitMonthlyUsd")[0];
     assert.ok(dailyInput && monthlyInput, "Standalone provider form must expose daily & monthly USD budget cap inputs");

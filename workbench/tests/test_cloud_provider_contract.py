@@ -1,6 +1,7 @@
 """Exercise the public hub and real HTTP framing, redirecting only the socket to loopback."""
 import http.client
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -42,12 +43,14 @@ class CloudHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        self.server.requests.append((self.path, self.headers["Authorization"], None))
+        self.server.requests.append((self.path, self.headers["Authorization"] or self.headers["x-api-key"], None))
         self.respond(self.server.status, "application/json", json.dumps(self.server.listing).encode())
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.server.requests.append((self.path, self.headers["Authorization"], payload))
+        self.server.requests.append((self.path, self.headers["Authorization"] or self.headers["x-api-key"], payload))
+        if self.server.document:
+            return self.respond(200, "application/json", json.dumps(self.server.document).encode())
         frame = {"model": self.server.model, "choices": [self.server.choice]}
         frames = [*self.server.prefix, frame, *self.server.suffix]
         if payload.get("stream_options", {}).get("include_usage"):
@@ -68,15 +71,20 @@ class CloudContract(unittest.TestCase):
         srv.suffix = []
         srv.listing = {"data": [{"id": "lab-chat"}]}
         srv.model = "lab-chat"
+        srv.document = None
         srv.choice = {"delta": {"content": "lab-answer"}, "finish_reason": "stop"}
         worker = threading.Thread(target=srv.serve_forever, args=(0.01,))
         worker.start()
         self.addCleanup(worker.join)
         self.addCleanup(srv.shutdown)
+        self.enterContext(patch.dict(os.environ, SCIAUTO_CONTAINER_MODE="0"))
+        self.real_connection = hub._open_pinned_connection
         self.enterContext(patch.object(hub, "_open_pinned_connection", self.local_connection))
         self.enterContext(patch.object(hub, "telemetry", Mock()))
 
     def local_connection(self, scheme, host, port, **kwargs):
+        if scheme == "http" and host in ("localhost", "127.0.0.1") and port == self.server.server_port:
+            return self.real_connection(scheme, host, port, **kwargs)
         self.assertEqual((scheme, host, port, kwargs["allow_private"]), ("https", self.host, 443, False))
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
         conn.connect()
@@ -93,6 +101,159 @@ class CloudContract(unittest.TestCase):
         req = dict(model=row["id"], max_tokens=64, messages=[{"role": "user", "content": "hello"}])
         self.hub.stream_messages({**req, **kwargs}, sock, expected_route=row["sciautoRouteSha256"])
         return output.decode()
+
+    def test_local_openai_paths_ids_and_response_mapping_round_trip(self):
+        model = "@org/generation/group/Model+1@q4--test"
+        mapped = "@family/models/Model+1"
+        response = dict(status="completed", model=mapped, output=[
+            {"type":"message", "content":[{"type":"output_text", "text":"lab-answer"}]}])
+        for protocol, host, prefix, suffix, document in (
+            ("openai_compatible", "localhost", "/inference/v1", "/chat/completions", None),
+            ("openai_compatible", "127.0.0.1", "/custom", "/chat/completions", None),
+            ("openai_responses", "127.0.0.1", "/proxy/v2", "/responses", response),
+        ):
+            with self.subTest(protocol=protocol, prefix=prefix):
+                url = f"http://{host}:{self.server.server_port}{prefix}{suffix}"
+                cfg = dict(id="local", protocol=protocol, baseUrl=url+"/")
+                self.server.listing = {"data": [{"id":model}]}
+                self.server.document = document
+                self.server.model = model
+                self.server.requests.clear()
+                probed = self.hub.probe_provider(cfg)
+                self.assertEqual(probed["baseUrl"], url)
+                self.assertEqual(probed["models"][0]["slug"], model)
+                if document:
+                    probed["models"][0]["responseModel"] = mapped
+                saved = self.hub.save_provider(dict(cfg,models=probed["models"]))["provider"]
+                self.assertFalse(saved["hasApiKey"])
+                self.assertEqual(saved["models"],probed["models"])
+                row, = self.hub.catalog_rows()
+                self.assertEqual(row["id"],"hub-local--"+model)
+                self.assertIn("lab-answer",self.stream(row))
+                get, post = self.server.requests
+                self.assertEqual(get[:2],(prefix+"/models",None))
+                self.assertEqual(post[:2],(prefix+suffix,None))
+                self.assertEqual(post[2]["model"],model)
+                if document:
+                    for limit in (1, 0, True):
+                        self.assertIn("lab-answer",self.stream(row,max_tokens=limit))
+                        sent = self.server.requests[-1][2]
+                        if type(limit) is int and limit == 1:
+                            self.assertEqual(sent["max_output_tokens"],1)
+                        else:
+                            self.assertNotIn("max_output_tokens",sent)
+                    self.server.document = {**document,"model":"other-model"}
+                    self.assertNotIn("lab-answer",self.stream(row))
+
+    def test_full_messages_endpoint_retains_credential_and_base(self):
+        self.server.document = {"content":[{"type":"text","text":"lab-answer"}],"model":"lab-chat"}
+        url = "https://lab.invalid/nested/v1/messages"
+        cfg = dict(self.config(url),protocol="anthropic_compatible")
+        saved = self.hub.save_provider(cfg)["provider"]
+        self.assertEqual(saved["baseUrl"],url)
+        self.assertIn("lab-answer",self.stream(self.hub.catalog_rows()[0]))
+        get, post = self.server.requests
+        self.assertEqual(get[:2],("/nested/v1/models",cfg["apiKey"]))
+        self.assertEqual(post[:2],("/nested/v1/messages",cfg["apiKey"]))
+        self.assertTrue(post[2]["stream"])
+
+    def test_standard_native_endpoints_send_one_request_under_existing_prefix(self):
+        native = {"candidates":[{"content":{"parts":[{"text":"lab-answer"}]}}]}
+        for protocol, base, expected, document in (
+            ("gemini","/group/v1beta","/group/v1beta/models/lab-chat:streamGenerateContent?alt=sse",native),
+            ("ollama","/group","/group/v1/chat/completions",None),
+        ):
+            cfg = dict(self.config("https://lab.invalid"+base,["lab-chat"]),protocol=protocol)
+            self.hub.save_provider(cfg)
+            self.server.requests.clear()
+            self.server.document = document
+            self.assertIn("lab-answer",self.stream(self.hub.catalog_rows()[0]))
+            post, = self.server.requests
+            self.assertEqual(post[0],expected)
+
+    def test_unsupported_routes_are_rejected_before_using_any_key(self):
+        cfg = self.config("https://lab.invalid/v1", ["lab-chat"])
+        for protocol, path in (("openai_compatible","/messages"),("anthropic_compatible","/chat/completions"),
+                               ("openai_responses","/chat/completions"),("gemini","/responses"),
+                               ("openai_compatible","/chat/completions?key=invalid"),
+                               ("openai_compatible","/chat/completions#fragment")):
+            with self.subTest(protocol=protocol, path=path):
+                form = dict(cfg,protocol=protocol,baseUrl=cfg["baseUrl"]+path)
+                for method in (self.hub.probe_provider,self.hub.save_provider):
+                    with self.assertRaises(hub.DomainError):
+                        method(form)
+        self.assertFalse(self.server.requests)
+
+    def test_only_loopback_may_omit_key_and_no_secret_crosses_routes(self):
+        local = f"http://127.0.0.1:{self.server.server_port}/v1"
+        prior = self.config(local,["lab-chat"])
+        self.hub.save_provider(prior)
+        for protocol in ("openai_compatible","openai_responses"):
+            for url in ("https://lab.invalid", "http://192.168.1.3", "http://host.docker.internal",
+                        "https://localhost.example.com", "https://127.0.0.1.example.com"):
+                with self.subTest(protocol=protocol, url=url):
+                    cfg = dict(prior,protocol=protocol,baseUrl=url,apiKey="")
+                    for method in (self.hub.probe_provider,self.hub.save_provider):
+                        with self.assertRaises(hub.DomainError) as raised:
+                            method(cfg)
+                        self.assertEqual(raised.exception.code,"missing_api_key")
+            ipv6 = dict(prior,id="ipv6",protocol=protocol,baseUrl="http://[::1]:8000/v1",apiKey="")
+            self.assertFalse(self.hub.save_provider(ipv6)["provider"]["hasApiKey"])
+        with self.assertRaises(hub.DomainError) as raised:
+            self.hub.probe_provider(dict(prior,protocol="anthropic_compatible",apiKey=""))
+        self.assertEqual(raised.exception.code,"missing_api_key")
+        self.assertFalse(self.server.requests)
+        for protocol, url, key in (("openai_compatible",local,"Bearer "+prior["apiKey"]),
+                                   ("openai_responses",local,None),("openai_compatible",local+"/v2",None)):
+            self.hub.probe_provider(dict(prior,protocol=protocol,baseUrl=url,apiKey=""))
+            self.assertEqual(self.server.requests[-1][1],key)
+
+    def test_bad_address_and_reserved_networks_fail_before_save(self):
+        longest = "https://lab.invalid/".ljust(1024, "a")
+        self.assertEqual(hub.validate_provider_url(longest,protocol="openai_compatible"),longest)
+        for url in (longest+"a","https://lab.invalid:0", "https://lab.invalid:65536", "https://[::1",
+                    "https://224.0.0.1", "https://[fe80::1]", "http://0.0.0.0",
+                    "http://lab.invalid", "https://user:pw@lab.invalid", "ftp://lab.invalid"):
+            cfg = dict(id="lab", protocol="openai_compatible", baseUrl=url,
+                       apiKey="synthetic-test-key", models=["lab-chat"])
+            with self.subTest(url=url), self.assertRaises(hub.DomainError):
+                self.hub.save_provider(cfg)
+        self.assertFalse(self.server.requests)
+
+    def test_missing_external_key_in_an_old_record_never_sends_a_prompt(self):
+        self.hub.save_provider(self.config("https://lab.invalid",["lab-chat"]))
+        store = self.hub._load_store()
+        store["providers"][0].pop("apiKey")
+        with patch.object(self.hub, "_load_store", return_value=store), self.assertRaises(hub.DomainError) as raised:
+            self.stream(self.hub.catalog_rows()[0])
+        self.assertEqual(raised.exception.code,"missing_api_key")
+        self.assertFalse(self.server.requests)
+
+    def test_protocol_options_exclude_legacy_cli_without_losing_saved_records(self):
+        from workbench import dsh_channel
+        legacy = dict(id="scidsh-"+"d"*32, name="Saved CLI", protocol=dsh_channel.PROTOCOL,
+                      baseUrl=dsh_channel.URL, models=[{"slug":"deepseek-v4-flash"}],apiKey="old-test-key")
+        with self.assertRaises(hub.DomainError):
+            hub.validate_provider_url("https://other.invalid",protocol=dsh_channel.PROTOCOL)
+        self.hub._save_store([legacy])
+        empty = dict(executable="", running=False, listenPort=None, modelCount=0, models=[])
+        with patch.object(self.hub, "gateway_status", return_value=empty):
+            state = self.hub.status()
+        self.assertEqual([r["id"] for r in state["supportedProtocols"]], [
+            "openai_compatible", "openai_responses", "anthropic_compatible", "gemini", "ollama"])
+        self.assertEqual(state["customProviders"][0]["id"], legacy["id"])
+        self.assertNotIn(legacy["apiKey"],str(state))
+        with patch.object(dsh_channel,"available",return_value=True):
+            edit = dsh_channel.manage(self.hub,"save",dict(legacy,apiKey="", name="Updated CLI"))
+        self.assertEqual(edit["provider"]["name"],"Updated CLI")
+        self.assertTrue(edit["provider"]["hasApiKey"])
+
+    def test_openai_namespaces_do_not_allow_empty_or_traversal_segments(self):
+        self.server.listing = {"data":[{"id":v} for v in
+                              ("a/b+9","x//y","x/./y","x/../y","x/","x/..","@","https://lab.invalid")]}
+        for protocol in ("openai_compatible","openai_responses"):
+            cfg = dict(self.config("https://lab.invalid/v1"),protocol=protocol)
+            self.assertEqual([m["slug"] for m in self.hub.probe_provider(cfg)["models"]],["a/b+9"])
 
     def test_catalogue_and_stream_keep_cloud_api_roots(self):
         for root in CLOUD_ROOTS:

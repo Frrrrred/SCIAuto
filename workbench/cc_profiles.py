@@ -23,3 +23,21 @@ _STACK_IDS = {
 
 def published_stack(profile, routes):
     return any(_STACK_IDS[profile].fullmatch(route.upstream) for route in routes)
+
+
+_MEMBER_NAMES = {"codex": ("ccs-", "/"), "claude": ("ccs-claude-", "--"), "agy": ("ccs-", "--")}
+
+
+def member_revision(conn, model_id):
+    """A current short name identifies one member even if other members change."""
+    if not conn.stack_enabled or not conn.member_revisions or conn.profile not in _MEMBER_NAMES:
+        return ""
+    prefix, separator = _MEMBER_NAMES[conn.profile]
+    if conn.profile == "agy":
+        model_id = model_id.removeprefix("models/")
+    if not model_id.startswith(prefix):
+        return ""
+    alias, _, tail = model_id[len(prefix):].partition(separator)
+    if not alias or not tail:
+        return ""
+    return next((digest for name, digest in conn.member_revisions if name == alias), "")

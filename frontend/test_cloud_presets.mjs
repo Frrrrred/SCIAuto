@@ -25,68 +25,56 @@ async function settings(t, {saved, probe} = {}) {
   const input = key => find("data-provider-input", key);
   const set = async (key, value) => { input(key).fire("input", {target:{value}}); await tick(); };
   const choose = async id => {
-    await click("provider-input", "cloudPreset");
+    await click("provider-input", "protocol");
     await click("option-value", id);
   };
   if (saved) await click("edit-provider", saved.id);
   return {calls, box, input, set, choose, find, click, action:key=>click("provider-action", key)};
 }
 
-test("cloud shortcuts fill verified endpoints only and never send a request on selection", async t => {
+test("one interface selector starts with a blank Chat Completions endpoint, without supplier presets", async t => {
   const ui = await settings(t);
-  for (const [id, url] of Object.entries({
-    deepseek:"https://api.deepseek.com",
-    openai:"https://api.openai.com/v1",
-    bailian:"https://dashscope.aliyuncs.com/compatible-mode/v1",
-    "bailian-sg":"https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-    "bailian-us":"https://dashscope-us.aliyuncs.com/compatible-mode/v1",
-    "bailian-hk":"https://cn-hongkong.dashscope.aliyuncs.com/compatible-mode/v1",
-    ark:"https://ark.cn-beijing.volces.com/api/v3",
-    hunyuan:"https://api.hunyuan.cloud.tencent.com/v1",
-    siliconflow:"https://api.siliconflow.cn/v1",
-    openrouter:"https://openrouter.ai/api/v1",
-    moonshot:"https://api.moonshot.cn/v1",
-    bigmodel:"https://open.bigmodel.cn/api/paas/v4",
-    zai:"https://api.z.ai/api/paas/v4",
-  })) {
-    await ui.choose(id);
-    assert.equal(ui.input("baseUrl").value, url);
-    assert.equal(ui.input("manualModels").value, "");
-    assert.ok(ui.input("name").value);
-    assert.equal(ui.find("data-provider-protocol","openai_compatible").attrs["data-active"], "true");
-  }
-  assert.deepEqual(ui.calls, []);
+  assert.ok(!ui.input("cloudPreset"));
+  assert.equal(ui.input("baseUrl").value,"");
+  assert.equal(ui.input("apiKey").value,"");
+  assert.equal(ui.input("name").value,"");
+  assert.ok(ui.find("data-provider-action","probe").disabled);
+  assert.ok(ui.find("data-provider-action","save").disabled);
+  assert.match(ui.input("protocol").textContent,/Chat Completions/);
+  await ui.click("provider-input","protocol");
+  const options = ui.box.all().filter(e => e.attrs["data-option-value"]);
+  assert.deepEqual(options.map(e=>e.attrs["data-option-value"]),
+    ["openai_compatible","openai_responses","anthropic_compatible","gemini","ollama"]);
+  assert.equal(options[0].attrs["data-selected"],"true");
+  assert.doesNotMatch(ui.box.textContent,/DeepSeek|Azure|阿里云|OpenRouter|云平台快捷设置/);
+  assert.deepEqual(ui.calls,[]);
 });
 
-test("changing cloud regions clears credentials, models and stale probes without overwriting a custom label", async t => {
+test("changing API shape clears credentials, manual models and stale probes without replacing the user's endpoint", async t => {
   const task = Promise.withResolvers();
   const ui = await settings(t, {probe:()=>task.promise});
-  await ui.choose("bailian");
+  await ui.set("baseUrl", "https://new-lab.invalid/compatible/v1");
   await ui.set("name", "实验室");
   await ui.set("apiKey", "synthetic-key");
   await ui.set("manualModels", "manual");
   await ui.action("probe");
-  await ui.choose("bailian-sg");
+  await ui.choose("openai_responses");
   task.resolve({models:[{slug:"stale"}]});
   await tick();
   assert.equal(ui.input("apiKey").value, "");
   assert.equal(ui.input("manualModels").value, "");
   assert.equal(ui.input("name").value, "实验室");
+  assert.equal(ui.input("baseUrl").value, "https://new-lab.invalid/compatible/v1");
   assert.ok(!ui.find("data-probed-models-list","true"));
   assert.equal(ui.calls.length, 1);
 });
 
 const deployment = {slug:"my-deployment", label:"my-deployment → actual-1", responseModel:"actual-1"};
 
-test("Azure requires a real resource URL and deployment, manual probe does not claim verification", async t => {
+test("an unlisted vendor's deployment alias can be added without claiming a successful test", async t => {
   const ui = await settings(t);
-  await ui.choose("azure");
-  assert.equal(ui.input("baseUrl").value, "");
-  await ui.set("baseUrl", "https://wrong.invalid/openai/v1");
-  assert.ok(ui.find("data-provider-action", "probe").disabled);
-  await ui.set("baseUrl", "https://example.openai.azure.com/openai/v1/");
+  await ui.set("baseUrl", "https://new-lab.invalid/model-gateway/v1/chat/completions");
   await ui.set("apiKey", "synthetic-key");
-  assert.ok(ui.find("data-provider-action", "save").disabled);
   await ui.set("manualModels", "my-deployment=actual-1");
   await ui.action("probe");
   assert.match(ui.box.textContent, /仅.*手动.*未.*验证/);
@@ -96,6 +84,7 @@ test("Azure requires a real resource URL and deployment, manual probe does not c
   for (const {args} of ui.calls) {
     assert.deepEqual(args.models, [deployment]);
     assert.equal(args.protocol, "openai_compatible");
+    assert.equal(args.baseUrl, "https://new-lab.invalid/model-gateway/v1/chat/completions");
     assert.ok(!args.id);
   }
 });
@@ -104,7 +93,7 @@ test("editing an existing provider cannot apply a shortcut or discard a deployme
   const ui = await settings(t, {saved:{id:"saved", name:"custom", protocol:"openai_compatible",
     baseUrl:"https://saved.invalid/v1", hasApiKey:true, models:[deployment]}});
   assert.ok(!ui.input("cloudPreset"));
-  assert.ok(ui.find("data-provider-protocol","deepseek_harness").disabled);
+  assert.match(ui.input("protocol").textContent,/Chat Completions/);
   await ui.action("probe");
   await ui.action("save");
   assert.deepEqual(ui.calls.map(c=>c.op), ["probe","save"]);
@@ -115,39 +104,123 @@ test("editing an existing provider cannot apply a shortcut or discard a deployme
   }
 });
 
-test("DeepSeek Harness has a separate key, locked URL and no model inheritance in either direction", async t => {
+test("OpenAI-compatible local URLs allow empty credentials for Chat and Responses only on loopback", async t => {
   const ui = await settings(t);
-  await ui.choose("deepseek");
-  await ui.set("apiKey","synthetic-api");
-  await ui.set("manualModels","sample");
-  await ui.click("provider-protocol", "deepseek_harness");
-  assert.equal(ui.input("baseUrl").value, "https://api.deepseek.com/v1");
-  assert.ok(ui.input("baseUrl").disabled);
-  assert.equal(ui.input("apiKey").value, "");
-  assert.equal(ui.input("manualModels").value, "");
-  assert.match(ui.box.textContent, /宿主机.*保存.*密钥/);
-  await ui.set("apiKey","synthetic-dsh");
-  await ui.choose("deepseek");
-  assert.equal(ui.input("apiKey").value,"");
-  assert.equal(ui.input("baseUrl").value,"https://api.deepseek.com");
+  for (const protocol of ["openai_compatible","openai_responses"]) {
+    if (protocol !== "openai_compatible") await ui.choose(protocol);
+    for (const host of ["localhost","127.0.0.1","[::1]"]) {
+      await ui.set("baseUrl","http://"+host+":8080/v1");
+      assert.match(ui.box.textContent,/API Key（本机.*可留空/);
+    }
+    for (const host of ["localhost.invalid","host.docker.internal","127.0.0.1@cloud.invalid"]) {
+      await ui.set("baseUrl","https://"+host+"/v1");
+      assert.doesNotMatch(ui.box.textContent,/API Key（本机.*可留空/);
+    }
+  }
+  await ui.set("baseUrl","http://localhost:9999/v1");
+  await ui.set("manualModels","@campus/test-1+2=actual-1@v2");
+  assert.ok(!ui.find("data-provider-action","save").disabled);
+  await ui.action("save");
+  assert.equal(ui.calls.length,1);
+  const {args} = ui.calls[0];
+  assert.equal(args.apiKey,"");
+  assert.equal(args.protocol,"openai_responses");
+  assert.equal(args.models[0].slug,"@campus/test-1+2");
+  assert.equal(args.models[0].responseModel,"actual-1@v2");
+  assert.equal(args.baseUrl,"http://localhost:9999/v1");
+});
+
+test("alternative protocols never prefill credentials or contact a service on selection", async t => {
+  const ui = await settings(t);
+  for (const protocol of ["openai_responses","anthropic_compatible","gemini","ollama"]) {
+    await ui.choose(protocol);
+    assert.equal(ui.input("baseUrl").value,"");
+    if (protocol==="ollama") assert.ok(!ui.input("apiKey"));
+    else assert.equal(ui.input("apiKey").value,"");
+  }
+  assert.deepEqual(ui.calls,[]);
+});
+
+test("manual model IDs are validated consistently for a Responses deployment", async t => {
+  const ui = await settings(t);
+  await ui.set("baseUrl","https://lab.invalid/v1/responses");
+  await ui.set("apiKey","fake");
+  await ui.choose("openai_responses");
+  await ui.set("manualModels","@account/model-1+2=target/../bad");
+  assert.ok(ui.find("data-provider-action","save").disabled);
+  await ui.set("manualModels","@account/model-1+2=actual@2026");
+  assert.ok(!ui.find("data-provider-action","save").disabled);
+  assert.deepEqual(ui.calls,[]);
+});
+
+test("editing a manual alias after a probe cannot save both old and new model names", async t => {
+  const ui = await settings(t);
+  await ui.set("baseUrl","https://lab.invalid/v1");
+  await ui.set("apiKey","fake");
+  await ui.set("manualModels","old=returned-model");
+  await ui.action("probe");
+  await ui.set("manualModels","new=returned-model");
+  await ui.action("save");
+  assert.deepEqual(ui.calls.at(-1).args.models.map(m=>m.slug),["new"]);
+});
+
+test("non-OpenAI protocols reject IDs the server would otherwise silently omit", async t => {
+  const ui = await settings(t);
+  await ui.set("baseUrl","https://lab.invalid/v1");
+  for (const proto of ["ollama","gemini","anthropic_compatible"]) {
+    await ui.choose(proto);
+    for (const invalid of ["foo=alias", "bad/../id", "a//b", "@new"]) {
+      await ui.set("manualModels",invalid);
+      assert.ok(ui.find("data-provider-action","probe").disabled);
+      assert.ok(ui.find("data-provider-action","save").disabled);
+    }
+    await ui.set("manualModels","local:latest");
+    assert.ok(!ui.find("data-provider-action","save").disabled);
+  }
+});
+
+test("a pending probe cannot restore a manual ID after it was corrected", async t => {
+  const task = Promise.withResolvers();
+  const ui = await settings(t, {probe:()=>task.promise});
+  await ui.set("baseUrl","http://localhost:11434/v1");
+  await ui.set("manualModels","wrong");
+  await ui.action("probe");
+  await ui.set("manualModels","corrected");
+  task.resolve({models:[{slug:"wrong"}],manualOnly:true});
+  await tick();
+  assert.ok(!ui.find("data-probed-models-list","true"));
+  await ui.action("save");
+  assert.deepEqual(ui.calls.at(-1).args.models.map(m=>m.slug),["corrected"]);
 });
 
 test("Harness cannot be repurposed as a direct provider and cannot join fallback", async t => {
   const ui = await settings(t, {saved:{id:"scidsh-lab", name:"Lab", protocol:"deepseek_harness",
     baseUrl:"https://api.deepseek.com/v1", hasApiKey:true, models:[{slug:"example"}]}});
-  assert.ok(ui.find("data-provider-protocol","openai_compatible").disabled);
+  assert.ok(!ui.input("protocol"));
+  assert.ok(ui.input("baseUrl").disabled);
+  assert.match(ui.box.textContent,/宿主机.*保存.*密钥/);
   assert.ok(!ui.input("inFailoverQueue"));
   await ui.action("save");
   assert.equal(ui.calls[0].args.protocol,"deepseek_harness");
   assert.equal(ui.calls[0].args.inFailoverQueue,false);
 });
 
+test("all discovered models remain available while initial selection stays capped", async t => {
+  const catalog = Array.from({length:32}, (_, i)=>({slug:"item-"+i}));
+  const ui = await settings(t, {probe:()=>({models:catalog})});
+  await ui.set("baseUrl","http://localhost:8888/v1");
+  await ui.action("probe");
+  assert.ok(ui.find("data-provider-model","item-31"));
+  await ui.action("save");
+  assert.deepEqual(ui.calls.at(-1).args.models,catalog.slice(0,24));
+});
+
 test("a manual deployment stays selected after a large listing without importing unrelated model IDs", async t => {
   const catalog = Array.from({length:32}, (_, i)=>({slug:"other-"+i}));
   const ui = await settings(t, {probe:args=>({models:[...catalog, ...args.models]})});
-  await ui.choose("ark");
+  await ui.set("baseUrl","https://lab.invalid/v1");
   await ui.set("apiKey","synthetic-key");
-  for (const invalid of ["endpoint=", "one=two=three", "a=one,a=two", "bad name=other"]) {
+  for (const invalid of ["endpoint=", "one=two=three", "a=one,a=two", "bad name=other", "x/../y", "x//y", "model=./x", "@", "x/@/.."]) {
     await ui.set("manualModels",invalid);
     assert.ok(ui.find("data-provider-action","save").disabled,invalid);
     assert.ok(ui.find("data-provider-action","probe").disabled,invalid);

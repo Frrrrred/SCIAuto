@@ -165,7 +165,8 @@ test("unchecking a model hint wins over manual input and clearing every pick nev
   const v=await panel(t,null,{reply:p=>p.op==="probe"
     ? {ok:true,models:[{slug:"only-a"},{slug:"only-b"}]}:status(directConfig)});
   await click(v.find("data-toggle-fallback-drawer","true"));
-  await click(v.find("data-provider-protocol","openai_responses"));
+  await click(v.find("data-provider-input","protocol"));
+  await click(v.find("data-option-value","openai_responses"));
   for (const [k,x] of Object.entries({baseUrl:"https://example.invalid",apiKey:"demo",manualModels:"only-a"}))
     await setText(v.find("data-provider-input",k),x);
   await click(v.find("data-provider-action","probe"));
@@ -189,7 +190,7 @@ test("a saved independent provider can retry a rejected catalog sync without res
     ? {ok:true,provider:{id:"fresh",name:"Fresh",models:[{slug:"m"}]}}
     : status(directConfig),onCatalogChanged:()=>++synced>1});
   await click(v.find("data-toggle-fallback-drawer","true"));
-  await click(v.find("data-provider-protocol","openai_compatible"));
+  assert.match(v.find("data-provider-input","protocol").textContent,/Chat Completions/);
   await setText(v.find("data-provider-input","baseUrl"),"https://example.invalid/v1");
   await click(v.find("data-provider-action","save"));
   assert.match(v.box.textContent,/已保存.*模型列表未同步/);

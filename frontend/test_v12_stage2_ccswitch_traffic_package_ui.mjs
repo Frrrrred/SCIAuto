@@ -134,10 +134,18 @@ test("V12 Stage 2.1: StudioModelPicker renders CC Switch traffic/package summary
   // Keep Chat Completions and Responses explicit and independently selectable.
   assert.deepEqual(
     pickerMod.PROVIDER_PROTOCOLS.map(([k]) => k),
-    ["anthropic_compatible", "openai_compatible", "openai_responses", "gemini", "ollama", "deepseek_harness"],
+    ["openai_compatible", "openai_responses", "anthropic_compatible", "gemini", "ollama"],
   );
 
   // Threshold & countdown helpers
+  const group = pickerMod.classifyModelGroup;
+  assert.equal(group({id:"ccs-via-responses--ccs-remote-a/team/x", description:"Codex · 65536 tokens"}).channelName,"remote-a");
+  assert.equal(group({id:"ccs-via-chat--ccs-lab-b/another", description:"Codex · 本机聚合网关 · Route"}).channelName,"lab-b");
+  assert.equal(group({id:"ccs-claude-newco--org/local:8b"}).channelName,"newco");
+  assert.equal(group({id:"ccs-via-agy-gemini--models/ccs-lab--alpha"}).channelName,"lab");
+  assert.equal(group({id:"hub-research--x", description:"Codex · 本地服务"}).key,"hub-research");
+  assert.doesNotMatch(group({id:"hub-research--x", description:"本地服务"}).label,/Ollama/);
+  assert.equal(group({id:"ccs-via-official--demo"}).channelName,"ChatGPT Official");
   assert.equal(pickerMod.quotaToneClass(12, "ok"), "is-ok");
   assert.equal(pickerMod.quotaToneClass(82, "ok"), "is-warn");
   assert.equal(pickerMod.quotaToneClass(96, "ok"), "is-danger");

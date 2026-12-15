@@ -336,16 +336,14 @@ test("V11 Stage 2.1: StudioModelPicker handles empty catalog connect flow, searc
     assert.match(modal.textContent, /ccs••••2026/);
     assert.ok(reloadCalls >= 2, "Saving CC Switch config refreshes model catalog");
 
-    // Open fallback drawer & switch to openai_compatible fallback protocol
+    // Open direct form and use the default openai_compatible protocol
     const toggleFallbackBtn = modal.findAll((el) => el.getAttribute("data-toggle-fallback-drawer") === "true")[0];
     if (toggleFallbackBtn && !modal.findAll((el) => el.getAttribute("data-fallback-provider-form") === "true").length) {
       toggleFallbackBtn.dispatchEvent({ type: "click" });
       await tick();
     }
-    const oaProtoBtn = modal.findAll((el) => el.getAttribute("data-provider-protocol") === "openai_compatible")[0];
-    assert.ok(oaProtoBtn, "Lean fallback exposes openai_compatible option");
-    oaProtoBtn.dispatchEvent({ type: "click" });
-    await tick();
+    const protocol = modal.findAll((el) => el.getAttribute("data-provider-input") === "protocol")[0];
+    assert.match(protocol.textContent, /Chat Completions/, "Standard direct entry defaults to Chat Completions");
 
     const nameInput = modal.findAll((el) => el.getAttribute("data-provider-input") === "name")[0];
     const urlInput = modal.findAll((el) => el.getAttribute("data-provider-input") === "baseUrl")[0];

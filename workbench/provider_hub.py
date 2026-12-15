@@ -39,14 +39,20 @@ from sciauto.json_codec import strict_loads
 from . import cc_profiles, cc_switch_client, dsh_channel, identity, telemetry
 
 PROTOCOL_LABELS = {
-    "openai_compatible": "OpenAI 兼容渠道 (OpenAI / DeepSeek / vLLM)",
-    "openai_responses": "OpenAI Responses API",
-    "anthropic_compatible": "Anthropic 兼容渠道 (Claude Messages API)",
-    "gemini": "Google Gemini 渠道 (Generative Language API)",
-    "ollama": "Ollama / 本地开源推理渠道",
+    "openai_compatible": "OpenAI Chat Completions",
+    "openai_responses": "OpenAI Responses",
+    "anthropic_compatible": "Anthropic Messages",
+    "gemini": "Gemini GenerateContent",
+    "ollama": "Ollama",
     dsh_channel.PROTOCOL: "DeepSeek Harness (dsh)",
 }
 SUPPORTED_PROTOCOLS = tuple(PROTOCOL_LABELS)
+_OPENAI_PROTOCOLS = ("openai_compatible", "openai_responses")
+_API_ROUTES = {
+    "openai_compatible": "/chat/completions",
+    "openai_responses": "/responses",
+    "anthropic_compatible": "/messages",
+}
 
 # Built-in fallback USD per 1M tokens (input, output, cache_read) when custom prices are unset
 _FAMILY_PRICING_PER_1M: tuple[tuple[str, float, float, float], ...] = (
@@ -68,6 +74,7 @@ _FAMILY_PRICING_PER_1M: tuple[tuple[str, float, float, float], ...] = (
 
 _PROVIDER_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$")
 _MODEL_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]/-]{0,160}$")
+_OPENAI_SLUG_RE = re.compile(r"(?:[A-Za-z0-9]|@(?=[A-Za-z0-9]))[A-Za-z0-9._:\[\]/@+-]{0,160}")
 _FORBIDDEN_INTERNAL_HOSTS = frozenset(
     {
         "169.254.169.254",
@@ -285,6 +292,45 @@ def _assert_safe_resolved_ips(host: str, port: int, *, allow_private: bool) -> l
     return [str(ip) for ip in resolved_ips]
 
 
+def _endpoint_suffix(path, protocol):
+    for owner, suffix in _API_ROUTES.items():
+        if path.endswith(suffix):
+            if owner != protocol:
+                raise DomainError("invalid_url", "接口路径与所选协议不符，请核对服务地址。", http_status=400)
+            return suffix
+    return ""
+
+
+def _provider_address(clean, protocol):
+    try:
+        parsed = urlsplit(clean)
+        if parsed.port == 0:
+            raise ValueError()
+    except ValueError as exc:
+        raise DomainError("invalid_url", "请检查模型服务地址和端口。", http_status=400) from exc
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise DomainError("invalid_url", "模型服务地址必须以 https:// 或 http:// 开头。", http_status=400)
+    if parsed.username or parsed.password:
+        raise DomainError("invalid_url", "模型服务地址禁止内嵌账号密码，请使用独立的 API Key 字段。", http_status=400)
+    if "?" in clean or "#" in clean:
+        raise DomainError("invalid_url", "请填写不含查询参数和片段的接口地址，密钥请单独填写。", http_status=400)
+    _endpoint_suffix(parsed.path, protocol)
+    return parsed
+
+
+def _provider_host(parsed):
+    host = parsed.hostname or ""
+    if not host or host in _FORBIDDEN_INTERNAL_HOSTS or host.startswith("169.254."):
+        raise DomainError("ssrf_blocked", "已阻断访问受保护的云元数据或容器内部沙箱端点。", http_status=403)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        raise DomainError("ssrf_blocked", "已阻断访问链路本地或保留网络地址。", http_status=403)
+    return host
+
+
 def validate_provider_url(base_url: str, *, protocol: str = "ollama") -> str:
     if protocol not in SUPPORTED_PROTOCOLS:
         raise DomainError("invalid_protocol", f"不支持的模型渠道协议类型: {protocol}", http_status=400)
@@ -293,21 +339,9 @@ def validate_provider_url(base_url: str, *, protocol: str = "ollama") -> str:
         raise DomainError("invalid_url", "Harness 仅支持 DeepSeek 官方端点。", http_status=400)
     if not clean or len(clean) > 1024:
         raise DomainError("invalid_url", "请填写有效的模型服务 Base URL。", http_status=400)
+    parsed = _provider_address(clean, protocol)
     _ensure_not_bare_external_paid_relay(clean)
-    parsed = urlsplit(clean)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise DomainError("invalid_url", "模型服务地址必须以 https:// 或 http:// 开头。", http_status=400)
-    if parsed.username or parsed.password:
-        raise DomainError("invalid_url", "模型服务地址禁止内嵌账号密码，请使用独立的 API Key 字段。", http_status=400)
-    host = (parsed.hostname or "").lower().strip("[]")
-    if not host or host in _FORBIDDEN_INTERNAL_HOSTS or host.startswith("169.254."):
-        raise DomainError("ssrf_blocked", "已阻断访问受保护的云元数据或容器内部沙箱端点。", http_status=403)
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            raise DomainError("ssrf_blocked", "已阻断访问链路本地或保留网络地址。", http_status=403)
-    except ValueError:
-        pass
+    host = _provider_host(parsed)
     if parsed.scheme == "http" and not _is_private_or_loopback_host(host):
         raise DomainError(
             "insecure_transport",
@@ -503,10 +537,15 @@ def _iter_sse_lines(resp: http.client.HTTPResponse, is_cancelled: Callable[[], b
             yield line
 
 
+def _valid_slug(slug, protocol):
+    pattern = _OPENAI_SLUG_RE if protocol in _OPENAI_PROTOCOLS or protocol is None else _MODEL_SLUG_RE
+    return pattern.fullmatch(slug) and not any(part in ("", ".", "..") for part in slug.split("/"))
+
+
 def _deployment_model(item, slug, protocol):
     response_model = _text_field(item, "responseModel")
-    if protocol not in (None, "openai_compatible") or not all(
-            _MODEL_SLUG_RE.fullmatch(value) for value in (slug, response_model)):
+    if protocol not in (None, *_OPENAI_PROTOCOLS) or not all(
+            _valid_slug(value, protocol) for value in (slug, response_model)):
         raise DomainError("invalid_response_model", "请核对 OpenAI 兼容渠道的部署名和返回模型 ID。", http_status=400)
     _ensure_not_bare_external_paid_relay(response_model)
     return response_model
@@ -519,7 +558,7 @@ def _model_entry(item, protocol):
     entry = {"slug": slug, "label": label[:160]}
     if "responseModel" in item:
         entry["responseModel"] = _deployment_model(item, slug, protocol)
-    elif not _MODEL_SLUG_RE.fullmatch(slug):
+    elif not _valid_slug(slug, protocol):
         return None
     win = item.get("contextWindow")
     if isinstance(win, int) and 1024 <= win <= 20_000_000:
@@ -543,6 +582,13 @@ def _normalize_model_entries(raw_models: Any, *, protocol=None) -> list[dict[str
     return list(entries.values())
 
 
+def _requires_key(base_url, protocol):
+    # Evaluate the supplied host before Docker rewrites local URLs for its host bridge.
+    if protocol in _OPENAI_PROTOCOLS:
+        return urlsplit(base_url).hostname not in _LOOPBACK_HOSTS
+    return protocol != "ollama"
+
+
 def _provider_key(fields, existing, base_url, protocol):
     key = _text_field(fields, "apiKey")
     # A saved credential is scoped to the endpoint and protocol that received it.
@@ -550,7 +596,7 @@ def _provider_key(fields, existing, base_url, protocol):
         key = _text_field(existing, "apiKey")
     if key and not re.fullmatch(r"[!-~]{4,4096}", key):
         raise DomainError("invalid_api_key", "API Key 格式无效（不应包含空格或控制字符）。", http_status=400)
-    if not key and protocol != "ollama":
+    if not key and _requires_key(base_url, protocol):
         raise DomainError("missing_api_key", "请填写该模型渠道的 API Key。", http_status=400)
     return key
 
@@ -564,6 +610,9 @@ def _probe_headers(protocol, key):
 
 
 def _openai_root(base, protocol):
+    suffix = _endpoint_suffix(urlsplit(base).path, protocol)
+    if suffix:
+        return base.removesuffix(suffix)
     if protocol == "ollama":
         return base.removesuffix("/v1") + "/v1"
     if protocol == "openai_compatible" and base.lower() == "https://api.deepseek.com":
@@ -575,6 +624,27 @@ def _probe_url(base, protocol):
     if protocol == "gemini":
         return base.removesuffix("/v1beta") + "/v1beta/models"
     return _openai_root(base, protocol) + "/models"
+
+
+def _inference_request(base, protocol, slug, body):
+    if protocol == "gemini":
+        root = base.removesuffix("/v1beta") + "/v1beta"
+        url = f"{root}/models/{slug.removeprefix('models/')}:streamGenerateContent?alt=sse"
+        return url, _build_gemini_payload(body)
+    root = _openai_root(base, protocol)
+    if protocol == "ollama":
+        return root + _API_ROUTES["openai_compatible"], _build_openai_chat_payload(slug, body)
+    url = root + _API_ROUTES[protocol]
+    if protocol == "openai_responses":
+        from .cc_responses import build_payload
+        payload = build_payload(slug, body)
+        limit = body.get("max_tokens")
+        if type(limit) is int and limit > 0:
+            payload["max_output_tokens"] = limit
+        return url, payload
+    if protocol == "anthropic_compatible":
+        return url, {**body, "model": slug, "stream": True}
+    return url, _cloud_chat_payload(root, slug, body)
 
 
 def _catalogue_rows(protocol, doc):
@@ -653,7 +723,7 @@ def _probe_models(source, rows, manual_ids=()):
         if not isinstance(row, dict):
             continue
         mid, label, window = _model_fields(source, row)
-        if not _MODEL_SLUG_RE.fullmatch(mid):
+        if not _valid_slug(mid, source):
             continue
         recognized = True
         if not _applicable_model(source, row, mid, label):
@@ -1145,7 +1215,7 @@ def _read_stream_events(resp, reply, is_cancelled, native, consume):
 
 
 def _response_model(provider, slug, model=None):
-    if provider.get("protocol") != "openai_compatible":
+    if provider.get("protocol") not in _OPENAI_PROTOCOLS:
         return slug
     if model is None:
         model = next((m for m in provider.get("models") or ()
@@ -1828,7 +1898,8 @@ class ProviderHub:
             "ccSwitch": gw_st,
             "nativeHosts": [native_entry],
             "customProviders": custom_views,
-            "supportedProtocols": [{"id": k, "label": v} for k, v in PROTOCOL_LABELS.items()],
+            "supportedProtocols": [{"id": k, "label": v} for k, v in PROTOCOL_LABELS.items()
+                                   if k != dsh_channel.PROTOCOL],
         }
 
     def catalog_rows(self) -> list[dict[str, str]]:
@@ -1994,7 +2065,7 @@ class ProviderHub:
             _ensure_not_bare_external_paid_relay(base_url, str(provider.get("name") or ""), slug,
                                                 _response_model(provider, slug))
             outbound_base = resolve_outbound_url(base_url)
-            api_key = str(provider.get("apiKey") or "").strip()
+            api_key = _provider_key(provider, None, base_url, protocol)
             host_tag = f"hub:{provider['id']}"
             try:
                 telemetry.record_dispatch(host_tag, f"hub-{provider['id']}--{slug}")
@@ -2019,30 +2090,8 @@ class ProviderHub:
                          returned_model, host_tag, body, send, is_cancelled):
         if protocol == dsh_channel.PROTOCOL:
             return dsh_channel.infer(slug, api_key, body, _ModelReply(returned_model, send), is_cancelled)
-        if protocol == "openai_responses":
-            from .cc_responses import build_payload
-            url = outbound_base + ("/responses" if re.search(r"/v\d+$", outbound_base) else "/v1/responses")
-            headers = _probe_headers(protocol, api_key)
-            payload = build_payload(slug, body)
-            limit = body.get("max_tokens")
-            if type(limit) is int and limit > 0:
-                payload["max_output_tokens"] = limit
-        elif protocol == "anthropic_compatible":
-            url = outbound_base + ("/messages" if re.search(r"/v\d+$", outbound_base) else "/v1/messages")
-            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
-            payload = {**body, "model": slug, "stream": True}
-        elif protocol == "gemini":
-            base = outbound_base if outbound_base.endswith("/v1beta") else outbound_base + "/v1beta"
-            url = f"{base}/models/{slug.removeprefix('models/')}:streamGenerateContent?alt=sse"
-            headers = {"x-goog-api-key": api_key}
-            payload = _build_gemini_payload(body)
-        else:
-            url = _openai_root(outbound_base, protocol) + "/chat/completions"
-            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-            payload = (_cloud_chat_payload(outbound_base, slug, body) if protocol == "openai_compatible"
-                       else _build_openai_chat_payload(slug, body))
-
-        conn, resp = _open_streaming_post(url, headers, payload)
+        url, payload = _inference_request(outbound_base, protocol, slug, body)
+        conn, resp = _open_streaming_post(url, _probe_headers(protocol, api_key), payload)
         with closing(conn):
             if resp.status != 200:
                 raise _UpstreamBudgetOrStatusError(resp.status, f"上游模型服务返回 HTTP {resp.status}")

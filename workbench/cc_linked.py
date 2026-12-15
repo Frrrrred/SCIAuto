@@ -16,24 +16,39 @@ def _gemini_row(row):
     return {"id": name, "display_name": row.get("displayName") or name}, "gemini" if generates else None
 
 
-def _codex_protocol(item):
-    if item.get("supported_in_api") is False or item.get("visibility") in ("hide", "hidden"):
+def _protocol_name(value):
+    if not isinstance(value, str):
         return None
-    wire = item.get("wire_api", "responses" if item.get("slug") else "chat")
-    if wire in ("chat", "chat_completions", "chat.completions"):
+    name = value.strip().lower().replace("-", "_").replace(".", "_")
+    if name in ("chat", "chat_completions", "chatcompletions"):
         return "chat"
-    return "responses" if wire == "responses" else None
+    return name if name in ("responses", "messages", "gemini") else None
+
+
+def _published_protocol(item, profile, default, warnings):
+    if (default is None or str(item.get("visibility", "")).lower() in ("hide", "hidden")
+            or any(item.get(k) is False for k in ("supported_in_api", "supportedInApi"))):
+        return None
+    declared = {_protocol_name(item[k]) for k in ("wire_api", "wireApi") if k in item}
+    if not declared:
+        return default
+    # Only Codex serves both HTTP formats on the same app binding.
+    allowed = {"responses", "chat"} if profile == "codex" else {default}
+    if len(declared) == 1 and declared <= allowed:
+        return declared.pop()
+    warnings.add("已跳过协议未知、冲突或与当前聚合应用不匹配的模型")
+    return None
 
 
 def _codex_row(item):
     slug = item.get("slug") or item.get("id")
     if not isinstance(slug, str) or not slug:
         raise CatalogError("missing model slug")
-    row = {"id": slug, "type": "model", "display_name": item.get("display_name") or item.get("name") or slug}
-    size = item.get("context_window")
+    row = {"id": slug, "type": "model", "display_name": item.get("display_name") or item.get("displayName") or item.get("name") or slug}
+    size = item.get("context_window", item.get("contextWindow"))
     if type(size) is int and 0 < size < 10**10:
         row["description"] = f"Codex · {size} tokens"
-    return row, _codex_protocol(item)
+    return row
 
 
 def _entry(item, profile):
@@ -42,10 +57,7 @@ def _entry(item, profile):
     if profile == "agy":
         return _gemini_row(item)
     if profile in ("codex", "agy-chat"):
-        row, wire = _codex_row(item)
-        if profile == "agy-chat" and wire:
-            wire = "chat" if item.get("wire_api", "chat") == "chat" else None
-        return row, wire
+        return _codex_row(item), "responses" if profile == "codex" and item.get("slug") else "chat"
     if item.get("type", item.get("object", "model")) != "model":
         raise CatalogError("unexpected entry type")
     return item, "messages"
@@ -55,12 +67,13 @@ def _printable(value):
     return isinstance(value, str) and 0 < len(value) <= 512 and value.isprintable() and value.strip() == value
 
 
-def _compact(item, profile):
+def _compact(item, profile, warnings):
     row, wire = _entry(item, profile)
+    wire = _published_protocol(item, profile, wire, warnings)
     mid = row.get("id")
     if not _printable(mid):
         raise CatalogError("invalid identifier")
-    label = row.get("display_name", row.get("name"))
+    label = row.get("display_name", row.get("displayName", row.get("name")))
     description = row.get("description")
     return {"type":"model", "id":mid, "display_name":label if _printable(label) else mid,
             "description":description if isinstance(description, str) else ""}, wire
@@ -70,7 +83,7 @@ def _models(rows, profile, protocols, warnings):
     valid = {}
     for item in rows:
         try:
-            row, wire = _compact(item, profile)
+            row, wire = _compact(item, profile, warnings)
         except CatalogError:
             warnings.add("已跳过缺少有效模型 ID 的记录")
             continue
@@ -97,8 +110,14 @@ def catalogue_page(raw, profile, protocols, warnings):
     if profile in ("claude", "claude-desktop") and "models" in doc and any(
             isinstance(r, dict) and "slug" in r for r in rows):
         raise CatalogError("unexpected Codex list on a Messages endpoint")
-    valid = _models(rows, profile, protocols, warnings)
+    return _page_metadata(doc, profile, _models(rows, profile, protocols, warnings))
+
+
+def _page_metadata(doc, profile, valid):
     if profile == "agy":
         return {"data": valid, "has_more": bool(doc.get("nextPageToken")), "last_id": doc.get("nextPageToken")}
+    if profile == "codex" and "has_more" not in doc and ("nextCursor" in doc or "next_cursor" in doc):
+        cursor = doc.get("nextCursor", doc.get("next_cursor"))
+        return {"data":valid, "has_more":bool(cursor), "last_id":cursor, "cursor_page":True}
     page = {k:doc[k] for k in ("has_more", "last_id") if k in doc}
     return dict(page, data=valid)
