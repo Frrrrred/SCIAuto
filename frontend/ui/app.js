@@ -618,7 +618,7 @@ export function SessionChangesSummary({changes,scope,request,open,openStudio,ref
 }
 function Messages({session,open,openStudio,canFork,refresh,onProceedPlan,onInsertPrompt}){
   const {scroller,start}=useHistoryWindow(session),rows=session.messages.slice(start);
-  const streaming=session.preview?[{role:"user",content:session.preview.prompt},{role:"assistant",content:session.preview.text||"",thinking:session.preview.thinking}]:[];
+  const streaming=session.preview?[{role:"user",content:session.preview.prompt},{role:"assistant",content:session.preview.text||""}]:[];
   return h(Conversation,{"data-chat":session.id,contextRef:scroller,className:"@container/chat min-h-0",initial:"instant",resize:"smooth"},
     h(ConversationContent,{scrollClassName:"scroll-fade-y",className:"mx-auto w-full max-w-2xl gap-6 px-4 py-6"},
       rows.map((msg,i)=>h(MemoMessageRow,{key:start+i,position:start+i,msg,project:session.project,chat:session.id,session,open,openStudio,onProceedPlan,onInsertPrompt,last:i===rows.length-1 && !streaming.length,
@@ -1295,7 +1295,7 @@ function useSnapshots(selection,view,updateHistory) {
   },[project]);
   React.useEffect(()=>{
     if(!chat||view.project?.id!==project||chat!==selection.chat||view.session.accessLost)return;
-    return watchSnapshots({topics:["turn","files"],project,chat},
+    return watchSnapshots({topics:["turn","turn-preview","files"],project,chat},
       signal=>request("conversation",{project,chat},signal),updateHistory);
   },[project,chat,selection.chat,view.project?.id,view.session?.accessLost]);
   return {inboxCount,setInboxCount};

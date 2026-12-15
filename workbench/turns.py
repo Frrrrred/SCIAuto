@@ -387,9 +387,12 @@ class LiveReplies:
     _SUPPRESSED = set()
     _META_LOCK = Lock()
 
-    def __init__(self):
+    def __init__(self, notify=None):
         self.lock = Lock()
         self.closing = Event()
+        self.notify = notify
+        self.scopes = {}
+        self.next_update = {}
         self.pending = {}
         self.carried_text = {}
         self.meta = {}
@@ -397,6 +400,27 @@ class LiveReplies:
         self.settled = deque(maxlen=128)
         with self._META_LOCK:
             self._INSTANCES.add(self)
+
+    def watch(self, project, task):
+        if self.notify is None:
+            return
+        scope = dict(project=project, chat=task.chat, actor=task.lease.sid)
+        with self.lock:
+            self.scopes[task.id] = scope
+        self.notify("turn-preview", **scope)
+
+    def _changed(self, job, *, text=False):
+        # Notify only the owner. The shared event history must not contain text.
+        with self.lock:
+            scope = self.scopes.get(job)
+            if not scope:
+                return
+            if text:
+                now = time.monotonic()
+                if now < self.next_update.get(job, 0):
+                    return
+                self.next_update[job] = now + 0.15
+        self.notify("turn-preview", **scope)
 
     @classmethod
     def clear_job(cls, job):
@@ -436,12 +460,15 @@ class LiveReplies:
                 self.carried_text[job] = (prev + "\n\n" + cur_txt).strip() if prev else cur_txt
             m = self.meta.setdefault(job, {"startedMs": now_ms})
             m.update({"step": step, "maxSteps": max_steps, "activeTool": active_tool, "focus": focus})
+            self.next_update.pop(job, None)
+        self._changed(job)
 
     def _update_local_meta(self, job, **fields):
         now_ms = int(time.time() * 1000)
         with self.lock:
             m = self.meta.setdefault(job, {"startedMs": now_ms})
             m.update({k: v for k, v in fields.items() if v is not None})
+        self._changed(job)
 
     @classmethod
     @contextmanager
@@ -471,11 +498,14 @@ class LiveReplies:
             return self.serial,rows
 
     def push(self, job, index, part):
+        if not part:
+            return
         with self._META_LOCK:
             if job in self._SUPPRESSED:
                 return
         with self.lock:
             self.pending.setdefault(job, {}).setdefault(index, []).append(part)
+        self._changed(job, text=True)
 
     def read(self, job):
         with self.lock:
@@ -505,7 +535,6 @@ class LiveReplies:
             "maxSteps": int(m.get("maxSteps") or 1),
             "activeTool": str(m.get("activeTool") or ""),
             "focus": str(m.get("focus") or ""),
-            "thinking": str(m.get("thinking") or ""),
             "elapsedMs": max(0, now_ms - started),
             "pendingQuestion": m.get("pendingQuestion"),
             "pendingPlan": m.get("pendingPlan"),
@@ -517,6 +546,10 @@ class LiveReplies:
             self.pending.pop(job, None)
             self.carried_text.pop(job, None)
             self.meta.pop(job, None)
+            self.next_update.pop(job, None)
+            scope = self.scopes.pop(job, None)
+        if scope:
+            self.notify("turn-preview", **scope)
 
     def check(self):
         if self.closing.is_set():

@@ -76,6 +76,9 @@ class HomeRecoveryTests(TestCase):
         token = "5"*32
         with local_home.prepared(self.lib, self.pid, self.lib.draft_models()["version"], "fixture",
                                  token, "未完成", None, [], {"mode":"solo","effort":"default"}, track=True) as (row, execute):
+            current = self.lib.home_status(self.pid, token)
+            self.assertEqual(current["id"], row["id"])
+            self.assertEqual(self.lib.turn_preview(self.pid, current["id"])["preview"], {"prompt":"未完成","text":""})
             with self.assertRaises(Busy):
                 self.lib.ack_home_turn(self.pid, row["id"], token)
             self.assertEqual(len(self.pending()), 1)

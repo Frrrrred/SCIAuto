@@ -271,6 +271,8 @@ class Jobs:
             if library is not None and hasattr(library, "cancel_signals"):
                 with library.cancel_lock:
                     library.cancel_signals[(self.project.key,task.id)] = task.cancelled
+        if turn is not None and self.live is not None:
+            self.live.watch(self.project.id,task)
         return task
 
     def status(self,job,lease):
@@ -560,6 +562,8 @@ class Jobs:
             if self._originals.get(task.id) is not task or task.id in self._running or task.id in self._owners:
                 raise Busy("任务已经开始或结束")
             self._fail(task,AccessDenied("任务未能交给执行线程"))
+            if self.live is not None:
+                self.live.discard(task.id)
             self._originals.pop(task.id)
             self.project.release(task.id)
 

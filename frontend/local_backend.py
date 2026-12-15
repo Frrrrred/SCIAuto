@@ -178,7 +178,7 @@ class Library(DesktopApi):
         self.endpoint = endpoint
         self.cancel_signals = WeakValueDictionary()
         self.cancel_lock = Lock()
-        self.live = turns.LiveReplies()
+        self.live = turns.LiveReplies(self._publish_event)
         self.notebooks = _mod("local_notebook").Pool()
         self.terminals = Terminals()
         self.remote_terminals = _mod("local_ssh_terminal").RemotePool()
@@ -220,9 +220,9 @@ class Library(DesktopApi):
                     self._project_paths.pop(k, None)
             self._default_by_sid.clear()
 
-    def _publish_event(self, topic, *, project="", chat="", payload=None):
+    def _publish_event(self, topic, *, project="", chat="", payload=None, actor=None):
         try:
-            self.event_bus.publish(topic, project=project, chat=chat, actor=current_sid(), payload=payload)
+            self.event_bus.publish(topic, project=project, chat=chat, actor=actor or current_sid(), payload=payload)
         except Exception as _exc:
             logging.getLogger(__name__).debug("best-effort SSE event publish skipped: %s", _exc)
 
@@ -910,6 +910,17 @@ class Library(DesktopApi):
                 summary = _mod("local_turns").inbox_summary(db, jobs, lease, chat, preferences)
             project.check(lease)
             return summary
+
+    def turn_preview(self, key, chat):
+        """Read just this grant's draft and live output without opening workspace tools."""
+        with self.lane_reader(key) as (project, lease, jobs), project.transaction() as db:
+            project.authorize(db, lease)
+            jobs._chat(db, lease, chat)
+            lt = _mod("local_turns")
+            row = lt.active_job(db, lease, chat)
+            state = dict(project=project.id, id=chat, active=row and row["status"], stopId=None, preview=None)
+            lt.pending(db, self.live, lease, row, state)
+            return state
 
     def conversation(self, key, chat):
         turns = _ensure_turns()

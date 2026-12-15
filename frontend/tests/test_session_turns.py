@@ -30,6 +30,75 @@ class ConversationTurns(unittest.TestCase):
     def send(self, options=None, files=None):
         return self.lib.send_turn(*self.scope,self.ver,TARGET_MODEL,self.key,"任务",options or self.options,files or [])
 
+    def test_turn_preview_arrives_while_the_model_is_still_blocked(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from local_backend import current_sid
+
+        first, release = Event(), Event()
+        def delayed(owner, body, model, send, receipt, publish, check, **kwargs):
+            publish(0, "")
+            publish(0, "第一段")
+            first.set()
+            if not release.wait(8):
+                raise TimeoutError("test did not release the model")
+            publish(0, "，第二段")
+            return "end_turn", [{"type":"text","text":"第一段，第二段"}]
+
+        actor = current_sid()
+        project, chat = self.scope
+        other = self.lib.new_chat(project)["id"]
+        bus = self.lib.event_bus
+        start = bus.current_seq
+        with patch.object(self.lib.manager, "connect"), patch("workbench.jobs.process_key", return_value=(45,3)), \
+                patch("workbench.wire.published",return_value=(self.model,)), \
+                patch("workbench.wire.streaming",side_effect=delayed), ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.send)
+            try:
+                self.assertTrue(first.wait(8))
+                cursor, events = bus.wait_since(start, actor=actor, project=project, timeout_sec=0)
+                updates = [e for e in events if e["topic"] == "turn-preview"]
+                self.assertGreaterEqual(len(updates), 2)  # Prompt and first nonempty delta.
+                self.assertTrue(all(e["chat"] == chat and "payload" not in e for e in updates))
+                self.assertFalse(bus.wait_since(start,actor="unrelated",timeout_sec=0)[1])
+                with patch("local_turns.workspace_details", side_effect=AssertionError("full history fetched")):
+                    state = self.lib.turn_preview(*self.scope)
+                    self.assertEqual(state["preview"], {"prompt":"任务","text":"第一段"})
+                    self.assertEqual((state["project"],state["id"]), self.scope)
+                    self.assertTrue(state["stopId"])
+                    self.assertIsNone(self.lib.turn_preview(project,other)["preview"])
+                    with self.assertRaises(AccessDenied):
+                        self.lib.turn_preview(project,"wrong-chat")
+                self.assertFalse(result.done())
+            finally:
+                release.set()
+            self.assertEqual(result.result(timeout=8)["status"], "done")
+        self.assertTrue(any(e["topic"] == "turn-preview" for e in bus.wait_since(cursor,actor=actor,timeout_sec=0)[1]))
+        self.assertIsNone(self.lib.turn_preview(*self.scope)["preview"])
+        self.assertEqual([m["content"] for m in self.lib.conversation(*self.scope)["messages"]],
+                         ["任务","第一段，第二段"])
+
+    def test_live_metadata_only_publishes_public_tool_progress_and_coalesces_tokens(self):
+        with self.lib.selected(self.scope[0]) as (_, lease, jobs):
+            task = jobs.enqueue(lease,self.scope[1],self.lib.manager.catalogue.return_value,"expanded context",
+                                turn={"draft":"公开指令","files":[],"options":self.options})
+            try:
+                start = self.lib.event_bus.current_seq
+                turns.LiveReplies.update_meta(task.id,thinking="private",activeTool="read",focus="读取文件")
+                for _ in range(200):
+                    jobs.live.push(task.id,0,"字")
+                preview = self.lib.turn_preview(*self.scope)["preview"]
+                self.assertEqual((preview["activeTool"],preview["text"]),("read","字"*200))
+                self.assertNotIn("private", str(preview))
+                self.assertNotIn("expanded context", str(preview))
+                self.assertTrue(1 <= self.lib.event_bus.current_seq - start <= 3)
+                self.lib.stop_turn(*self.scope,task.id)
+                self.assertIsNone(self.lib.turn_preview(*self.scope)["preview"])
+            finally:
+                jobs.abandon_unstarted(task)
+            self.assertEqual(jobs.live.read(task.id),"")
+            self.assertFalse(jobs.live.has_meta(task.id))
+
     def test_t29_live_research_edit_and_public_replay(self):
         mode={"mode":"research","effort":"low"}
         key,chat=self.scope

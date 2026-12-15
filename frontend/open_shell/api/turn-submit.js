@@ -233,7 +233,11 @@ export async function dispatchWorkbenchPrompt(input) {
     if (ownsSelection()) store.patch({ errorBanner: err?.message || "提交请求未成功" });
   } finally {
     submitted.release?.();
-    store.patch(({ sendingKeys }) => ({ sendingKeys: sendingKeys.filter(k => k !== key) }));
+    store.patch(({ sendingKeys, outgoing }) => {
+      const next = { ...outgoing };
+      delete next[key];
+      return { sendingKeys: sendingKeys.filter(k => k !== key), outgoing: next };
+    });
   }
 }
 
@@ -447,6 +451,12 @@ function verifyEcho(result, request) {
 
 async function submit(input, action, body, accepted) {
   const { request, type, retry, finish } = reserveIntent(input, action, body);
+  if (action === "send-turn" || action === "start-home-turn") {
+    const key = draftKey(input.curPid, input.curCid);
+    const entry = { project:input.curPid, chat:input.curCid, intent:request.intent,
+      prompt:body.prompt, priorTurn:input.session?.messages?.at(-1)?.turn };
+    input.store.patch(({ outgoing }) => ({ outgoing: { ...outgoing, [key]:entry } }));
+  }
   const result = type
     ? await trackedReceipt(input, action, request, retry, type)
     : await input.req(action, request);

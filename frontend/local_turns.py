@@ -198,10 +198,14 @@ def research_selection(project,lease,options,files,trust_for=None):
     return [item for item in files if item is not connectors[0]],selection
 
 
+def active_job(db, lease, chat):
+    return db.execute("""SELECT id,status,stopped,generation FROM jobs WHERE chat=? AND actor=?
+        AND status IN ('queued','armed','sent','unknown')""",(chat,lease.sid)).fetchone()
+
+
 def _inbox_state(db, lease, chat, model, preferences):
     from workbench import turn_decisions
-    row = db.execute("""SELECT id,status,stopped,generation FROM jobs WHERE chat=? AND actor=?
-        AND status IN ('queued','armed','sent','unknown')""",(chat,lease.sid)).fetchone()
+    row = active_job(db, lease, chat)
     result = {"options": turns.settings(db,chat,model), "active": row and row["status"],
               "handoffPolicy": handoff_policy.effective(db,preferences,chat),
               "turnDecision": turn_decisions.current(db,lease,chat,model)}
@@ -241,10 +245,7 @@ def view(db, jobs, lease, chat, model, preferences):
         original=json.loads(target[1])
         result.update({k:original[k] for k in ("continuationStatus","reason") if k in original})
         result.update(local_relay.public(local_relay.status(db,lease,target[0])))
-    if row and not row["stopped"] and row["generation"] == lease.generation:
-        if row["status"]!="unknown" and lease.role!="reader":
-            result["stopId"]=row["id"]
-        pending(db, jobs, row, result)
+    pending(db, jobs.live, lease, row, result)
     result["canSupplement"]=bool(row and result["stopId"] and turns.exists(db,"research_runs") and db.execute("SELECT 1 FROM research_runs WHERE job=?",(row["id"],)).fetchone())
     result["goals"] = [local_goal_store.public(s) for s in local_goal_store.rows(db,chat,lease)]
     from workbench import instruction_layers
@@ -551,13 +552,17 @@ def change_note(library,key,chat,job,intent,action,*args):
         return {"supplements":supplements.listing(db,lease,chat)}
 
 
-def pending(db, jobs, row, result):
-    if row["status"] == "unknown" or not turns.exists(db, "conversation_turns"):
+def pending(db, live, lease, row, result):
+    if not row or row["stopped"] or row["generation"] != lease.generation or row["status"] == "unknown":
+        return
+    if lease.role != "reader":
+        result["stopId"] = row["id"]
+    if not turns.exists(db, "conversation_turns"):
         return
     draft = db.execute("SELECT draft FROM conversation_turns WHERE job=?", (row["id"],)).fetchone()
     if draft:
-        if hasattr(jobs.live, "has_meta") and jobs.live.has_meta(row["id"]):
-            rich = jobs.live.read_rich(row["id"])
+        if hasattr(live, "has_meta") and live.has_meta(row["id"]):
+            rich = live.read_rich(row["id"])
             result["preview"] = {"prompt": draft[0], **rich}
         else:
-            result["preview"] = {"prompt": draft[0], "text": jobs.live.read(row["id"])}
+            result["preview"] = {"prompt": draft[0], "text": live.read(row["id"])}

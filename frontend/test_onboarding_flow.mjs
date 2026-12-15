@@ -1374,6 +1374,46 @@ test("readers have no control for stopping an active turn",async t=>{
   assert.deepEqual(ui.stops,[]);
 });
 
+test("Enter immediately echoes the draft and a delayed reply advances even without SSE",async t=>{
+  const ui=await liveWorkbench(t),send=Promise.withResolvers(),reads=[];
+  const pid="workspace",cid="chat",prompt="展示中间输出";
+  let final=false;
+  ui.render(async(op,{project,chat})=>{
+    if(op==="projects")return [{id:pid}];
+    if(op==="open")return {id:project,chats:[{id:cid}]};
+    if(op==="conversation")return {project,id:chat,model:"m",messages:final?[
+      {role:"user",turn:"one",content:prompt},{role:"assistant",turn:"one",content:"分段输出完毕"}]:[]};
+    if(op==="models")return {version:"v",items:[{id:"m"}]};
+    if(op==="send-turn")return send.promise;
+    if(op==="turn-preview"){
+      reads.push([project,chat]);
+      if(reads.length===1)throw Error("temporarily disconnected");
+      return {project,id:chat,active:"sent",stopId:"one",preview:{prompt,text:"分段输出"}};
+    }
+    return {};
+  });
+  await t.waitFor(()=>assert.ok(ui.find("data-session-popover-host",cid)));
+  const feed=ui.find("data-workspace-surface","/");
+  Object.assign(feed,{scrollTop:0,scrollHeight:900,clientHeight:300});
+  ui.input().value=prompt;
+  ui.input().fire("input"); await tick();
+  ui.input().fire("keydown",{key:"Enter"}); await tick();
+  assert.equal(ui.find("data-turn-prompt","true")?.textContent,prompt);
+  assert.ok(ui.find("data-empty-stage","false"));
+  assert.ok(feed.scrollTop>=600);
+  feed.scrollTop=100;feed.fire("scroll");
+  await t.waitFor(()=>assert.match(ui.find("data-turn-reply","true")?.textContent||"",/分段输出/),{timeout:4200});
+  assert.equal(feed.scrollTop,100,"reading earlier messages must pause auto-follow");
+  assert.deepEqual(reads.slice(0,2),[[pid,cid],[pid,cid]]);
+  assert.ok(ui.find("aria-label","停止当前回合"));
+  final=true;send.resolve({status:"done"});
+  await t.waitFor(()=>assert.match(ui.box.textContent,/分段输出完毕/));
+  assert.equal(ui.find("data-turn-prompt","true"),undefined);
+  assert.equal(ui.find("data-turn-reply","true"),undefined);
+  assert.equal(ui.box.textContent.split(prompt).length,2);
+  assert.equal(feed.scrollTop,100,"completion must not jump away from earlier messages");
+});
+
 test("pending submissions block duplicate sends only in the originating conversation", async t => {
   const {render, input, go, find, box} = await liveWorkbench(t);
   const calls = [], replies = {a:Promise.withResolvers(), b:Promise.withResolvers()};

@@ -3,8 +3,190 @@ import assert from "node:assert/strict";
 import { dispatchWorkbenchPrompt, checkPendingHome, checkPendingTurn } from "./open_shell/api/turn-submit.js";
 import { createWorkbenchLoader } from "./open_shell/api/workbench-loader.js";
 import { createScopedRpcClient } from "./open_shell/api/rpc-client.js";
-import { createDraftStore } from "./open_shell/store/draft-store.js";
+import { createDraftStore, draftKey } from "./open_shell/store/draft-store.js";
 import { createWorkbenchStore } from "./open_shell/store/workbench-store.js";
+import { subscribeSession } from "./open_shell/api/sse-sync.js";
+import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
+
+const [{ConversationWorkspace}] = await loadShell("workspaces/conversation-workspace.js");
+
+function streamFixture(t, home = false) {
+  const fixture = home ? editor("first prompt") : conversation();
+  const {input, send} = fixture, {store, curPid: project, curCid: chat} = input;
+  if (home) store.patch({activeProject:{id:project}});
+  const {box, root} = mount(t);
+  const key = draftKey(project,chat);
+  function draw() {
+    const {session,activeProject,outgoing} = store.getSnapshot();
+    root.render(h(ConversationWorkspace,{session,activeProject,outgoing:outgoing?.[key],hideStarterDeck:true}));
+  }
+  const response = Promise.withResolvers(), calls = [];
+  const frame = {project,id:"new",stopId:"one",active:"sent",preview:{prompt:fixture.draft(),
+    text:"第一段",thinking:"private",step:2,maxSteps:3,focus:"核对数据"}};
+  let deliver, intent, selected = true;
+  t.after(store.subscribe(draw));
+  const request = async (action,body) => {
+    calls.push([action,body]);
+    if (action==="home-status") return {project,id:frame.id,status:"sent",intent};
+    if (action==="turn-preview") return structuredClone(frame);
+    throw Error("unexpected request "+action);
+  };
+  const close = subscribeSession({project,chat,store,request,
+    subscribe(_,fn) {deliver=fn;},loader:{matches:()=>selected}});
+  t.after(close);
+  const pending = send(async (action,body)=>{
+    if(action.startsWith("ack-")) return {acknowledged:true};
+    intent=body.intent;
+    await response.promise;
+    return {...receipt,intent};
+  });
+  return {...fixture,box,frame,calls,response,pending,close,
+    switchAway(){selected=false;store.patch({session:{project,id:"other",messages:[]}});},
+    deliver(id="new"){return deliver({project,chat:id,topic:"turn-preview"});}};
+}
+
+for(const home of [false,true]) test("renders prompt, public deltas and tool state before "+(home?"first":"existing")+" turn resolves",async t=>{
+  const v=streamFixture(t,home);
+  await tick();
+  const prompt=v.draft();
+  assert.ok(v.box.textContent.includes(prompt),v.box.textContent);
+  await v.deliver(); await tick();
+  assert.match(v.box.textContent,/第一段/);
+  assert.match(v.box.textContent,/核对数据/);
+  assert.doesNotMatch(v.box.textContent,/private/);
+  v.frame.preview.text+="，第二段";
+  await v.deliver(); await tick();
+  assert.equal(v.box.textContent.split(prompt).length,2);
+  assert.equal(v.box.textContent.split("第一段").length,2);
+  assert.match(v.box.textContent,/第一段，第二段/);
+  assert.deepEqual(v.calls.map(c=>c[0]),[...(home?["home-status"]:[]),"turn-preview","turn-preview"]);
+  assert.equal(v.draft(),prompt);
+  v.response.resolve(); await v.pending;
+  v.input.store.patch({session:{project:"p",id:"new",active:null,messages:[
+    {role:"user",turn:"one",content:prompt},{role:"assistant",turn:"one",content:"最终答案"}]}});
+  await tick();
+  assert.equal(v.box.textContent.split(prompt).length,2);
+  assert.match(v.box.textContent,/最终答案/);
+  assert.doesNotMatch(v.box.textContent,/第一段/);
+  assert.equal(v.draft(),"");
+});
+
+test("stale preview reads and failed sends cannot leak into the next chat or erase drafts",async t=>{
+  const v=streamFixture(t);
+  await v.deliver("another");
+  assert.equal(v.calls.length,0);
+  const late=v.deliver();
+  v.switchAway();
+  await late; await tick();
+  assert.doesNotMatch(v.box.textContent,/第一段|second question/);
+  v.response.reject(Error("rejected")); await v.pending;
+  assert.equal(v.draft(),"second question");
+  assert.deepEqual(Object.keys(v.input.store.getSnapshot().outgoing),[]);
+  assert.equal(v.calls.length,1);
+});
+
+test("reopened active jobs display server prompt and text without duplicating a published prompt",async t=>{
+  const {box,root}=mount(t);
+  const session={project:"p",id:"c",active:"sent",stopId:"j",messages:[],preview:{prompt:"样本",text:"观察中"}};
+  for(const messages of [[],[{role:"user",turn:"j",content:"样本"}]]){
+    root.render(h(ConversationWorkspace,{session:{...session,messages},activeProject:{id:"p"}}));
+    await tick();
+    assert.equal(box.textContent.split("样本").length,2);
+    assert.match(box.textContent,/观察中/);
+  }
+});
+
+test("readers get scoped preview text without controls, and a final tick fetches history", async t=>{
+  const project="p",chat="chat";
+  const store=createWorkbenchStore({activeProject:{id:project,role:"reader"},session:{project,id:chat}});
+  let next,updates=0;
+  const frame={project,id:chat,active:"sent",stopId:null,preview:{prompt:"Q",text:"A"}};
+  const loader={matches:()=>true,loadSession(){updates++;store.patch({session:{project,id:chat,messages:[]}});}};
+  const close=subscribeSession({project,chat,store,loader,subscribe(_,cb){next=cb;},request:async()=>({...frame})});
+  t.after(close);
+  await next({project,chat,topic:"turn-preview"});
+  assert.equal(store.getSnapshot().session.preview?.text,"A");
+  assert.equal(store.getSnapshot().session.stopId,null);
+  frame.active=frame.preview=null;
+  await next({project,chat,topic:"turn-preview"});
+  assert.equal(updates,1);
+  assert.equal(store.getSnapshot().session.preview,undefined);
+});
+
+for (const [reason,change] of [
+  ["unknown",{active:"unknown",stopId:null,preview:null}],
+  ["stopped",{active:"sent",stopId:null,preview:null}],
+  ["new job",{active:"sent",stopId:"next",preview:{prompt:"other",text:"unconfirmed"}}],
+  ["lost stop permission",{active:"sent",stopId:null,preview:{prompt:"Q",text:"unconfirmed"}}],
+]) test("a preview alone retires obsolete controls and reloads once on "+reason,async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const project="p",chat="c",calls=[];
+  const store=createWorkbenchStore({activeProject:{id:project},session:{
+    project,id:chat,active:"sent",stopId:"prior",preview:{prompt:"Q",text:"prior reply"}}});
+  let next;
+  const loader={matches:()=>true,loadSession(pid,cid){calls.push(["conversation",pid,cid]);}};
+  const close=subscribeSession({project,chat,store,loader,subscribe(_,cb){next=cb;},
+    request:async action=>{calls.push([action]);return {project,id:chat,...change};}});
+  t.after(close);
+  await next({project,chat,topic:"turn-preview"});
+  assert.equal(store.getSnapshot().session.preview,null);
+  assert.equal(store.getSnapshot().session.stopId,null);
+  t.mock.timers.tick(3600);
+  assert.deepEqual(calls,[["turn-preview"],["conversation",project,chat]]);
+});
+
+test("home preview never follows a later job in the same reserved chat or erases the submitted draft",async t=>{
+  const v=streamFixture(t,true);
+  await v.deliver();
+  v.frame.stopId="other";
+  v.frame.preview.text="another turn";
+  await v.deliver(); await tick();
+  assert.doesNotMatch(v.box.textContent,/第一段|another turn/);
+  assert.equal(v.draft(),"first prompt");
+  await v.deliver();
+  assert.equal(v.calls.length,3);
+  v.response.reject(Error("rejected")); await v.pending;
+  assert.equal(v.draft(),"first prompt");
+});
+
+test("a stalled preview times out and the next tick recovers, navigation cancels only the pending read",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const project="p",chat="c",calls=[];
+  const store=createWorkbenchStore({activeProject:{id:project},session:{project,id:chat}});
+  let next;
+  const request=(op,_,signal)=>{
+    calls.push({op,signal});
+    if(calls.length===2)return {project,id:chat,active:"sent",stopId:"job",preview:{text:"recovered"}};
+    return new Promise((_,reject)=>signal.addEventListener("abort",()=>reject(Error("cancelled"))));
+  };
+  const close=subscribeSession({project,chat,store,loader:{matches:()=>true},
+    subscribe(_,cb){next=()=>cb({topic:"turn-preview",project,chat});},request});
+  t.after(close);
+  const blocked=next();
+  t.mock.timers.tick(5500);
+  assert.ok(calls[0].signal.aborted);
+  await blocked;
+  await next();
+  assert.equal(store.getSnapshot().session.preview.text,"recovered");
+  const navigating=next();
+  close();
+  await navigating;
+  assert.ok(calls[2].signal.aborted);
+  assert.deepEqual(calls.map(r=>r.op),Array(3).fill("turn-preview"));
+});
+
+test("a preview event is never permission to display another home reservation", async t=>{
+  const project="p",chat="",store=createWorkbenchStore({activeProject:{id:project}});
+  store.patch({outgoing:{[draftKey(project,chat)]:{project,chat,intent:"this",prompt:"Q"}}});
+  let next;
+  const calls=[];
+  const close=subscribeSession({project,chat,store,loader:{matches:()=>true},subscribe(_,cb){next=cb;},
+    request:async action=>{calls.push(action);return {project,id:"other",intent:"different"};}});
+  t.after(close);
+  await next({project,chat:"other",topic:"turn-preview"});
+  assert.deepEqual(calls,["home-status"]);
+  assert.equal(store.getSnapshot().session,null);
+});
 
 function editor(text = "question", chat = "") {
   const store = createWorkbenchStore(), draftStore = createDraftStore();

@@ -62,7 +62,23 @@ function useComposerDraft(loader, draftStore, sendingKeys) {
     sending: sendingKeys.includes(attachmentKey) };
 }
 
-function useSessionStatus({ session, activeProject, railSnap, routeState }) {
+function useConversationScroll({ session, routeState, outgoing }, key) {
+  const ref = React.useRef(null), follow = React.useRef(true);
+  const pending = outgoing?.[key];
+  const chat = routeState.surface === "/";
+  React.useLayoutEffect(() => { follow.current = true; }, [key,chat]);
+  React.useLayoutEffect(() => { if (pending) follow.current = true; }, [pending?.intent]);
+  React.useLayoutEffect(() => {
+    const feed = ref.current;
+    if (chat && feed && follow.current && (session || pending)) feed.scrollTop = feed.scrollHeight;
+  }, [chat,key,pending,session?.preview,session?.messages]);
+  return { ref, onScroll: () => {
+    const feed = ref.current;
+    if (feed && chat) follow.current = feed.scrollHeight - feed.scrollTop - feed.clientHeight <= 40;
+  }};
+}
+
+function useSessionStatus({ session, activeProject, railSnap, routeState, outgoing }) {
   const [dismissed, setDismissed] = React.useState({});
   const key = draftKey(activeProject?.id, session?.id);
   const dismissBootstrap = () => setDismissed(prev => ({ ...prev, [key]: true }));
@@ -79,7 +95,7 @@ function useSessionStatus({ session, activeProject, railSnap, routeState }) {
   const recentToolErrors = (Array.isArray(messages.at(-1)?.tools) ? messages.at(-1).tools : []).filter((t) => String(t?.value || t?.result || "").includes('"ok": false') || t?.isError).length;
   const circuitTripped = Boolean(session?.preview?.circuitBreaker?.tripped || session?.circuitBreaker?.tripped) || recentToolErrors >= 3;
   const reviewPendingCount = (railSnap?.evolution?.microCandidates?.length || 0) + (railSnap?.memory?.hypothesisProposals?.length || 0);
-  const isHomeEmpty = routeState.surface === "/" && messages.length === 0 && goals.length === 0 && !session?.active && !session?.pendingTurn && !handoffBoot && gatedWfCount === 0 && pendingTools.length === 0 && !turnDecision && !isPlanReady && !circuitTripped;
+  const isHomeEmpty = routeState.surface === "/" && !outgoing?.[key] && messages.length === 0 && goals.length === 0 && !session?.active && !session?.pendingTurn && !handoffBoot && gatedWfCount === 0 && pendingTools.length === 0 && !turnDecision && !isPlanReady && !circuitTripped;
   return { messages, goals, pendingTools, pendingToolsCount, turnDecision, handoffBoot, dismissBootstrap, livePreview,
     gatedWfCount, staleWfCount, isPlanReady, recentToolErrors, circuitTripped, reviewPendingCount, isHomeEmpty };
 }
@@ -165,6 +181,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
   const {settingsView,fileView} = React.useMemo(() => ({settingsView:createSettingsView(),fileView:{path:""}}),[store,req,curPid]);
   const { editorCid, attachmentKey, draft, setDraft, stagedFiles, stagedFolder, setStagedFiles, sending } =
     useComposerDraft(loader, draftStore, state.sendingKeys);
+  const conversationScroll = useConversationScroll(state,attachmentKey);
   const views = React.useMemo(()=>({images:{},hosts:{},lab:{},editor:{}}), [store,req,attachmentKey,activeProject?.role]);
   const stopping = stopPhase(state);
   const activeArtifact = selection?.scope === attachmentKey ? selection.item : null;
@@ -221,7 +238,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
 
   React.useEffect(() => {
     if (initialSnapshot || !curPid) return;
-    return subscribeSession({ project:curPid, chat:curCid, loader, subscribe:subscribeEvents, navigateProject,
+    return subscribeSession({ project:curPid, chat:curCid, loader, store, request:req, subscribe:subscribeEvents, navigateProject,
       followSource() {
         const current = store.getSnapshot();
         if (current.routeState.surface !== "/" || liveRef.current.editing || draftStore.getDraft(curPid,curCid)) return null;
@@ -367,7 +384,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
         curCid && h(Button, { size: "sm", variant: "default", disabled: !writable,
           onClick: () => followBranch(() => rpcClient.handoff(curPid, curCid)) }, "携带 Process.md 新窗口继续"),
       ),
-      h("div", { "data-workspace-surface": routeState.surface, "data-tour-spotlight": ["lab", "vault", "manuscript"].includes(tourSpotlight) ? "true" : undefined, className: "sciauto-stream-scroll" },
+      h("div", { ...conversationScroll, "data-workspace-surface": routeState.surface, "data-tour-spotlight": ["lab", "vault", "manuscript"].includes(tourSpotlight) ? "true" : undefined, className: "sciauto-stream-scroll" },
         h(ManuscriptAndLiteratureWorkspace, { downloads, environmentView:settingsView.environment, onManageEnvironment:task.open("manuscript"), key: "manuscript:"+attachmentKey, active: routeState.surface === "/manuscript", initialSubSection: routeState.subSection || "", project: activeProject, session, tourSpotlight, request: req, writable, onInsertPrompt: jumpWithPrompt, onManuscriptGatePass: (passed) => store.patch({ manuscriptVerified: Boolean(passed) }), onMutated: () => loadRail(curPid, curCid) }),
         routeState.surface === "/mission-control"
           ? h(MissionAutomationsWorkspace, {
@@ -391,6 +408,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
                     : routeState.surface === "/settings"
                       ? h(CapabilitiesAndSettingsWorkspace, { taskReturn:task.back, key: "ws-settings", settingsView, resolvingProject:opening && !curPid, modelActions, initialSection: routeState.subSection || "rules", project: activeProject, session, railSnap, watermarks: projectPolicy, request: req, writable, onInsertSkill: jumpWithPrompt, onWatermarksChanged: (wm) => { if (store.getSnapshot().activeProject?.id === curPid) store.patch({ watermarks: wm, watermarksProject: curPid }); }, onMutated: () => loadRail(curPid, curCid), onNavigateSurface: (path) => jumpSurface(path) })
                       : h(ConversationWorkspace, {
+                          outgoing:state.outgoing?.[attachmentKey],
                           downloads, activeProject, session, goals, gatedWfCount, handoffBoot, pendingTools, turnDecision, isPlanReady, recentToolErrors, writable, sending, modelSubmitBlocked: !writable || !canSendModel(), hideStarterDeck: true, theme, planSteps: railSnap?.plan?.steps || [], request: req,
                           onSetDraft: setDraft, onDismissBootstrap: dismissBootstrap, onSubmitPrompt: handleSubmitPrompt,
                           onEditResend: (_turn, nextText) => handleSubmitPrompt(nextText),

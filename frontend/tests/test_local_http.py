@@ -62,6 +62,73 @@ class DesktopHTTPTests(unittest.TestCase):
         self.assertNotIn("code", payload)
         self.assertEqual(self.request("GET", "/local/instance", Host="other.invalid")[0], 403)
 
+    def test_home_prompt_and_first_delta_cross_the_live_http_gateway_before_completion(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Event
+        from workbench import models, provider_hub
+
+        release = Event()
+        class DelayedReply(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(200)
+                self.send_header("Content-Type","text/event-stream")
+                self.end_headers()
+                for text, reason in (("段落一",None),("段落二","stop")):
+                    frame = {"model":data["model"],"choices":[{"delta":{"content":text},"finish_reason":reason}]}
+                    self.wfile.write(("data: "+json.dumps(frame)+"\n\n").encode())
+                    self.wfile.flush()
+                    if not reason and not release.wait(10):
+                        return
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        lib = self.server.library
+        provider = self.enterContext(ThreadingHTTPServer(("127.0.0.1",0), DelayedReply))
+        Thread(target=provider.serve_forever,args=(.02,),daemon=True).start()
+        self.addCleanup(provider.shutdown)
+        hub = provider_hub.ProviderHub(credentials_dir=lib.root/"creds",cc_home=lib.root/"empty")
+        hub.save_provider({"protocol":"openai_compatible","name":"fixture","id":"fixture","apiKey":"fixture-key",
+                           "baseUrl":f"http://127.0.0.1:{provider.server_port}/v1","models":[{"slug":"demo"}]})
+        gateway, lib.endpoint = models.start_gateway(cc_resolver=lambda:None,provider_hub=hub)
+        self.addCleanup(gateway.server_close)
+        self.addCleanup(gateway.shutdown)
+        project = lib.create("首段验证")["id"]
+        catalog = lib.draft_models(project)
+        turn = dict(project=project,model="hub-fixture--demo",version=catalog["version"],intent="a"*32,
+                    options={"mode":"solo","effort":"default"},prompt="合成任务",folder=None,files=[],trackReceipt=True)
+        connection = http.client.HTTPConnection(*self.server.server_address,timeout=5)
+        self.addCleanup(connection.close)
+        connection.request("GET", f"/local/events?cursor={lib.event_bus.current_seq}",headers=self.headers)
+        events = self.enterContext(connection.getresponse())
+        self.assertEqual(events.status,200)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            send = pool.submit(self.request,"POST","/local/start-home-turn",turn)
+            try:
+                for _ in range(2):
+                    while not (line:=events.readline()).startswith(b"data: "):
+                        self.assertTrue(line)
+                    update = json.loads(line[6:])
+                    self.assertEqual((update["topic"],update["project"]),("turn-preview",project))
+                    self.assertNotIn("payload",update)
+                code, row = self.request("POST","/local/home-status",dict(project=project,intent=turn["intent"]))
+                self.assertEqual((code,row["intent"],row["id"]),(200,turn["intent"],update["chat"]))
+                target = dict(project=project,chat=row["id"])
+                self.assertEqual(self.request("POST","/local/turn-preview",target,Authorization="")[0],403)
+                code, state = self.request("POST","/local/turn-preview",target)
+                self.assertEqual((code,state["active"]),(200,"sent"))
+                self.assertEqual(state["preview"],{"prompt":"合成任务","text":"段落一"})
+                self.assertFalse(send.done())
+            finally:
+                release.set()
+            self.assertEqual(send.result(timeout=8)[1]["status"],"done")
+        self.assertIsNone(self.request("POST","/local/turn-preview",target)[1]["preview"])
+        self.assertEqual([m["content"] for m in lib.conversation(project,row["id"])["messages"]],
+                         ["合成任务","段落一段落二"])
+
     def test_startup_storage_result_is_authenticated_and_can_be_refreshed(self):
         url = "/local/storage-preflight"
         self.assertEqual(403, self.request("POST", url, {}, Authorization="")[0])

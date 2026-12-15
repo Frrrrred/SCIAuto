@@ -760,6 +760,7 @@ export function ConversationWorkspace({
   downloads,
   activeProject,
   session,
+  outgoing,
   goals = [],
   gatedWfCount = 0,
   handoffBoot = null,
@@ -807,7 +808,13 @@ export function ConversationWorkspace({
   }
 
   const messages = Array.isArray(session?.messages) ? session.messages : [];
-  const livePreview = session?.active && session?.preview ? session.preview : null;
+  const last = messages.at(-1);
+  const pending = outgoing && outgoing.project === activeProject?.id && outgoing.chat === (session?.id || "") &&
+    outgoing.priorTurn === last?.turn ? outgoing : null;
+  const livePreview = (session?.active && session.preview) || pending?.preview;
+  const prompt = livePreview?.prompt || pending?.prompt;
+  const echoed = last?.role === "user" && last.content === prompt && (!last.turn || last.turn === session?.stopId);
+  const reply = livePreview?.text ?? livePreview?.content;
   const sessionArtifacts = React.useMemo(() => extractTurnArtifacts(messages), [messages]);
   const receipts = useToolRecords(messages, activeProject?.id, session?.id);
 
@@ -853,7 +860,7 @@ export function ConversationWorkspace({
       ),
     ),
 
-    messages.length === 0 && goals.length === 0 && !livePreview
+    messages.length === 0 && goals.length === 0 && !livePreview && !pending
       ? h(
           "section",
           { "data-hero-greeting": "true", className: "space-y-3 py-1" },
@@ -1175,6 +1182,9 @@ export function ConversationWorkspace({
           );
         }),
 
+    prompt && !echoed && h("article",{className:"sciauto-msg-user space-y-1.5","data-turn-prompt":"true"},
+      renderMarkdownBlocks(prompt)),
+    pending && !livePreview && h("div",{role:"status",className:"text-xs text-muted-foreground"},"正在发送…"),
     livePreview &&
       h(
         "div",
@@ -1184,13 +1194,8 @@ export function ConversationWorkspace({
           planSteps,
           streaming: true,
         }),
-        livePreview.thinking &&
-          h(CollapsibleThinkingCard, {
-            thinking: livePreview.thinking,
-            elapsedMs: livePreview.elapsedMs,
-            streaming: true,
-          }),
-        livePreview.content && renderMarkdownBlocks(livePreview.content, { theme, onOpenArtifact }),
+        reply && h("article",{className:"sciauto-msg-assistant","data-turn-reply":"true"},
+          renderMarkdownBlocks(reply, { theme, onOpenArtifact })),
       ),
 
     h(ToolPermissionGateCard, { key:JSON.stringify([activeProject?.id,session?.id]), pendingTools,

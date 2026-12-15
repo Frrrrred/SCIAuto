@@ -362,9 +362,6 @@ def run(task, body, request, guard, connector=None, notes=tuple, approve=None, r
             allow_failover=getattr(task, "routing_stage", "locked") == "balanced",
         )
         guard()
-        thinking_snip = "\n".join(b.get("thinking", "") for b in blocks if isinstance(b, dict) and b.get("type") == "thinking").strip()
-        if thinking_snip:
-            LiveReplies.update_meta(task_id, thinking=thinking_snip[-1200:])
         if reason == "max_tokens" and any(b.get("type")=="text" and b.get("text") for b in blocks) and not any(b.get("type")=="tool_use" for b in blocks):
             reply.final = [*blocks, {"type":"text","text":"[输出达到模型长度上限，正文未完]"}]
             reply.plan_mode = False
