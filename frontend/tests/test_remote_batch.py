@@ -57,6 +57,7 @@ class RemoteBatch(TestCase):
         self.assertEqual(first["exitCode"], 75, first)
         state = batch.progress(self.root, self.script)
         self.assertEqual((state["completed"], state["total"], state["available"]), (2, 5, True))
+        self.assertNotIn("reason", state)
         with self.assertRaises(ValueError):
             self.call()
         second = self.call("b")
@@ -67,6 +68,94 @@ class RemoteBatch(TestCase):
         self.assertTrue(batch.progress(self.root, self.script)["finished"])
         with self.assertRaises(ValueError):
             self.call("c")
+
+    def test_finished_requires_process_success_and_a_persisted_receipt(self):
+        self.seed("study.py", "sci_run_batches(2, 0, lambda state, index: state+index)\nraise SystemExit(9)")
+        result = self.call()
+        self.assertEqual(result["exitCode"], 9)
+        self.assertFalse(result["checkpoint"]["finished"])
+        saved = batch.progress(self.root, self.script)
+        self.assertEqual((saved["completed"], saved["total"], saved["exitCode"]), (2, 2, 9))
+        self.assertFalse(saved["available"])
+        self.assertFalse(saved["finished"])
+        self.assertIn("退出码", saved["reason"])
+        with self.assertRaises(ValueError):
+            self.call("b")
+
+    def test_restart_verifies_the_exit_receipt_even_after_the_last_batch(self):
+        self.call()
+        result = self.call("b", priorAttempt="a"*32)
+        saved = batch.progress(self.root, self.script)
+        self.assertTrue(saved["finished"])
+        self.assertEqual(saved["exitCode"], 0)
+        self.assertEqual(saved["attempt"], "b"*32)
+        self.assertEqual(result["durationMs"], saved["durationMs"])
+        area = batch._folder(self.root, self.script)
+        legacy = batch._record(area)
+        legacy.pop("exitCode")
+        batch._save(area, legacy)
+        recovered = batch.progress(self.root, self.script)
+        self.assertFalse(recovered["finished"])
+        self.assertFalse(recovered["available"])
+        self.assertIn("核对", recovered["reason"])
+        with batch._lock(area):
+            live = batch.progress(self.root, self.script)
+            self.assertTrue(live["running"])
+            self.assertFalse(live["finished"])
+            self.assertNotIn("reason", live)
+
+    def test_changed_attempt_cannot_implicitly_resume_a_different_checkpoint(self):
+        self.call(priorAttempt=None)
+        for stale in [None, "e"*32]:
+            with self.subTest(stale=stale), patch.object(batch.subprocess, "run") as launch:
+                with self.assertRaisesRegex(ValueError, "断点"):
+                    self.call("b", priorAttempt=stale)
+                launch.assert_not_called()
+
+    def test_missing_first_checkpoint_is_not_an_invitation_to_restart(self):
+        self.assertNotIn("reason", batch.progress(self.root, self.script))
+        self.seed("study.py", "raise SystemExit(2)\nsci_run_batches(2, 0, lambda state, index: state+index)")
+        self.call()
+        status = batch.progress(self.root, self.script)
+        self.assertFalse(status["available"])
+        self.assertIn("断点", status["reason"])
+
+    def test_portable_slurm_payload_can_resume_after_verified_preemption(self):
+        # Run only the generated Python payload on this machine. All scheduler
+        # responses are synthetic and no shell or remote transport is started.
+        params = batch.attach(dict(self.request, node="node03", partition="cpu", sessionScope="authorized",
+                                   gpus=0, op="gpu-submit"))
+        proof = dict(node="node03", partition="cpu", state="IDLE", queueEmpty=True)
+        jobs = []
+        def scheduler(tool, *argv):
+            if tool == "sbatch":
+                jobs.append(Path(argv[-1]))
+                return str(10 + len(jobs))
+            if tool == "scontrol":
+                raise ValueError("job already retired from controller")
+            if tool == "sacct":
+                return f"11|PREEMPTED|0:0|node03|5|cpu=1|{first['jobName']}|fixture|cpu|{self.root}"
+            raise AssertionError(tool)
+
+        def execute_saved():
+            text = jobs[-1].read_text("utf8")
+            body = text.split("<<'SCIAUTO_REMOTE_BATCH'\n", 1)[1].rsplit("\nSCIAUTO_REMOTE_BATCH", 1)[0]
+            return subprocess.run([sys.executable, "-I", "-B", "-"], input=body.encode("utf8"),
+                                  capture_output=True, cwd=self.root, timeout=20)
+
+        with patch.object(gpu, "idle", return_value=proof), patch.object(gpu.getpass, "getuser", return_value="fixture"), \
+                patch.object(gpu, "command", side_effect=scheduler):
+            first = gpu.submit(self.root, params)
+            self.assertEqual(execute_saved().returncode, 75)
+            self.assertTrue(gpu.status(self.root)["schedulerVerified"])
+            resume = dict(params, resumeJob="11", batchAttempt="b"*32)
+            self.assertEqual(gpu.submit(self.root, resume)["jobId"], "12")
+            self.assertTrue(gpu.submit(self.root, resume, mark_replay=True)["replayed"])
+            self.assertEqual(len(jobs), 2)
+            second = execute_saved()
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertNotIn(b"step 2", second.stdout)
+            self.assertIn(b"result 15", second.stdout)
 
     def test_python_resume(self):
         self.check_resume()

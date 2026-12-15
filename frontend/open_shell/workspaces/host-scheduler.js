@@ -23,6 +23,7 @@ function operation(s,op,job) {
   const args=slurmQuery({...scope,...s.fields,slurmOp:op==="submit"?"preflight":op,job});
   if (op!=="submit") return args;
   if (s.link?.batchScript) {
+    if (s.link.recover && !s.fields.resumeJob) throw Error("请核对原作业状态后选择从此作业续算。");
     const extra={batchScript:s.link.batchScript,batchAttempt:s.fields.batchAttempt};
     if (s.fields.resumeJob) extra.resumeJob=s.fields.resumeJob;
     return {...args,slurmOp:op,extra};
@@ -46,6 +47,9 @@ function verifiedWrite(args,receipt) {
 }
 
 function submission(args,receipt) {
+  if (args.extra?.batchScript && (receipt.batchScript!==args.extra.batchScript ||
+      receipt.batchAttempt!==args.extra.batchAttempt || (receipt.resumeJob||null)!==(args.extra.resumeJob||null)))
+    throw Error("分批计算回执与本次提交不符，请核对作业状态");
   if (receipt.state!=="submitted" || receipt.idleCheck?.node!==args.node || receipt.idleCheck.partition!==args.partition)
     throw Error("提交回执不符，请核对作业状态");
   if (receipt.replayed) return "作业 "+receipt.jobId+" 已登记，本次未重复提交，请核对作业状态";
@@ -64,6 +68,8 @@ async function send(s,args,write) {
       if (["preflight","submit"].includes(args.slurmOp)) {
         payload.extra.gpus=Number(s.fields.gpus);
         payload.extra.walltime=s.fields.walltime;
+        if (s.fields.cpus) payload.extra.cpus=s.fields.cpus;
+        if (s.fields.mem) payload.extra.mem=s.fields.mem;
       }
     }
     const reply=await s.request("lab-resources",{project:s.pid,op:"r15-slurm-action",args:payload});
@@ -71,12 +77,13 @@ async function send(s,args,write) {
       throw Error("集群作业与所选副本不符");
     if (write) {
       const notice=verifiedWrite(args,reply);
-      update({notice,fields:{...s.fields,slurmOp:"status",job:String(reply.jobId)}});
+      update({notice,fields:{...s.fields,slurmOp:"status",job:String(reply.jobId),resumeJob:null}});
     } else {
       update({result:checkSlurmQuery(args,reply)});
     }
   } catch (error) {
-    update({error:[error?.message || "集群请求失败",write && "请先核对状态，避免重复操作"].filter(Boolean).join(" · ")});
+    const fields=args.slurmOp==="submit"?{...s.fields,slurmOp:"status",job:"",resumeJob:null}:s.fields;
+    update({fields,error:[error?.message || "集群请求失败",write && "请先核对状态，避免重复操作"].filter(Boolean).join(" · ")});
   } finally {
     guard.busy=false;
     update({busy:false});
@@ -101,6 +108,8 @@ function Confirm({s}) {
   const info=cancel?"作业 "+s.pending.job:s.pending.node+" · "+s.pending.partition+(resume?" · 续算作业 "+resume:"");
   return h("div",{role:"alertdialog","aria-label":"核对集群操作",className:"flex flex-wrap items-center gap-2"},
     h("span",null,s.host.alias+" · "+info),
+    !cancel && s.link && h("span",null,[Number(s.fields.gpus)?s.fields.gpus+" 张 GPU":"仅 CPU",
+      (s.fields.cpus||1)+" CPU",s.fields.mem||"512M",s.fields.walltime].join(" · ")),
     action("返回修改",()=>s.update({pending:null}),s.busy,"ghost"),
     action(title,()=>s.ready() && send(s,s.pending,true),s.busy,cancel?"destructive":"default"));
 }
@@ -128,7 +137,8 @@ function Fields({s}) {
     (mode==="preflight" || mode==="submit") && h(R.Fragment,null,
       input("node","Slurm 计算节点","计算节点"),input("partition","Slurm 分区","分区"),
       s.link && h(StudioSelect,{...s.field("gpus","计算资源"),className:"text-xs"},
-        h("option",{value:"0"},"仅 CPU"),h("option",{value:"1"},"1 张 GPU")),
+        h("option",{value:"0"},"仅 CPU"),h("option",{value:"1"},"1 张 GPU"),
+        Number(s.fields.gpus)>1 && h("option",{value:s.fields.gpus},s.fields.gpus+" 张 GPU")),
       s.link && input("walltime","最长运行时间","时:分:秒")),
     h(Button,{type:"button",size:"sm",variant:"default",disabled:s.busy || s.disabled || !!s.pending,
       onClick:()=>start(s),className:"rounded-full gap-1"},h(PlaySvg,{className:"size-3"}),mode==="submit"?"提交作业":"查询集群"));
@@ -137,10 +147,16 @@ function Fields({s}) {
 function SessionJobs(props) {
   const s=useScheduler(props);
   const batch=s.link?.batchScript;
-  const canResume=batch && s.result?.schedulerVerified && s.result.sessionOwned &&
+  const checkpoint=s.link?.checkpoint;
+  const canResume=batch && checkpoint?.available===true && checkpoint.mode==="slurm" &&
+    s.result?.batchScript===batch && s.result.batchAttempt===checkpoint.attempt &&
+    s.result.schedulerVerified===true && s.result.sessionOwned===true &&
     ["FAILED","TIMEOUT","PREEMPTED","OUT_OF_MEMORY","NODE_FAIL"].includes(s.result.state);
   const resume=()=>s.ready() && s.update({result:null,pending:null,error:"",notice:"请核对计算节点和时限，确认后才会提交新作业。",
-    fields:{...s.fields,slurmOp:"submit",resumeJob:String(s.result.jobId),batchAttempt:makeIntent()}});
+    fields:{...s.fields,slurmOp:"submit",resumeJob:String(s.result.jobId),batchAttempt:makeIntent(),
+      node:s.result.idleCheck?.node||"", partition:s.result.idleCheck?.partition||"",
+      gpus:String(s.result.resources?.gpus??0),walltime:s.result.resources?.walltime||"01:00:00",
+      cpus:s.result.resources?.cpus,mem:s.result.resources?.mem}});
   return h("div",{className:"space-y-2"},
     h(Fields,{s}),
     batch && h("div",{className:"flex flex-wrap items-center gap-2"},

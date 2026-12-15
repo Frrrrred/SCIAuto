@@ -4,6 +4,28 @@ import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
 
 const [{ ContextInsightPanel }] = await loadShell("workspaces/conversation-workspace.js");
 
+test("context reuse shows only scoped counts, never raw tool names or invented token savings",async t=>{
+  const {root,box}=mount(t);
+  const render=async (toolReuse,project="p",chat="c")=>{
+    const session={id:"c",project:"p",contextSample:{source:"sent-request",project,chat,toolReuse}};
+    root.render(h(ContextInsightPanel,{project:{id:"p"},session,request:async()=>({})}));
+    await tick();
+  };
+  const row={successes:4,repeats:2,changed:1,repeatedBytes:2100};
+  await render({groups:{skill:row,mcp:{...row,repeatedBytes:0},privateTenant:row},excluded:1});
+  assert.match(box.textContent,/工具返回.*重复 4 次/);
+  assert.match(box.textContent,/技能.*2,100 字节.*MCP.*同参变化/);
+  assert.doesNotMatch(box.textContent,/privateTenant|节省.*Token/);
+  await render({groups:{mcp:row}},"other");
+  assert.doesNotMatch(box.textContent,/工具返回.*重复/);
+  await render({groups:{mcp:row}},"p","other");
+  assert.doesNotMatch(box.textContent,/工具返回.*重复/);
+  await render({groups:{agent:{...row,changed:7}},excluded:0});
+  assert.doesNotMatch(box.textContent,/工具返回.*重复/);
+  await render(null);
+  assert.doesNotMatch(box.textContent,/工具返回.*重复/);
+});
+
 test("editor pins the loaded versions and retains its draft on conflict", async t => {
   const { root, box, find } = mount(t);
   const sent = [];

@@ -28,6 +28,7 @@ class EnvironmentCards(TestCase):
                                                    return_value={"ok": True, "toolCount": 12}))
         self.which = self.enterContext(patch("shutil.which", return_value=None))
         self.run = self.enterContext(patch("subprocess.run"))
+        self.enterContext(patch("workbench.runtime_paths.locate_science_python", side_effect=lambda: sys.executable))
         self.typst = self.enterContext(patch("importlib.util.find_spec", return_value=object()))
 
     def report(self, **args):
@@ -214,6 +215,185 @@ class EnvironmentCards(TestCase):
         self.assertEqual(self.card("container_sidecars")["status"], "ok")
         self.assertEqual(self.health.call_args.args[0], "http://secret-c.invalid")
         self.paper.assert_called_once_with("http://secret-c.invalid")
+
+    def test_silent_runner_and_web_python_do_not_certify_a_science_task(self):
+        import local_laboratory
+        from workbench import capability_matrix
+        os.environ.update(SCIAUTO_CONTAINER_MODE="1", SCIAUTO_SCIENCE_RPC_URL="sandbox")
+        self.health.return_value = {"ok":False}
+        self.which.return_value = sys.executable
+        report = self.report(refresh=True)
+        card = next(c for c in report["checks"] if c["id"] == "python")
+        self.assertNotEqual(card["status"],"ok")
+        self.assertFalse(report["ok"])
+        self.assertNotIn(sys.executable,card["detail"])
+        lab = local_laboratory._probe_runtime()
+        self.assertFalse(lab["pythonReady"])
+        self.assertFalse(lab["condaResearchSciReady"])
+        matrix = capability_matrix.inspect_capability_matrix()
+        self.assertFalse(matrix["binaries"]["python"]["available"])
+        self.assertFalse(matrix["binaries"]["Rscript"]["available"])
+        self.assertFalse(matrix["pythonModules"]["numpy"])
+        self.assertFalse(matrix["pythonVersion"])
+
+    def test_doctor_checks_active_project_mapping_before_reusing_a_service_probe(self):
+        from contextlib import nullcontext
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        inside, outside = root/"mapped"/"study", root/"outside"
+        inside.mkdir(parents=True)
+        outside.mkdir()
+        paths = {"one":inside, "two":outside}
+        self.lib.lane_reader = Mock(side_effect=lambda key:nullcontext((SimpleNamespace(path=paths[key]),None,None)))
+        os.environ.update(SCIAUTO_SCIENCE_RPC_URL="sandbox",SCIAUTO_INTERNAL_RPC_SECRET="fixture",
+                          SCIAUTO_PROJECTS_ROOT=str(inside.parent),SCIAUTO_INTERNAL_RPC_SECRET_FILE=str(root/"absent"))
+        self.health.return_value={"ok":False}
+        def observation(project):
+            report = rpc.handle_r16_resource(self.lib,project,"r16-doctor",{})
+            return report.get("scienceScope"),next(c["status"] for c in report["checks"] if c["id"]=="python")
+        self.assertEqual(observation(""),("service","error"))
+        self.assertEqual(observation("default"),("service","error"))
+        self.lib.lane_reader.assert_not_called()
+        self.assertEqual(observation("one"),("project","error"))
+        self.assertEqual(observation("two"),("unmapped","ok"))
+        self.assertEqual(observation("one"),("project","error"))
+        os.environ.pop("SCIAUTO_INTERNAL_RPC_SECRET")
+        self.assertEqual(observation("one"),("unmapped","ok"))
+        self.health.assert_called_once()
+
+    def test_lab_status_uses_the_same_project_route_as_the_doctor(self):
+        from contextlib import nullcontext
+        import local_laboratory as lab
+        root = Path(self.enterContext(TemporaryDirectory()))
+        paths = {"mapped": root/"projects"/"study", "other":root/"outside"}
+        for path in paths.values():
+            path.mkdir(parents=True)
+        self.lib.lane_reader = Mock(side_effect=lambda key:nullcontext((SimpleNamespace(path=paths[key]),None,None)))
+        os.environ.update(SCIAUTO_SCIENCE_RPC_URL="science", SCIAUTO_INTERNAL_RPC_SECRET="fixture",
+                          SCIAUTO_PROJECTS_ROOT=str(root/"projects"),SCIAUTO_INTERNAL_RPC_SECRET_FILE=str(root/"missing"))
+        self.health.return_value = {"ok":True, "role":"science"}
+        capabilities = {"ok":True,"role":"science","tools":{"Rscript":True,"python":True},
+                        "rVersion":"4.5.0","pythonVersion":"3.12.9","pythonModules":{"pyreadstat":True}}
+        def status(project):
+            return lab.operate(self.lib,project,"status",{})
+        with patch.object(container_rpc,"check_sandbox_capabilities",return_value=capabilities):
+            self.assertTrue(status("mapped")["agentRReady"])
+            self.assertFalse(status("other")["agentRReady"])
+            self.assertFalse(status("other")["rReady"])
+            for key in ("mapped","other","mapped","default"):
+                self.assertEqual(status(key)["scienceScope"],rpc.handle_r16_resource(
+                    self.lib,key,"r16-doctor",{})["scienceScope"])
+            os.environ.pop("SCIAUTO_INTERNAL_RPC_SECRET")
+            self.assertFalse(status("mapped")["agentRReady"])
+            self.lib.lane_reader.side_effect=PermissionError("denied")
+            with self.assertRaises(PermissionError):
+                status("mapped")
+
+    def test_shared_project_capabilities_require_evidence_for_each_reported_module(self):
+        import local_laboratory as lab
+        from contextlib import nullcontext
+        os.environ.update(SCIAUTO_CONTAINER_MODE="1",SCIAUTO_SCIENCE_RPC_URL="science")
+        self.lib.lane_reader = Mock(side_effect=lambda _:nullcontext((SimpleNamespace(path=Path("test")),None,None)))
+        self.health.return_value = {"ok":True,"role":"science"}
+        response = {"ok":True,"role":"science","tools":{"python":True,"Rscript":True},
+                    "sample":{"mean":4,"stdev":2},
+                    "pythonModules":{"numpy":True,"scipy":False,"pandas":"false","private":True,"pyreadstat":True}}
+        self.enterContext(patch.object(container_rpc,"can_use_project_sandbox",return_value=True))
+        probe = self.enterContext(patch.object(container_rpc,"check_sandbox_capabilities",return_value=response))
+        self.assertIsNone(self.report()["scienceCapabilities"]["projectR"])
+        doctor = rpc.handle_r16_resource(self.lib,"study","r16-doctor",{})
+        probe.assert_called_once()
+        report = lab.operate(self.lib,"study","status",{})
+        expected = dict(sample="verified",projectR=True,modules={"numpy":True,"scipy":False,"pyreadstat":True})
+        self.assertEqual(doctor["scienceCapabilities"], expected)
+        self.assertEqual(report["scienceCapabilities"], expected)
+        self.assertEqual(probe.call_count, 2)
+        self.assertFalse(report["condaResearchSciReady"])
+        self.assertTrue(report["spssReady"])
+        self.assertFalse(lab.operate(self.lib,"default","status",{})["agentRReady"])
+        self.assertNotIn("private", json.dumps(doctor))
+        response["sample"] = {"mean":5,"stdev":2}
+        failed = lab.operate(self.lib,"study","status",{})
+        self.assertFalse(failed["spssReady"])
+        self.assertFalse(failed["pythonReady"])
+        self.assertEqual(failed["scienceCapabilities"],dict(sample="failed",projectR=True,modules={}))
+        snapshot = rpc.handle_r16_resource(self.lib,"study","r16-doctor",{"refresh":True})
+        self.assertEqual(snapshot["scienceCapabilities"],failed["scienceCapabilities"])
+        response.pop("sample")
+        response["pythonModules"]["scipy"] = True
+        missing = lab.operate(self.lib,"study","status",{})
+        self.assertEqual(missing["scienceCapabilities"]["sample"],"unverified")
+        self.assertFalse(missing["condaResearchSciReady"])
+
+    def test_host_module_report_uses_same_sample_without_duplicate_or_stale_checks(self):
+        from workbench import capability_matrix
+        import local_laboratory as lab
+        observed=dict(version="3.12.1",mean=4,stdev=2,numpy=True,scipy=False,matplotlib=True,pandas=None)
+        with patch.object(capability_matrix,"_host_report",return_value=observed) as probe:
+            evidence=self.report()["scienceCapabilities"]
+            self.assertEqual(evidence,dict(sample="verified",projectR=None,
+                                           modules=dict(numpy=True,scipy=False,matplotlib=True)))
+            self.assertEqual(lab.operate(self.lib,None,"status",{})["scienceCapabilities"],evidence)
+            evidence["modules"].clear()
+            self.assertTrue(self.report()["scienceCapabilities"]["modules"]["numpy"])
+            self.assertEqual(probe.call_count,2)
+
+    def test_project_rejected_by_reader_cannot_receive_another_projects_ready_observation(self):
+        self.lib.lane_reader=Mock(side_effect=PermissionError("denied"))
+        os.environ.update(SCIAUTO_SCIENCE_RPC_URL="sandbox")
+        with self.assertRaises(PermissionError):
+            rpc.handle_r16_resource(self.lib,"expired","r16-doctor",{})
+        self.health.assert_not_called()
+
+    def test_desktop_with_an_explicit_project_runner_checks_that_service(self):
+        import local_laboratory
+        from workbench import capability_matrix
+        os.environ.update(SCIAUTO_SCIENCE_RPC_URL="sandbox")
+        self.health.return_value = {"ok":False}
+        self.assertEqual(self.card("python")["status"],"error")
+        self.assertFalse(local_laboratory._probe_runtime()["pythonReady"])
+        self.assertFalse(capability_matrix.inspect_capability_matrix()["binaries"]["python"]["available"])
+
+    def test_local_rscript_does_not_imply_a_selected_agent_runtime(self):
+        import local_laboratory
+        self.which.side_effect=lambda n: n if n in ("docker","Rscript") else None
+        os.environ.update(SCIAUTO_IMAGE_R_KERNEL="chosen/image:latest@sha256:"+"f"*64)
+        self.run.return_value=CompletedProcess([],0,"chosen/image:latest sha256:"+"a"*64)
+        lab=local_laboratory._probe_runtime()
+        self.assertTrue(lab["rReady"])
+        self.assertFalse(lab["agentRReady"])
+
+    def test_unrelated_r_kernel_cannot_certify_selected_agent_image(self):
+        import local_laboratory
+        self.which.side_effect=lambda n: "docker" if n=="docker" else None
+        os.environ.update(SCIAUTO_IMAGE_R_KERNEL="chosen/image:v3")
+        self.run.return_value=CompletedProcess([],0,"unrelated/r-irkernel:v1")
+        self.assertFalse(local_laboratory._probe_runtime()["rReady"])
+        self.run.return_value=CompletedProcess([],0,"chosen/image:v3")
+        self.assertTrue(local_laboratory._probe_runtime()["rReady"])
+
+    def test_selected_python_changes_invalidate_the_report_and_run_a_small_sample(self):
+        from workbench import runtime_paths, capability_matrix
+        root=Path(self.enterContext(TemporaryDirectory()))
+        py = self.install(root / "other.exe")
+        self.assertIn(sys.version.split()[0],self.card("python")["detail"])
+        self.run.return_value = CompletedProcess([],0,json.dumps({
+            "version":"3.12.4","numpy":True,"scipy":False,"mean":4,"stdev":2,
+        }))
+        with patch.object(runtime_paths,"locate_science_python",return_value=py):
+            card=self.card("python")
+            self.assertIn("3.12.4",card["detail"])
+            self.assertEqual(self.run.call_args.args[0][0],py)
+            self.assertEqual(card["sample"],{"mean":4,"stdev":2})
+            matrix=capability_matrix.inspect_capability_matrix()
+            self.assertTrue(matrix["pythonModules"]["numpy"])
+            self.assertFalse(matrix["pythonModules"]["scipy"])
+            self.assertEqual(matrix["pythonVersion"],"3.12.4")
+            self.run.return_value=CompletedProcess([],0,'{"version":"3.12.4","mean":7,"stdev":2}')
+            self.assertNotEqual(self.card("python",refresh=True)["status"],"ok")
+            self.run.return_value=CompletedProcess([],1,"","private")
+            self.assertNotEqual(self.card("python",refresh=True)["status"],"ok")
+            self.assertNotIn("private",json.dumps(self.report()))
 
     def test_invalid_refresh_is_rejected_before_probing(self):
         for flag in ("true", 1, None, [], {}):

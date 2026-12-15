@@ -332,6 +332,10 @@ def _handle_render_pdf_pages(_lib, _key, args: dict) -> dict:
 
     max_pages = max(1, min(12, int(args.get("maxPages") or 8)))
     dpi = max(96, min(220, int(args.get("dpi") or 150)))
+    first = args.get("firstPage", 1)
+    if type(first) is not int or not 1 <= first <= 1000000:
+        return {"ok": False, "pageCount": 0, "pages": []}
+    start, stop = first - 1, first - 1 + max_pages
 
     try:
         import pypdfium2 as pdfium  # type: ignore
@@ -340,7 +344,7 @@ def _handle_render_pdf_pages(_lib, _key, args: dict) -> dict:
         try:
             total = len(doc)
             pages = []
-            for idx in range(min(total, max_pages)):
+            for idx in range(start, min(total, stop)):
                 page = doc[idx]
                 pil_img = page.render(scale=dpi / 72.0).to_pil()
                 buf = io.BytesIO()
@@ -364,7 +368,7 @@ def _handle_render_pdf_pages(_lib, _key, args: dict) -> dict:
             total = len(doc)
             pages = [
                 base64.b64encode(doc[idx].get_pixmap(dpi=dpi).tobytes("png")).decode("ascii")
-                for idx in range(min(total, max_pages))
+                for idx in range(start, min(total, stop))
             ]
             if pages:
                 return {"ok": True, "pageCount": total, "pages": pages}
@@ -380,7 +384,8 @@ def _handle_render_pdf_pages(_lib, _key, args: dict) -> dict:
             in_pdf.write_bytes(pdf_bytes)
             cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             subprocess.run(
-                ["pdftoppm", "-png", "-r", str(dpi), "-l", str(max_pages), str(in_pdf), str(tmp_p / "page")],
+                ["pdftoppm", "-png", "-r", str(dpi), "-f", str(first), "-l", str(stop),
+                 str(in_pdf), str(tmp_p / "page")],
                 capture_output=True,
                 timeout=30,
                 creationflags=cflags,
@@ -389,7 +394,7 @@ def _handle_render_pdf_pages(_lib, _key, args: dict) -> dict:
             pngs = sorted(tmp_p.glob("page-*.png"), key=lambda path: int(path.stem.removeprefix("page-")))
             pages = [base64.b64encode(p.read_bytes()).decode("ascii") for p in pngs[:max_pages]]
             if pages:
-                total = _poppler_page_count(in_pdf, len(pages), cflags)
+                total = _poppler_page_count(in_pdf, start + len(pages), cflags)
                 return {"ok": True, "pageCount": total, "pages": pages}
     except (OSError, ValueError, subprocess.SubprocessError):
         pass  # silent-ok: pdftoppm unavailable or failed, return empty rasterization

@@ -43,11 +43,10 @@ def assess(root, state, node):
     if (dag_receipts.digest(meta) != gate["producerSpec"] or source not in state["tasks"][node].get("after",())):
         return dict(status="producer_changed",decision="stop")
     try:
-        from .dag_executor import _resolve_node_dataflow_args
-        action=state["retryActions"][source]
-        args=_resolve_node_dataflow_args(action["args"],state.get("nodeOutputs",{}))
+        from .dag_executor import _resolved_step
+        action = _resolved_step(state["retryActions"][source], state)
         parents={p:state.get("nodeReceipts",{}).get(p,{}).get("operationId") for p in meta.get("after",[])}
-        ver,_ = dag_receipts.input_version(root,dict(action,args=args),meta,parents)
+        ver,_ = dag_receipts.input_version(root,action,meta,parents)
         if receipt.get("inputSha") != ver:
             return dict(status="evidence_stale",decision="stop")
         inputs = {name:raw(root, name) for name in gate["versions"]}

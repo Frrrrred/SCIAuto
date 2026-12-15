@@ -178,13 +178,44 @@ def call_tool_session(session, tool_name: str, arguments: dict | None = None):
     if tool_name not in available:
         raise ValueError(f"连接器未暴露工具: {tool_name}")
     reply = session.exchange("tools/call", {"name": tool_name, "arguments": arguments or {}})
-    content = reply.get("content") if isinstance(reply, dict) else []
-    return {
-        "tool": tool_name,
-        "isError": bool(reply.get("isError")) if isinstance(reply, dict) else False,
-        "content": content if isinstance(content, list) else [],
-        "structuredContent": reply.get("structuredContent") if isinstance(reply, dict) else None,
-    }
+    return checked_tool_result(tool_name, reply)
+
+
+def _nonempty_fields(item, *keys):
+    return all(isinstance(item.get(key), str) and item[key] for key in keys)
+
+
+def _valid_block(item):
+    if not isinstance(item, dict):
+        return False
+    kind = item.get("type")
+    if kind == "text":
+        return isinstance(item.get("text"), str)
+    if kind in ("image", "audio"):
+        return _nonempty_fields(item, "data", "mimeType")
+    if kind == "resource":
+        resource = item.get("resource")
+        return isinstance(resource, dict) and _nonempty_fields(resource, "uri") and any(
+            isinstance(resource.get(key), str) for key in ("text","blob"))
+    if kind == "resource_link":
+        return _nonempty_fields(item, "uri", "name")
+    return False
+
+
+def checked_tool_result(tool_name, reply):
+    """An invalid result after dispatch leaves execution uncertain. Never retry it here."""
+    if not isinstance(reply, dict) or "error" in reply:
+        raise UnconfirmedToolResult("MCP 工具回执无效，请先核对执行状态")
+    content = reply.get("content", [])
+    structured = reply.get("structuredContent")
+    failed = reply.get("isError", False)
+    if not isinstance(failed, bool) or not isinstance(content, list) or not all(map(_valid_block, content)):
+        raise UnconfirmedToolResult("MCP 工具回执格式无效，请先核对执行状态")
+    if structured is not None and not isinstance(structured, dict):
+        raise UnconfirmedToolResult("MCP 工具结构化结果无效，请先核对执行状态")
+    if not content and structured is None and not failed:
+        raise UnconfirmedToolResult("MCP 工具回执为空，请先核对执行状态")
+    return {"tool":tool_name, "isError":failed, "content":content, "structuredContent":structured}
 
 
 def tool_pages(session, extract=None):

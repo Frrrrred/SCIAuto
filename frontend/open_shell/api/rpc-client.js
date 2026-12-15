@@ -113,7 +113,7 @@ export function triggerBlobDownload(name, blobOrBase64, explicitMime = "") {
   return true;
 }
 
-const STREAM_DOWNLOAD_ACTIONS = new Set(["host-download", "host-office-pdf", "figure-package", "source-pdf"]);
+const STREAM_DOWNLOAD_ACTIONS = new Set(["host-download", "host-office-pdf", "source-pdf"]);
 // All workbench RPCs use POST. Never infer whether a request can be replayed from its method.
 const RECONNECT_READS = new Set(["projects", "ssh-hosts", "appearance", "doctor", "connectors", "storage-preflight"]);
 let sessionCheck;
@@ -212,27 +212,47 @@ async function decodeRpc(response, action, data) {
 
 export function createScopedRpcClient(rawRequest = rpcRequest) {
   const scopes = new Map();
-  const handoffs = new Map();
+  const intents = new Map();
 
-  // A lost reply may follow a committed handoff. Both UI entry points must retry that intent.
-  function handoff(project, chat, note = "") {
-    const key = JSON.stringify([project, chat]);
-    const customNote = note.trim();
-    const pending = handoffs.get(key);
-    if (pending?.flight) return pending.note === customNote
+  // A lost reply can follow a committed branch. Concurrent buttons share one
+  // request, and a deliberate retry keeps its intent until the result is verified.
+  function withIntent(identity, note, send) {
+    const key = JSON.stringify(identity);
+    const pending = intents.get(key);
+    if (pending?.flight) return pending.note === note
       ? pending.flight : Promise.reject(Error("交接正在进行，请稍后再试"));
-    const entry = pending?.note === customNote ? pending : {note: customNote, intent: makeIntent()};
-    handoffs.set(key, entry);
-    entry.flight = Promise.resolve().then(() => rawRequest("lab-resources", {
-      project, op:"r18-front", args:{action:"clean-window-handoff", chat, customNote, intent:entry.intent},
-    })).then(result => {
-      const next = result?.targetChatId || result?.id;
-      if (!result?.ok || !next || next === chat || (result.project && result.project !== project)
-          || (result.sourceChat && result.sourceChat !== chat)) throw Error("未能核实交接结果，请重试");
-      handoffs.delete(key);
+    const entry = pending?.note === note ? pending : {note, intent:makeIntent()};
+    intents.set(key, entry);
+    entry.flight = Promise.resolve().then(() => send(entry.intent)).then(next => {
+      intents.delete(key);
       return next;
     }).finally(() => { entry.flight = null; });
     return entry.flight;
+  }
+
+  function fork(project, chat, turn) {
+    const op = turn ? "fork-turn" : "fork-chat";
+    return withIntent([op,project,chat,turn], "", async intent => {
+      const result = await rawRequest(op, { project, chat, intent, ...(turn && {turn}) });
+      if (result?.ok === false || result?.project !== project ||
+          typeof result?.id !== "string" || !result.id.trim() || result.id === chat)
+        throw Error(result?.message || "未确认分叉结果，请刷新后检查。");
+      return result.id;
+    });
+  }
+
+  function handoff(project, chat, note = "") {
+    const customNote = note.trim();
+    return withIntent(["handoff",project,chat], customNote, async intent => {
+      const result = await rawRequest("lab-resources", {
+        project, op:"r18-front", args:{action:"clean-window-handoff", chat, customNote, intent},
+      });
+      const next = result?.targetChatId ?? result?.id;
+      if (result?.ok !== true || result.project !== project || result.sourceChat !== chat ||
+          typeof next !== "string" || !next.trim() || next === chat ||
+          (Object.hasOwn(result,"id") && result.id !== next)) throw Error("未能核实交接结果，请重试");
+      return next;
+    });
   }
 
   async function scopedRead(name, operation) {
@@ -266,12 +286,13 @@ export function createScopedRpcClient(rawRequest = rpcRequest) {
     token?.controller?.abort();
   }
 
-  function abortAll() {
-    for (const key of scopes.keys()) abortScope(key);
+  function abortAll(exceptScope) {
+    for (const key of scopes.keys()) if (key !== exceptScope) abortScope(key);
   }
 
   return {
     request: rawRequest,
+    fork,
     handoff,
     scopedRequest,
     scopedRead,

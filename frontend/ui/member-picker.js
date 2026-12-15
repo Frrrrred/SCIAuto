@@ -32,7 +32,9 @@ function ProjectSelect({projects,value,onChange}){
 function DirectoryRows({data,mode,enter,choose}){
   if(!data)return null;
   const extensions={academic:/\.(pdf|md|txt|tex|typ|bib)$/i,bib:/\.bib$/i,data:/\.(sav|csv|xlsx)$/i,paper:/\.pdf$/i,tex:/\.tex$/i,"tex-member":/\.(tex|bib|png|jpe?g|pdf)$/i,"typ-member":/\.(typ|csv|png|jpe?g)$/i,typ:/\.typ$/i,png:/\.png$/i,audio:/\.wav$/i};
-  const rows=data.items.filter(row=>row.directory || mode==="file" || extensions[mode]?.test(row.name));
+  const rows=data.items.filter(row=>row.directory
+    ? mode!=="data" || row.name.toLowerCase()!==".sciauto-progress"
+    : mode==="file" || extensions[mode]?.test(row.name));
   if(!rows.length)return h("p",{role:"status"},"没有可选成员");
   return h("div",{className:"max-h-60 overflow-auto"},rows.map(row=>h(Button,{key:row.path,type:"button",
     variant:"ghost",className:"w-full justify-start",onClick:()=>row.directory?enter(row.path):choose(row)},
@@ -53,7 +55,7 @@ export function MemberPicker({projects,project,request,mode,done,close,onData,on
   const isFolder=mode==="folder";
   return h("dialog",{ref:openDialog,onCancel:close,
     className:"m-auto w-96 max-w-full rounded-2xl border bg-background p-5 text-foreground shadow-xl"},
-    h("h2",{className:"mb-3 font-medium"},isFolder?"选择文件夹":({paper:"添加工程文献",tex:"导入 LaTeX 文稿",typ:"导入 Typst 文稿",png:"选择工程 PNG",audio:"选择录音"}[mode]||"添加工程附件")),
+    h("h2",{className:"mb-3 font-medium"},isFolder?"选择文件夹":({data:"选择数据文件",paper:"添加工程文献",tex:"导入 LaTeX 文稿",typ:"导入 Typst 文稿",png:"选择工程 PNG",audio:"选择录音"}[mode]||"添加工程附件")),
     h(ProjectSelect,{projects,value:key,onChange:id=>{enter("");setKey(id);}}),
     h(Location,{project:key,path,enter}),h(DirectoryRows,{data,mode,enter,choose:row=>
       onResource?onResource(row):onData&&(mode==="data"||/\.sav$/i.test(row.name))?onData(row):choose(row)}),

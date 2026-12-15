@@ -377,6 +377,18 @@ test("attaching the saved library preserves every other package member and works
   assert.equal(bundle.files["references.bib"],"older");
 });
 
+test("an empty project library leaves the frozen manuscript bibliography visible and intact",async t=>{
+  const ui=await open(t,Editor,{
+    "bib-keys":()=>[],
+    "research-desk":({kind})=>({...draft(kind),bibtex:{rev:3,source:""},
+      package:{folder:"",entry:"main."+kind,files:{"references.bib":"@book{old}"}}})
+  });
+  assert.match(ui.box.textContent,/工程参考库为空，编译仍使用稿件中保存的 references\.bib/);
+  assert.equal(ui.button("替换稿件中的 references.bib 并保存"),undefined);
+  ui.button("编译 PDF").fire("click");await tick();
+  assert.equal(ui.requests("compile-draft").length,1);
+});
+
 test("compilation cannot silently use a different bibliography than the editor shows",async t=>{
   const ui=await open(t,Editor,{"bib-save":({source})=>({rev:3,source})});
   await ui.type("编辑工程 BibTeX 源码","@book{two}");
@@ -389,4 +401,128 @@ test("compilation cannot silently use a different bibliography than the editor s
   ui.button("编译 PDF").fire("click");await tick();
   assert.equal(ui.requests("compile-draft")[0].kind,"tex");
   assert.ok(ui.label("学术手稿在线 PDF 预览"));
+});
+
+const chart={id:"1".repeat(32),version:"2".repeat(32),prompt:"均值趋势"};
+const chartSVG='<svg xmlns="http://www.w3.org/2000/svg"><text>均值</text></svg>';
+const chartFile="figure-"+chart.id+"-"+chart.version+".svg";
+const chartRecord={...chart,head:chart.version,svg:chartSVG,sourceData:{status:"current",upstream:{status:"current"}}};
+
+function chartRoutes(override={}) {
+  return {
+    "research-desk":({kind})=>({...draft(kind),dataFigures:[chart]}),
+    vector:()=>({...chart,svg:chartSVG,scienceChat:"c",codeProject:"p"}),
+    "science-attachment":()=>chartRecord,...override
+  };
+}
+
+test("Typst appends verified SVG bytes without writing until save and retains the original package",async t=>{
+  const files={"notes.typ":"keep","references.bib":"frozen",[chartFile.toUpperCase()]:"other"};
+  let state={...draft("typ"),package:{folder:"paper",entry:"study.typ",files},dataFigures:[chart]};
+  const ui=await open(t,Editor,chartRoutes({
+    "research-desk":({kind})=>kind==="typ"?state:draft(kind),
+    "save-draft":({kind,base,content})=>{
+      assert.equal(kind,"typ"); assert.equal(base,state.rev);
+      state={...state,...content,rev:base+1};return {rev:state.rev};
+    }
+  }));
+  const source="学术文稿排版源码";
+  await ui.type(source,"正在编辑");
+  await ui.type("编辑工程 BibTeX 源码","unsaved library");
+  const append=ui.find("data-append-chart",chart.id);
+  assert.ok(append);
+  assert.match(ui.box.textContent,/完整核对/);
+  assert.equal(ui.requests("science-attachment").length,0);
+  append.fire("click");append.fire("click");await tick();
+  assert.equal(ui.requests("science-version").length,0);
+  assert.deepEqual(ui.requests("vector"),[{project:"p",image:chart.id}]);
+  assert.deepEqual(ui.requests("science-attachment"),[{project:"p",chat:"c",image:chart.id,version:chart.version}]);
+  assert.equal(ui.requests("save-draft").length,0);
+  assert.equal(ui.requests("compile-draft").length,0);
+  const name=chartFile.replace(".svg","-2.svg");
+  assert.equal(ui.label(source).value,'正在编辑\n\n#image("'+name+'")\n');
+  assert.equal(ui.label("编辑工程 BibTeX 源码").value,"unsaved library");
+  ui.button("保存草稿").fire("click");await tick();
+  assert.deepEqual(state.package,{folder:"paper",entry:"study.typ",files:{...files,[name]:Buffer.from(chartSVG).toString("base64")}});
+  assert.equal(ui.label("编辑工程 BibTeX 源码").value,"unsaved library");
+  ui.show("other");await tick();ui.show();await tick();
+  assert.equal(ui.label(source).value,state.source);
+  ui.find("data-append-chart",chart.id).fire("click");await tick();
+  assert.equal(ui.label(source).value,state.source);
+  assert.match(ui.box.textContent,/未重复追加/);
+  ui.button("替换稿件中的 references.bib 并保存").fire("click");await tick();
+  assert.equal(state.package.files[name],Buffer.from(chartSVG).toString("base64"));
+  assert.equal(state.package.files["references.bib"],"@book{one}");
+});
+
+test("a stale or unrelated figure cannot be inserted into a draft",async t=>{
+  for(const [scope,record] of [
+    [{scienceChat:"other"},{}],[{codeProject:"other"},{}],[{version:"old"},{}],
+    [{},{head:"stale"}],[{},{id:"wrong"}],[{},{svg:"different"}],[{},{version:"old"}],
+    [{},{sourceData:null}],[{},{sourceData:{status:"changed"}}],
+    [{},{sourceData:{status:"current",upstream:{status:"changed"}}}],
+    [{},{sourceData:{status:"current",upstream:{status:"unverified"}}}]
+  ]){
+    const ui=await open(t,Editor,chartRoutes({
+      vector:()=>({...chart,svg:chartSVG,scienceChat:"c",codeProject:"p",...scope}),
+      "science-attachment":()=>({...chartRecord,...record})
+    }));
+    ui.find("data-append-chart",chart.id).fire("click");await tick();
+    assert.match(ui.find("role","alert").textContent,/图件/);
+    assert.equal(ui.requests("science-attachment").length,Object.keys(scope).length?0:1);
+    assert.equal(ui.label("学术文稿排版源码").value,"typ manuscript");
+    assert.equal(ui.requests("save-draft").length,0);
+  }
+});
+
+test("figure insertion is local, writable and cannot continue after changing projects",async t=>{
+  const wait=Promise.withResolvers();
+  const ui=await open(t,Editor,chartRoutes({vector:()=>wait.promise}));
+  ui.button("LaTeX (.tex)").fire("click");await tick();
+  assert.equal(ui.find("data-append-chart",chart.id),undefined);
+  ui.button("Typst (.typ)").fire("click");await tick();
+  ui.find("data-append-chart",chart.id).fire("click");
+  ui.show("other");await tick();
+  wait.resolve({...chart,svg:chartSVG,scienceChat:"c",codeProject:"p"});await tick();
+  assert.equal(ui.requests("science-attachment").length,0);
+  assert.equal(ui.label("学术文稿排版源码").value,"typ manuscript");
+  const bound=await open(t,Editor,chartRoutes({
+    "research-desk":({kind})=>({...draft(kind),workspace:{path:"main.typ"},dataFigures:[chart]})
+  }));
+  assert.equal(bound.find("data-append-chart",chart.id),undefined);
+  const reader=await open(t,Editor,chartRoutes(),false);
+  assert.equal(reader.find("data-append-chart",chart.id),undefined);
+});
+
+test("an uncommitted chart survives a failed save and clearing the text still protects pending attachments",async t=>{
+  let rev=4;
+  const ui=await open(t,Editor,chartRoutes({
+    "science-attachment":()=>({...chartRecord,sourceData:{status:"current"}}),
+    "save-draft":()=>({rev})
+  }));
+  ui.find("data-append-chart",chart.id).fire("click");await tick();
+  assert.match(ui.label("学术文稿排版源码").value,/#image/);
+  await ui.type("学术文稿排版源码","typ manuscript");
+  ui.button("读取最新").fire("click");await tick();
+  ui.button("取消").fire("click");await tick();
+  ui.button("保存草稿").fire("click");await tick();
+  assert.match(ui.find("role","alert").textContent,/未确认新草稿版本/);
+  rev=5;
+  ui.button("保存草稿").fire("click");await tick();
+  const [failed,saved]=ui.requests("save-draft");
+  assert.deepEqual(failed,saved);
+  assert.equal(saved.content.package.files[chartFile],Buffer.from(chartSVG).toString("base64"));
+  assert.match(ui.find("role","status").textContent,/v5/);
+});
+
+test("Typst examples or comments never count as an inserted chart",async t=>{
+  const ref='#image("'+chartFile+'")',files={[chartFile]:Buffer.from(chartSVG).toString("base64")};
+  for(const source of ["// "+ref+"\n","/*\n"+ref+"\n*/","\x60\x60\x60typ\n"+ref+"\n\x60\x60\x60"]){
+    const ui=await open(t,Editor,chartRoutes({
+      "research-desk":({kind})=>({...draft(kind),source,dataFigures:[chart],package:{folder:"",entry:"main.typ",files}})
+    }));
+    ui.find("data-append-chart",chart.id).fire("click");await tick();
+    assert.equal(ui.label("学术文稿排版源码").value,source+"\n\n"+ref+"\n");
+    assert.match(ui.find("role","status").textContent,/文末/);
+  }
 });

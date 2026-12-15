@@ -222,7 +222,7 @@ test("V8.S1.02: SessionTabs supports >6 open tabs without truncation, individual
       title: `研究会话 ${idx + 1}`,
       pinned: idx === 0,
     }));
-    storage.set("sciauto.tabs", JSON.stringify(eightChats.map((c) => c.id)));
+    storage.set("sciauto.tabs.p1", JSON.stringify(eightChats.map((c) => c.id)));
 
     const React = rtMod.n();
     const h = React.createElement;
@@ -256,6 +256,7 @@ test("V8.S1.02: SessionTabs supports >6 open tabs without truncation, individual
         },
         customRequest: async (op, payload) => {
           rpcCalls.push([op, payload]);
+          if (op === "move-sidebar") return { moved: payload.item };
           if (op === "archives") {
             return {
               projects: [{ id: "p_arch", title: "已归档旧课题" }],
@@ -282,10 +283,12 @@ test("V8.S1.02: SessionTabs supports >6 open tabs without truncation, individual
     // 3) Drag-and-drop reorder c3 before c1
     const tabC3 = box.findAll((el) => el.getAttribute("data-tab") === "c3")[0];
     const tabC1 = box.findAll((el) => el.getAttribute("data-tab") === "c1")[0];
-    tabC3.dispatchEvent({ type: "dragstart", dataTransfer: { setData() {} } });
-    tabC1.dispatchEvent({ type: "drop", clientX: 10, currentTarget: tabC1, preventDefault() {} });
+    const transfer = new Map();
+    const dataTransfer = { setData:(type, value) => transfer.set(type, value), getData:type => transfer.get(type) || "" };
+    tabC3.dispatchEvent({ type: "dragstart", dataTransfer });
+    tabC1.dispatchEvent({ type: "drop", dataTransfer, clientX: 10, currentTarget: tabC1, preventDefault() {} });
     await new Promise((r) => setTimeout(r, 0));
-    const reorderedIds = JSON.parse(storage.get("sciauto.tabs") || "[]");
+    const reorderedIds = JSON.parse(storage.get("sciauto.tabs.p1") || "[]");
     assert.equal(reorderedIds[0], "c3", "Dropping c3 on left half of c1 must move c3 before c1");
 
     // 4) Expand right LaTeX split studio -> ZERO data-right-scrim blocking overlay!
@@ -304,15 +307,16 @@ test("V8.S1.02: SessionTabs supports >6 open tabs without truncation, individual
     // 5) Sidebar drag-and-drop task reorder calls move-sidebar RPC, and Archives lists & restores both projects and tasks
     const sidebarTasks = box.findAll((el) => el.getAttribute("data-sidebar-group") === "chats-p1");
     assert.ok(sidebarTasks.length >= 2, "Sidebar tasks must expose data-sidebar-group='chats-p1' for drag-and-drop");
-    const dragPayload = JSON.stringify({ kind: "tasks", id: "c3", group: "chats-p1" });
+    sidebarTasks.find(el=>el.getAttribute("data-sidebar-item")==="c3").dispatchEvent({type:"dragstart",dataTransfer});
     sidebarTasks[0].dispatchEvent({
       type: "drop",
       preventDefault() {},
-      dataTransfer: { getData: () => dragPayload },
+      dataTransfer,
     });
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(
-      rpcCalls.some(([op, p]) => op === "move-sidebar" && p.kind === "tasks" && p.item === "c3"),
+      rpcCalls.some(([op, p]) => op === "move-sidebar" && p.kind === "tasks" && p.item === "c3"
+        && p.project === "p1" && p.beforeProject === "p1"),
       "Dropping sidebar task must invoke move-sidebar RPC",
     );
 

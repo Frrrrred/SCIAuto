@@ -10,7 +10,7 @@ import renderer
 from workbench_ui import SHARED_OPEN_UI, WORKBENCH_UI_FILES
 
 HERE = Path(__file__).resolve().parent
-_BUILT_MANIFEST_MEMO: dict[str, dict[str, str]] = {}
+_LAST_BUILD = (None, None)
 
 
 _REGEX_KEYWORDS = frozenset(
@@ -162,8 +162,8 @@ def _compact_generated_js(code: str) -> str:
 
 def cached_manifest_for(root):
     try:
-        hit = _BUILT_MANIFEST_MEMO.get(str(Path(root).resolve()))
-        return dict(hit) if hit is not None else None
+        path, files = _LAST_BUILD
+        return dict(files) if Path(root).resolve() == path else None
     except OSError:
         return None
 
@@ -219,8 +219,13 @@ def _brand_icon_assets() -> dict[str, bytes]:
     return files
 
 
+_OPEN_STYLES = ("styles/tokens.css", "styles/open-shell.css")
 _OPEN_SUBMODULE_DIRS = ("api", "store", "router", "components", "gates", "workspaces")
 _RELATIVE_JS = re.compile(r"""(\b(?:from\s+|import\s*(?:\(\s*)?))(["'])(\.{1,2}/[\w./-]+\.m?js)\2""")
+
+
+def _open_fonts():
+    return sorted((OPEN_SHELL_DIR / "fonts").glob("*.woff2"))
 
 
 def _open_modules():
@@ -258,14 +263,10 @@ def open_shell_files() -> dict[str, bytes]:
     """Resolve imports against the same module manifest used to emit the flat asset directory."""
     modules = _open_modules()
     files = {f"assets/{name}": _compile_open_module(source, modules) for source, name in modules.items()}
-    tokens_css = (OPEN_SHELL_DIR / "styles/tokens.css").read_bytes()
-    shell_css = (OPEN_SHELL_DIR / "styles/open-shell.css").read_bytes()
-    files["assets/sciauto-open-shell.css"] = tokens_css + b"\n" + shell_css
+    files["assets/sciauto-open-shell.css"] = b"\n".join((OPEN_SHELL_DIR / name).read_bytes() for name in _OPEN_STYLES)
     files["assets/sciauto-theme.css"] = (HERE / "ui/sciauto-theme.css").read_bytes()
-    fonts_dir = OPEN_SHELL_DIR / "fonts"
-    if fonts_dir.is_dir():
-        for font_file in sorted(fonts_dir.glob("*.woff2")):
-            files[f"assets/{font_file.name}"] = font_file.read_bytes()
+    for font_file in _open_fonts():
+        files[f"assets/{font_file.name}"] = font_file.read_bytes()
     files.update(_brand_icon_assets())
     icon_links = (
         '<link rel="icon" type="image/svg+xml" href="/favicon.svg">'
@@ -301,40 +302,50 @@ def open_shell_files() -> dict[str, bytes]:
 
 
 def _compute_open_shell_stamp() -> str:
-    h = hashlib.sha256()
+    # An in-place upgrade can preserve both file lengths and timestamps.
+    # Restrict reads to build inputs, excluding bytecode and nearby developer files.
     candidates = [
         HERE.parent / "release/SCIAutoTray.ico",
         HERE / "local_assets.py",
         HERE / "workbench_ui.py",
     ]
-    candidates.extend(HERE / "ui" / name for name in sorted(WORKBENCH_UI_FILES))
-    candidates.extend(p for p in sorted(OPEN_SHELL_DIR.rglob("*")) if p.is_file())
-    for p in candidates:
-        try:
-            st = p.stat()
-            h.update(f"{p.name}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
-        except OSError:
-            h.update(f"{p.name}:missing\n".encode("utf-8"))
-    return h.hexdigest()
+    candidates.extend(OPEN_SHELL_DIR / name for name in _OPEN_STYLES)
+    candidates.extend(HERE / "ui" / name for name in WORKBENCH_UI_FILES)
+    candidates.extend(HERE / name for name in _open_modules() if name.startswith("open_shell/"))
+    candidates.extend(_open_fonts())
+    return renderer.tree_id({p.relative_to(HERE.parent).as_posix(): renderer.sha(p.read_bytes()) for p in candidates})
+
+
+def _recent_builds(stamp_file):
+    try:
+        cached = json.loads(stamp_file.read_bytes())
+    except (ValueError, OSError, RecursionError):
+        return []
+    if not isinstance(cached, dict):
+        return []
+    # Same two generations as the existing on-disk builds. Never nest history.
+    return [dict(stamp=row["stamp"], expected=row["expected"])
+            for row in (cached, cached.get("previous"))
+            if isinstance(row, dict) and isinstance(row.get("stamp"), str)
+            and isinstance(row.get("expected"), dict) and "index.html" in row["expected"]]
+
+
+def _verify_bundle(target, expected):
+    global _LAST_BUILD
+    if renderer.inventory(target) != expected:
+        raise ValueError("Local renderer build differs")
+    _LAST_BUILD = (target.resolve(), expected)
+    return target
 
 
 def _publish_bundle(folder: Path, stamp_file: Path, source_stamp: str | None, builder) -> Path:
-    if source_stamp is not None and stamp_file.is_file():
-        try:
-            cached = json.loads(stamp_file.read_bytes())
-            if cached.get("stamp") == source_stamp and isinstance(cached.get("expected"), dict):
-                expected = cached["expected"]
-                target = renderer.checked_target(folder, renderer.tree_id(expected))
-                if target.is_dir():
-                    if renderer.inventory(target) != expected:
-                        raise ValueError("Local renderer build differs")
-                    _BUILT_MANIFEST_MEMO[str(target.resolve())] = expected
-                    return target
-        except ValueError as err:
-            if "Local renderer build differs" in str(err):
-                raise
-        except OSError:
-            pass
+    recent = _recent_builds(stamp_file) if source_stamp is not None else []
+    for row in recent:
+        if row["stamp"] == source_stamp:
+            expected = row["expected"]
+            target = renderer.checked_target(folder, renderer.tree_id(expected))
+            if target.is_dir():
+                return _verify_bundle(target, expected)
     files = builder()
     expected = {name: renderer.sha(data) for name, data in files.items()}
     target = renderer.checked_target(folder, renderer.tree_id(expected))
@@ -346,12 +357,13 @@ def _publish_bundle(folder: Path, stamp_file: Path, source_stamp: str | None, bu
                 path.parent.mkdir(exist_ok=True, parents=True)
                 path.write_bytes(data)
             publish(stage, target)
-    if renderer.inventory(target) != expected:
-        raise ValueError("Local renderer build differs")
-    _BUILT_MANIFEST_MEMO[str(target.resolve())] = expected
+    _verify_bundle(target, expected)
     if source_stamp is not None:
         try:
-            stamp_file.write_text(json.dumps({"stamp": source_stamp, "expected": expected}), encoding="utf-8")
+            latest = {"stamp": source_stamp, "expected": expected}
+            if recent and recent[0]["stamp"] != source_stamp:
+                latest["previous"] = recent[0]
+            stamp_file.write_text(json.dumps(latest), encoding="utf-8")
         except OSError:
             pass
     prune_local_builds(folder, target, keep=2)

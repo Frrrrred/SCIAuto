@@ -271,6 +271,7 @@ export function InlineSelectionEditBar({
       return;
     }
     setRange(activeRange);
+    setPreview(null);
     setBusy(true);
     setErrMsg("");
     const { prefixContext, suffixContext } = extractSurroundingContext(value, activeRange, 40);
@@ -289,19 +290,28 @@ export function InlineSelectionEditBar({
       let res;
       try {
         res = await request("inline-edit", { project: projectId, args });
-      } catch {
+      } catch (err) {
+        // A missing project also returns 404. Retry only a known legacy endpoint miss.
+        if (err?.status !== 404 || err.message !== "无此本地接口") throw err;
         res = await request("lab-resources", { project: projectId, op: "v9-inline-edit", args });
       }
       if (!res?.ok) throw new Error(res?.error || "选区转换未返回有效结果");
+      if (res.executionMode === "authorized_model" && res.selectedModel && modelId && res.selectedModel !== modelId) {
+        throw new Error("返回模型与所选模型不一致，请重新生成预览。");
+      }
       setPreview({
+        modelId, selectedModel: res.selectedModel,
         range: activeRange,
+        source: value,
+        projectId, chatId, filePath,
         originalText: slice,
         transformedText: String(res.transformedText ?? slice),
         changed: res.transformedText !== slice,
         explanation: res.explanation || "已完成局部选区转换",
         executionMode: res.executionMode || "offline_deterministic",
         requiresModel: Boolean(res.requiresModel),
-        invariantPassed: res.invariantPassed !== false,
+        invariantPassed: res.invariantPassed === true,
+        reviewed: false,
         invariantWarnings: Array.isArray(res.invariantWarnings) ? res.invariantWarnings : [],
       });
     } catch (err) {
@@ -311,10 +321,27 @@ export function InlineSelectionEditBar({
     }
   }
 
+  const sameDocument = (entry) => entry?.projectId === projectId && entry.chatId === chatId && entry.filePath === filePath;
+  const lastEdit = undoStack.at(-1);
+  const canUndo = !busy && sameDocument(lastEdit) && lastEdit.after === value;
+  const needsReview = preview && (!preview.invariantPassed || preview.invariantWarnings.length > 0);
+  const canApply = preview && !busy && !preview.requiresModel && preview.changed && (!needsReview || preview.reviewed);
+
   function applyPreview() {
-    if (!preview || (preview.requiresModel && !preview.changed)) return;
+    if (!canApply) return;
+    if (preview.executionMode === "authorized_model" && preview.modelId !== modelId) {
+      setPreview(null);
+      setErrMsg("所选模型已变化，请重新生成预览。");
+      return;
+    }
+    if (!sameDocument(preview) || preview.source !== value) {
+      setPreview(null);
+      setErrMsg("文稿或编辑位置已变化，请重新选择并生成预览。");
+      return;
+    }
     const nextDoc = spliceSelectionRange(value, preview.range.start, preview.range.end, preview.transformedText);
-    setUndoStack((prev) => [...prev.slice(-9), String(value ?? "")]);
+    const edit = { projectId, chatId, filePath, before: value, after: nextDoc, range: preview.range };
+    setUndoStack((prev) => [...(canUndo ? prev.slice(-9) : []), edit]);
     monacoBridge?.applyEdit?.(preview.range, preview.transformedText);
     onChangeValue?.(nextDoc);
     const nextEnd = preview.range.start + preview.transformedText.length;
@@ -328,10 +355,10 @@ export function InlineSelectionEditBar({
   }
 
   function undoLastApply() {
-    if (!undoStack.length) return;
-    const prevDoc = undoStack[undoStack.length - 1];
+    if (!canUndo) return;
     setUndoStack((st) => st.slice(0, -1));
-    onChangeValue?.(prevDoc);
+    setRange(lastEdit.range);
+    onChangeValue?.(lastEdit.before);
     setPreview(null);
   }
 
@@ -354,7 +381,7 @@ export function InlineSelectionEditBar({
         h("span", null, "行内精修"),
         h("kbd", { className: "sciauto-ctrli-kbd" }, "Ctrl+I"),
       ),
-      undoStack.length > 0 &&
+      canUndo &&
         h(
           "button",
           {
@@ -381,7 +408,7 @@ export function InlineSelectionEditBar({
           ev.preventDefault?.();
           if (preview) setPreview(null);
           else setOpen(false);
-        } else if (ev.key === "Enter" && preview && ev.target?.tagName !== "INPUT") {
+        } else if (ev.key === "Enter" && preview && !["INPUT", "BUTTON"].includes(ev.target?.tagName)) {
           ev.preventDefault?.();
           applyPreview();
         }
@@ -401,7 +428,7 @@ export function InlineSelectionEditBar({
       h(
         "div",
         { className: "sciauto-ctrli-actions" },
-        undoStack.length > 0 &&
+        canUndo &&
           h(
             "button",
             {
@@ -500,7 +527,7 @@ export function InlineSelectionEditBar({
               "data-ctrl-i-mode-badge": preview.executionMode || "offline_deterministic",
               className: "sciauto-ctrli-range-tag",
             },
-            preview.executionMode === "authorized_model" ? "授权模型重构" : "离线确定性规则",
+            preview.executionMode === "authorized_model" ? (preview.selectedModel || "授权模型重构") : "离线确定性规则",
           ),
         ),
         preview.requiresModel &&
@@ -513,7 +540,7 @@ export function InlineSelectionEditBar({
             },
             preview.explanation,
           ),
-        preview.invariantWarnings?.length > 0 &&
+        needsReview && !preview.requiresModel && preview.changed &&
           h(
             "div",
             {
@@ -521,7 +548,15 @@ export function InlineSelectionEditBar({
               "data-ctrl-i-invariant-warning": "true",
               className: "my-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-500",
             },
-            preview.invariantWarnings.map((w, wi) => h("div", { key: wi }, `科研真值护栏提示：${w}`)),
+            preview.invariantWarnings.length
+              ? preview.invariantWarnings.map((w, wi) => h("div", { key: wi }, w))
+              : "未能确认数值和引文一致，请对照原文核查。",
+            h("label", null, h("input", {
+              type: "checkbox",
+              "data-ctrl-i-review": "true",
+              checked: preview.reviewed,
+              onChange: (ev) => setPreview({ ...preview, reviewed: ev.target.checked }),
+            }), " 我已核对本次修改"),
           ),
         !preview.requiresModel &&
           h(
@@ -556,6 +591,7 @@ export function InlineSelectionEditBar({
                 size: "sm",
                 variant: "default",
                 "data-ctrl-i-apply": "true",
+                disabled: !canApply,
                 onClick: applyPreview,
               },
               h(CheckSvg, { className: "size-3.5" }),

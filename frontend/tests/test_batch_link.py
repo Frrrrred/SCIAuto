@@ -23,6 +23,31 @@ class BatchLink(TestCase):
         with self.assertRaises(ValueError):
             self.c.call("run-command",batchScript="analysis.py",command=["python3","./analysis.py"])
 
+    def test_lost_reply_recovers_the_exit_receipt_on_reopen_without_starting_another_task(self):
+        import json
+        from local_backend import Library
+
+        operations = []
+        def local(row, password, command, data, timeout, **kw):
+            length, payload = data.split(b"\n", 1)
+            request = json.loads(payload[int(length):])
+            operations.append(request["op"])
+            response = self.c.dispatch(row, password, request)
+            if request["op"] == "run-command":
+                raise TimeoutError("reply lost after completion")
+            return json.dumps({"ok": dict(response, intent=request["intent"])}).encode()
+
+        with patch.object(ssh, "project_request", project_request), patch.object(ssh, "exchange", side_effect=local):
+            with self.assertRaises(TimeoutError):
+                self.c.call("run-command", **self.request, priorAttempt=None)
+            self.c.lib = Library(self.c.base/"client", [])
+            result = self.c.call("batch-progress", batchScript=self.request["batchScript"])
+        self.assertEqual(operations, ["run-command", "batch-progress"])
+        self.assertEqual(result["attempt"], self.request["batchAttempt"])
+        self.assertEqual(result["exitCode"], 0)
+        self.assertTrue(result["finished"])
+        self.assertFalse(result["available"])
+
     def test_portable_peer_receives_runtime_and_blocks_bad_mixes(self):
         def local(row,password,command,data,timeout,**kw):
             content=data.split(b"\n",1)[1]

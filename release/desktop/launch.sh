@@ -31,7 +31,7 @@ open_browser=0
 cfg_mode=""
 cfg_roles="workbench,paper,science"
 cfg_mirror="official"
-cfg_port="${SCIAUTO_WEB_PORT:-$((56543 + $(id -u) % 1000))}"
+cfg_port="${SCIAUTO_WEB_PORT:-}"
 cfg_library=""
 cfg_python=""
 defer_build=0
@@ -177,7 +177,7 @@ run_configure() {
   if [ -z "$cfg_mode" ]; then
     if [ "$quiet" -eq 1 ]; then cfg_mode="local-python"; else interactive_wizard; fi
   fi
-  set -- -B "$root/local_setup.py" configure --runtime "$root" --state "$state" --mode "$cfg_mode" --roles "$cfg_roles" --mirror "$cfg_mirror" --port "$cfg_port"
+  set -- -B "$root/local_setup.py" configure --runtime "$root" --state "$state" --mode "$cfg_mode" --roles "$cfg_roles" --mirror "$cfg_mirror" --port "${cfg_port:-$((56543 + $(id -u) % 1000))}"
   [ -z "$cfg_library" ] || set -- "$@" --projects-dir "$cfg_library"
   if [ "$cfg_mode" = "local-python" ]; then set -- "$@" --python "$py_bin"; fi
   [ "$defer_build" -eq 0 ] || set -- "$@" --defer-build
@@ -194,17 +194,53 @@ if [ "$action" = "configure" ]; then
   exit 0
 fi
 
+# Existing Docker installations can start without a Python interpreter. In that
+# case accept only the explicit mode and port format written by local_setup.
+generated_profile() {
+  awk '
+    NR == 1 && /^\{"mode":"local-(docker|python)"\}$/ { compact=1; mode=$0; sub(/^.*:"/,"",mode); sub(/"\}$/,"",mode) }
+    NR == 1 && /^\{$/ { multiline=1 }
+    /^  "mode": "local-(docker|python)",?$/ { modes++; mode=$2; gsub(/[",]/,"",mode) }
+    /^  "port": / { ports++; port=$2; sub(/,$/,"",port) }
+    END {
+      if (!(compact && NR == 1) && !(multiline && $0 == "}" && modes == 1 && ports <= 1)) exit 1
+      print mode ":" (port == "" ? "56543" : port)
+    }
+  ' "$profile"
+}
+
+read_profile() {
+  if [ -n "$py_bin" ] && [ -f "$root/local_setup.py" ]; then
+    saved=$("$py_bin" -B "$root/local_setup.py" launch-profile --state "$state" 2>>"$log") ||
+      fail '本地运行配置无效，请重新运行 sciauto --configure。'
+  else
+    saved=$(generated_profile) || fail '无法识别本地配置，请先恢复 Python 运行环境。'
+  fi
+  mode=${saved%%:*}
+  case "$mode" in
+    local-python) [ -n "$py_bin" ] || fail '未找到本机 Python >= 3.11 解释器。' ;;
+    local-docker) ;;
+    *) fail '无法识别本地运行模式。' ;;
+  esac
+  [ "$action" != "stop" ] || return 0
+  port=${cfg_port:-${saved#*:}}
+  case "$port" in ''|0*|*[!0-9]*) fail '工作台端口无效。' ;; esac
+  [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || fail '工作台端口超出范围。'
+  # A saved default is not an override. start-python reads it again under
+  # the service lock, which can be acquired after another configuration.
+  if [ -n "$cfg_port" ]; then export SCIAUTO_WEB_PORT="$cfg_port"; fi
+}
+
+py_bin=$(find_python311 || :)
 project="sciauto-desktop-$(id -u)"
 
 if [ "$action" = "stop" ]; then
+  mode=""
+  if [ -f "$profile" ]; then read_profile; fi
   stop_host_pair || fail "未能停止本机配对服务，详见 $log"
-  if [ -f "$profile" ]; then
-    py_bin=$(find_python311 || :)
-    if grep -q '"local-python"' "$profile" 2>/dev/null; then
-      [ -n "$py_bin" ] || fail '请先恢复 Python 运行环境再停止服务。'
-      "$py_bin" -B "$root/local_setup.py" stop-python --state "$state" >> "$log" 2>&1 || fail "未能停止本机工作台，详见 $log"
-      exit 0
-    fi
+  if [ "$mode" = "local-python" ]; then
+    "$py_bin" -B "$root/local_setup.py" stop-python --state "$state" >> "$log" 2>&1 || fail "未能停止本机工作台，详见 $log"
+    exit 0
   fi
   if [ -f "$state/compose.active.json" ]; then
     resolve_docker_endpoint
@@ -249,8 +285,8 @@ open_desktop_window() {
   if [ "$(uname -s)" = Darwin ]; then open "$target_url"; else xdg-open "$target_url"; fi
 }
 
-if grep -q '"local-python"' "$profile" 2>/dev/null; then
-  py_bin=$(find_python311) || fail '未找到本机 Python >= 3.11 解释器。'
+read_profile
+if [ "$mode" = "local-python" ]; then
   url=$("$py_bin" -B "$root/local_setup.py" start-python --runtime "$root" --state "$state" 2>>"$log") || fail "本机工作台启动失败，详见 $log"
   [ "$action" != "check" ] || exit 0
   open_desktop_window "$url"
@@ -261,17 +297,16 @@ fi
 resolve_docker_endpoint
 dock() { "$docker_bin" --host "$endpoint" "$@"; }
 ui_override=""
-if py_bin=$(find_python311 2>/dev/null); then
-  guard_new_pair
-  "$py_bin" -B "$root/local_setup.py" ensure-docker --runtime "$root" --state "$state" --docker-bin "$docker_bin" --docker-host "$endpoint" >>"$log" 2>&1 || fail "本地容器镜像构建或升级失败，详见 $log"
-elif [ ! -f "$state/compose.active.json" ] || grep -q '"imagesBuilt": false' "$profile" 2>/dev/null; then
-  fail '首次生成本地容器镜像需要 Python >= 3.11 执行配置脚本。'
-elif grep -Eq 'SCIAUTO_DIST_DIR|/opt/sciauto-dist' "$state/compose.active.json"; then
-  # Without Python we cannot regenerate Compose. Ignore a legacy mount for this
-  # launch without rewriting the user's saved configuration or touching volumes.
-  if [ -z "${SCIAUTO_DIST_DIR:-}" ] ||
-     printf '%s\n' "${SCIAUTO_UI_MODE:-}" | grep -iq '^[[:space:]]*open[[:space:]]*$'; then
-    ui_override='{"services":{"sciauto-web":{"environment":{"SCIAUTO_UI_MODE":"open","SCIAUTO_DIST_DIR":""}}}}'
+if [ -z "$py_bin" ]; then
+  if [ ! -f "$state/compose.active.json" ] || grep -q '"imagesBuilt": false' "$profile" 2>/dev/null; then
+    fail '首次生成本地容器镜像需要 Python >= 3.11 执行配置脚本。'
+  elif grep -Eq 'SCIAUTO_DIST_DIR|/opt/sciauto-dist' "$state/compose.active.json"; then
+    # Without Python we cannot regenerate Compose. Ignore a legacy mount for this
+    # launch without rewriting the user's saved configuration or touching volumes.
+    if [ -z "${SCIAUTO_DIST_DIR:-}" ] ||
+       printf '%s\n' "${SCIAUTO_UI_MODE:-}" | grep -iq '^[[:space:]]*open[[:space:]]*$'; then
+      ui_override='{"services":{"sciauto-web":{"environment":{"SCIAUTO_UI_MODE":"open","SCIAUTO_DIST_DIR":""}}}}'
+    fi
   fi
 fi
 
@@ -298,8 +333,6 @@ if [ -f "$binding" ]; then
   [ "$count" -eq 4 ] && [ "$matched" -eq 1 ] || fail '恢复记录不完整。'
 fi
 
-port=${SCIAUTO_WEB_PORT:-"$cfg_port"}
-export SCIAUTO_WEB_PORT="$port"
 compose() {
   if [ -n "$ui_override" ]; then
     printf '%s\n' "$ui_override" | dock compose --env-file /dev/null -f "$state/compose.active.json" -f - -p "$project" "$@"
@@ -307,8 +340,18 @@ compose() {
     dock compose --env-file /dev/null -f "$state/compose.active.json" -p "$project" "$@"
   fi
 }
-# Compose reconciles changed image IDs while keeping healthy, unchanged workers.
-compose up -d --no-build --pull never >> "$log" 2>&1 || fail "工作台容器启动失败，详见 $log"
+if [ -n "$py_bin" ]; then
+  guard_new_pair
+  # The launcher holds the profile lock through image preparation, up and acknowledgement.
+  port=$("$py_bin" -B "$root/local_setup.py" ensure-docker --runtime "$root" --state "$state" \
+    --docker-bin "$docker_bin" --docker-host "$endpoint" --apply-project "$project" 2>>"$log") ||
+    fail "本地容器镜像准备或启动失败，详见 $log"
+  case "$port" in ''|0*|*[!0-9]*) fail '启动端口回执无效。' ;; esac
+else
+  export SCIAUTO_WEB_PORT="$port"
+  compose up -d --no-build --pull never >> "$log" 2>&1 || fail "工作台容器启动失败，详见 $log"
+fi
+export SCIAUTO_WEB_PORT="$port"
 
 trap - EXIT
 n=0

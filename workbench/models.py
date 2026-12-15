@@ -28,6 +28,7 @@ from threading import Condition, Lock, Thread
 import uuid
 
 from sciauto import route_policy
+from sciauto.contracts import DomainError
 from sciauto.catalog import PublishedModel, _headers, _line, _unique_fields, fetch_catalog
 from sciauto.http_admission import Inbound, SlotLimited
 from sciauto.messages import TARGET_MODEL, canonical_model
@@ -118,10 +119,11 @@ def validate_turn_options(model_id, options):
     return options
 
 
-def recommend_model(catalogue):
+def recommend_model(catalogue, *, automatic=False):
     if not catalogue or not catalogue.items:
         return None
-    pool = tuple(item for item in catalogue.items if not is_paid_relay_model(item.id, getattr(item, "display_name", "")))
+    pool = tuple(item for item in catalogue.items if not route_policy.paid(
+        item.id, getattr(item, "display_name", ""), allow_ccswitch_managed=not automatic))
     if not pool:
         return None
     priorities = (
@@ -618,6 +620,26 @@ def _extract_cc_group(description: str) -> str:
     return "本机聚合网关"
 
 
+def _use_local_provider(hub, pair, model_id, route):
+    # CC Switch escapes upstream IDs using this reserved prefix. A revision
+    # alone no longer identifies a Hub channel.
+    if not model_id.startswith("hub-"):
+        return False
+    if route:
+        if not pair:
+            return True
+        return hub is not None and any(
+            row["id"] == model_id and row.get("sciautoRouteSha256") == route
+            for row in hub.catalog_rows()
+        )
+    if hub is None or not hub.owns_model(model_id):
+        return False
+    # An unversioned request could refer either to a legacy host or to local fallback.
+    if pair:
+        raise DomainError("route_changed", "无法核验模型渠道，请刷新目录并重新选择。", http_status=409)
+    return True
+
+
 class _GatewayHandler(socketserver.BaseRequestHandler):
     @staticmethod
     def _first_header(hdrs, key):
@@ -692,6 +714,12 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
                 self._handle_models()
             elif method == "POST" and path == "/v1/messages":
                 self.scope_key = self._first_header(hdrs, b"x-sciauto-scope")
+                self.provider_failover = tuple(hdrs.get(b"x-sciauto-provider-failover", ())) == (b"balanced",)
+                revisions = hdrs.get(b"x-sciauto-provider-route", ())
+                if revisions and (len(revisions) != 1 or not re.fullmatch(rb"[a-f0-9]{64}", revisions[0])):
+                    self._reject_provider_route()
+                    return
+                self.provider_route = revisions[0].decode("ascii") if revisions else ""
                 self._handle_messages(raw_body)
             else:
                 self._send_json(404, {"type": "error", "error": {"type": "not_found_error", "message": "not found"}})
@@ -927,28 +955,75 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
             return
 
         hub = getattr(self.server, "provider_hub", None)
-        if hub is not None and hub.owns_model(model_id):
-            hub.stream_messages(body, self.request, is_cancelled=self._socket_closed)
-            return
-
-        if getattr(self.server, "host_pair", None):
-            try:
-                self.server.host_pair.messages(body, self.request)
-            except (OSError, ValueError, HTTPException) as exc:
-                self._send_json(
-                    403 if isinstance(exc, PermissionError) else 503,
-                    {"type": "error", "error": {"type": "api_error", "message": str(exc) or "配对宿主拒绝请求或无法完成发送"}},
-                )
+        route = getattr(self, "provider_route", "")
+        pair = getattr(self.server, "host_pair", None)
+        try:
+            if _use_local_provider(hub, pair, model_id, route):
+                if hub is None:
+                    raise DomainError("route_changed", "模型渠道已变化，请刷新并重新选择。", http_status=409)
+                hub.stream_messages(body, self.request, is_cancelled=self._socket_closed,
+                                    allow_failover=getattr(self, "provider_failover", False), expected_route=route)
+                return
+            if pair:
+                try:
+                    pair.messages(body, self.request, expected_route=route)
+                except DomainError:
+                    raise
+                except (OSError, ValueError, HTTPException) as exc:
+                    self._send_json(403 if isinstance(exc, PermissionError) else 503,
+                                    {"type":"error", "error":{"type":"api_error",
+                                     "message":"配对宿主拒绝请求或无法完成发送，请核对配对和模型授权。"}})
+                return
+        except DomainError as exc:
+            self._send_json(exc.http_status, {"type":"error", "error":{"type":exc.code,"message":exc.message}})
             return
 
         self._proxy_cc_messages(json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8"), model_id=model_id)
+
+    def _reject_provider_route(self):
+        self._send_json(409, {"type":"error", "error":{
+            "type":"route_changed", "message":"模型渠道已变化，请刷新并重新选择。"}})
+
+    def _current_cc_route(self, model_id, expected):
+        conn_info = self._resolve_cc_switch_conn()
+        if conn_info is None:
+            self._send_json(503, {"type": "error", "error": {"type": "api_error", "message": "未检测到本机 CC Switch 模型服务，请启动 CC Switch 并开启本地代理"}})
+            return
+        catalogue = cc_routes.discover(conn_info, selected=model_id)
+        route = catalogue.routes.get(model_id)
+        if route is None:
+            telemetry.record_unverified_block()
+            if catalogue.issues:
+                status = {"auth_required": 401, "invalid_catalog": 502}.get(catalogue.status, 503)
+                kind = "authentication_error" if status == 401 else "api_error"
+                self._send_json(status, {"type": "error", "error": {
+                    "type": kind, "message": catalogue.issues[0] + "，请在模型设置中重新检测。",
+                }})
+                return
+            self._send_json(
+                403,
+                {
+                    "type": "error",
+                    "error": {"type": "permission_error", "message": f"型号 ({model_id}) 未在当前 CC Switch 激活栈中发布，请刷新模型列表"},
+                },
+            )
+            return
+        # Forward using this exact immutable connection, never a second resolution.
+        if expected and expected != route.row["sciautoRouteSha256"]:
+            self._reject_provider_route()
+            return
+        return route
 
     def _proxy_cc_messages(self, raw_body, *, model_id=""):
         from . import cc_usage
 
         stream = None
-        if not getattr(self.server, "_use_cc_switch_client", False):
-            try:
+        expected = getattr(self, "provider_route", "")
+        try:
+            if not getattr(self.server, "_use_cc_switch_client", False):
+                if expected:
+                    self._reject_provider_route()
+                    return
                 cc_ep = self.server.cc_resolver() if callable(getattr(self.server, "cc_resolver", None)) else None
                 if cc_ep is None:
                     if getattr(self.server, "_explicit_cc_resolver", False):
@@ -981,37 +1056,9 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
                         up.settimeout(None)
                         stream = cc_usage.ForwardedReply(up, self.request)
                         cc_usage.relay(stream, model_id)
-            except (ChoiceError, ManagerIdentityError, OSError, ValueError) as exc:
-                if stream is None or not stream.forwarded:
-                    try:
-                        self._send_json(503, {"type": "error", "error": {"type": "api_error", "message": f"CC Switch 上游服务不可用: {exc}"}})
-                    except OSError:
-                        pass
-            return
-
-        try:
-            conn_info = self._resolve_cc_switch_conn()
-            if conn_info is None:
-                self._send_json(503, {"type": "error", "error": {"type": "api_error", "message": "未检测到本机 CC Switch 模型服务，请启动 CC Switch 并开启本地代理"}})
                 return
-            catalogue = cc_routes.discover(conn_info, selected=model_id)
-            route = catalogue.routes.get(model_id)
+            route = self._current_cc_route(model_id, expected)
             if route is None:
-                telemetry.record_unverified_block()
-                if catalogue.issues:
-                    status = {"auth_required": 401, "invalid_catalog": 502}.get(catalogue.status, 503)
-                    kind = "authentication_error" if status == 401 else "api_error"
-                    self._send_json(status, {"type": "error", "error": {
-                        "type": kind, "message": catalogue.issues[0] + "，请在模型设置中重新检测。",
-                    }})
-                    return
-                self._send_json(
-                    403,
-                    {
-                        "type": "error",
-                        "error": {"type": "permission_error", "message": f"型号 ({model_id}) 未在当前 CC Switch 激活栈中发布，请刷新模型列表"},
-                    },
-                )
                 return
             if route.protocol != "messages":
                 cc_routes.stream_compatible(route, json.loads(raw_body), self)
@@ -1024,10 +1071,11 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
                 up.settimeout(None)
                 stream = cc_usage.ForwardedReply(up, self.request)
                 cc_usage.relay(stream, model_id)
-        except (ChoiceError, ManagerIdentityError, OSError, ValueError) as exc:
+        except (ChoiceError, ManagerIdentityError, OSError, ValueError):
             if stream is None or not stream.forwarded:
                 try:
-                    self._send_json(503, {"type": "error", "error": {"type": "api_error", "message": f"CC Switch 上游服务不可用: {exc}"}})
+                    self._send_json(503, {"type":"error", "error":{
+                        "type":"api_error", "message":"CC Switch 上游服务不可用，请检查模型和代理连接。"}})
                 except OSError:
                     pass
 

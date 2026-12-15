@@ -359,6 +359,7 @@ def run(task, body, request, guard, connector=None, notes=tuple, approve=None, r
             outbound_payload,
             request,
             catalogue=getattr(task, "catalogue", None),
+            allow_failover=getattr(task, "routing_stage", "locked") == "balanced",
         )
         guard()
         thinking_snip = "\n".join(b.get("thinking", "") for b in blocks if isinstance(b, dict) and b.get("type") == "thinking").strip()

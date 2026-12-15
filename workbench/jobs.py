@@ -9,7 +9,7 @@ import uuid
 from sciauto.catalog import PublishedModel
 from sciauto.messages import Round
 from . import wire, turns, research_turn, commit_queue, supplements, compaction
-from .models import Catalogue, ChoiceError, check_routing_choice, message_body, process_key
+from .models import Catalogue, ChoiceError, RoutingChanged, check_routing_choice, message_body, process_key
 from .project import AccessDenied, Busy
 from . import tool_events, turn_permission, agent_exchange, instruction_layers
 from . import memory_policy, harness_chat, telemetry
@@ -37,6 +37,27 @@ class Task:
     cancelled: Event = field(default_factory=Event, compare=False, repr=False)
     slurm_cancel: object = field(default=None, compare=False, repr=False)
     host_project: object = field(default=None, compare=False, repr=False)
+    routing_stage: str = "locked"
+    tool_offer_recorded: Event = field(default_factory=Event, compare=False, repr=False)
+
+
+def _verified_choice(selected, catalogue, *, label="模型"):
+    current = catalogue.match(selected.id, selected.display_name)
+    if getattr(selected, "route_sha256", "") != getattr(current, "route_sha256", ""):
+        raise RoutingChanged(f"{label}渠道已变化，请刷新并重新选择。")
+    return current
+
+
+def _verify_reviewer(task, refreshed):
+    policy = (task.turn or {}).get("reviewerPolicy") or {}
+    if policy.get("mode") != "model":
+        return
+    from . import parallel_subagents
+    parallel_subagents.reviewer_policy(policy, refreshed)
+    selected = next((item for item in task.catalogue.items if item.id == policy["model"]), None)
+    if selected is None:
+        raise ChoiceError("指定评审型号未获准，请重新选择")
+    _verified_choice(selected, refreshed, label="评审模型")
 
 
 class AlreadySubmitted(Busy):
@@ -142,7 +163,7 @@ class Jobs:
         return {"role":row["role"],"part":part,"first":offset==0,"next":cursor}
 
     def choose(self,lease,chat,model,catalogue, *, stage="locked", previous=None):
-        catalogue.match(model.id,model.display_name)
+        _verified_choice(model, catalogue)
         with self.project.transaction(write=True) as db:
             self.project.authorize(db,lease,"write")
             row = self._chat(db,lease,chat)
@@ -187,7 +208,7 @@ class Jobs:
         """Resolve and, on the first send, persist the choice inside the reservation transaction."""
         chat = row["id"]
         if row["model"] is None and row["label"] is None and expected is not None:
-            model = catalogue.match(expected.id, expected.display_name)
+            model = _verified_choice(expected, catalogue)
             check_routing_choice(catalogue, self.project.path, model.id, "balanced")
             turns.save_routing_stage(db, chat, "balanced")
             db.execute("UPDATE chats SET model=?,label=? WHERE id=?", (model.id, model.display_name, chat))
@@ -231,7 +252,8 @@ class Jobs:
                 def cancel(route):
                     self.project.check(lease)
                     return library.slurm_action(route["alias"],route["version"],self.project.id,chat,"cancel","","",route["job"],"")
-                task = Task(key,lease,chat,catalogue,model,prompt,slurm_cancel=cancel if library else None,selected_mcp=bound,user_draft=user_draft,turn=turn,panel_notebook=panel,project_path=self.project.path,host_project=self.project)
+                task = Task(key,lease,chat,catalogue,model,prompt,slurm_cancel=cancel if library else None,selected_mcp=bound,user_draft=user_draft,turn=turn,panel_notebook=panel,project_path=self.project.path,host_project=self.project,
+                            routing_stage=turns.routing_stage(db, chat, model.id))
                 db.execute("""INSERT INTO jobs(id,chat,actor,generation,model,label,status,owner_pid,owner_birth)
                               VALUES(?,?,?,?,?,?,'queued',?,?)""",
                            (task.id,chat,lease.sid,lease.generation,model.id,model.display_name,*self.process))
@@ -318,7 +340,9 @@ class Jobs:
         if process_key(owner) != cat.process:
             raise ChoiceError("管理端进程已改变，请刷新模型目录")
         now = Catalogue(cat.endpoint,cat.process,wire.published(owner,lambda send: self._send(task,send)))
-        task = replace(task,catalogue=now,model=now.match(task.model.id,task.model.display_name))
+        current = _verified_choice(task.model, now)
+        _verify_reviewer(task, now)
+        task = replace(task, catalogue=now, model=current)
         from .event_log import get_workspace_guard_lock
         with get_workspace_guard_lock(self.project.path), self.project.transaction() as db:
             self._check(db,task)
@@ -351,7 +375,8 @@ class Jobs:
             include_skill_index=is_research_turn,
         )
         from . import request_scope
-        with request_scope.scope(self.project,task.lease,task.chat,task.id,task.model,rules=instructions,memory=memory,files=turn_files):
+        with request_scope.scope(self.project, task.lease, task.chat, task.id, task.model, rules=instructions,
+                                 memory=memory, files=turn_files, routing_stage=task.routing_stage):
             return self._answer(task, owner, body)
 
     def _answer(self, task, owner, body):
@@ -430,11 +455,6 @@ class Jobs:
             return supplements.bind(db,task.id)
 
     def _stream(self,task,owner,body):
-        if (task.turn or {}).get("skillSources"):
-            from . import skill_sources
-            with self.project.transaction(write=True) as db:
-                self._check(db,task)
-                skill_sources.record_offered(db,task.id,body.get("tools",[]))
         from . import parallel_subagents
         lane=parallel_subagents.current_lane.get()
         def check():
@@ -450,7 +470,7 @@ class Jobs:
         policy=(task.turn or {}).get("reviewerPolicy") or {}
         if lane and policy.get("mode")=="model" and policy.get("model")==body.get("model"):
             choices=self.manager.catalogue(task.catalogue.endpoint)
-            parallel_subagents.reviewer_policy(policy,choices)
+            _verify_reviewer(task, choices)
         response_model = next((item for item in choices.items if item.id==body.get("model")),None)
         if response_model is None:
             raise ChoiceError("本轮所选型号已离开获准目录")
@@ -460,6 +480,14 @@ class Jobs:
         with (request_scope.scope(self.project,task.lease,task.chat,task.id,response_model,child=lane[1]) if lane else nullcontext()):
             answer = wire.streaming(owner,body,response_model,lambda send:self._send(task,send,business=True),
                                     Round() if lane else task.receipt,publish,check,usage=usage)
+        # Persist the first main request with tools once, even without explicit Skills.
+        # A reviewer or a later synthesis step must not replace that evidence.
+        if not lane and (body.get("tools") or (task.turn or {}).get("skillSources")) and not task.tool_offer_recorded.is_set():
+            from . import skill_sources
+            with self.project.transaction(write=True) as db:
+                self._check(db,task)
+                skill_sources.record_offered(db,task.id,body.get("tools") or [])
+            task.tool_offer_recorded.set()
         sources=(task.turn or {}).get("experienceSources",[])
         if sources and not lane:
             with self.project.transaction(write=True) as db:

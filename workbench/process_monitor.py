@@ -395,22 +395,22 @@ def gateway_observations() -> int:
 
 
 def _science_check(science, refresh, container_mode):
-    py_detail = f"Python {sys.version.split()[0]} ({sys.executable})"
-    if not science:
-        return py_detail, *_probe_binary(("Rscript", "R"), refresh=refresh, container_mode=container_mode)
-    capabilities = science.get("capabilities", {})
-    if capabilities.get("python"):
-        py_detail = f"计算沙箱 · Python {science.get('pythonVersion', '')}".rstrip()
-    else:
-        py_detail = f"工作台 · {py_detail} · 计算沙箱未就绪"
-    if capabilities.get("Rscript"):
+    from .capability_matrix import python_report
+
+    python = python_report(science)
+    version = python["version"] or "版本未确认"
+    if science is None:
+        py_detail = f"Python {version} ({python['path']})" if python["ok"] else "科研 Python 未通过检测，请检查解释器及版本（需 3.11 或更高）"
+        return python, py_detail, *_probe_binary(("Rscript", "R"), refresh=refresh, container_mode=container_mode)
+    py_detail = f"计算沙箱 · Python {version}" if python["ok"] else "计算沙箱 · Python 未通过检测"
+    if science.get("capabilities", {}).get("Rscript"):
         version = science.get("rVersion")
-        return py_detail, True, f"计算沙箱 · R {version} 就绪" if version else "计算沙箱 · R 就绪"
-    return py_detail, False, "计算沙箱 · " + ("缺少 Rscript" if science["ok"] else science["detail"])
+        return python, py_detail, True, f"计算沙箱 · R {version} 就绪" if version else "计算沙箱 · R 就绪"
+    return python, py_detail, False, "计算沙箱 · " + ("缺少 Rscript" if science["ok"] else science["detail"])
 
 
 def doctor_check(library=None, *, refresh=False, runtime=None) -> dict:
-    from .capability_matrix import inspect_services
+    from .capability_matrix import inspect_services, science_capabilities
 
     a6_count = gateway_observations()
     catalog_status, admitted_count = _catalog_summary(library)
@@ -419,8 +419,11 @@ def doctor_check(library=None, *, refresh=False, runtime=None) -> dict:
     if refresh and not container_mode:
         runtime_paths.invalidate_image_cache()
     reports = inspect_services(services)
-    science = reports.get("science-runner") if container_mode else None
-    py_detail, r_ok, r_detail = _science_check(science, refresh, container_mode)
+    science = reports.get("science-runner")
+    python, py_detail, r_ok, r_detail = _science_check(science, refresh, container_mode)
+    if science is not None and not container_mode:
+        py_detail += "（仅适用于已映射工程）"
+        r_detail += "（仅适用于已映射工程）"
     if container_mode:
         docker_ok, docker_detail = True, "工作台已在容器内运行，Docker 引擎由宿主机管理"
     else:
@@ -436,8 +439,9 @@ def doctor_check(library=None, *, refresh=False, runtime=None) -> dict:
         {
             "id": "python",
             "label": "Python 环境",
-            "status": "ok",
+            "status": "ok" if python["ok"] else "error",
             "detail": py_detail,
+            **({"sample":python["sample"]} if python["ok"] and python["sample"] else {}),
         },
         {
             "id": "r",
@@ -456,8 +460,9 @@ def doctor_check(library=None, *, refresh=False, runtime=None) -> dict:
     if services:
         checks.append(_sidecar_check(reports))
     return {
-        "ok": a6_count == 0 and admitted_count > 0 and catalog_status == "online",
+        "ok": python["ok"] and a6_count == 0 and admitted_count > 0 and catalog_status == "online",
         "safeMode": is_safe_mode(library),
+        "scienceCapabilities": science_capabilities(python),
         "platform": sys.platform,
         "containerMode": container_mode,
         "osName": os.name,

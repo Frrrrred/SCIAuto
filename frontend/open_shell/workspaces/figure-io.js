@@ -4,17 +4,9 @@ import { downloadArtifact } from "../components/project-downloads.js";
 import { encodeBytesBase64, makeIntent } from "../api/rpc-client.js";
 import { usePreviewJob } from "../components/pdf-preview.js";
 import { StudioSelect } from "../../ui/studio-primitives.js";
+import { archiveNotice, packageFile, decode, digest } from "../../ui/figure-package.js";
 
 const React=react(), h=React.createElement;
-
-async function digest(bytes) {
-  const hash=await crypto.subtle.digest("SHA-256",bytes);
-  return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,"0")).join("");
-}
-
-function decode(value) {
-  return Uint8Array.fromBase64 ? Uint8Array.fromBase64(value) : Uint8Array.from(atob(value),c=>c.charCodeAt(0));
-}
 
 async function checkedPlot(item) {
   if (typeof item?.png!=="string" || !item.png.startsWith("iVBORw0KGgo") ||
@@ -105,7 +97,8 @@ export async function readVector(project,item,send) {
   if (!chat) return svgDetail(data);
   const record=await send(data.codeChat?"panel-version":"science-version",{project,chat,image:item.id,version:data.version});
   if (record?.version!==data.version || (record.id && record.id!==item.id)) throw Error("绘图代码与图件版本不符");
-  return svgDetail({...data,...record});
+  // A native chart stores an SVG edit program in source, not executable Python.
+  return svgDetail({...data,...record,...(data.scienceChat ? {source:""} : {})});
 }
 
 export async function figureContent(project,item,send) {
@@ -144,14 +137,6 @@ export function useFigureDetail(pid,item,request) {
   return state.item===item ? {...state,confirm} : {};
 }
 
-async function packageFile(scope,send) {
-  let payload=await send("figure-package",scope);
-  if (payload?.blob?.type.includes("json")) payload=JSON.parse(await payload.blob.text());
-  const blob=payload?.blob || (payload?.base64 && new Blob([decode(payload.base64)],{type:"application/zip"}));
-  if (!blob || await blob.slice(0,4).text()!=="PK\u0003\u0004") throw Error("图件复算包内容无效");
-  return {name:payload.name || scope.image+".figure",data:blob};
-}
-
 export function FigureExport({item,detail,project,request,downloads}) {
   const job=usePreviewJob(request);
   const [status,set]=React.useState({});
@@ -171,5 +156,6 @@ export function FigureExport({item,detail,project,request,downloads}) {
   return h("div",{className:"flex items-center gap-1"},
     h(Button,{size:"sm",variant:"outline",className:"rounded-full gap-1",onClick:save,disabled:!!status.busy},
       chat?"导出 .figure 包":"导出原图"),
+    chat && h("small",{className:"text-xs text-muted-foreground"}, archiveNotice),
     status.error && h("span",{role:"alert",className:"text-xs text-destructive"},status.error));
 }

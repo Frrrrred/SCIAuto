@@ -79,7 +79,7 @@ class ProviderStreams(unittest.TestCase):
         self.assertEqual(source.read1.call_count, 1)
 
     def test_native_stream_requires_stop_and_never_forwards_private_error_data(self):
-        start = {"type":"message_start", "message":{"model":"upstream", "usage":{"input_tokens":7}}}
+        start = {"type":"message_start", "message":{"model":"model", "usage":{"input_tokens":7}}}
         for frames in ([start], [start, {"type":"error","error":{"message":"private diagnostic"}}]):
             events = self.deliver(frames, "anthropic_compatible")
             self.assertEqual(events[0]["message"]["model"], "hub-fixture--model")
@@ -99,6 +99,53 @@ class ProviderStreams(unittest.TestCase):
                          ["text","tool_use","text"])
         self.assertEqual(events[-2]["delta"]["stop_reason"], "tool_use")
         self.assertEqual(self.record.call_args.kwargs["cache_read_tokens"], 3)
+
+    def test_declared_model_must_match_before_label_rewriting(self):
+        doc = {"model":"other","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}
+        native = {"model":"other","stop_reason":"end_turn","content":[{"type":"text","text":"hi"}]}
+        gemini = {"modelVersion":"other","candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]}
+        for frames, protocol, document in (
+            (doc, "openai_compatible", True),
+            ([gemini], "gemini", False),
+            (native, "anthropic_compatible", True),
+            ([{"type":"message_start","message":native}], "anthropic_compatible", False),
+        ):
+            with self.subTest(protocol=protocol, document=document):
+                events = self.deliver(frames, protocol, document=document)
+                self.assertEqual([e["type"] for e in events], ["error"])
+        self.record.assert_not_called()
+
+    def test_budget_switch_records_actual_provider_and_keeps_client_alias(self):
+        providers = [dict(protocol="openai_compatible", id=pid, baseUrl="http://127.0.0.1:18111",
+                          models=[{"slug":"model"}], inFailoverQueue=True)
+                     for pid in ("fixture", "backup")]
+        providers[0]["limitDailyUsd"] = 1
+        self.hub._query_native_rollups.return_value = {"byProvider":{"fixture":{"todayCostUsd":2}}}
+        body = {"model":"hub-fixture--model","messages":[{"role":"user","content":"hi"}]}
+        doc = {"model":"model","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}
+        response = BytesIO(json.dumps(doc).encode())
+        response.status = 200
+        response.getheader = lambda _: "application/json"
+        output = Mock()
+        with patch.object(self.hub, "_load_store", return_value={"providers":providers}), \
+             patch.object(hub, "_open_streaming_post", return_value=(Mock(), response)) as post:
+            self.hub.stream_messages(body, output)
+        post.assert_called_once()
+        self.assertIn(b"hub-fixture--model", b"".join(call.args[0] for call in output.sendall.call_args_list))
+        self.assertEqual(self.metrics.call_args.kwargs["model"], "hub-backup--model")
+        self.assertEqual(self.metrics.call_args.kwargs["requested_model"], "hub-fixture--model")
+
+    def test_no_replay_on_invalid_response_but_capacity_failover_is_preserved(self):
+        choices = [(dict(protocol="openai_compatible", id=pid, baseUrl="http://127.0.0.1:18111"), "model")
+                   for pid in ("fixture", "backup")]
+        body = {"model":"hub-fixture--model","messages":[{"role":"user","content":"hi"}]}
+        for error, calls in ((ValueError("invalid"), 1), (TimeoutError(), 1),
+                             (hub._UpstreamBudgetOrStatusError(403, "denied"), 1),
+                             (hub._UpstreamBudgetOrStatusError(429, "capacity"), 2)):
+            with self.subTest(error=error), patch.object(self.hub, "_resolve_provider_candidates", return_value=choices), \
+                 patch.object(self.hub, "_stream_provider", side_effect=[error, None]) as post:
+                self.hub.stream_messages(body, Mock())
+                self.assertEqual(post.call_count, calls)
 
     def test_invalid_tool_arguments_cannot_turn_into_an_empty_object(self):
         frames = [{"candidates":[{"content":{"parts":[{"functionCall":{"name":"sample","args":[]}}]},

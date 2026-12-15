@@ -20,7 +20,7 @@ import urllib.request
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from . import academic_closures, dag_executor, memory_fabric, process_monitor
+from . import academic_closures, citation_audit, dag_executor, memory_fabric, process_monitor
 from .event_log import is_reparse_or_link, open_guarded_sqlite
 
 _DB_LOCKS = WeakValueDictionary()
@@ -30,6 +30,8 @@ _IN_FLIGHT_GUARD = threading.Lock()
 # A running thread owns its scheduler. A stopped scheduler must not retain the library.
 _SCHEDULERS = WeakValueDictionary()
 _SCHEDULERS_GUARD = threading.Lock()
+
+_MANUSCRIPT_SCAN_LIMIT = 12
 
 AUTOMATION_TEMPLATES: tuple[dict, ...] = (
     {
@@ -48,10 +50,10 @@ AUTOMATION_TEMPLATES: tuple[dict, ...] = (
     },
     {
         "id": "manuscript_citation_check",
-        "title": "引文与手稿编译自检",
+        "title": "手稿引文与学术表达巡检",
         "description": "交叉核验工程内 .tex / .typ / .md 文稿引文键与 .bib 文献库完备性，并扫描学术表达规范。",
         "defaultIntervalMinutes": 60,
-        "paramSchema": {"manuscriptPath": "主文稿相对路径（留空则扫描工程内全部文稿）"},
+        "paramSchema": {"manuscriptPath": f"主文稿相对路径（留空最多扫描 {_MANUSCRIPT_SCAN_LIMIT} 份文稿）"},
     },
     {
         "id": "cluster_experiment_watch",
@@ -327,18 +329,14 @@ def _parse_workspace_bib_entries(ws: Path) -> dict[str, dict]:
     return entries
 
 
-def _norm_title_tokens(title: str) -> set[str]:
-    words = re.findall(r"[a-z0-9\u4e00-\u9fff]{3,}", str(title or "").lower())
-    stop = {"the", "and", "for", "with", "from", "into", "using", "via", "based"}
-    return {w for w in words if w not in stop}
-
-
 def _default_citation_metadata_resolver(entry: dict, *, cache_dict: dict | None = None, timeout_sec: float = 2.8) -> dict | None:
-    doi = str(entry.get("doi") or "").strip()
+    doi = citation_audit.doi(entry.get("doi"))
     title = str(entry.get("title") or "").strip()
     cache_key = f"doi:{doi.lower()}" if doi else (f"title:{title.lower()}" if len(title) >= 10 else "")
     if not cache_key:
         return None
+    # Old cache entries copied the requested DOI without checking the returned DOI.
+    cache_key = f"v{citation_audit.AUDIT_VERSION}:" + cache_key
     if isinstance(cache_dict, dict) and cache_key in cache_dict:
         cached = cache_dict[cache_key]
         return cached if isinstance(cached, dict) else None
@@ -355,12 +353,13 @@ def _default_citation_metadata_resolver(entry: dict, *, cache_dict: dict | None 
                 "found": True,
                 "title": str(payload.get("display_name") or payload.get("title") or ""),
                 "year": payload.get("publication_year"),
-                "doi": doi,
+                "doi": str(payload.get("doi") or ""),
                 "source": "OpenAlex",
             }
         except urllib.error.HTTPError as http_err:
+            http_err.close()
             if http_err.code == 404:
-                result = {"found": False, "notFound": True, "source": "OpenAlex", "reason": f"DOI {doi} 在公开文献库中不存在 (404)"}
+                result = {"found": False, "notFound": True, "source": "OpenAlex", "reason": f"OpenAlex 未收录 DOI {doi}（404），尚未核实"}
         except Exception:
             result = None
     elif len(title) >= 12:
@@ -373,8 +372,7 @@ def _default_citation_metadata_resolver(entry: dict, *, cache_dict: dict | None 
             top = (payload.get("results") or [None])[0]
             if isinstance(top, dict):
                 top_title = str(top.get("display_name") or top.get("title") or "")
-                t1, t2 = _norm_title_tokens(title), _norm_title_tokens(top_title)
-                if t1 and t2 and (len(t1 & t2) / max(1, min(len(t1), len(t2)))) >= 0.75:
+                if top_title and citation_audit.norm(title) == citation_audit.norm(top_title):
                     result = {
                         "found": True,
                         "title": top_title,
@@ -385,7 +383,7 @@ def _default_citation_metadata_resolver(entry: dict, *, cache_dict: dict | None 
         except Exception:
             result = None
 
-    if isinstance(cache_dict, dict) and isinstance(result, dict):
+    if isinstance(cache_dict, dict) and result and result.get("found"):
         cache_dict[cache_key] = result
     return result
 
@@ -396,28 +394,21 @@ def _classify_single_citation(key: str, local_entry: dict | None, ext_meta: dict
     if not isinstance(ext_meta, dict):
         return "local_bib_only", f"仅匹配本地 {local_entry.get('bibFile') or '.bib'}（尚未完成外部权威元数据核验）"
     if ext_meta.get("notFound"):
-        return "metadata_conflict", str(ext_meta.get("reason") or "外部权威库查无此 DOI")
+        return "local_bib_only", str(ext_meta.get("reason") or "外部库未返回该 DOI，尚未核实")
     if not ext_meta.get("found"):
         return "local_bib_only", f"仅匹配本地 {local_entry.get('bibFile') or '.bib'}（外部元数据暂未核实）"
 
-    conflicts: list[str] = []
-    loc_year = local_entry.get("year")
-    ext_year = ext_meta.get("year")
-    try:
-        if loc_year and ext_year and abs(int(loc_year) - int(ext_year)) > 1:
-            conflicts.append(f"年份不符（本地 {loc_year} vs {ext_meta.get('source') or '外部'} {ext_year}）")
-    except (TypeError, ValueError):
-        pass
-
-    t_loc = _norm_title_tokens(local_entry.get("title", ""))
-    t_ext = _norm_title_tokens(ext_meta.get("title", ""))
-    if len(t_loc) >= 2 and len(t_ext) >= 2:
-        overlap = len(t_loc & t_ext) / max(1, min(len(t_loc), len(t_ext)))
-        if overlap < 0.34:
-            conflicts.append(f"题名显著不符（外部记录：{str(ext_meta.get('title') or '')[:56]}）")
-
+    conflicts = citation_audit.identity_conflicts(local_entry, ext_meta)
     if conflicts:
-        return "metadata_conflict", "；".join(conflicts)
+        labels = {"doi": "DOI", "title": "题名", "year": "年份"}
+        return "metadata_conflict", "；".join(
+            f"{labels[field]}不符（外部记录：{str(ext_meta[field])[:80]}）" for field in conflicts
+        )
+    if not all(citation_audit.norm(row.get("title")) and citation_audit.publication_years(row.get("year"))
+               for row in (local_entry, ext_meta)):
+        return "local_bib_only", "题名或年份缺失或无效，尚未核实"
+    if local_entry.get("doi") and not citation_audit.doi(ext_meta.get("doi")):
+        return "local_bib_only", "外部记录缺少 DOI，尚未核实"
     src_lbl = ext_meta.get("source") or "外部权威库"
     return "external_verified", f"已通过 {src_lbl} 核实题名与年份"
 
@@ -559,7 +550,9 @@ def _execute_template(
                 and not _has_reparse_between(ws, p)
                 and p.resolve().is_relative_to(ws_real)
                 and p.name not in ("AGENTS.md", "Process.md", "HANDOFF.md")
-            )[:12]
+            )
+        candidate_count = len(ms_files)
+        ms_files = ms_files[:_MANUSCRIPT_SCAN_LIMIT]
 
         cited_keys: set[str] = set()
         prose_violations = 0
@@ -567,13 +560,7 @@ def _execute_template(
         for mf in ms_files:
             scanned_names.append(mf.relative_to(ws.resolve()).as_posix() if mf.is_absolute() else mf.relative_to(ws).as_posix())
             txt = mf.read_text(encoding="utf-8", errors="replace")
-            for cm in re.finditer(r"\\cite\w*\{([^}]+)\}", txt):
-                for part in cm.group(1).split(","):
-                    if part.strip():
-                        cited_keys.add(part.strip())
-            if mf.suffix.lower() in (".typ", ".md"):
-                for tm in re.finditer(r"(?:^|[\s(\[])@([A-Za-z][A-Za-z0-9_:-]{2,40})", txt):
-                    cited_keys.add(tm.group(1).strip())
+            cited_keys.update(academic_closures._extract_citation_keys_from_snippet(txt, file_path=mf.name))
             audit = academic_closures.audit_academic_prose(txt)
             prose_violations += sum(int(v) for v in (audit.get("counts") or {}).values())
 
@@ -625,19 +612,23 @@ def _execute_template(
         conflicts = tiers["metadata_conflict"]
         ext_verified = tiers["external_verified"]
         local_only = tiers["local_bib_only"]
-        status = "attention" if (missing or conflicts or not ms_files) else "ok"
+        partial = candidate_count > len(ms_files)
+        status = "attention" if (missing or conflicts or not ms_files or partial or (online_verify and local_only)) else "ok"
         if not ms_files:
             summary = "工程内尚未检出待核验的 .tex / .typ / .md 手稿文件。"
         elif not cited_keys:
             summary = f"扫描 {len(ms_files)} 份文稿，正文尚未包含待核验的引文标签（本地 BibTeX 库 {len(bib_keys)} 条）。"
         else:
             summary = (
-                f"核查 {len(cited_keys)} 处引用：外部权威已核实 {len(ext_verified)} 条 · "
+                f"核查 {len(cited_keys)} 个引文键，已核对题名与年份 {len(ext_verified)} 条 · "
                 f"仅本地匹配（未外核） {len(local_only)} 条 · 元数据冲突 {len(conflicts)} 条 · 缺失键 {len(missing)} 条"
             )
+        coverage = f"已扫描 {len(ms_files)}/{candidate_count} 份文稿"
+        if partial:
+            summary = f"{coverage}，其余文稿尚未检查。{summary}"
 
         tier_labels = {
-            "external_verified": "外部权威已核实",
+            "external_verified": "已核对题名与年份",
             "local_bib_only": "仅本地匹配·未外核",
             "metadata_conflict": "元数据冲突存疑",
             "missing_key": "缺失引文键",
@@ -653,9 +644,9 @@ def _execute_template(
         md_report = "\n".join(
             [
                 f"# 手稿引文四层透明核验与表达巡检回执 ({run_id})",
-                f"- 扫描文稿：{', '.join(scanned_names) or '无'}",
+                f"- {coverage}：{', '.join(scanned_names) or '无'}",
                 f"- 本地 BibTeX 总条目：{len(bib_keys)} · 正文引用总键数：{len(cited_keys)}",
-                f"- **外部权威元数据已核实（DOI / OpenAlex / Crossref）**：{len(ext_verified)} 条（{', '.join(ext_verified) or '无'}）",
+                f"- **已核对外部题名与年份**：{len(ext_verified)} 条（{', '.join(ext_verified) or '无'}）",
                 f"- **仅本地 BibTeX 键匹配（尚未完成外部权威核验）**：{len(local_only)} 条（{', '.join(local_only) or '无'}）",
                 f"- **外部元数据冲突存疑**：{len(conflicts)} 条（{', '.join(conflicts) or '无'}）",
                 f"- **缺失引用键**：{len(missing)} 条（{', '.join(missing) or '无'}）",
@@ -667,7 +658,10 @@ def _execute_template(
         )
         artifact_rel = _write_receipt_md(f"{run_id}-citation-check.md", md_report)
         metrics = {
+            "citationAuditVersion": citation_audit.AUDIT_VERSION,
             "manuscriptCount": len(ms_files),
+            "candidateManuscriptCount": candidate_count,
+            "scanTruncated": partial,
             "bibEntryCount": len(bib_keys),
             "citedKeyCount": len(cited_keys),
             "missingCitations": missing,

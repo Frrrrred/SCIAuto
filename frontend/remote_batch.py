@@ -112,23 +112,46 @@ def _record(area):
         return None
 
 
-def _progress(area, script, running):
-    prior = _record(area)
+def _attempt_summary(prior, running):
     result = dict(completed=0, total=None, available=False, running=running, finished=False,
                   attempt=prior["attempt"] if prior else None)
     if prior:
         result["mode"] = prior["mode"]
+        if not running:
+            for field in ("exitCode", "durationMs"):
+                if field in prior:
+                    result[field] = prior[field]
+    return result
+
+
+def _progress(area, script, running):
+    prior = _record(area)
+    result = _attempt_summary(prior, running)
     try:
         raw = _regular(area / "state.bin", _LIMIT + 257)
     except FileNotFoundError:
         _require(not prior or not prior.get("digest"), "已保存的断点丢失，请检查原副本")
+        if prior and not running:
+            result["reason"] = "上次执行未保存可用断点，请先核对脚本和已有输出。"
         return result
     _require(prior and (not prior.get("digest") or prior["digest"] == _sha(raw)), "断点内容已变化")
     _, meta = _sci_unpack(raw, prior["identity"], _LIMIT, _language(script))
     _require(meta["mode"] == "batches", "远程续算仅支持 sci_run_batches")
-    finished = meta["completed"] == meta["total"]
-    result.update(completed=meta["completed"], total=meta["total"], finished=finished,
-                  available=not finished and not running)
+    return _batch_summary(meta, prior, result, running)
+
+
+def _batch_summary(meta, prior, result, running):
+    # A final checkpoint is saved before the user's output and cleanup code.
+    # Never rerun that code or imply it succeeded without the matching exit receipt.
+    final = meta["completed"] == meta["total"]
+    result.update(completed=meta["completed"], total=meta["total"], available=not final and not running)
+    if final and not running:
+        if result.get("exitCode") == 0 and prior.get("digest"):
+            result["finished"] = True
+        elif result.get("exitCode"):
+            result["reason"] = f"批次已保存，但脚本退出码为 {result['exitCode']}，请核对最终输出。"
+        else:
+            result["reason"] = "批次已保存，缺少脚本结束回执，请核对最终输出。"
     return result
 
 
@@ -207,9 +230,10 @@ def _prepare(root, req, area):
     identity = _hash_files(scope)
     previous = _record(area)
     status = _progress(area, script, False)
+    if "priorAttempt" in req:
+        _require(req["priorAttempt"] == status["attempt"], "原计算或断点已变化，请刷新进度")
     if "batchIdentity" in req:
-        _require(req["batchIdentity"] == identity and req["priorAttempt"] == status["attempt"],
-                 "排队期间副本内容或断点已变化")
+        _require(req["batchIdentity"] == identity and "priorAttempt" in req, "排队期间副本内容或断点已变化")
     if previous:
         _require(previous["identity"] == identity, "授权、脚本或运行环境已改变")
         _require(status["available"], "没有未完成且可校验的断点，请检查已有输出")
@@ -254,13 +278,14 @@ def _execute(root, req, timeout=None):
         options = dict(pass_fds=(fd,)) if os.name == "posix" else {}
         proc = subprocess.run(argv, input=body, cwd=root / "files", stdout=stdout, stderr=stderr,
                               timeout=timeout, **options)
+        record.update(exitCode=proc.returncode, durationMs=round((time.monotonic() - start)*1000))
         if (area / "state.bin").exists():
             record["digest"] = _sha(_regular(area / "state.bin", _LIMIT + 257))
-            _save(area, record)
+        _save(area, record)
         saved = _progress(area, req["batchScript"], False)
         _require(proc.returncode or saved["finished"], "脚本未完成 sci_run_batches，请核对脚本和进度")
         return dict(exitCode=proc.returncode, stdout=_tail(stdout), stderr=_tail(stderr),
-                    durationMs=round((time.monotonic() - start)*1000), host=socket.gethostname(),
+                    durationMs=record["durationMs"], host=socket.gethostname(),
                     checkpoint=saved)
 
 

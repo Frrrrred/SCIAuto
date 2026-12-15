@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 import socket
-import sys
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
@@ -15,30 +15,56 @@ from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 from workbench import program_checkpoint, runtime_paths
+from . import execution_receipt
 
 
 def _run_science_container(ctx, root, cname, timeout_sec, *, code=None, argv=None, notebook=None, progress=None):
     from workbench import research_engine
 
-    return _run_staged_docker_exec(
-        root, cname, research_engine.role_image("science_notebook"),
+    image = research_engine.role_image("science_notebook")
+    process = _run_staged_docker_exec(
+        root, cname, image,
         argv if argv is not None else ["python3", "-I", "-B", "-"],
         ctx.guard, max(timeout_sec, 45), ctx=ctx, stdin_bytes=code,
         allowed_slurm_job_ids=tuple(getattr(ctx, "allowed_slurm_job_ids", ()) or ()),
         scoped_target_rel=notebook,
         **({"progress": progress} if progress else {}),
     )
+    return dict(process=process, image=image)
+
+
+def _project_execution(root, **kwargs):
+    from workbench import container_rpc
+
+    snaps = _guard_blind_placeholders(root)
+    try:
+        return container_rpc.try_project_sandbox_exec(root, **kwargs)
+    finally:
+        _restore_blind_placeholders(snaps)
+
+
+def _run_checked_script(ctx, args, language, max_length, handler):
+    root, _ = resolve_workspace_path(ctx.project_path, "", allow_root=True)
+    code = args["code"]
+    if not isinstance(code, str) or not code.strip() or len(code) > max_length:
+        raise ValueError(f"{language} 脚本内容无效")
+    if language == "Python":
+        from functools import partial
+        handler = partial(handler, packages=execution_receipt.python_packages(code))
+    return program_checkpoint.run(ctx, root, language.lower(), args, handler)
 
 
 def _tool_run_python(ctx, args):
-    root, _ = resolve_workspace_path(ctx.project_path, "", allow_root=True)
-    code = args["code"]
-    if not isinstance(code, str) or not code.strip() or len(code) > 200000:
-        raise ValueError("Python 脚本内容无效")
-    return program_checkpoint.run(ctx, root, "python", args, _run_python_program)
+    return _run_checked_script(ctx, args, "Python", 200000, _run_python_program)
 
 
-def _run_python_program(ctx, root, args, progress):
+def _host_python(exe, argv, root, guard, timeout, *, packages=(), **options):
+    startup = execution_receipt.PythonStartup(packages, detailed=True)
+    process = _run_guarded_process([exe, *argv], root, guard, timeout, python_startup=startup, **options)
+    return dict(process=process, executable=exe, python_startup=startup)
+
+
+def _run_python_program(ctx, root, args, progress, *, packages=()):
     from workbench import container_rpc
 
     code = args["code"]
@@ -62,45 +88,54 @@ def _run_python_program(ctx, root, args, progress):
                 "盲法保护锁拦截：当前工程存在未揭盲保留集，子进程执行强制要求无网络 Docker 容器沙箱隔离以隔离宿主盲法保险库与控制面。"
             )
         use_docker = True
+    expected = getattr(ctx, "program_launcher_stamp", None)
+    if expected and use_docker is True:
+        raise PermissionError("执行环境已变化，请重新确认计算沙箱。")
+    if getattr(ctx, "recompute_origin", None) is not None:
+        from workbench.program_runtime import guarded_copy
+        if use_docker:
+            raise PermissionError("重算时执行环境发生变化，请重新预览。")
+        code = guarded_copy(code, ctx.recompute_origin)
     code_bytes = code.encode("utf-8")
-    cname = f"sciauto-py-{uuid4().hex[:16]}"
-    slurm_ids = tuple(getattr(ctx, "allowed_slurm_job_ids", ()) or ())
-    if use_docker is True:
-        snaps = _guard_blind_placeholders(root)
-        try:
-            rpc_res = container_rpc.try_project_sandbox_exec(
-                root, kind="python", code=code, timeout_sec=max(timeout_sec, 45),
-                **(ctx.program_watch.rpc_options() if getattr(ctx, "program_watch", None) else {})
-            ) if rpc_avail else None
-        finally:
-            _restore_blind_placeholders(snaps)
-        if rpc_res is not None:
-            rc, stdout, stderr = int(rpc_res.get("exitCode", 1)), str(rpc_res.get("stdout", "")), str(rpc_res.get("stderr", ""))
-        else:
-            rc, stdout, stderr = _run_science_container(ctx, root, cname, timeout_sec, code=code_bytes, progress=progress)
+    started = time.monotonic()
+    if use_docker is True and rpc_avail:
+        rpc = _project_execution(root, kind="python", code=code, timeout_sec=max(timeout_sec, 45),
+                                 **(ctx.program_watch.rpc_options() if getattr(ctx, "program_watch", None) else {}))
+        execution = dict(rpc=rpc)
+    elif use_docker is True:
+        execution = _run_science_container(ctx, root, f"sciauto-py-{uuid4().hex[:16]}",
+                                           timeout_sec, code=code_bytes, progress=progress)
     else:
-        # `-s -P` disables user-site & CWD shadowing while honoring scrubbed `PYTHONPATH=<shim_dir>` PEP 578 audit hook!
-        rc, stdout, stderr = _run_guarded_process(
-            [sys.executable, "-B", "-s", "-P", "-"],
-            root,
-            ctx.guard,
-            timeout_sec,
-            stdin_bytes=code_bytes,
-            allowed_slurm_job_ids=slurm_ids,
+        # Keep the existing audit shim active while disabling CWD and user-site imports.
+        exe = runtime_paths.execution_python()
+        if expected and expected != runtime_paths.python_launcher_stamp(exe):
+            raise PermissionError("科研 Python 已变化，请重新核对脚本及执行环境。")
+        execution = _host_python(
+            exe, ["-B", "-s", "-P", "-"], root, ctx.guard, timeout_sec, stdin_bytes=code_bytes, packages=packages,
+            allowed_slurm_job_ids=tuple(getattr(ctx, "allowed_slurm_job_ids", ()) or ()),
             **({"on_started": ctx.program_watch.started} if getattr(ctx, "program_watch", None) else {}),
         )
-        if not progress and rc != 0 and use_docker is None and "ModuleNotFoundError" in stderr and runtime_paths.find_tool("docker"):
-            rc, stdout, stderr = _run_science_container(ctx, root, cname, timeout_sec, code=code_bytes)
-    figures = _collect_new_svgs(ctx, root, before_svgs)
-    return {"ok": rc == 0, "exitCode": rc, "stdout": stdout, "stderr": stderr, "figures": figures}
+    result = execution_receipt.record(ctx, "python", started, code_bytes, **execution)
+    return _with_figures(result, ctx, root, before_svgs)
+
+
+def _with_figures(result, ctx, root, before_svgs):
+    result["figures"] = [] if result.get("effectUnknown") else _collect_new_svgs(ctx, root, before_svgs)
+    return result
 
 
 def _tool_run_r(ctx, args):
-    root, _ = resolve_workspace_path(ctx.project_path, "", allow_root=True)
-    code = args["code"]
-    if not isinstance(code, str) or not code.strip() or len(code) > 500000:
-        raise ValueError("R 脚本内容无效")
-    return program_checkpoint.run(ctx, root, "r", args, _run_r_program)
+    return _run_checked_script(ctx, args, "R", 500000, _run_r_program)
+
+
+def _r_image():
+    if DOCKER_R_IMAGE != runtime_paths.ROLE_DEFAULT_IMAGES["r_kernel"]:
+        return DOCKER_R_IMAGE
+    runtime = runtime_paths.resolve_container_runtime("r_kernel")
+    image = runtime["image"]
+    if runtime_paths.role_fallback_tags("r_kernel",runtime["cliSource"],runtime["imageSource"]):
+        return runtime_paths.resolve_local_fallback_image("r_kernel", runtime["cli"], primary_image=image) or image
+    return image
 
 
 def _run_r_program(ctx, root, args, progress):
@@ -110,31 +145,21 @@ def _run_r_program(ctx, root, args, progress):
     cname = f"sciauto-r-{uuid4().hex[:16]}"
     from workbench import container_rpc
 
-    snaps = _guard_blind_placeholders(root)
-    try:
-        rpc_r = container_rpc.try_project_sandbox_exec(
-            root, kind="r", code=code, timeout_sec=timeout_sec,
-            **(ctx.program_watch.rpc_options() if getattr(ctx, "program_watch", None) else {})
-        ) if container_rpc.can_use_project_sandbox(root, is_typeset=False) else None
-    finally:
-        _restore_blind_placeholders(snaps)
-    if rpc_r is not None:
-        rc, stdout, stderr = int(rpc_r.get("exitCode", 1)), str(rpc_r.get("stdout", "")), str(rpc_r.get("stderr", ""))
+    started = time.monotonic()
+    if container_rpc.can_use_project_sandbox(root, is_typeset=False):
+        rpc = _project_execution(root, kind="r", code=code, timeout_sec=timeout_sec,
+                                 **(ctx.program_watch.rpc_options() if getattr(ctx, "program_watch", None) else {}))
+        execution = dict(rpc=rpc)
     else:
-        if DOCKER_R_IMAGE != runtime_paths.ROLE_DEFAULT_IMAGES["r_kernel"]:
-            r_image = DOCKER_R_IMAGE
-        else:
-            rt_r = runtime_paths.resolve_container_runtime("r_kernel")
-            r_image = rt_r["image"]
-            if rt_r["cliSource"].startswith("default:") and rt_r["imageSource"].startswith(("manifest:release/", "default:")):
-                r_image = runtime_paths.resolve_local_fallback_image("r_kernel", rt_r["cli"], primary_image=r_image) or r_image
+        r_image = _r_image()
         argv = ["Rscript", "--no-restore-data", "--no-save"]
         options = dict(progress=progress, stdin_bytes=code.encode("utf-8")) if progress else {}
-        rc, stdout, stderr = _run_staged_docker_exec(
+        process = _run_staged_docker_exec(
             root, cname, r_image, argv + (["-"] if progress else ["-e", code]), ctx.guard, timeout_sec,
             ctx=ctx, **options)
-    figures = _collect_new_svgs(ctx, root, before_svgs)
-    return {"ok": rc == 0, "exitCode": rc, "stdout": stdout, "stderr": stderr, "figures": figures}
+        execution = dict(process=process, image=r_image)
+    result = execution_receipt.record(ctx, "r", started, code.encode("utf-8"), **execution)
+    return _with_figures(result, ctx, root, before_svgs)
 
 
 def _tool_run_command(ctx, args):
@@ -164,21 +189,13 @@ def _tool_run_command(ctx, args):
     use_typeset_sidecar = is_typeset_cmd and container_rpc.can_use_project_sandbox(root, is_typeset=True)
     rpc_avail = prog != "git" and (use_typeset_sidecar or container_rpc.can_use_project_sandbox(root, is_typeset=False))
 
+    started = time.monotonic()
+    source = json.dumps(argv, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    language = {"python3": "python", "rscript": "r"}.get(prog, prog)
     if rpc_avail:
-        snaps = _guard_blind_placeholders(root)
-        try:
-            rpc_cmd = container_rpc.try_project_sandbox_exec(
-                root,
-                kind="command",
-                argv=[raw_cmd, *argv[1:]],
-                timeout_sec=max(timeout_sec, 45),
-                prefer_typesetter=use_typeset_sidecar,
-            )
-        finally:
-            _restore_blind_placeholders(snaps)
-        if rpc_cmd is not None:
-            rc = int(rpc_cmd.get("exitCode", 1))
-            return {"ok": rc == 0, "exitCode": rc, "stdout": str(rpc_cmd.get("stdout", "")), "stderr": str(rpc_cmd.get("stderr", ""))}
+        rpc = _project_execution(root, kind="command", argv=[raw_cmd, *argv[1:]],
+                                 timeout_sec=max(timeout_sec, 45), prefer_typesetter=use_typeset_sidecar)
+        return execution_receipt.record(ctx, language, started, source, rpc=rpc)
 
     if ctx.sandbox_only or needs_slurm_docker or needs_git_blind_docker:
         if not runtime_paths.find_tool("docker"):
@@ -192,20 +209,22 @@ def _tool_run_command(ctx, args):
                 "盲法保护锁拦截：当前工程存在未揭盲保留集，子进程命令强制要求无网络 Docker 容器沙箱隔离以隔离宿主盲法保险库与控制面。"
             )
         cname = f"sciauto-cmd-{uuid4().hex[:16]}"
-        rc, stdout, stderr = _run_science_container(ctx, root, cname, timeout_sec, argv=[prog, *argv[1:]])
-        return {"ok": rc == 0, "exitCode": rc, "stdout": stdout, "stderr": stderr}
+        command = "Rscript" if prog == "rscript" else prog
+        execution = _run_science_container(ctx, root, cname, timeout_sec, argv=[command, *argv[1:]])
+        return execution_receipt.record(ctx, language, started, source, **execution)
 
     if prog in ("python", "python3"):
         for flag in argv[1:]:
             if flag.startswith("-") and not flag.startswith("--") and any(ch in flag[1:] for ch in ("I", "E", "S")):
                 raise PermissionError("禁止通过 -I/-E/-S 参数旁路 Python 运行时审计钩子")
-        exe = sys.executable
-    else:
-        exe = runtime_paths.find_tool(raw_cmd)
-        if not exe:
-            raise FileNotFoundError(f"本机环境未找到可执行命令: {raw_cmd}")
-    rc, stdout, stderr = _run_guarded_process([exe, *argv[1:]], root, ctx.guard, timeout_sec, allowed_slurm_job_ids=slurm_ids)
-    return {"ok": rc == 0, "exitCode": rc, "stdout": stdout, "stderr": stderr}
+        execution = _host_python(runtime_paths.execution_python(), argv[1:], root, ctx.guard, timeout_sec,
+                                 allowed_slurm_job_ids=slurm_ids)
+        return execution_receipt.record(ctx, language, started, source, **execution)
+    exe = runtime_paths.find_tool(raw_cmd)
+    if not exe:
+        raise FileNotFoundError(f"本机环境未找到可执行命令: {raw_cmd}")
+    process = _run_guarded_process([exe, *argv[1:]], root, ctx.guard, timeout_sec, allowed_slurm_job_ids=slurm_ids)
+    return execution_receipt.record(ctx, language, started, source, process=process, executable=exe)
 
 
 def _tool_notebook_cell(ctx, args):
@@ -248,13 +267,9 @@ def _tool_notebook_cell(ctx, args):
     needs_slurm_docker = _host_has_real_scancel(os.environ.get("PATH", ""), shim_dir)
     needs_git_blind_docker = _blind_locks_require_docker(root)
     rpc_nb_avail = container_rpc.can_use_project_sandbox(root, is_typeset=False)
+    started = time.monotonic()
     if rpc_nb_avail:
-        snaps = _guard_blind_placeholders(root)
-        try:
-            rpc_nb = container_rpc.try_project_sandbox_exec(root, kind="python", code=code, timeout_sec=45)
-        finally:
-            _restore_blind_placeholders(snaps)
-        rc, stdout, stderr = int(rpc_nb.get("exitCode", 1)), str(rpc_nb.get("stdout", "")), str(rpc_nb.get("stderr", ""))
+        execution = dict(rpc=_project_execution(root, kind="python", code=code, timeout_sec=45))
     elif ctx.sandbox_only or needs_slurm_docker or needs_git_blind_docker:
         if not runtime_paths.find_tool("docker"):
             if ctx.sandbox_only:
@@ -267,19 +282,24 @@ def _tool_notebook_cell(ctx, args):
                 "盲法保护锁拦截：当前工程存在未揭盲保留集，Notebook 单元执行强制要求无网络 Docker 容器沙箱隔离以隔离宿主盲法保险库与控制面。"
             )
         cname = f"sciauto-nb-{uuid4().hex[:16]}"
-        rc, stdout, stderr = _run_science_container(
+        execution = _run_science_container(
             ctx, root, cname, 45, code=code.encode("utf-8"), notebook=rel_posix,
         )
     else:
         # Use `-B -s -P -` (NEVER `-I`!) so `PYTHONPATH=<shim_dir>` PEP 578 runtime audit hook remains active!
-        rc, stdout, stderr = _run_guarded_process(
-            [sys.executable, "-B", "-s", "-P", "-"],
+        exe = runtime_paths.execution_python()
+        execution = _host_python(
+            exe, ["-B", "-s", "-P", "-"],
             root,
             ctx.guard,
             30,
             stdin_bytes=code.encode("utf-8"),
             allowed_slurm_job_ids=slurm_ids,
         )
+    result = execution_receipt.record(ctx, "python", started, code.encode("utf-8"), **execution)
+    if result.get("effectUnknown"):
+        return result
+    stdout, stderr = result["stdout"], result["stderr"]
     outputs = []
     if stdout:
         outputs.append({"name": "stdout", "output_type": "stream", "text": [stdout]})
@@ -290,9 +310,9 @@ def _tool_notebook_cell(ctx, args):
         {
             "cell_type": "code",
             "execution_count": exec_count,
-            "metadata": {},
+            "metadata": {"sciauto": result["runtime"]},
             "outputs": outputs,
-            "source": [line + "\n" for line in code.splitlines()],
+            "source": code.splitlines(keepends=True),
         }
     )
     # Re-verify target & ancestor reparse status AFTER child subprocess exits (`A5 P2-5`) and write atomically!
@@ -314,7 +334,7 @@ def _tool_notebook_cell(ctx, args):
         raise
     _record_file_change(ctx, rel_posix, target, before, after, existed_before=nb_existed)
     ctx.notebooks[target.name] = serialized
-    return {"ok": rc == 0, "notebook": rel_posix, "cell": exec_count, "stdout": stdout, "stderr": stderr}
+    return {**result, "notebook": rel_posix, "cell": exec_count}
 
 
 _BLOCKED_NETS = (

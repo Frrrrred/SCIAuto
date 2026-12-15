@@ -340,7 +340,8 @@ def invalid_process_identity(pid, birth):
             or birth is not None and (type(birth) is not int or birth <= 0))
 
 
-def definitely_exited(pid, birth):
+def definitely_exited(pid, birth, *, wait_ms=0):
+    """Allow a bounded Windows Job shutdown wait only when explicitly requested."""
     if not pid or not birth or invalid_process_identity(pid, birth):
         return False
     if os.name != "nt":
@@ -359,7 +360,7 @@ def definitely_exited(pid, birth):
     if not handle:
         return ct.get_last_error() == 87
     try:
-        return process_birth(handle) != birth or _wait_single(handle, 0) == 0
+        return process_birth(handle) != birth or _wait_single(handle, min(150, max(0, wait_ms))) == 0
     finally:
         checked(close_handle(handle))
 

@@ -76,3 +76,21 @@ class DataFigures(unittest.TestCase):
             with self.assertRaisesRegex(DataError,problem):
                 self.lib.data_figure(self.key,self.chat,item,meta["sha256"],"b"*32,self.spec|{"x":"time","y":y})
         self.assertEqual([],self.lib.vectors(self.key)["items"])
+
+    def test_typst_chart_candidates_follow_chat_and_rewind(self):
+        image=self.render()["id"]
+        current=self.lib.vector_image(self.key,image)
+        expected={key:current[key] for key in ("id","version","prompt")}
+        def choices(chat):
+            return self.lib.research_desk(self.key,chat,"typ")["dataFigures"]
+        self.assertEqual([expected],choices(self.chat))
+        self.assertEqual([],choices(self.lib.new_chat(self.key)["id"]))
+        with self.lib.selected(self.key) as (project,lease,_):
+            with project.transaction(write=True) as db:
+                db.execute("CREATE TABLE IF NOT EXISTS rewound_figures(chat TEXT,image TEXT,PRIMARY KEY(chat,image))")
+                db.execute("INSERT INTO rewound_figures VALUES(?,?)",(self.chat,image))
+        self.assertEqual([],choices(self.chat))
+        self.file.with_name("main.typ").write_text("= Workspace",encoding="utf-8")
+        bound=self.lib.research_desk(self.key,self.chat,"typ")
+        self.assertEqual("main.typ",bound["workspace"]["path"])
+        self.assertNotIn("dataFigures",bound)

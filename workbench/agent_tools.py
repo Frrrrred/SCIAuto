@@ -101,7 +101,7 @@ def ensure_registered():
         )
         tool_capabilities.SCOPED |= extra_scoped
         tool_capabilities.KNOWN |= extra_scoped
-    toolpack_router.ensure_all_registered()
+    modules = toolpack_router.ensure_all_registered()
     if "_HANDLERS" in globals() and "SCHEMAS" in globals():
         schema_by_name = {s["name"]: s for s in SCHEMAS}
         for t_name, t_handler in _HANDLERS.items():
@@ -128,6 +128,7 @@ def ensure_registered():
                     pack_id="fast_tools",
                 )
             )
+    return modules
 
 
 ensure_registered()
@@ -281,9 +282,9 @@ TOOL_NAMES = frozenset(LABELS.keys())
 _TASK_BINDINGS = OrderedDict()
 
 
-def is_known_tool(name):
+def is_known_tool(name, *, modules=None):
     from . import toolpack_router
-    return name in TOOL_NAMES or toolpack_router.find_optional_handler(name) is not None
+    return name in TOOL_NAMES or toolpack_router.find_optional_handler(name, modules=modules) is not None
 
 
 @dataclass
@@ -314,6 +315,8 @@ class ToolContext:
     sandbox_only: bool = field(default=False, init=False)
     desktop_review: object = field(default=None, init=False, repr=False, compare=False)
     program_input_hashes: dict | None = field(default=None, init=False, repr=False, compare=False)
+    program_launcher_stamp: str | None = field(default=None, init=False, repr=False, compare=False)
+    program_stop_generation: str | None = field(default=None, init=False, repr=False, compare=False)
     program_retry_limit: int = field(default=0, init=False, repr=False, compare=False)
     program_retry_count: int = field(default=0, init=False, repr=False, compare=False)
     program_recovery: str | None = field(default=None, init=False, repr=False, compare=False)

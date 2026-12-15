@@ -3,7 +3,8 @@ import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { BookSvg, ChartSvg, DownloadSvg, PackageZipSvg, SparklesSvg, PlusSvg, EyeSvg, CodeSvg,
   TargetSvg, FlaskMveSvg, AlertTriangleSvg, ShieldCheckSvg, LayersSvg, CloseXSvg, SendPromptSvg } from "./sciauto-icons.js";
-import { makeIntent } from "../api/rpc-client.js";
+import { encodeBytesBase64, makeIntent } from "../api/rpc-client.js";
+import { archiveNotice, packageFile } from "../../ui/figure-package.js";
 import { downloadArtifact } from "../components/project-downloads.js";
 import { ModalDialog } from "../components/modal-dialog.js";
 import { EmptyStateGraphic } from "../components/visual-graphics.js";
@@ -138,7 +139,8 @@ function usePaperActions({project, session, request, writable=true}) {
   },[]);
   const send=React.useCallback(async(action, args={})=>{
     if(!live.current||!pid||!cid)throw Error("请先选择对话");
-    const result=await request(action,{project:pid,chat:cid,...args});
+    const scope=action==="vector"?{project:pid}:{project:pid,chat:cid};
+    const result=await request(action,{...scope,...args});
     if(!live.current)throw Error("已离开工作区");
     return result;
   },[pid,cid,request]);
@@ -386,21 +388,58 @@ function versionReceipt(state,saved) {
   return {...state,rev,workspace:saved.workspace??state.workspace,workspaceDirty:false};
 }
 
-function withLibrary(state,kind,source) {
+function withMember(state,kind,name,value) {
   const pkg=state.package??{folder:"",entry:"main."+kind,files:{}};
-  return {...state,package:{...pkg,files:{...pkg.files,"references.bib":source}}};
+  return {...state,packageDirty:true,package:{...pkg,files:{...pkg.files,[name]:value}}};
+}
+
+function currentChart(image,record) {
+  if(record?.id!==image.id||record.head!==image.version||record.version!==image.version||record.svg!==image.svg)
+    throw Error("图件版本或内容不一致，请重新核对");
+  const source=record.sourceData;
+  if(source?.status!=="current"||(source.upstream&&source.upstream.status!=="current"))
+    throw Error("图件数据或上游工作流已变化或尚未核实，请先在图库核对");
+  return encodeBytesBase64(new TextEncoder().encode(record.svg));
+}
+
+function validChart(row) {
+  return [row?.id,row?.version].every(key=>typeof key==="string"&&/^[a-f0-9]{32}$/.test(key));
+}
+
+async function chartBytes(send,{id,version},project,chat) {
+  const image=await send("vector",{image:id});
+  if(image?.scienceChat!==chat||image.codeProject!==project||image.id!==id||image.version!==version||
+      typeof image.svg!=="string"||!image.svg.trim())
+    throw Error("图件与当前会话或版本不符，请重新读取文稿");
+  return currentChart(image,await send("science-attachment",{image:id,version}));
+}
+
+function appendChart(draft,{id,version},bytes) {
+  const files=draft.package?.files??{};
+  const taken=new Map(Object.keys(files).map(key=>[key.split("/")[0].toLowerCase(),key]));
+  const stem="figure-"+id+"-"+version;
+  let name=stem+".svg",index=1;
+  while(taken.has(name)) {
+    if(files[name]===bytes)break;
+    name=stem+"-"+(++index)+".svg";
+  }
+  // Deduplicate only the exact fragment we append, not examples elsewhere in the manuscript.
+  const fragment='\n\n#image("'+name+'")\n';
+  if(draft.source.endsWith(fragment)&&files[name]===bytes)return draft;
+  const next=files[name]===bytes?draft:withMember(draft,"typ",name,bytes);
+  return {...next,source:draft.source+fragment};
 }
 
 async function saveManuscript(send,kind,state,library) {
-  const next=library===undefined?state:withLibrary(state,kind,library);
-  const content=library===undefined?draftPayload(state,state.source):
+  const next=library===undefined?state:withMember(state,kind,"references.bib",library);
+  const content=!next.packageDirty?draftPayload(state,state.source):
     {source:state.source,package:next.package,...(state.workspace?{workspace:state.workspace}:{})};
   const saved=await send("save-draft",{kind,base:state.rev,content});
   const updated=versionReceipt(next,saved);
   const restored=state.workspaceDirty&&saved.workspace;
-  if(!updated.rev||(updated.rev===state.rev&&(library!==undefined||(!restored&&state.source!==state.savedSource))))
+  if(!updated.rev||(updated.rev===state.rev&&(next.packageDirty||(!restored&&state.source!==state.savedSource))))
     throw Error("未确认新草稿版本，请重新核对");
-  return {...updated,savedSource:state.source};
+  return {...updated,packageDirty:false,savedSource:state.source};
 }
 
 function compileMessage({error,log}) {
@@ -415,7 +454,7 @@ function compileFailure(result) {
   return line?"编译失败（第 "+line+" 行）"+(parsed.headlines[0]||text):text;
 }
 
-function useManuscript({send,run,notify,ready,running},{project,environmentView}) {
+function useManuscript({send,run,notify,ready,running},{project,session,environmentView}) {
   const [engine,setEngine]=React.useState("typ"), [sources,setSources]=React.useState(null);
   const [output,setOutput]=React.useState(null);
   const reload=()=>run(async()=>{
@@ -428,7 +467,7 @@ function useManuscript({send,run,notify,ready,running},{project,environmentView}
   React.useEffect(()=>{if(ready&&!sources)void reload();},[ready]);
 
   const bib=sources?.bib, draft=sources?.[engine], dirty=bib?.source!==bib?.savedSource;
-  const unsaved=sources&&Object.values(sources).some(item=>item.source!==item.savedSource);
+  const unsaved=sources&&Object.values(sources).some(item=>item.packageDirty||item.source!==item.savedSource);
   const update=(key,value)=>setSources(prev=>({...prev,[key]:value}));
   function edit(key,source) {
     if(running.current)return;
@@ -437,6 +476,15 @@ function useManuscript({send,run,notify,ready,running},{project,environmentView}
     if(key==="engine")setEngine(source);
     else update(key,{...sources[key],source});
   }
+  const insertChart=chart=>run(async()=>{
+    if(engine!=="typ"||draft.workspace)return;
+    const bytes=await chartBytes(send,chart,project.id,session.id);
+    const next=appendChart(draft,chart,bytes);
+    if(next===draft)return "文末已有相同的图件语句，未重复追加";
+    setOutput(null);
+    update(engine,next);
+    return "已在文末插入数据图，保存草稿后将保留此版本";
+  });
   const saveBib=event=>{
     event.preventDefault();
     return run(async()=>{
@@ -464,7 +512,7 @@ function useManuscript({send,run,notify,ready,running},{project,environmentView}
     setOutput(result);
     return "已编译草稿 v"+next.rev+"，可在下方预览 PDF";
   });
-  return {engine,draft,bib,dirty,unsaved,output,saveBib,submit,edit,reload};
+  return {engine,draft,bib,dirty,unsaved,output,saveBib,submit,edit,reload,insertChart};
 }
 
 function Bibliography({editor,disabled}) {
@@ -479,6 +527,8 @@ function Bibliography({editor,disabled}) {
       bib.keys.slice(0,16).map(k=>h("code",{key:k,className:"sciauto-chip font-mono text-[10px]"},"@"+k))),
     h("textarea",{"aria-label":"编辑工程 BibTeX 源码",rows:6,disabled,value:bib.source,
       onChange:e=>edit("bib",e.target.value),placeholder:"@article{key, ...}",className:"w-full font-mono text-xs"}),
+    !dirty&&!bib.source.trim()&&attached?.trim()&&h("p",{className:"text-muted-foreground"},
+      "工程参考库为空，编译仍使用稿件中保存的 references.bib。"),
     changed&&h("div",{className:"flex flex-wrap items-center justify-between gap-2"},
       h("span",{className:"text-muted-foreground"},attached===undefined?
         "工程参考库加入稿件后才会随稿编译。":"编译将使用稿件内原有的 references.bib。"),
@@ -543,8 +593,22 @@ export function BibtexAndDraftCompilerPanel({active=true,...props}) {
     retry || paperBanner(banner,banner?.error && h(DependencyAction,{issue:editor.output?.error,onManageEnvironment:props.onManageEnvironment})),
     h("section",{className:"sciauto-rail-card space-y-2.5","aria-busy":busy},
       h(DraftToolbar,{editor,busy,disabled,run,retry,downloads:props.downloads}),
+      actions.writable&&editor.engine==="typ"&&!editor.draft.workspace&&h(DraftCharts,{editor,busy}),
       h(DraftSource,{editor,disabled,retry})),
     h(Bibliography,{editor,disabled}));
+}
+
+function DraftCharts({editor:{draft,insertChart},busy}) {
+  const rows=Array.isArray(draft.dataFigures)?draft.dataFigures.filter(validChart):[];
+  if(!rows.length)return null;
+  return h("details",{className:"sciauto-disclosure"},
+    h("summary",null,"插入本会话数据图"+(rows.length===100?"（最近 100 张）":"")),
+    h("p",{className:"text-muted-foreground"},"点击后会完整核对图件来源。大文件可能需要更长时间。"),
+    h("ul",{className:"max-h-48 space-y-1.5 overflow-y-auto pt-1"},rows.map(row=>
+      h("li",{key:row.id,className:"sciauto-topo-tile"},
+        h("span",{className:"min-w-0 flex-1 break-words"},row.prompt+" · "+row.version.slice(0,8)),
+        h(Button,{type:"button",size:"sm",variant:"outline",disabled:busy,"data-append-chart":row.id,
+          onClick:()=>insertChart(row)},"追加到文末")))));
 }
 
 function DraftSource({editor:{draft,engine,edit,output},disabled,retry}) {
@@ -612,7 +676,7 @@ function verifyGalleryAsset(data, expected) {
 
 function gallerySvg(data, fallback) {
   if (!data.svg) throw Error("矢量图件内容为空");
-  return {svg:data.svg, version:data.version || fallback, src:"data:image/svg+xml;charset=utf-8," + encodeURIComponent(data.svg)};
+  return {owner:data.codeChat || data.scienceChat, svg:data.svg, version:data.version || fallback, src:"data:image/svg+xml;charset=utf-8," + encodeURIComponent(data.svg)};
 }
 
 async function readGalleryAsset({pid, request}, item, signal) {
@@ -626,15 +690,6 @@ async function readGalleryAsset({pid, request}, item, signal) {
   if (!b64) throw Error("位图数据为空");
   const mime = detail.mime || "image/png";
   return {b64, mime, src:`data:${mime};base64,${b64}`};
-}
-
-async function galleryBundle({pid, cid, request}, image, version, signal) {
-  const args = {project:pid,chat:cid,image,version};
-  const res = await request("figure-package", args, signal);
-  verifyGalleryAsset(res, args);
-  const body = res.blob || res.package || res.base64;
-  if (!body || body.size === 0) throw Error("图件复现包为空，请重试。");
-  return [res.name || image + ".figure", body, res.mime || "application/zip"];
 }
 
 function useGalleryPreview(ctx, item) {
@@ -662,12 +717,13 @@ function useGalleryPreview(ctx, item) {
 }
 
 async function galleryFile(ctx, item, asset, signal) {
-  if (ctx.cid && item.isVector) {
-    const version = asset.thumb?.version || item.version || (await asset.read()).version;
-    if (!version || signal.aborted) throw Error("无法确认图件版本");
-    return galleryBundle(ctx, item.id, version, signal);
+  const data = asset.thumb || await asset.read();
+  signal.throwIfAborted();
+  if (item.isVector && data.owner) {
+    const scope = {project:ctx.pid,chat:data.owner,image:item.id,version:data.version};
+    const file = await packageFile(scope, (op,args)=>ctx.request(op,args,signal));
+    return [file.name,file.data,"application/zip"];
   }
-  const data = await asset.read();
   if (data.svg) return [item.id+".svg", new Blob([data.svg], {type:"image/svg+xml"}), "image/svg+xml"];
   return [item.id+".png", data.b64, data.mime];
 }
@@ -698,7 +754,7 @@ function useGalleryCard(ctx, item) {
   const redrawn = res => run(async signal => {
     if (signal.aborted) return;
     verifyGalleryAsset(res, {id:item.id, image:item.id, project:ctx.pid});
-    asset.setThumb(gallerySvg(res, item.version));
+    asset.setThumb(gallerySvg({scienceChat:asset.thumb?.owner,...res}, item.version));
     ctx.notify({tone:"ok", text:"已按鼠标拖框选区完成局部重绘并更新版本链。"});
   });
   return {thumb:asset.thumb, lightbox, preview, download, redrawn, close:()=>setLightbox(false)};
@@ -898,8 +954,9 @@ function galleryTile(ctx,item,title,{thumb,download,preview}) {
         Button,
         { size: "sm", variant: "outline", onClick: download, className: "h-6 rounded-full px-2 text-[11px]" },
         h(PackageZipSvg, { className: "size-3" }),
-        item.isVector && ctx.cid ? ".figure 包" : "导出",
+        thumb?.owner ? ".figure 包" : "导出",
       ),
+      (thumb?.owner || (item.isVector && !thumb)) && h("small",{className:"text-xs text-muted-foreground"},archiveNotice),
     ),
   );
 }
@@ -916,7 +973,7 @@ function galleryModal({project,session,writable,request,onInsertPrompt},lightbox
         Button,
         { size: "sm", variant: "secondary", onClick: download, className: "rounded-full gap-1" },
         h(PackageZipSvg, { className: "size-3.5" }),
-        "下载复现包 / 原图",
+        thumb.owner ? "下载复算包（含原始数据）" : "下载原图",
       ),
       onClose: close,
     },

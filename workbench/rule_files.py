@@ -55,7 +55,7 @@ def signature(st):
     return (st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def read(root, relative, project=None):
+def read(root, relative, project=None, *, limit=LIMIT):
     parts = relative.split("/")
     if not all(valid_component(name) for name in parts):
         return "unavailable", None
@@ -65,15 +65,15 @@ def read(root, relative, project=None):
             if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
                     or getattr(before, "st_file_attributes", 0) & fs.REPARSE):
                 return "unavailable", None
-            if before.st_size > LIMIT:
+            if before.st_size > limit:
                 return "too_large", None
             data = bytearray()
-            while len(data) <= LIMIT:
-                piece = os.read(fd, LIMIT + 1 - len(data))
+            while len(data) <= limit:
+                piece = os.read(fd, limit + 1 - len(data))
                 if not piece:
                     break
                 data.extend(piece)
-            if len(data) > LIMIT:
+            if len(data) > limit:
                 return "too_large", None
             with directory(root, parts[:-1], project) as fresh, fs.child_fd(fresh, parts[-1]) as current:
                 if len(data) != before.st_size or signature(before) != signature(os.fstat(current)):

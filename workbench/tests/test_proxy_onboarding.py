@@ -275,7 +275,9 @@ class GatewayAccess(unittest.TestCase):
         pair.host_providers_action.return_value=host
         pair.host_providers_status.return_value=host
         lib=MagicMock(endpoint=None,_provider_hub=self.hub,_host_pair=pair)
-        lib.selected.return_value.__enter__.return_value=(MagicMock(),"lease",None)
+        writer = MagicMock()
+        lib.selected.return_value.__enter__.return_value=(writer,"lease",None)
+        lib.lane_reader.return_value.__enter__.return_value=(MagicMock(),"lease",None)
         for op in ("status","status_live"):
             result=local_backend.Library.model_providers_rpc(lib,"p",op,{})
             self.assertEqual(result["hostGateway"]["localProxyModels"],[{"id":"ok","label":"Good"}])
@@ -295,6 +297,12 @@ class GatewayAccess(unittest.TestCase):
         self.assertEqual(denied.exception.http_status, 403)
         pair.host_providers_action.assert_not_called()
         pair.allowed = {"*"}
+        writer.check.assert_called_once_with("lease", "write")
+        writer.check.side_effect = PermissionError("revoked")
+        with self.assertRaises(PermissionError):
+            local_backend.Library.model_providers_rpc(lib, "p", "configure_ccswitch", {})
+        pair.host_providers_action.assert_not_called()
+        writer.check.side_effect = None
         updated = local_backend.Library.model_providers_rpc(lib, "p", "configure_ccswitch", {})
         self.assertEqual(updated["gateway"]["modelCount"], 2)
         self.assertFalse(updated["hostPairReadOnly"])
@@ -328,9 +336,11 @@ class GatewayAccess(unittest.TestCase):
             self.assertEqual(status["hostGateway"]["models"], [{"id":"ok", "label":"Good"}])
             self.assertNotIn("hidden", json.dumps(status))
         pair.catalog.return_value = []
-        status = local_backend.Library.model_providers_rpc(lib, "", "status", {})
+        status = local_backend.Library.model_providers_rpc(lib, "default", "status", {})
         self.assertTrue(status["hostPairActive"])
         self.assertEqual(status["hostGateway"]["modelCount"], 0)
+        lib.lane_reader.assert_not_called()
+        lib.selected.assert_not_called()
         pair.catalog.side_effect = PermissionError("expired host grant")
         status = local_backend.Library.model_providers_rpc(lib, "", "status_live", {})
         self.assertFalse(status["hostPairActive"])

@@ -170,34 +170,101 @@ test("remote space inspection requires a second confirmation before cache cleanu
   assert.equal(ops.at(-1),"clear-cache");
 });
 
-test("batch mode reads progress, resumes a direct R script and links an interrupted Slurm job",async t=>{
+async function batchView(t, checkpoint, handlers={}) {
   const remoteId="c".repeat(32),script="job.R",ops=[];
   const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":({op,target})=>{
     ops.push({op,target});
     if(op==="migrate")return {source:"p",remoteId,files:{[script]:"x"}};
-    if(op==="batch-progress")return {remoteId,completed:2,total:5,available:true,running:false,finished:false};
+    if(op==="batch-progress")return {remoteId,...checkpoint};
     if(op==="list-artifacts")return {remoteId,artifacts:[{path:"files/job.R"}]};
-    return {remoteId,command:target.command,exitCode:75};
-  },"lab-resources":({args})=>({...results[args.slurmOp],remoteId,...(args.slurmOp==="status"?{state:"TIMEOUT",logTail:"step 2 saved"}:{})})},Hosts,{initialSection:"ssh"});
+    if(op==="run-command")return handlers.run(target,remoteId);
+    throw Error(op);
+  },"lab-resources":({args})=>({...results[args.slurmOp],remoteId,...handlers.slurm?.(args)})},Hosts,{initialSection:"ssh"});
   await v.click("认证测试");await v.submit();await v.click("关闭");await v.click("同步工程");
   await v.fill("脚本运行方式","batch");
+  return {...v,ops};
+}
+
+const partial={completed:2,total:5,available:true,running:false,finished:false,attempt:"a".repeat(32)};
+
+test("a lost workstation receipt requires a refresh and cannot relaunch a stale attempt",async t=>{
+  const checkpoint={...partial,mode:"workstation"};
+  const v=await batchView(t,checkpoint,{run(){throw Error("connection reset");}});
   assert.match(v.box.textContent,/2 \/ 5/);
   await v.click("从断点继续");
-  const direct=ops.find(r=>r.op==="run-command").target;
-  assert.equal(direct.batchScript,script);
+  const direct=v.ops.find(r=>r.op==="run-command").target;
+  assert.equal(direct.batchScript,"job.R");
   assert.match(direct.batchAttempt,/^[0-9a-f]{32}$/);
+  assert.equal(direct.priorAttempt,partial.attempt);
+  assert.ok(!v.btn("从断点继续")&&!v.btn("提交计算"));
+  assert.match(v.box.textContent,/刷新断点/);
+  Object.assign(checkpoint,{available:false,finished:true,completed:5,attempt:direct.batchAttempt,exitCode:0});
+  await v.click("刷新断点");
+  assert.match(v.box.textContent,/分批计算已完成/);
+  assert.equal(v.ops.filter(r=>r.op==="run-command").length,1);
+});
+
+test("completed counters alone cannot release a failed or unconfirmed result",async t=>{
+  const checkpoint={...partial,mode:"workstation",completed:5,available:false,finished:true};
+  const v=await batchView(t,checkpoint);
+  assert.doesNotMatch(v.box.textContent,/分批计算已完成/);
+  assert.match(v.box.textContent,/核对/);
+  Object.assign(checkpoint,{finished:false,exitCode:9,reason:"脚本退出码为 9，请核对最终输出。"});
+  await v.click("刷新断点");
+  assert.match(v.box.textContent,/退出码为 9/);
+  assert.ok(!v.btn("从断点继续")&&!v.btn("提交计算"));
+});
+
+test("a workstation result with the wrong attempt cannot report success",async t=>{
+  const v=await batchView(t,{...partial,mode:"workstation"},{run:(target,remoteId)=>({
+    remoteId,command:target.command,exitCode:0,checkpoint:{...partial,finished:true,exitCode:0,available:false,completed:5}
+  })});
+  await v.click("从断点继续");
+  assert.match(v.box.textContent,/回执.*不符/);
+  assert.doesNotMatch(v.box.textContent,/计算完成/);
+  assert.ok(!v.btn("从断点继续"));
+});
+
+test("resuming Slurm binds the verified job to the actual checkpoint and restores resources",async t=>{
+  let reply={state:"TIMEOUT",batchScript:"job.R",batchAttempt:"e".repeat(32),logTail:"step 2 saved",idleCheck:proof,
+    resources:{gpus:1,walltime:"03:20:00",cpus:2,mem:"4G"}};
+  const v=await batchView(t,{...partial,mode:"slurm"},{slurm:args=>args.slurmOp==="status"?reply:args.extra});
   await v.click("用 Slurm 运行");
-  await v.fill("Slurm 计算节点",proof.node);await v.fill("Slurm 分区",proof.partition);
   await v.fill("Slurm 操作模式","status");await v.fill("Slurm 作业号","721");await v.click("查询集群");
   assert.match(v.box.textContent,/step 2 saved/);
+  assert.ok(!v.btn("从此作业续算"));
+  reply.batchAttempt=partial.attempt;
+  reply.batchScript="unrelated.py";
+  await v.click("查询集群");assert.ok(!v.btn("从此作业续算"));
+  reply.batchScript="job.R";
+  await v.click("查询集群");
   await v.click("从此作业续算");
-  assert.equal(v.actions().length,1);
-  await v.click("提交作业");await v.click("确认提交作业");
+  assert.equal(v.actions().length,3);
+  await v.click("提交作业");
+  assert.match(v.box.textContent,/1 张 GPU.*03:20:00/);
+  await v.click("确认提交作业");
   const {extra}=v.actions().at(-1);
-  assert.equal(extra.batchScript,script);
+  assert.equal(extra.batchScript,"job.R");
   assert.equal(extra.resumeJob,"721");
   assert.equal(extra.script,undefined);
+  assert.equal(extra.gpus,1);
+  assert.equal(extra.cpus,2);
+  assert.equal(extra.mem,"4G");
+  assert.equal(extra.walltime,"03:20:00");
   assert.match(extra.batchAttempt,/^[0-9a-f]{32}$/);
+});
+
+test("lost Slurm submission opens the current registration query without an automatic retry",async t=>{
+  const v=await batchView(t,{completed:0,total:null,attempt:null,available:false,running:false,finished:false},
+    {slurm:args=>{if(args.slurmOp==="submit") throw Error("lost");return {state:"submission-unknown",jobId:null,schedulerVerified:false};}});
+  await v.click("用 Slurm 运行");
+  await v.fill("Slurm 计算节点",proof.node);await v.fill("Slurm 分区",proof.partition);
+  await v.click("提交作业");await v.click("确认提交作业");
+  assert.ok(v.btn("查询集群")&&!v.btn("提交作业"));
+  await v.click("查询集群");
+  assert.deepEqual(v.actions().map(row=>row.slurmOp),["submit","status"]);
+  assert.equal(v.actions()[1].job,"");
+  assert.equal(v.actions()[0].extra.snapshot,v.actions()[1].extra.snapshot);
 });
 
 async function screen(t,handlers={},View=Hosts,init={}) {

@@ -238,6 +238,9 @@ class Desk:
                 bib_state = bibtex.latest(db)
                 bib_state=workspace.observe(db,self,'bib',bib_state)
                 catalog = {"bibtex": bib_state, "cleanRuns": clean_history(db, self.chat)}
+            elif kind == "typ" and not state.get("workspace"):
+                from local_data_figures import manuscript_figures
+                catalog = {"dataFigures": manuscript_figures(db,self.chat)}
             else:
                 catalog = {}
             return state|catalog|dict(package=packages.lookup(db,self.chat,kind,state["rev"]),papers=papers,metadata=literature_metadata.records(db,self.chat),scans=scans.receipts(db,self.chat,engine=engine),versions=revs,lastPdf=last_pdf,pendingBuild=pending,error=error,batches=batches,dataset=latest_dataset(db,self.chat))

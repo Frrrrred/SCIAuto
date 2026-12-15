@@ -2,7 +2,9 @@
 import { n as react, ErrorBoundary } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { DagTopologyGraph, InlineWorkflowsPanel } from "./sciauto-dag-workflow.js";
-import { SwimlaneSvg, ShieldCheckSvg, SparklesSvg, TerminalSvg, BookSvg, PlusSvg, CloseXSvg, PlaySvg, StopSvg } from "./sciauto-icons.js";
+import { ResearchResults } from "./research-results.js";
+import { ChartSvg, SwimlaneSvg, ShieldCheckSvg, SparklesSvg, TerminalSvg, BookSvg, PlusSvg, CloseXSvg, PlaySvg } from "./sciauto-icons.js";
+import { GoalControls } from "../gates/plan-and-decision-gate.js";
 import { WorkspaceHeader, AccessibleTabs } from "../components/tabs.js";
 import { BlindVaultCard } from "../gates/blind-vault-gate.js";
 import { LabHarnessSuitePanel, Paper2AgentWorkshopPanel, InteractiveNotebookAndCleanSuite } from "../workspaces/lab-suite.js";
@@ -15,6 +17,7 @@ const React = react(),
 
 const LAB_SUBTABS = [
   ["dag", "流程图", SwimlaneSvg],
+  ["results", "科研成果", ChartSvg],
   ["harness", "任务单", ShieldCheckSvg],
   ["workshop", "工具箱", SparklesSvg],
   ["notebook", "笔记本", TerminalSvg],
@@ -130,7 +133,7 @@ function confirmedWorkflow(result,workflowId) {
   return id;
 }
 
-function LabWorkspace({ draft,labTab,setLabTab,project, session, goals = [], tourSpotlight = "", request, writable, onInsertPrompt, onVaultChanged, onRefreshSession }) {
+function LabWorkspace({ downloads,draft,labTab,setLabTab,project, session, goals = [], tourSpotlight = "", request, writable, onInsertPrompt, onVaultChanged, onRefreshSession }) {
   const {notebookDrafts}=draft;
   const {showQuickCreate,wfTitle,mveCmd,mainCmd,protocol,dataset,measurement,fullOutput,creating,createdId,err}=useLabForm(draft,onRefreshSession);
   const change=field=>value=>updateLab(draft,{[field]:value});
@@ -178,6 +181,10 @@ function LabWorkspace({ draft,labTab,setLabTab,project, session, goals = [], tou
           ),
     ),
     labTab==="dag" && err && h("p", { role: "alert", className: "rounded-lg px-3 py-1.5 text-xs sciauto-banner-error" }, err),
+    labTab === "results" && h(ResearchResults,{
+      key:draft.scope,project,session,request,downloads,writable,
+      open:id=>{draft.graph.requested=id; draft.graph.picked=id; setLabTab("dag");}
+    }),
     labTab === "harness" &&
       h(LabHarnessSuitePanel, {
         project,
@@ -289,7 +296,7 @@ function LabWorkspace({ draft,labTab,setLabTab,project, session, goals = [], tou
           h(
             ErrorBoundary,
             { fallbackTitle: "实验工作流面板渲染异常" },
-            h(InlineWorkflowsPanel, { project, session, request, writable, showBuilder: true, initialWorkflowId: createdId, graphDraft:draft.graph }),
+            h(InlineWorkflowsPanel, { downloads, project, session, request, writable, showBuilder: true, initialWorkflowId: createdId, graphDraft:draft.graph }),
           ),
           (goals || []).map((goal) =>
             h(
@@ -302,35 +309,7 @@ function LabWorkspace({ draft,labTab,setLabTab,project, session, goals = [], tou
                   "div",
                   { className: "flex flex-wrap items-center justify-between gap-2 text-xs" },
                   h("strong", { className: "text-foreground" }, goal.objective || goal.id),
-                  h(
-                    "div",
-                    { className: "flex items-center gap-1" },
-                    h("span", { className: "sciauto-chip font-mono" }, goal.status || "ready"),
-                    writable && (goal.status === "running"
-                      ? h(
-                          "button",
-                          {
-                            type: "button",
-                            "aria-label": "暂停工作流",
-                            title: "暂停工作流",
-                            onClick: () => request("stop-goal", { project: project.id, chat: session.id, goal: goal.id }).then(onRefreshSession),
-                            className: "sciauto-icon-action",
-                          },
-                          h(StopSvg, { className: "size-3.5" }),
-                        )
-                      : goal.status !== "complete" &&
-                        h(
-                          "button",
-                          {
-                            type: "button",
-                            "aria-label": "继续执行工作流",
-                            title: "继续执行工作流",
-                            onClick: () => request("resume-goal", { project: project.id, chat: session.id, goal: goal.id }).then(onRefreshSession),
-                            className: "sciauto-icon-action text-emerald-600",
-                          },
-                          h(PlaySvg, { className: "size-3.5" }),
-                        )),
-                  ),
+                  h(GoalControls, { goal, session, project:project?.id, writable, request, onRefreshSession }),
                 ),
                 h(DagTopologyGraph, {
                   goal,

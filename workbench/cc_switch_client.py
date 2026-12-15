@@ -54,9 +54,12 @@ class CCSwitchConnection:
     source: str = "auto"
     peers: tuple["CCSwitchConnection", ...] = field(default=(), repr=False)
 
+    # A key bound to the discovered endpoint changes authorization, not the app protocol.
+    key_only: bool = False
+
     @property
     def profile(self) -> str:
-        if self.source == "auto" and self.mode == "proxy":
+        if (self.source == "auto" or self.key_only) and self.mode == "proxy":
             return self.app_type
         return "claude"
 
@@ -305,7 +308,8 @@ def _apply_proxy_override(discovered: CCSwitchConnection, override: dict) -> CCS
     if source == "auto":
         peers = tuple(replace(peer, host=host, api_key=_contract_for_endpoint(peer, peer.base_url, ""))
                       for peer in discovered.peers)
-    return replace(discovered, host=host, port=parsed.port, api_key=key, source=source, peers=peers)
+    return replace(discovered, host=host, port=parsed.port, api_key=key, source=source, peers=peers,
+                   key_only=bool(supplied_key and not custom_url))
 
 
 def _contract_for_endpoint(discovered: CCSwitchConnection, target: str, supplied_key: str) -> str:

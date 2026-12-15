@@ -144,6 +144,17 @@ def _read_paired_provider_status(pair, live):
     return _paired_provider_status(pair, result)
 
 
+def _provider_status(hub, pair, live):
+    status = hub.status(live_probe=live)
+    if pair is not None:
+        try:
+            status.update(_read_paired_provider_status(pair, live))
+        except Exception:
+            status["hostPairActive"] = False
+            status["hostPairNotice"] = "无法读取宿主机代理状态，请检查配对连接后重试。"
+    return status
+
+
 class Library(DesktopApi):
     def __init__(self, root, paths, endpoint=None, *, worker_release=None):
         turns = _ensure_turns()
@@ -353,17 +364,29 @@ class Library(DesktopApi):
             project.close()
             raise
 
+    def _selected_lease(self, project):
+        lease = getattr(project, "_cached_lease", None)
+        if lease is None:
+            lease = project.enter()
+        else:
+            delattr(project, "_cached_lease")
+        self._remember_project(project.id, project.path, sid=lease.sid)
+        return lease
+
     @contextmanager
     def lane_reader(self, key):
         from workbench.jobs import Jobs
 
-        path = Path(self.project_path(key))
-        with session(path) as (project, lease):
+        project = self.open_selected_project(key)
+        try:
             if project.id != key:
                 self._forget_project(key)
                 raise PermissionError("项目身份已改变")
+            lease = self._selected_lease(project)
             project.check(lease)
             yield project, lease, Jobs
+        finally:
+            project.close()
 
     @contextmanager
     def selected(self, key):
@@ -372,12 +395,7 @@ class Library(DesktopApi):
         project = self.open_selected_project(key)
         jobs = None
         try:
-            lease = getattr(project, "_cached_lease", None)
-            if lease is not None:
-                delattr(project, "_cached_lease")
-            else:
-                lease = project.enter()
-            self._remember_project(project.id, project.path, sid=lease.sid)
+            lease = self._selected_lease(project)
             jobs = Jobs(
                 project,
                 self.manager,
@@ -422,7 +440,8 @@ class Library(DesktopApi):
                 prefs = local_host_desktop.stored(profile) if profile is not None else local_host_desktop.DEFAULTS.copy()
             with project.transaction() as db:
                 project.authorize(db, lease)
-                chats = sidebar.visible(nav.tasks(db, lease.sid, ""), "tasks", states)
+                clones = (project.id,) if sidebar.is_clone(db) else ()
+                chats = sidebar.visible(nav.tasks(db, lease.sid, ""), "tasks", states, project=project.id, clones=clones)
                 pending = _mod("local_home").pending_receipts(db, lease, chats)
                 policy=handoff_policy.effective(db,prefs)
                 publications=local_relay.unclaimed_publications(db,lease)
@@ -446,11 +465,14 @@ class Library(DesktopApi):
             raise ValueError("查询词过长")
         nav = _mod("local_navigation")
         projects, tasks, sid = [], [], current_sid()
+        clones = set()
         for path in self.directories():
             try:
                 with Project.open(path) as project, project.owner_snapshot() as (lease, db):
                     self._remember_project(project.id, project.path, sid=sid)
                     personal = project.path == self.personal_path
+                    if _mod("local_sidebar").is_clone(db):
+                        clones.add(project.id)
                     if not personal and query.casefold() in project.path.name.casefold():
                         count = db.execute("SELECT count(*) FROM chats WHERE actor=?", (lease.sid,)).fetchone()[0]
                         projects.append(describe(project) | {"count": count, "role": lease.role})
@@ -463,6 +485,7 @@ class Library(DesktopApi):
                 continue
         return {
             "host": platform.node(),
+            "_clones": clones,
             "projects": projects,
             "tasks": tasks,
             "hostInfo": {
@@ -607,18 +630,13 @@ class Library(DesktopApi):
         pair = getattr(self, "_host_pair", None) or getattr(reg_srv, "host_pair", None)
 
         if safe_op in ("status", "status_live"):
-            if safe_proj and safe_proj != "default":
-                with self.selected(safe_proj) as (proj, lease, _):
-                    proj.check(lease, "read")
             live = safe_op == "status_live"
-            st = hub.status(live_probe=live)
-            if pair is not None:
-                try:
-                    st.update(_read_paired_provider_status(pair, live))
-                except Exception:
-                    st["hostPairActive"] = False
-                    st["hostPairNotice"] = "无法读取宿主机代理状态，请检查配对连接后重试。"
-            return st
+            if not safe_proj or safe_proj == "default":
+                return _provider_status(hub, pair, live)
+            with self.lane_reader(safe_proj) as (proj, lease, _):
+                status = _provider_status(hub, pair, live)
+                proj.check(lease, "read")
+                return status
 
         if safe_proj and safe_proj != "default":
             with self.selected(safe_proj) as (proj, lease, _):
@@ -787,9 +805,10 @@ class Library(DesktopApi):
 
     def draft_models(self, key=None):
         if key:
-            with self.selected(key) as (project, lease, _):
+            with self.lane_reader(self._home_target_key(key)) as (project, lease, _):
+                result = self._routing_catalogue(project.path)
                 project.check(lease)
-                return self._routing_catalogue(project.path)
+                return result
         return self._routing_catalogue(None)
 
     def observed_reviewer(self, path):
@@ -803,7 +822,7 @@ class Library(DesktopApi):
 
     def _routing_catalogue(self, path, *, draft=True):
         turns = _ensure_turns()
-        from workbench.models import recommend_reviewer_model, routing_recommendations, supports_effort
+        from workbench.models import routing_recommendations, supports_effort
 
         lm = _mod("local_models")
         catalog = self.manager.catalogue(self.endpoint)
@@ -818,7 +837,7 @@ class Library(DesktopApi):
             "recommended": choices["balanced"]["model"],
             "capabilities": caps,
             "recommendations": choices,
-            "reviewerModel": recommend_reviewer_model(catalog, path),
+            "reviewerModel": choices["final_review"]["model"],
         }
 
     def host_file(self, key, item):
@@ -882,6 +901,16 @@ class Library(DesktopApi):
         with self.selected(key) as (project, lease, jobs):
             return {"project": project.id, "id": chat, "messages": jobs.history(lease, chat)}
 
+    def _inbox_summary(self, key, chat):
+        _ensure_turns()
+        with self.selected(key) as (project, lease, jobs):
+            preferences = _mod("local_host_desktop").preferences(self)
+            with project.transaction() as db:
+                project.authorize(db, lease)
+                summary = _mod("local_turns").inbox_summary(db, jobs, lease, chat, preferences)
+            project.check(lease)
+            return summary
+
     def conversation(self, key, chat):
         turns = _ensure_turns()
         from workbench import telemetry
@@ -923,10 +952,17 @@ class Library(DesktopApi):
             return tool_events.page(db, lease, chat, after)
 
     def models(self, key, chat):
-        with self.selected(key) as (project, lease, jobs):
-            jobs.prior_claim(lease, chat)
+        if key == "default":
+            key = self._home_target_key(key)
+        with self.lane_reader(key) as (project, lease, jobs):
+            def check_chat():
+                with project.transaction() as db:
+                    project.authorize(db, lease)
+                    jobs._chat(db, lease, chat)
+
+            check_chat()
             result = self._routing_catalogue(project.path, draft=False)
-            project.check(lease)
+            check_chat()
             return result
 
     def choose(self, key, chat, version, model):

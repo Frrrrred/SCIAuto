@@ -151,46 +151,6 @@ def invalidate_runtime_status():
     _STATUS_CACHE = {}
 
 
-def _probe_science_python_modules(py_exe: str) -> dict[str, bool]:
-    if not py_exe:
-        return {"typst": False, "pyreadstat": False}
-    try:
-        if Path(py_exe).resolve() == Path(sys.executable).resolve():
-            import importlib.util
-
-            return {
-                "typst": importlib.util.find_spec("typst") is not None,
-                "pyreadstat": importlib.util.find_spec("pyreadstat") is not None,
-            }
-    except OSError:
-        pass
-    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    probe_code = (
-        "import importlib.util, json; "
-        "print(json.dumps({"
-        "'typst': importlib.util.find_spec('typst') is not None, "
-        "'pyreadstat': importlib.util.find_spec('pyreadstat') is not None"
-        "}))"
-    )
-    try:
-        proc = subprocess.run(
-            [py_exe, "-I", "-B", "-c", probe_code],
-            capture_output=True,
-            text=True,
-            timeout=8,
-            creationflags=cflags,
-        )
-        if proc.returncode == 0:
-            parsed = json.loads((proc.stdout or "").strip() or "{}")
-            return {
-                "typst": bool(parsed.get("typst")),
-                "pyreadstat": bool(parsed.get("pyreadstat")),
-            }
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
-    return {"typst": False, "pyreadstat": False}
-
-
 def _safe_role_image(runtime_paths_mod, role: str) -> str | None:
     try:
         return runtime_paths_mod.resolve_role_image(role)["image"]
@@ -204,32 +164,32 @@ def _image_matches_cached(ref: str | None, tags: set[str], ids: set[str], digest
     if ref in tags or ref in ids or ref in digests:
         return True
     if "@sha256:" in ref:
-        tag_part, sha_hex = ref.rsplit("@sha256:", 1)
-        bare_sha = "sha256:" + sha_hex
-        if (tag_part and tag_part in tags) or bare_sha in ids or any(d.endswith("@" + bare_sha) for d in digests):
-            return True
+        # A mutable tag alone cannot confirm a digest-pinned image.
+        pinned = ref.rsplit("@", 1)[1]
+        return any(d.endswith("@" + pinned) for d in digests)
     return False
 
 
-def _probe_runtime():
+def _probe_runtime(runtime=None):
     from workbench import capability_matrix, process_monitor, runtime_paths
 
-    container, services = process_monitor.diagnostic_runtime()
+    container, services = runtime if runtime is not None else process_monitor.diagnostic_runtime()
+    reports = capability_matrix.inspect_services(services if container else [s for s in services if s[0] == "science-runner"])
+    science = reports.get("science-runner")
     if container:
-        reports = capability_matrix.inspect_services(services)
-        science = reports.get("science-runner")
         tools = reports.get("typesetter", {}).get("capabilities", {})
-        sci_py = runtime_paths.locate_science_python()
-        web_modules = _probe_science_python_modules(sci_py)
+        python = capability_matrix.python_report(science)
+        web_modules = python["modules"]
         if science:
             r_ready = science.get("capabilities", {}).get("Rscript", False)
-            spss_ready = science.get("pythonModules", {}).get("pyreadstat", False)
+            spss_ready = python["ok"] and web_modules["pyreadstat"]
         else:
             r_ready = bool(runtime_paths.find_tool("Rscript"))
             spss_ready = web_modules["pyreadstat"]
         return _runtime_summary(
-            sci_py, True, r_ready, tools.get("xelatex") or bool(runtime_paths.find_tool("xelatex")),
+            python, True, r_ready, tools.get("xelatex") or bool(runtime_paths.find_tool("xelatex")),
             tools.get("typst") or web_modules["typst"], spss_ready, bool(shutil.which("tesseract")),
+            agent_r=bool(science and r_ready),
         )
 
     cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -262,8 +222,8 @@ def _probe_runtime():
         except (OSError, subprocess.SubprocessError):
             ready = False
 
-    sci_py = runtime_paths.locate_science_python()
-    py_mods = _probe_science_python_modules(sci_py)
+    python = capability_matrix.python_report(science)
+    py_mods = python["modules"]
     fallback = os.environ.get("SCIAUTO_DISABLE_HOST_FALLBACK") != "1"
 
     tex_role = _safe_role_image(runtime_paths, "tex_links")
@@ -271,7 +231,6 @@ def _probe_runtime():
     spss_role = _safe_role_image(runtime_paths, "spss_reader")
     ocr_role = _safe_role_image(runtime_paths, "ocr")
     speech_role = _safe_role_image(runtime_paths, "speech")
-    r_role = _safe_role_image(runtime_paths, "r_kernel")
 
     tex_ready = _image_matches_cached(tex_role, tags, image_ids, digests) or (
         fallback and tex_role is not None and bool(runtime_paths.find_tool("xelatex"))
@@ -287,62 +246,80 @@ def _probe_runtime():
         or _image_matches_cached(speech_role, tags, image_ids, digests)
         or (fallback and ocr_role is not None and bool(shutil.which("tesseract")))
     )
-    r_ready = (
-        _image_matches_cached(r_role, tags, image_ids, digests)
-        or any("r-irkernel" in t for t in tags)
-        or (fallback and r_role is not None and bool(runtime_paths.find_tool("Rscript")))
-    )
-    return _runtime_summary(sci_py, ready, r_ready, tex_ready, typst_ready, spss_ready, ocr_asr_ready)
+    if science is not None:
+        agent_r = r_ready = science.get("capabilities", {}).get("Rscript", False)
+        spss_ready = py_mods["pyreadstat"]
+    else:
+        agent_r = _agent_r_image(runtime_paths,cli_info["source"],tags,image_ids,digests)
+        r_ready = agent_r or (fallback and bool(runtime_paths.find_tool("Rscript")))
+    return _runtime_summary(python, ready, r_ready, tex_ready, typst_ready, spss_ready, ocr_asr_ready, agent_r=agent_r)
 
 
-def _runtime_summary(sci_py, ready, r_ready, tex_ready, typst_ready, spss_ready, ocr_asr_ready):
-    from workbench import runtime_paths
+def _agent_r_image(paths, cli_source, tags, image_ids, digests):
+    try:
+        role = paths.resolve_role_image("r_kernel")
+    except ValueError:
+        return False
+    fallbacks = paths.role_fallback_tags("r_kernel",cli_source,role["source"])
+    return _image_matches_cached(role["image"],tags,image_ids,digests) or bool(tags.intersection(fallbacks))
+
+
+def _runtime_summary(python, ready, r_ready, tex_ready, typst_ready, spss_ready, ocr_asr_ready, *, agent_r):
     from workbench.science_precision import _locate_drawio_exe
+    from workbench.capability_matrix import science_capabilities
 
+    evidence = science_capabilities(python)
     return {
-        "pythonReady": bool(sci_py and Path(sci_py).is_file()),
-        "condaResearchSciReady": runtime_paths.is_science_conda_ready(),
+        "scienceCapabilities": evidence,
+        "pythonReady": python["ok"],
+        "condaResearchSciReady": evidence["sample"] == "verified" and all(
+            evidence["modules"].get(m) for m in ("numpy","scipy")),
         "drawioReady": bool(_locate_drawio_exe()),
         "agyReady": bool(shutil.which("agy") or shutil.which("agy.exe")),
         "codexReady": bool(shutil.which("codex") or shutil.which("codex.exe")),
         "nodeReady": bool(shutil.which("node")),
         "dockerReady": ready,
         "rReady": r_ready,
+        "agentRReady": agent_r,
         "texTypstReady": tex_ready and typst_ready,
         "spssReady": spss_ready,
         "ocrAsrReady": ocr_asr_ready,
     }
 
 
-def _cached_probe_runtime():
-    import time
+def _cached_probe_runtime(runtime):
     from workbench import process_monitor
     from workbench.science_precision import _locate_drawio_exe
 
     if getattr(subprocess.run, "__module__", "") != "subprocess" or getattr(shutil.which, "__module__", "") != "shutil":
-        return _probe_runtime()
+        return _probe_runtime(runtime)
     cache = _STATUS_CACHE
     drawio_hit = _locate_drawio_exe()
     ckey = (
-        process_monitor.diagnostic_runtime(),
+        runtime,
         os.environ.get("PATH", ""),
-        os.environ.get("SCIAUTO_PYTHON", ""),
+        process_monitor.runtime_paths.locate_science_python(),
         os.environ.get("SCIAUTO_CONTAINER_CLI", ""),
         os.environ.get("DOCKER_HOST", ""),
         os.environ.get("SCIAUTO_IMAGES_MANIFEST", ""),
+        os.environ.get("SCIAUTO_IMAGE_R_KERNEL", ""),
         os.environ.get("SCIAUTO_DISABLE_HOST_FALLBACK", ""),
         os.environ.get("SCIAUTO_DRAWIO_EXE", ""),
         str(drawio_hit or ""),
     )
-    now = time.monotonic()
-    hit = cache.get(ckey)
-    if hit is not None and (now - hit[0]) < 20.0:
-        return dict(hit[1])
-    res = _probe_runtime()
-    if len(cache) >= 8:
-        cache.clear()
-    cache[ckey] = (now, res)
-    return dict(res)
+    result = process_monitor.cached_probe(cache, ckey, lambda: _probe_runtime(runtime),
+                                          ttl=20, capacity=8, refresh=False)
+    return dict(result)
+
+
+def _project_status(library, key):
+    from local_lab_r16 import _science_route, _scoped_status
+    from workbench import process_monitor
+
+    # Resolve the current lease and mapping before touching a cached service report.
+    runtime, scope = _science_route(library, key, process_monitor.diagnostic_runtime())
+    result = _cached_probe_runtime(runtime)
+    return _scoped_status(result, scope, result.get("agentRReady"))
 
 
 _PHASES = {"harness-verify":"verified", "harness-begin":"executing",
@@ -662,7 +639,7 @@ _HANDLERS = {
 
 def operate(library, key, op, args):
     if op == "status":
-        return _cached_probe_runtime()
+        return _project_status(library, key)
     if not isinstance(op, str) or not isinstance(args, dict):
         raise ValueError("实验室资源操作和参数无效")
     if op == "launch":

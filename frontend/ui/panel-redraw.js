@@ -1,4 +1,5 @@
-import {downloadFile,decodeBase64Bytes} from "./sciauto-downloads.js";
+import {downloadFile} from "./sciauto-downloads.js";
+import {archiveNotice,downloadPackage,replayVersion} from "./figure-package.js";
 import {n as react} from "./sciauto-jsx-runtime.js";
 import {t as Button} from "./sciauto-button-primitive.js";
 import {LinkTransport} from "./sciauto-conversation.js";
@@ -128,7 +129,8 @@ function VersionControls({record,busy,switchTo,replay,exportPackage}){
       record.algorithm&&h("pre",{"aria-label":"绘图程序"},record.algorithm),
       h("pre",{"aria-label":"当前绘图代码"},record.source)),
     h(Button,{size:"icon-sm",variant:"ghost","aria-label":"按此版源码复算",title:"按此版源码复算",className:"size-7 rounded-full p-0",disabled:busy,onClick:replay},h(RestartSvg,{className:"size-3.5"})),
-    h(Button,{size:"sm",variant:"ghost","aria-label":"导出此版复算包",title:"导出此版 .figure 复算包",className:"h-7 gap-1 rounded-full px-2 text-xs",disabled:busy,onClick:exportPackage},h(PackageZipSvg,{className:"size-3.5"}),h("span",null,".figure")));
+    h(Button,{size:"sm",variant:"ghost","aria-label":"导出此版复算包",title:"导出此版 .figure 复算包",className:"h-7 gap-1 rounded-full px-2 text-xs",disabled:busy,onClick:exportPackage},h(PackageZipSvg,{className:"size-3.5"}),h("span",null,".figure")),
+    h("small",{className:"text-xs text-muted-foreground"},archiveNotice));
 }
 
 function SelectionControls({select,busy,record}){
@@ -167,11 +169,6 @@ function requestIntent(ref,version,area,note){
   return ref.current.id;
 }
 
-function downloadFigurePackage(result){
-  const bytes=decodeBase64Bytes(result.base64);
-  return downloadFile(result.name,new Blob([bytes],{type:"application/zip"}));
-}
-
 function usePanel(image,project,request){
   const [record,show]=R.useState(null),[notice,say]=R.useState(""),[busy,lock]=R.useState(false);
   const kind=image.scienceChat?"science":"panel";
@@ -194,12 +191,12 @@ function usePanel(image,project,request){
     });
   }
   const replay=()=>perform(async()=>{
-    const result=await request(kind+"-replay",{...scope,version:record.version});
+    const result=await replayVersion(kind,{...scope,version:record.version},request);
     return "复算一致 · "+result.svgSha256.slice(0,12);
   });
   const exportPackage=()=>perform(async()=>{
-    downloadFigurePackage(await request("figure-package",{...scope,version:record.version}));
-    return "已导出此版复算包";
+    await downloadPackage({...scope,version:record.version},request,downloadFile);
+    return "已发起此版复算包下载";
   });
   return {record,notice,busy,switchTo,submit,replay,exportPackage};
 }

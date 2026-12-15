@@ -10,7 +10,7 @@ from local_backend import Library
 import local_file_changes
 
 
-def example_snapshot():
+def example_snapshot(**args):
     library = Mock()
     tasks = [dict(id="shared", project=pid) for pid in ("A", "B")]
     tasks.extend(dict(id=str(i), project="A") for i in range(21))
@@ -32,12 +32,22 @@ def example_snapshot():
     library.conversation.side_effect = conversation
     with patch.object(mc.automations, "list_unresolved_alerts", return_value=[]), \
             patch.object(mc.automations, "handle_automations", return_value=dict(enabledCount=2)):
-        snap = mc.handle_mission_control(library, "B", "snapshot", {})
+        snap = mc.handle_mission_control(library, "B", "snapshot", args)
     del snap["generatedAt"]
     return snap
 
 
 class MissionScope(TestCase):
+    def test_badge_does_not_assemble_session_diffs_progress_or_subagent_cards(self):
+        full = example_snapshot()
+        with patch.object(mc, "_diff_stats", side_effect=AssertionError("unneeded file history")), \
+                patch.object(mc, "_session_card", side_effect=AssertionError("unneeded progress")), \
+                patch.object(mc, "_parallel_missions", side_effect=AssertionError("unneeded subagent metadata")):
+            count = example_snapshot(inboxCountOnly=True)
+            self.assertEqual(count, dict(ok=True,summary=dict(inboxCount=len(full["inbox"]))))
+            self.assertEqual(example_snapshot(inboxCountOnly=True,projectFilter="B")["summary"]["inboxCount"],0)
+        self.assertEqual(example_snapshot(inboxCountOnly="true"),full)
+
     def test_recent_limit_priorities_and_same_chat_in_different_projects(self):
         snap = example_snapshot()
         self.assertEqual(snap["summary"], dict(activeCount=1, gatedCount=1, missionCount=20,
@@ -93,6 +103,54 @@ class MissionDesktop(TestCase):
 
     def snapshot(self):
         return mc.snapshot_mission_control(self.library, self.pid)
+
+    def badge(self):
+        return self.library.mission_control_rpc(self.pid, "snapshot",
+                                               dict(projectFilter=self.pid, inboxCountOnly=True))["summary"]["inboxCount"]
+
+    def test_badge_omits_message_and_attachment_reads_but_retains_scoped_pending_permissions(self):
+        with self.library.selected(self.pid) as (project, lease, _), project.transaction(write=True) as db:
+            who = tool_permissions.scope(self.chat, lease)
+            tool_permissions.schema(db)
+            tool_permissions.set_policy(db, who, "sciauto_write_file", "ask", 0)
+            for i in range(6):
+                tool_permissions.request(db, who, "job", str(i), "sciauto_write_file", dict(path=str(i)))
+        full = self.snapshot()
+        self.assertEqual(len(full["inbox"]),4)
+        with patch("workbench.turns.history",side_effect=AssertionError("unneeded history")), \
+                patch("local_data_figures.chat_figures",side_effect=AssertionError("unneeded plots")), \
+                patch("local_file_changes.history",side_effect=AssertionError("unneeded changes")), \
+                patch("local_turns.workspace_details",side_effect=AssertionError("unneeded workspace")):
+            self.assertEqual(self.badge(),4)
+
+    def test_badge_and_full_snapshot_agree_on_questions_plans_and_handoff_completion(self):
+        from workbench import turns, turn_decisions
+        self.library.conversation(self.pid,self.chat)
+        with self.library.selected(self.pid) as (project, lease, _), project.transaction(write=True) as db:
+            db.execute("UPDATE chats SET model='local' WHERE id=?", (self.chat,))
+            turns.save(db, self.chat, "local", dict(effort="default",mode="plan"))
+            db.execute("INSERT INTO jobs(id,chat,actor,generation,model,label,status) VALUES(?,?,?,?,'local','Local','done')",
+                       ("finished",self.chat,lease.sid,lease.generation))
+            db.execute("CREATE TABLE context_samples(chat,actor,generation,job,stats)")
+            db.execute("INSERT INTO context_samples VALUES(?,?,?,?,?)",
+                       (self.chat,lease.sid,lease.generation,"finished",'{"model":"local","utilizationPct":100}'))
+            db.execute(turn_decisions.TABLE)
+            db.execute("INSERT INTO turn_decisions VALUES('finished','call','answer',0,'hash',?,NULL)",
+                       ('{"question":{"questions":[{"question":"Which?"}]}}',))
+        def check(*kinds):
+            full = self.snapshot()
+            self.assertCountEqual([item["kind"] for item in full["inbox"]], kinds)
+            self.assertEqual(self.badge(),len(full["inbox"]))
+        check("ask_question","context_handoff")
+        with self.library.selected(self.pid) as (project, _, _), project.transaction(write=True) as db:
+            db.execute("CREATE TABLE clean_handoffs(chat,source,job,note,result)")
+            db.execute("INSERT INTO clean_handoffs VALUES('next',?,'finished','','{}')",(self.chat,))
+            db.execute("UPDATE turn_decisions SET kind='proceed'")
+        check("plan_approval")
+        with self.library.selected(self.pid) as (project, lease, _), project.transaction(write=True) as db:
+            db.execute("INSERT INTO jobs(id,chat,actor,generation,model,label,status) VALUES(?,?,?,?,'local','Local','unknown')",
+                       ("active",self.chat,lease.sid,lease.generation))
+        check()
 
     def resolve(self, item, decision, **extra):
         args = dict(item, itemId=item["id"], decision=decision)
@@ -212,6 +270,24 @@ class MissionDesktop(TestCase):
                      nodeStates={"one": "awaiting_human_gate", "two": "awaiting_human_gate"})
         return dag.save_workflow_state(self.ws, {**state, **fields})
 
+    def test_badge_keeps_project_actions_and_alerts_without_diff_or_live_progress(self):
+        self.workflow()
+        alert = dict(id="a", severity="warn",title="Check",summary="One",projectId=self.pid,
+                     artifactPath="summary",createdAt=0)
+        with patch.object(mc.automations,"handle_automations",return_value={"alerts":[alert]}), \
+                patch.object(mc.experience_evolver.RepoMicroSkillStore,"snapshot",
+                             return_value={"candidates":[dict(skillId="skill",title="Audit")]}):
+            full = self.snapshot()
+            self.assertCountEqual([it["kind"] for it in full["inbox"]],
+                                  ["automation_alert","dag_breakpoint","micro_skill_candidate"])
+            with patch.object(mc, "_session_details",side_effect=AssertionError("unneeded session plans")), \
+                    patch.object(dag, "program_counters",side_effect=AssertionError("unneeded program progress")):
+                badge = self.library.mission_control_rpc(self.pid,"snapshot",
+                                                        {"projectFilter":self.pid,"inboxCountOnly":True})
+                self.assertEqual(badge["summary"],{"inboxCount":len(full["inbox"])})
+                self.assertNotIn("inbox",badge)
+                self.assertNotIn("missions",badge)
+
     def test_workflow_progress_is_read_only_and_never_promises_an_unverified_retry(self):
         for status, node, expected in (
             ("ready", "ready", "可恢复"),
@@ -241,6 +317,7 @@ class MissionDesktop(TestCase):
     def test_dag_snapshot_and_writes_honor_owner_and_conversation(self):
         path = self.workflow(actor="somebody-else")
         self.assertFalse(self.snapshot()["inbox"])
+        self.assertEqual(mc.snapshot_mission_control(self.library, self.pid, inbox_count_only=True)["summary"]["inboxCount"], 0)
         with self.assertRaises(PermissionError):
             mc.resolve_inbox_item(self.library, self.pid, dict(workflowId="wf_review", decision="pause"))
         self.workflow()

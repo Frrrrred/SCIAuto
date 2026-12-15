@@ -114,6 +114,7 @@ def record_gateway_round(
     *,
     host,
     model,
+    requested_model="",
     effort="default",
     input_tokens=None,
     output_tokens=None,
@@ -132,6 +133,7 @@ def record_gateway_round(
         "host": str(host or "unknown"),
         "pool": pool,
         "model": str(model or ""),
+        "requestedModel": str(requested_model or model or ""),
         "effort": str(effort or "default"),
         "streamMode": stream_mode if stream_mode in ("live","unobserved") else "batched",
         "usageObserved": input_tokens is not None or output_tokens is not None,
@@ -165,15 +167,23 @@ def record_model_reply(task, model, usage, blocks=()):
     options = (getattr(task, "turn", None) or {}).get("options") or {}
     thinking = "\n".join(b.get("thinking", "") for b in blocks if b.get("type") == "thinking")
     record_turn_telemetry(task.chat, task.id, model=model, effort=options.get("effort", "default"),
+                          requested_model=getattr(getattr(task, "model", None), "id", ""),
                           usage=usage, thinking=thinking, phase=options.get("mode", "solo"))
 
 
-def record_turn_telemetry(chat_id, job_id, *, model="", effort="default", thinking="", usage=None, phase="", budget_limit=DEFAULT_TOKEN_BUDGET_WARN):
+def _combined_tokens(snapshot):
+    # Budget warnings and family rollups include estimates. The reported ledger never does.
+    return snapshot.get("totalTokens", 0) + snapshot.get("estimatedTokens", 0)
+
+
+def record_turn_telemetry(chat_id, job_id, *, model="", requested_model="", effort="default", thinking="", usage=None, phase="", budget_limit=DEFAULT_TOKEN_BUDGET_WARN):
     if not chat_id:
         return None
     usage = usage or {}
     in_tok = usage.get("input_tokens", usage.get("inputTokens"))
     out_tok = usage.get("output_tokens", usage.get("outputTokens"))
+    estimated = bool(usage.get("estimated"))
+    incoming, outgoing = max(0, int(in_tok or 0)), max(0, int(out_tok or 0))
     with _LOCK:
         cur = _CHAT_TELEMETRY.get(chat_id)
         if cur is None:
@@ -183,6 +193,8 @@ def record_turn_telemetry(chat_id, job_id, *, model="", effort="default", thinki
                 "inputReportedRounds": 0,
                 "outputReportedRounds": 0,
                 "incompleteUsageRounds": 0,
+                "estimatedRounds": 0,
+                "estimatedTokens": 0,
                 "inputTokens": 0,
                 "outputTokens": 0,
                 "totalTokens": 0,
@@ -202,14 +214,19 @@ def record_turn_telemetry(chat_id, job_id, *, model="", effort="default", thinki
         cache_read = max(0, int(usage.get("cache_read_input_tokens", usage.get("cacheReadTokens")) or 0))
         timeline = cur.setdefault("timeline", [])
         timeline.append({"round": cur["rounds"], "at": round(time.time(), 3), "job": str(job_id or ""),
-                         "inputTokens": max(0, int(in_tok or 0)), "outputTokens": max(0, int(out_tok or 0)),
-                         "cacheReadTokens": cache_read, "usageEstimated": bool(usage.get("estimated"))})
+                         "requestedModel": str(requested_model or model), "model": str(model),
+                         "inputTokens": incoming, "outputTokens": outgoing,
+                         "cacheReadTokens": cache_read, "usageEstimated": estimated})
         del timeline[:-48]
-        cur["inputReportedRounds"] += int(in_tok is not None)
-        cur["outputReportedRounds"] += int(out_tok is not None)
-        cur["incompleteUsageRounds"] += int(in_tok is None or out_tok is None)
-        cur["inputTokens"] += max(0, int(in_tok or 0))
-        cur["outputTokens"] += max(0, int(out_tok or 0))
+        cur["incompleteUsageRounds"] += int(estimated or in_tok is None or out_tok is None)
+        if estimated:
+            cur["estimatedRounds"] += 1
+            cur["estimatedTokens"] += incoming + outgoing
+        else:
+            cur["inputReportedRounds"] += int(in_tok is not None)
+            cur["outputReportedRounds"] += int(out_tok is not None)
+            cur["inputTokens"] += incoming
+            cur["outputTokens"] += outgoing
         cur["totalTokens"] = cur["inputTokens"] + cur["outputTokens"]
         if model:
             cur["lastModel"] = str(model)
@@ -221,7 +238,7 @@ def record_turn_telemetry(chat_id, job_id, *, model="", effort="default", thinki
             cur["lastJob"] = str(job_id)
         if phase:
             cur["phase"] = str(phase)
-        cur["budgetWarning"] = cur["totalTokens"] >= cur["budgetLimit"]
+        cur["budgetWarning"] = _combined_tokens(cur) >= cur["budgetLimit"]
         cur["updatedAt"] = round(time.time(), 3)
         return {k: (list(v) if isinstance(v, list) else v) for k, v in cur.items()}
 
@@ -266,6 +283,8 @@ def chat_snapshot(chat_id):
             "inputReportedRounds": 0,
             "outputReportedRounds": 0,
             "incompleteUsageRounds": 0,
+            "estimatedRounds": 0,
+            "estimatedTokens": 0,
             "inputTokens": 0,
             "outputTokens": 0,
             "totalTokens": 0,
@@ -468,15 +487,16 @@ def context_efficiency_snapshot(chat_id: str = "") -> dict:
         children = [(c, dict(_CHAT_TELEMETRY.get(c) or {})) for c in (_CHAT_CHILDREN.get(chat_id) or ())] if chat_id else []
     chat_timeline = [dict(r, events=[e for e in events if e["afterRound"] == r["round"]]) for r in (chat_snap.get("timeline") or ())]
     family_children = [
-        {"chat": c, "totalTokens": int(s.get("totalTokens") or 0), "rounds": int(s.get("rounds") or 0),
-         "usageEstimated": any(r.get("usageEstimated") for r in (s.get("timeline") or ()))}
+        {"chat": c, "totalTokens": _combined_tokens(s), "rounds": int(s.get("rounds") or 0),
+         "estimatedTokens": s.get("estimatedTokens", 0), "usageEstimated": bool(s.get("estimatedRounds"))}
         for c, s in children
     ]
     family = {
         "parent": chat_id,
-        "parentTokens": int(chat_snap.get("totalTokens") or 0),
+        "parentTokens": _combined_tokens(chat_snap),
         "children": family_children,
-        "familyTotalTokens": int(chat_snap.get("totalTokens") or 0) + sum(c["totalTokens"] for c in family_children),
+        "familyTotalTokens": _combined_tokens(chat_snap) + sum(c["totalTokens"] for c in family_children),
+        "estimatedTokens": chat_snap.get("estimatedTokens", 0) + sum(c["estimatedTokens"] for c in family_children),
     } if chat_id else None
     total_in = sum(int(r.get("inputTokens") or 0) for r in rounds_copy)
     total_out = sum(int(r.get("outputTokens") or 0) for r in rounds_copy)
@@ -488,6 +508,7 @@ def context_efficiency_snapshot(chat_id: str = "") -> dict:
             "round": idx + 1,
             "at": r.get("at"),
             "model": r.get("model", ""),
+            "requestedModel": r.get("requestedModel") or r.get("model", ""),
             "inputTokens": int(r.get("inputTokens") or 0),
             "outputTokens": int(r.get("outputTokens") or 0),
             "cacheReadTokens": int(r.get("cacheReadTokens") or 0),
@@ -502,7 +523,7 @@ def context_efficiency_snapshot(chat_id: str = "") -> dict:
         }
         for idx, r in enumerate(rounds_copy[-24:])
     ]
-    fleet_total = sum(int(c.get("totalTokens") or 0) for c in all_chats)
+    fleet_total = sum(_combined_tokens(c) for c in all_chats)
     return {
         "ok": True,
         "roundsObserved": len(rounds_copy),

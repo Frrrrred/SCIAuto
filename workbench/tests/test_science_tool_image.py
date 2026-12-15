@@ -55,12 +55,23 @@ class ScienceImageSelection(unittest.TestCase):
             with self.subTest(name=name):
                 self.run_tool(name, args, pinned)
 
-    def test_missing_local_module_retries_in_the_configured_image(self):
+    def test_missing_local_module_retains_original_failure_without_replay(self):
         self.ctx.sandbox_only = False
         os.environ["SCIAUTO_IMAGES_MANIFEST"] = str(self.manifest)
-        self.process.side_effect = [(1, "", "ModuleNotFoundError"), (0, "ok", "")]
-        self.run_tool("sciauto_run_python", {"code": "import unavailable"}, self.image)
-        self.assertEqual(self.process.call_count, 2)
+        self.process.side_effect = [(1, "already updated", "ModuleNotFoundError"), (0, "ok", "")]
+        result = tools._HANDLERS["sciauto_run_python"](self.ctx, {"code": "print('already updated'); import unavailable"})
+        self.assertEqual(self.process.call_count, 1)
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["exitCode"], result["stdout"], result["stderr"]),
+                         (1, "already updated", "ModuleNotFoundError"))
+        self.assertEqual(result["executor"], "local")
+        self.assertIn("重新", result["error"])
+
+    def test_explicit_docker_is_still_selected_before_execution(self):
+        self.ctx.sandbox_only = False
+        os.environ["SCIAUTO_IMAGES_MANIFEST"] = str(self.manifest)
+        self.run_tool("sciauto_run_python", {"code": "import example", "use_docker": True}, self.image)
+        self.assertEqual(self.process.call_count, 1)
 
     def test_invalid_override_fails_closed_even_with_a_valid_manifest(self):
         os.environ["SCIAUTO_IMAGE_SCIENCE_NOTEBOOK"] = "sha256:bad"
@@ -74,6 +85,29 @@ class ScienceImageSelection(unittest.TestCase):
         self.manifest.write_text('{"images": {}}', "utf8")
         with self.assertRaisesRegex(ValueError, "science_notebook"):
             tools._HANDLERS["sciauto_run_command"](self.ctx, {"argv": ["python3", "--version"]})
+        self.process.assert_not_called()
+
+    def test_sidecar_unknown_effect_is_not_a_retryable_failure(self):
+        from workbench import dag_executor
+        reply = {"ok": False, "exitCode": 1, "effectUnknown": True, "stderr": "connection reset"}
+        with patch.object(container_rpc, "can_use_project_sandbox", return_value=True), \
+             patch.object(container_rpc, "try_project_sandbox_exec", return_value=reply) as rpc:
+            result = tools._HANDLERS["sciauto_run_python"](self.ctx, {"code": "print(4)"})
+        self.assertEqual(dag_executor._outcome(result), "unknown")
+        self.assertEqual(result["effectState"], "effect_unknown")
+        self.assertEqual(result["stderr"], reply["stderr"])
+        self.assertEqual(result["transport"], "project_rpc")
+        self.assertIn("核对", result["error"])
+        rpc.assert_called_once()
+        self.process.assert_not_called()
+
+    def test_sidecar_reported_failure_overrides_zero_exit(self):
+        reply = {"ok": False, "exitCode": 0, "error": "runtime rejected execution"}
+        with patch.object(container_rpc, "can_use_project_sandbox", return_value=True), \
+             patch.object(container_rpc, "try_project_sandbox_exec", return_value=reply):
+            result = tools._HANDLERS["sciauto_run_python"](self.ctx, {"code": "print(4)"})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], reply["error"])
         self.process.assert_not_called()
 
     def test_configured_sidecar_needs_no_local_image(self):

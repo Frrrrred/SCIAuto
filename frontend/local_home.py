@@ -1,6 +1,7 @@
 """Bind an explicit home submission to one project, model, chat and send intent."""
 import base64
 from contextlib import contextmanager
+from functools import cache
 import csv
 import hashlib
 import io
@@ -18,7 +19,7 @@ import local_home_skills
 import local_models
 from workbench.jobs import AlreadySubmitted
 from workbench import docx_preview, turns
-from workbench.project import Busy
+from workbench.project import Busy, SkillUnavailable
 
 TASK_REF = re.compile(r"@\[conversation:([0-9a-f]{32})\|[^\]\n|]+\]")
 MAX_UPLOAD_BYTES = 128 * 1024 * 1024
@@ -345,7 +346,12 @@ def selections(files):
         if not isinstance(item,dict):
             raise ValueError("附件格式无效")
         if "skill" in item:
-            selected_skills[item["skill"]] = item["stamp"]
+            name, stamp = item.get("skill"), item.get("stamp")
+            if not isinstance(name, str) or not isinstance(stamp, str) or not name or not stamp:
+                raise ValueError("技能附件格式无效")
+            if name in selected_skills and selected_skills[name] != stamp:
+                raise ValueError("同一技能选中了多个版本，请重新选择")
+            selected_skills[name] = stamp
         else:
             attachments.append(item)
     return attachments,selected_skills
@@ -409,12 +415,33 @@ def prepare_turn(project, lease, secret, text, folder, files, *, library=None, s
     snapshots = [attachment(project, lease, secret, item) for item in items]
     blocks.extend(f"【附件 {item['name']}】\n{item['text']}" for item in snapshots)
     import local_host_skills
-    resolve = (lambda slug: local_host_skills.resolved(library, project, lease, slug)) if library else None
+
+    @cache
+    def resolve(slug):
+        if library is None:
+            return local_home_skills.skill(project, lease, secret, slug)
+        pair = local_host_skills.resolved(library, project, lease, slug)
+        if pair is None:
+            raise SkillUnavailable("技能不可用，请重新选择")
+        return pair
+
+    def resolve_plain(slug):
+        info, body = resolve(slug)
+        for name in dict.fromkeys((slug, info["slug"])):
+            if name in skills:
+                local_home_skills.check_selection(secret, name, skills, info)
+        return info, body
+
+    turn_sources = []
     if project is not None and "@" in text:
         from workbench.interactive_controls import expand_mention_tokens
-        blocks.extend(expand_mention_tokens(project.path,text,chat_id=chat,lease=lease,skill_resolver=resolve,strict=True,memory_sources=memory_sources)["blocks"])
-    blocks.extend(local_home_skills.instructions(project, lease, secret, text, skills, resolve=resolve, sources=sources))
-    return snapshots, finish_context(project, lease, text, blocks, max_prompt_bytes=eff_limit)
+        blocks.extend(expand_mention_tokens(project.path,text,chat_id=chat,lease=lease,skill_resolver=resolve_plain,
+                                           strict=True,memory_sources=memory_sources,skill_sources=turn_sources)["blocks"])
+    blocks.extend(local_home_skills.instructions(project, lease, secret, text, skills, resolve=resolve, sources=turn_sources))
+    prompt = finish_context(project, lease, text, blocks, max_prompt_bytes=eff_limit)
+    if sources is not None:
+        sources.extend(turn_sources)
+    return snapshots, prompt
 
 
 def finish_context(project, lease, text, blocks, *, max_prompt_bytes=None):

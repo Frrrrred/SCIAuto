@@ -109,6 +109,34 @@ async function lab(t,create,nodes=[{id:"step",status:"ready"}]){
   return {box,find,label,button,fire,type,form,draw,leave,jobs,reads,refreshes,workflows};
 }
 
+test("lab goals only retry an eligible export, and an old receipt cannot refresh a clone",async t=>{
+  const v=await lab(t),calls=[],pending=Promise.withResolvers();
+  const draw=(id,retryExport)=>v.draw({project:{id},session:{id:"c",project:id},
+    goals:[{id:"g",objective:"合成分析",status:"failed",retryExport,availableActions:["resume"]}],
+    request:async(op,args)=>{
+      if(op!=="resume-goal")return {workflows:[]};
+      calls.push(args);
+      if(calls.length===1)return pending.promise;
+      if(calls.length===2)throw Error("offline");
+      return {id:"g",status:"accepted"};
+    }});
+  await draw("p",false);
+  assert.ok(!v.button("重试导出")&&!v.label("继续执行工作流"));
+  await draw("p",true);
+  await v.fire(v.button("重试导出"));
+  await draw("q",true);
+  pending.resolve({id:"g",status:"accepted"});await tick();
+  assert.deepEqual(v.refreshes,[]);
+  await v.fire(v.button("重试导出"));
+  assert.match(v.box.textContent,/未确认操作结果/);
+  assert.ok(!v.button("重试导出"));
+  await v.fire(v.button("刷新目标状态"));
+  assert.equal(calls.length,2);
+  await v.fire(v.button("重试导出"));
+  assert.deepEqual(v.refreshes,["c","c"]);
+  assert.deepEqual(calls,["p","q","q"].map(project=>({project,chat:"c",goal:"g"})));
+});
+
 test("losing the selected workflow during reconciliation never recovers its neighbour",async t=>{
   const ui=mount(t),calls=[];
   const row=id=>({id,status:"running",workflowRevision:"r1"});

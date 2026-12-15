@@ -96,7 +96,16 @@ def _generate_self_signed_cert(openssl_bin: str, out_dir: Path, *, days: int = C
     return cert, key, fingerprint
 
 
-def _rows(items, allowed, descriptions: dict[str, str] | None = None):
+def _paired_route(item, authorization):
+    route = getattr(item, "route_sha256", "")
+    if not route:
+        return ""
+    # Scope the revision to this pairing. Never expose the host's local route
+    # digest or confuse identical loopback addresses in different machines.
+    return hmac.new(authorization, f"{item.id}\0{route}".encode(), sha256).hexdigest()
+
+
+def _rows(items, allowed, descriptions: dict[str, str] | None = None, *, authorization=None):
     allow_all = "*" in allowed
     desc_map = descriptions or {}
     out = []
@@ -106,7 +115,11 @@ def _rows(items, allowed, descriptions: dict[str, str] | None = None):
         if route_policy.paid(i.id, i.display_name):
             continue
         desc = desc_map.get(i.id) or (f"Paired host · Route · {i.window_label}" if i.window_label else "")
-        out.append({"type": "model", "id": i.id, "display_name": i.display_name, "description": desc})
+        row = {"type": "model", "id": i.id, "display_name": i.display_name, "description": desc}
+        route = _paired_route(i, authorization) if authorization else getattr(i, "route_sha256", "")
+        if route:
+            row["sciautoRouteSha256"] = route
+        out.append(row)
     return out
 
 
@@ -248,7 +261,8 @@ class HostPair:
             pass
 
     @contextmanager
-    def _response(self, path, data=None, *, dispatch_model=None, expect_json=False, allow_json_error=False):
+    def _response(self, path, data=None, *, dispatch_model=None, expect_json=False, allow_json_error=False,
+                  expected_route=""):
         self._reload_if_changed()
         if time.time() >= self.expires:
             raise PermissionError("本次宿主配对已过期")
@@ -276,11 +290,14 @@ class HostPair:
                 from . import telemetry
 
                 telemetry.record_dispatch("paired_host", dispatch_model)
+            headers = {"Authorization": "Bearer " + self._token, "Content-Type": "application/json"}
+            if expected_route:
+                headers["X-SCIAuto-Provider-Route"] = expected_route
             connection.request(
                 "POST" if data is not None else "GET",
                 path,
                 data,
-                {"Authorization": "Bearer " + self._token, "Content-Type": "application/json"},
+                headers,
             )
             with connection.getresponse() as reply:
                 media = "application/json" if expect_json else ("text/event-stream" if data is not None else "application/json")
@@ -367,11 +384,15 @@ class HostPair:
         with self._response("/v1/host-providers", payload, expect_json=True) as reply:
             return json.loads(reply.read(MAX_CATALOG_BYTES).decode("utf-8"))
 
-    def messages(self, body, downstream):
-        if body.get("model") not in {r["id"] for r in self.catalog()}:
+    def messages(self, body, downstream, *, expected_route=None):
+        row = next((r for r in self.catalog() if r["id"] == body.get("model")), None)
+        if expected_route is not None and (not row or row.get("sciautoRouteSha256", "") != expected_route):
+            raise DomainError("route_changed", "宿主模型渠道已变化，请刷新并重新选择。", http_status=409)
+        if not row:
             raise PermissionError("型号未获当前宿主授权")
         try:
-            with self._response("/v1/messages", json.dumps(body).encode(), dispatch_model=body["model"], allow_json_error=True) as reply:
+            with self._response("/v1/messages", json.dumps(body).encode(), dispatch_model=body["model"],
+                                allow_json_error=True, expected_route=row.get("sciautoRouteSha256", "")) as reply:
                 downstream.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
                 try:
                     _observe_reply(reply, downstream.sendall, body["model"], self.pin, self.expires)
@@ -425,16 +446,18 @@ class _PairHandler(BaseHTTPRequestHandler):
             and hmac.compare_digest(auth[0].encode(), self.server.authorization)
         )
 
-    def _catalog(self):
+    def _catalog(self, catalogue=None):
         from .models import Manager
 
-        catalogue = Manager().catalogue(self.server.endpoint)
+        if catalogue is None:
+            catalogue = Manager().catalogue(self.server.endpoint)
         obs_desc = {
             row["id"]: row.get("description", "")
             for row in route_policy.catalog_observations(self.server.endpoint)
             if isinstance(row, dict) and row.get("id")
         }
-        return _rows(catalogue.items, self.server.allowed, descriptions=obs_desc)
+        return _rows(catalogue.items, self.server.allowed, descriptions=obs_desc,
+                     authorization=self.server.authorization)
 
     def _send_json_bytes(self, status, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -597,16 +620,24 @@ class _PairHandler(BaseHTTPRequestHandler):
             self.inbound.arm(120)
             body = json.loads(self.rfile.read(length))
             self.inbound.finish_phase()
-            if not isinstance(body, dict) or body.get("model") not in {r["id"] for r in self._catalog()}:
+            catalogue = Manager().catalogue(self.server.endpoint)
+            rows = {r["id"]: r for r in self._catalog(catalogue)}
+            if not isinstance(body, dict) or not isinstance(body.get("model"), str) or body["model"] not in rows:
                 self.send_error(403)
                 return
+            expected = self.headers.get_all("X-SCIAuto-Provider-Route", [])
+            if expected and expected != [rows[body["model"]].get("sciautoRouteSha256")]:
+                self._send_json_bytes(409, {"type":"error", "error":{"type":"route_changed",
+                                           "message":"宿主模型渠道已变化，请刷新并重新选择。"}})
+                return
+            model = next(item for item in catalogue.items if item.id == body["model"])
             with Manager().connect(self.server.endpoint) as owner:
                 owner.check_listener()
                 route_policy.require_local_gateway(owner, body["model"])
                 with socket.create_connection(("127.0.0.1", owner.port), timeout=10) as upstream:
                     owner.check_peer(upstream.getsockname()[1])
                     upstream.settimeout(120)
-                    upstream.sendall(wire.packet_for(owner.port, body, owner=owner)[0])
+                    upstream.sendall(wire.packet_for(owner.port, body, owner=owner, model=model)[0])
                     with HTTPResponse(upstream) as reply:
                         reply.begin()
                         ctype = reply.headers.get_content_type()

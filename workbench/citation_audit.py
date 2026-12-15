@@ -6,7 +6,8 @@ import unicodedata
 from urllib.parse import quote, urlencode
 import xml.etree.ElementTree as ET
 
-AUDIT_VERSION = 2
+# Earlier receipts could label contradictory registries as corroborating.
+AUDIT_VERSION = 3
 FIELDS = ("doi", "title", "authors", "year", "journal", "volume", "issue", "locator")
 _JOURNAL_STOPWORDS = frozenset({"of", "the", "in", "and", "on", "for", "at", "to", "a", "an", "&"})
 
@@ -140,7 +141,7 @@ def arxiv_atom(xml_payload):
     xml_text = xml_payload.get("xml") if isinstance(xml_payload, dict) else (
         xml_payload.decode("utf-8", errors="replace") if isinstance(xml_payload, (bytes, bytearray)) else str(xml_payload or "")
     )
-    if "<entry" not in xml_text:
+    if not xml_text:
         return {}
     root = ET.fromstring(xml_text)
     ns = {"a": "http://www.w3.org/2005/Atom"}
@@ -150,7 +151,7 @@ def arxiv_atom(xml_payload):
     title = (entry.findtext("a:title", default="", namespaces=ns) or "").strip()
     pub = (entry.findtext("a:published", default="", namespaces=ns) or "")[:4]
     authors = [(au.findtext("a:name", default="", namespaces=ns) or "").strip() for au in entry.findall("a:author", ns)]
-    raw_id = (entry.findtext("a:id", default="", namespaces=ns) or "").rsplit("/", 1)[-1]
+    raw_id = (entry.findtext("a:id", default="", namespaces=ns) or "").strip().rsplit("/abs/", 1)[-1]
     clean_id = re.sub(r"v\d+$", "", raw_id)
     return dict(
         doi=f"10.48550/arXiv.{clean_id}" if clean_id else None,
@@ -194,20 +195,71 @@ def pubmed_summary(reply, pmid: str):
     )
 
 
-def _extract_arxiv_id(entry: dict) -> str:
-    for k in ("arxivId", "arxiv_id", "eprint"):
-        v = str(entry.get(k) or "").strip()
-        if re.fullmatch(r"(?:arXiv:)?(\d{4}\.\d{4,5}(?:v\d+)?|[a-z\-]+/\d{7})", v, re.I):
-            return re.sub(r"^(?:arXiv:)", "", re.sub(r"v\d+$", "", v), flags=re.I)
-    d = doi(entry.get("doi"))
-    m = re.match(r"^10\.48550/arxiv\.(.+)$", d, re.I)
-    return m.group(1) if m else ""
+_ARXIV_ID = re.compile(r"(?:arxiv:\s*)?(\d{4}\.\d{4,5}|[a-z-]+/\d{7})(?:v[1-9]\d*)?", re.I)
+
+
+def _extract_arxiv_id(entry: dict) -> str | None:
+    """Return the work ID, an empty string if absent, or None for invalid or conflicting IDs."""
+    candidates = [str(entry[k]).strip() for k in ("arxivId", "arxivid", "arxiv_id") if entry.get(k)]
+    identifier = doi(entry.get("doi"))
+    if identifier.startswith("10.48550/arxiv."):
+        candidates.append(identifier.removeprefix("10.48550/arxiv."))
+    eprint = str(entry.get("eprint") or "").strip()
+    archive = norm(entry.get("archiveprefix") or entry.get("archivePrefix") or entry.get("eprinttype") or entry.get("eprintType"))
+    if eprint and (archive == "arxiv" or eprint.casefold().startswith("arxiv:")
+                   or (not archive and _ARXIV_ID.fullmatch(eprint))):
+        candidates.append(eprint)
+    work_id = ""
+    for candidate in candidates:
+        match = _ARXIV_ID.fullmatch(candidate)
+        if not match or (work_id and work_id != match[1].lower()):
+            return None
+        work_id = match[1].lower()
+    return work_id
+
+
+def publication_years(raw):
+    values = raw if isinstance(raw, list) else [raw]
+    return {str(year).strip() for year in values if re.fullmatch(r"[1-9][0-9]{3}", str(year).strip())}
+
+
+def identity_conflicts(reference, other):
+    """Missing evidence cannot establish a conflict or supply corroboration."""
+    differences = {}
+    for field, normalize in (("doi", doi), ("title", norm)):
+        left, right = normalize(reference.get(field)), normalize(other.get(field))
+        if left and right and left != right:
+            differences[field] = {"reference": left, "reported": right}
+    left_years, right_years = publication_years(reference.get("year")), publication_years(other.get("year"))
+    if left_years and right_years and left_years.isdisjoint(right_years):
+        differences["year"] = {"reference": sorted(left_years), "reported": sorted(right_years)}
+    return differences
+
+
+def _compare_registries(hits, requests):
+    primary = next(((trace, row) for trace, row in hits if norm(row.get("title"))), None)
+    if primary is None:
+        return "unresolved", {}, requests, []
+    primary_trace, reference = primary
+    agreed = []
+    for trace, record in hits:
+        conflicts = identity_conflicts(reference, record)
+        if conflicts:
+            trace["conflicts"] = conflicts
+        elif doi(reference.get("doi")) and doi(record.get("doi")) and norm(record.get("title")):
+            # Two services may share the same upstream data. Count registry agreement only.
+            provider = trace["provider"].split("-", 1)[0]
+            if provider not in agreed:
+                agreed.append(provider)
+    return primary_trace["provider"], reference, requests, agreed
 
 
 def lookup_all(entry, fetch):
-    """Query all candidate scholarly registries for `entry` to enable >=2 independent DB corroboration."""
+    """Compare scholarly registry records without assuming independent provenance."""
     identifier = doi(entry.get("doi"))
     arxiv_id = _extract_arxiv_id(entry)
+    if arxiv_id is None:
+        return "unresolved", {}, [], []
     pmid = str(entry.get("pmid") or "").strip()
     requests = []
     urls = []
@@ -233,7 +285,7 @@ def lookup_all(entry, fetch):
                 ("openalex-search", "https://api.openalex.org/works?" + urlencode({"search": _strip_latex(entry["title"]), "per-page": 1})),
             ]
         )
-    hits: list[tuple[str, dict]] = []
+    hits = []
     for source, url in urls:
         trace = {"provider": source, "url": url}
         requests.append(trace)
@@ -260,22 +312,9 @@ def lookup_all(entry, fetch):
         except (OSError, ValueError, TypeError, AttributeError, RuntimeError, ET.ParseError) as error:
             trace["error"] = str(error)[:200]
             continue
-        if row.get("title"):
-            hits.append((source, row))
-    if not hits:
-        return "unresolved", {}, requests, []
-    primary_source, primary_row = hits[0]
-    p_title = norm(primary_row.get("title") or "")
-    p_doi = doi(primary_row.get("doi"))
-    corroborated = []
-    for src_name, r_cand in hits:
-        same_doi = bool(p_doi and doi(r_cand.get("doi")) == p_doi)
-        same_title = bool(p_title and norm(r_cand.get("title") or "") == p_title)
-        if same_doi or same_title:
-            base_prov = src_name.split("-", 1)[0]
-            if base_prov not in corroborated:
-                corroborated.append(base_prov)
-    return primary_source, primary_row, requests, corroborated
+        if row.get("title") or row.get("doi"):
+            hits.append((trace, row))
+    return _compare_registries(hits, requests)
 
 
 def lookup(entry, fetch):
@@ -295,7 +334,12 @@ def compare(name, local, remote, record_type):
         return "missing"
     if name == "authors":
         equal = _authors_match(local, remote)
-    elif name in ("year", "locator"):
+    elif name == "year":
+        years = publication_years(remote)
+        if not years or not publication_years(local):
+            return "unresolved"
+        equal = str(local).strip() in years
+    elif name == "locator":
         equal = norm(local) in [norm(x) for x in remote]
     elif name == "doi":
         equal = doi(local) == doi(remote)
@@ -308,8 +352,9 @@ def compare(name, local, remote, record_type):
 
 def verify(entry, fetch):
     source, record, receipts, corroborated = lookup_all(entry, fetch)
+    arxiv_id = _extract_arxiv_id(entry)
     local = dict(
-        doi=entry.get("doi"),
+        doi=entry.get("doi") or (f"10.48550/arXiv.{arxiv_id}" if arxiv_id else None),
         title=entry.get("title"),
         authors=re.split(r"\s+and\s+", entry["author"], flags=re.I) if entry.get("author") else [],
         year=entry.get("year"),
@@ -358,8 +403,14 @@ def verify(entry, fetch):
         if field in fields:
             fields[field]["status"] = "unresolved"
     values = {x["status"] for x in fields.values()}
-    if not record:
+    conflicts = [r for r in receipts if r.get("conflicts")]
+    if arxiv_id is None:
+        fields["doi"]["status"] = "unresolved"
+        status, label = "unverified_or_hallucinated", "Invalid or conflicting arXiv ID"
+    elif not record:
         status, label = "unverified_or_hallucinated", "Unverifiable"
+    elif conflicts:
+        status, label = "metadata_mismatch", "Source conflict"
     elif "mismatch" in values:
         status, label = "metadata_mismatch", "Needs fix"
     elif values.intersection(("missing", "unresolved")):
@@ -378,7 +429,7 @@ def verify(entry, fetch):
         fields=fields,
         receipts=receipts,
         corroboratedSources=corroborated,
-        multiSourceCorroborated=len(corroborated) >= 2,
+        multiSourceCorroborated=not conflicts and len(corroborated) >= 2,
     )
 
 
@@ -394,7 +445,9 @@ def complete(result):
             row.get("status") == "verified"
             and set(row.get("fields", {})) == set(FIELDS)
             and all(f.get("status") in ("match", "not_applicable") for f in row["fields"].values())
-            and any(r.get("responseJsonSha256") for r in row.get("receipts", []))
+            and not any(r.get("conflicts") for r in row.get("receipts", []))
+            and any(r.get("provider") == row.get("authoritySource") and r.get("responseJsonSha256")
+                    for r in row.get("receipts", []))
             for row in rows
         )
     )

@@ -530,7 +530,10 @@ internal static class Setup {
             if (Path.IsPathRooted(name) || name.Split('/','\\').Contains("..")) return false;
             string path = Path.Combine(root, name);
             if (!File.Exists(path)) return false;
-            if (keepEnvironment && name=="desktop.env") continue;
+            if (keepEnvironment && name=="desktop.env") {
+                UserInstall.SafePath(root,name);
+                continue;
+            }
             using (var input = File.OpenRead(path)) {
                 if (!MatchesInstalledBinary(input,row.Substring(0,64))) return false;
             }
@@ -588,6 +591,22 @@ internal static class Setup {
         if (!args.Any(ExtractionFlag)) return true;
         return args.Length == 2 && (args[0] == "--extract-quick" || args[0] == "--extract-msi")
             && !String.IsNullOrWhiteSpace(args[1]) && !args[1].TrimStart().StartsWith("--");
+    }
+
+    const string KeepEnvironment = "--keep-desktop-env";
+    internal static string EnvironmentApproval(string[] args) {
+        string option=args.FirstOrDefault(a=>a.StartsWith(KeepEnvironment,StringComparison.OrdinalIgnoreCase));
+        if (option==null) return null;
+        if (args.Length!=2 || !args.Contains("--quiet") || !option.StartsWith(KeepEnvironment+"=",StringComparison.Ordinal) ||
+            option.Length!=KeepEnvironment.Length+65 || !option.Skip(KeepEnvironment.Length+1).All(Uri.IsHexDigit))
+            throw new ArgumentException("静默沿用现有配置需使用 --quiet --keep-desktop-env=<SHA-256>。");
+        return option.Substring(KeepEnvironment.Length+1);
+    }
+
+    static bool ConfirmEnvironment(string path) {
+        return MessageBox.Show("检测到已有的 Docker 配置。仅在确认文件来源可信时沿用。\n\n"+path+
+            "\n\n是否保留此文件并继续安装？","确认沿用 desktop.env",MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)==DialogResult.Yes;
     }
 
     internal static bool OpenAfterInstall(bool quiet, IEnumerable<string> forwarded) {
@@ -708,7 +727,9 @@ internal static class Setup {
     }
 
     static int Deploy(string[] args, bool extract, bool quiet, string desktopName, Action<string> report, string portableFolder, string expectedSource=null) {
-        var forwardArgs = args.Where(a => a != "--extract-msi" && a != "--msi" && a != "--repair" && a!="--migrate").ToList();
+        string expectedEnv=EnvironmentApproval(args);
+        var forwardArgs = args.Where(a => a != "--extract-msi" && a != "--msi" && a != "--repair" && a!="--migrate"
+            && !a.StartsWith(KeepEnvironment+"=",StringComparison.Ordinal)).ToList();
         bool standard = !extract && portableFolder == null;
         string previous=null;
         string source=standard ? LegacyMigration.Find(ReadEmbeddedProductCode(),MsiInstalled(),out previous) : null;
@@ -727,6 +748,8 @@ internal static class Setup {
         if (migrate && (!update || !LegacyMigration.Eligible(source)))
             throw new IOException("找不到可安全迁移的当前用户 MSI 安装。");
         bool msi = standard && UseMsi(user,args.Contains("--msi"),update) && !migrate;
+        bool fresh = standard && !user && !msi && !migrate;
+        if (expectedEnv!=null && !fresh) throw new IOException("仅在重新安装时可确认已有的 desktop.env。");
         bool configure = !quiet || forwardArgs.Any(a => a.StartsWith("--mode=", StringComparison.OrdinalIgnoreCase) ||
                 a == "--configure" || a == "--setup");
         string installedExe = Path.Combine(InstallDirectory, "SCIAuto.exe");
@@ -734,6 +757,7 @@ internal static class Setup {
             CanSkipQuiet(update || user, CanResume(), UserRegistration.ShortcutsMatch()))
             return configure ? Configure(installedExe,forwardArgs,true,report) : 0;
         string tempDir = null, staging = null;
+        FileStream retained=null;
         try {
             if (extract && args.Length != 2) {
                 throw new ArgumentException("Usage: --extract-msi <output.msi>");
@@ -785,6 +809,8 @@ internal static class Setup {
             }
             if (extract) return 0;
 
+            if (fresh) retained=UserInstall.HoldEnvironment(InstallDirectory,expectedEnv,
+                quiet ? null : new Func<string,bool>(ConfirmEnvironment));
             report("正在检查已运行的 SCIAuto…");
             SignalExistingTrayHostExit(desktopName);
             if (msi) {
@@ -793,7 +819,7 @@ internal static class Setup {
                 int exitCode = RunMsiExec(msiExe, InstallArguments(target, update), tempDir, report);
                 if (exitCode != 0) return exitCode;
             } else {
-                UserInstall.Install(target,report,migrate ? source : null);
+                UserInstall.Install(target,report,migrate ? source : null,retained);
             }
             report("正在核对已安装的桌面程序…");
             VerifyDesktop(installedExe);
@@ -805,6 +831,7 @@ internal static class Setup {
             }
             return configure ? Configure(installedExe, forwardArgs, quiet, report) : 0;
         } finally {
+            if (retained!=null) retained.Dispose();
             if (staging != null && File.Exists(staging)) File.Delete(staging);
             if (tempDir != null) {
                 string tempFile = Path.Combine(tempDir, "SCIAuto.msi");

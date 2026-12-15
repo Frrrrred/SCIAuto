@@ -138,7 +138,7 @@ const flush = async (rounds = 8) => {
 };
 
 test("V8.S4.01: OpenWorkbenchApp wires sciautoDesktop theme sync and desktop app shortcuts (Ctrl+N, Ctrl+W, Ctrl+K, Ctrl+,, Ctrl+1..9, Ctrl+Shift+[/])", async () => {
-  const storage = new Map([["sciauto.tabs", JSON.stringify(["c-1", "c-2", "c-3"])]]);
+  const storage = new Map([["sciauto.tabs.proj-1", JSON.stringify(["c-1", "c-2", "c-3"])]]);
   const winListeners = new Map();
   const themeSyncCalls = [];
   const doc = createFakeDom();
@@ -220,10 +220,10 @@ test("V8.S4.01: OpenWorkbenchApp wires sciautoDesktop theme sync and desktop app
       if (action === "set-appearance") return { theme: payload.theme, version: 2 };
       if (action === "projects") return [{ id: "proj-1", title: "桌面快捷键工程", role: "owner", chats }];
       if (action === "open") return { id: "proj-1", title: "桌面快捷键工程", role: "owner", chats };
-      if (action === "conversation") return { id: payload.chat || "c-2", title: "会话", model: "gpt-5.4", messages: [], goals: [] };
+      if (action === "conversation") return { project:payload.project, id: payload.chat || "c-2", title: "会话", model: "gpt-5.4", messages: [], goals: [] };
       if (action === "models") return { version: "v1", recommended: "gpt-5.4", items: [{ id: "gpt-5.4", label: "GPT-5.4" }] };
       if (action === "new-chat") {
-        const created = { id: "c-4", title: "新任务 4" };
+        const created = { project:payload.project, id: "c-4", title: "新任务 4" };
         chats.unshift(created);
         return created;
       }

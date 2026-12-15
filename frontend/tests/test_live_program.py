@@ -79,6 +79,33 @@ class LiveProgram(TestCase):
         reply = self.action(workflowRevision=review["workflowRevision"], programApproval=approval)
         self.assertEqual(reply["topology"]["nodes"][1]["status"], "done")
 
+    def test_launcher_replacement_invalidates_review_before_command(self):
+        node = dict(id="mc",tool="sciauto_run_python",inputs=["seed.txt"],
+                    args=dict(code="print(42)", checkpoint_id="launcher",use_docker=False))
+        check=dict(id="check", after=["mc"], tool="sciauto_read_file",args={"path":"seed.txt"})
+        self.action("workflow-create",nodes=[node,check])
+        launcher=self.root.parent/"fixture-python.exe"
+        launcher.touch()
+        with patch("workbench.runtime_paths.locate_science_python",return_value=str(launcher)), \
+                patch.object(agent_tools,"_run_guarded_process",return_value=(0,"unexpected","")) as run:
+            review=self.action()["programReview"]
+            rev=review["workflowRevision"]
+            approval=dict(reviewId=review["reviewId"], workflowRevision=rev, nodes=["mc"])
+            launcher.write_bytes(b"replacement")
+            with self.assertRaises(DomainError):
+                self.action(workflowRevision=rev,programApproval=approval)
+            run.assert_not_called()
+
+    def test_mandatory_sandbox_is_known_at_review_and_cannot_grant_host_recovery(self):
+        node=dict(id="mc",tool="sciauto_run_python",args=dict(code=CODE,checkpoint_id="sandbox",use_docker=False))
+        check=dict(id="check",after=["mc"],tool="sciauto_read_file",args={"path":"seed.txt"})
+        self.action("workflow-create",nodes=[node,check])
+        with patch.object(agent_tools,"_host_has_real_scancel",return_value=True), \
+                patch("workbench.container_rpc.can_use_project_sandbox",return_value=False):
+            step=self.action()["programReview"]["nodes"][0]
+        self.assertEqual(step["environment"],"sandbox")
+        self.assertFalse(step["canRecoverInterrupted"])
+
     def test_changed_input_at_dispatch_does_not_claim_an_unstarted_program(self):
         node = dict(id="mc", tool="sciauto_run_python", inputs=["seed.txt"],
                     args=dict(code="print(42)", checkpoint_id="late-edit", use_docker=False))

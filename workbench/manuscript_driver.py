@@ -11,6 +11,9 @@ import sys
 
 WORK=Path(os.environ.get("SCIAUTO_MANUSCRIPT_WORK", "/tmp/sciauto")).resolve()
 MAX_PDF=128*1024*1024
+# This file also runs as a standalone script inside the compiler.
+TEXT_SUFFIXES = (".tex", ".bib", ".typ", ".csv", ".cls", ".sty", ".bst")
+ASSET_SUFFIXES = (".png", ".jpg", ".jpeg", ".pdf", ".svg", ".eps")
 
 
 def encoded(path):
@@ -64,7 +67,7 @@ def write_manuscript(args):
         path=WORK/name
         if WORK not in path.resolve().parents:raise ValueError("无效文稿路径")
         path.parent.mkdir(parents=True,exist_ok=True)
-        if path.suffix.lower() in (".tex",".bib",".typ",".csv",".cls",".sty",".bst"):
+        if path.suffix.lower() in TEXT_SUFFIXES:
             path.write_text(value,encoding="utf8")
         else:
             path.write_bytes(base64.b64decode(value,validate=True))

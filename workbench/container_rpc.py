@@ -78,9 +78,11 @@ def check_paper_tools(base_url: str, timeout: float = 2.0) -> dict:
     reply = _probe_endpoint(base_url, "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}', timeout)
     result = reply.get("result")
     tools = result.get("tools") if isinstance(result, dict) else None
-    if reply.get("id") == 1 and isinstance(tools, list) and any(
-            isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"] for t in tools):
-        return {"ok": True, "toolCount": len(tools)}
+    if (type(reply.get("id")) is int and reply["id"] == 1 and not reply.get("error")
+            and isinstance(tools, list) and tools):
+        names = {t["name"].strip() for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)}
+        if len(names) == len(tools) and "" not in names:
+            return {"ok": True, "toolCount": len(names)}
     return {"ok": False, "state": reply.get("state")}
 
 
@@ -126,12 +128,15 @@ def invoke_sandbox_exec(
     try:
         with _NO_PROXY_OPENER.open(req, timeout=max(5.0, float(timeout_sec) + 5.0)) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-            return body if isinstance(body, dict) else {"ok": False, "exitCode": 1, "stderr": "Invalid JSON response"}
+            return body if isinstance(body, dict) else {"ok": False, "exitCode": 1, "stderr": "Invalid JSON response", "effectUnknown": True}
     except HTTPError as exc:
         with exc:
             if exc.code in (401, 403):
                 raise PermissionError(f"Container sandbox RPC rejected secret (HTTP {exc.code})") from exc
-            raw = exc.read().decode("utf-8", "replace")
+            try:
+                raw = exc.read().decode("utf-8", "replace")
+            except (OSError, http.client.HTTPException):
+                return {"ok": False, "httpStatus": exc.code, "effectUnknown": True}
             try:
                 parsed = json.loads(raw)
             except ValueError:
@@ -139,9 +144,9 @@ def invoke_sandbox_exec(
             if isinstance(parsed, dict):
                 return {**parsed, "ok": False, "httpStatus": exc.code}
             return {"ok": False, "exitCode": 1, "stdout": "", "stderr": raw or str(exc), "httpStatus": exc.code}
-    except (URLError, TimeoutError, OSError, ValueError) as exc:
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         return {"ok": False, "exitCode": 1, "stdout": "", "stderr": f"Sandbox RPC unreachable: {exc}",
-                "effectUnknown": isinstance(getattr(exc, "reason", exc), (TimeoutError, OSError))}
+                "effectUnknown": True}
 
 
 def can_use_project_sandbox(project_root: Path | str, *, is_typeset: bool = False) -> bool:

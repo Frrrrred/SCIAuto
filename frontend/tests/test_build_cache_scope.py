@@ -1,6 +1,7 @@
 import builtins
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -9,6 +10,83 @@ from unittest.mock import patch
 import local_assets
 
 class CacheIsolation(TestCase):
+    def test_inventory_streams_every_byte_with_one_bounded_scratch_buffer(self):
+        import hashlib
+        from io import FileIO
+        import renderer
+        with TemporaryDirectory() as temp:
+            root=Path(temp)
+            (root/"assets").mkdir()
+            blobs={"index.html":b"", "assets/first":b"x"*300000+b"1","assets/second":b"x"*300000+b"2"}
+            for name,blob in blobs.items():
+                (root/name).write_bytes(blob)
+            buffers=[]
+            class ObservedFile(FileIO):
+                def readinto(self,buf):
+                    buffers.append(buf)
+                    return super().readinto(buf)
+            with patch.object(builtins,"open",ObservedFile):
+                self.assertEqual(renderer.inventory(root), {name:hashlib.sha256(b).hexdigest() for name,b in blobs.items()})
+            self.assertEqual(len({id(b) for b in buffers}),1)
+            self.assertLessEqual(len(buffers[0]),65536)
+
+    def installed_shell(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        here = root / "安装 目录" / "frontend"
+        source = local_assets.HERE
+        shutil.copytree(source / "open_shell", here / "open_shell", ignore=shutil.ignore_patterns("__pycache__"))
+        for name in ("local_assets.py", "workbench_ui.py", "../release/SCIAutoTray.ico",
+                     *("ui/" + name for name in local_assets.WORKBENCH_UI_FILES)):
+            (here / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / name, here / name)
+        self.enterContext(patch.dict(os.environ, SCIAUTO_BUILD_CACHE=str(root / "cache"), SCIAUTO_UI_MODE="open"))
+        self.enterContext(patch.object(local_assets, "HERE", here))
+        self.enterContext(patch.object(local_assets, "OPEN_SHELL_DIR", here / "open_shell"))
+        return here / "open_shell"
+
+    def test_in_place_upgrade_detects_changed_revision_ui_with_identical_metadata(self):
+        source = self.installed_shell() / "workspaces/research-revision.js"
+        asset = "assets/sciauto-open-workspaces-research-revision.js"
+        original = local_assets.build()
+        original_bytes = source.read_bytes()
+        before, after = "确认保存修订稿".encode(), "确认保存更新稿".encode()
+        self.assertIn(before, (original / asset).read_bytes())
+        stamp = source.stat()
+        source.write_bytes(original_bytes.replace(before, after))
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual((source.stat().st_size, source.stat().st_mtime_ns), (stamp.st_size, stamp.st_mtime_ns))
+        upgraded = local_assets.build()
+        self.assertNotEqual(original, upgraded)
+        self.assertIn(after, (upgraded / asset).read_bytes())
+        source.write_bytes(original_bytes)
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        with patch.object(local_assets, "open_shell_files", side_effect=AssertionError("unexpected rollback recompile")):
+            self.assertEqual(original, local_assets.build())
+            (original / asset).write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError,"differs"):
+                local_assets.build()
+
+    def test_incomplete_cache_metadata_is_rebuilt_but_modified_assets_are_rejected(self):
+        self.installed_shell()
+        built = local_assets.build()
+        stamp = built.parent / ".sciauto-open-stamp.json"
+        stamp.write_bytes(b"[]")
+        self.assertEqual(built,local_assets.build())
+        self.assertIn(b'"expected"',stamp.read_bytes())
+        (built / "index.html").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "differs"):
+            local_assets.build()
+
+    def test_generated_files_and_metadata_changes_reuse_the_verified_build(self):
+        shell = self.installed_shell()
+        built = local_assets.build()
+        (shell / "__pycache__").mkdir()
+        (shell / "__pycache__/module.pyc").write_bytes(b"generated")
+        source = shell / "workspaces/research-revision.js"
+        os.utime(source, (1000000000, 1000000000))
+        with patch.object(local_assets, "open_shell_files", side_effect=AssertionError("unexpected recompile")):
+            self.assertEqual(built, local_assets.build())
+
     def test_cache_export_preserves_unc_and_other_namespaces(self):
         export = local_assets.renderer.export_cache_path
         self.assertEqual(r"\\server\share\中文", export(r"\\?\UNC\server\share\中文"))

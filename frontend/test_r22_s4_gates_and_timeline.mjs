@@ -172,7 +172,7 @@ test("R22.S4.FE: Dual-view <60% stop-loss card renders switch-route action and C
         if (action === "context-timeline") {
           return {
             cacheHitPct: 72,
-            chatTimeline: [{ round: 1, inputTokens: 1200, cacheReadTokens: 900, outputTokens: 280 }],
+            chatTimeline: [{ round: 1, requestedModel: "picked", model: "actual", inputTokens: 1200, cacheReadTokens: 900, outputTokens: 280 }],
             events: [{ afterRound: 1, kind: "skill_loaded", detail: "mve-design" }],
             family: { parent: "chat_1", parentTokens: 1480, familyTotalTokens: 1980, children: [{ chat: "sub_1", totalTokens: 500 }] },
           };
@@ -188,6 +188,7 @@ test("R22.S4.FE: Dual-view <60% stop-loss card renders switch-route action and C
   assert.match(sBox.textContent, /1,980|1980/);
   assert.match(sBox.textContent, /skill_loaded: mve-design/);
   assert.match(sBox.textContent, /cache 900/);
+  assert.match(sBox.textContent, /picked → actual/);
 });
 
 test("R22.S6.FE: Early-boot composer input preserves draft across loadProject and renders single-@ mention popover", async () => {
@@ -207,7 +208,7 @@ test("R22.S6.FE: Early-boot composer input preserves draft across loadProject an
           return { id: "proj_default", title: "默认科研工程", role: "owner", chats: [{ id: "chat_init", title: "初始会话" }] };
         }
         if (op === "conversation") {
-          return { id: "chat_init", title: "初始会话", messages: [], goals: [], toolPermissions: { preset: "auto_edit" } };
+          return { project:"proj_default", id: "chat_init", title: "初始会话", messages: [], goals: [], toolPermissions: { preset: "auto_edit" } };
         }
         if (op === "lab-resources" && payload?.op === "r16-mentions") {
           return { items: [{ kind: "skill", value: "literature-review", label: "@skill:literature-review", detail: "内置科研技能" }] };

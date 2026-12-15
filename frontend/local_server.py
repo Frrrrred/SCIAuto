@@ -638,6 +638,7 @@ class WorkbenchHandler(LocalRenderer):
 
 
 _OPTIONAL_FIELDS = {
+    "/local/move-sidebar": {"project": None, "beforeProject": None},
     "/local/tray-wait": {"ack": None},
     "/local/delete-project": {"confirmName": None},
     "/local/ssh-project": {"target": None},

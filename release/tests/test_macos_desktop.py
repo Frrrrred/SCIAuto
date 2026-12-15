@@ -72,6 +72,7 @@ class MacDesktop(unittest.TestCase):
                          "third_party/webview2/WebView2Loader.dll"):
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_bytes(b"test")
+            shutil.copyfile(package_unix.HERE / "local_setup.py", root / "local_setup.py")
             with self.assertRaises(ValueError):
                 package_unix.stage(root, root / "wrong", "amd64")
             dest = root / "Resources"

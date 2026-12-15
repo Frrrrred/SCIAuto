@@ -283,7 +283,7 @@ test("opening a new chat from another workspace is single-flight, preserves work
   let calls=0;
   const pending=Promise.withResolvers();
   root.render(h(OpenWorkbenchApp,{initialSnapshot:{activeProject:{id:"p",chats:[]}},customRequest:async op=>{
-    if(op==="new-chat") return ++calls===1 ? pending.promise : {id:"created"};
+    if(op==="new-chat") return ++calls===1 ? pending.promise : {project:"p",id:"created"};
     return {items:[]};
   }}));
   await click(findButton(box,"技能"));

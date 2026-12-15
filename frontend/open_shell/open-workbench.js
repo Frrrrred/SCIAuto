@@ -8,10 +8,10 @@ import { ProcessMonitorModal } from "./sciauto-process-monitor.js";
 import { TerminalDrawer } from "./sciauto-terminal-drawer.js";
 import * as eventStreamMod from "./sciauto-event-stream.js";
 import { useProjectDownloads } from "./components/project-downloads.js";
-import { bootstrapWindowAuth, rpcRequest, makeIntent, stageAttachments, createScopedRpcClient } from "./api/rpc-client.js";
-import { createWorkbenchLoader } from "./api/workbench-loader.js";
-import { chooseComposerModel, createConversation, changePermissionPreset, dispatchWorkbenchPrompt, openRewind, requiresModelCatalog, readOnlyPrompt, sendModel, supportsModelEffort, saveSessionOptions } from "./api/turn-submit.js";
-import { createCoalescedSseSync } from "./api/sse-sync.js";
+import { bootstrapWindowAuth, rpcRequest, stageAttachments, createScopedRpcClient } from "./api/rpc-client.js";
+import { createWorkbenchLoader, loadInitialSelection, projectActions } from "./api/workbench-loader.js";
+import { chooseComposerModel, createConversation, changePermissionPreset, dispatchWorkbenchPrompt, openRewind, requiresModelCatalog, readOnlyPrompt, sendModel, supportsModelEffort, saveSessionOptions, stopPhase, stopTurn } from "./api/turn-submit.js";
+import { subscribeSession } from "./api/sse-sync.js";
 import { createWorkbenchStore, computeContextBreakdown } from "./store/workbench-store.js";
 import { createDraftStore, draftKey } from "./store/draft-store.js";
 import { PRIMARY_WORKSPACES, RIGHT_TABS, parseRoute, currentRoute, navigateTo, navigateWorkspace } from "./router/spa-router.js";
@@ -23,6 +23,7 @@ import { CommandPaletteModal, runQuickAction } from "./components/command-palett
 import { FIRST_TASK_SAMPLE, IllustratedStarterDeck } from "./components/visual-graphics.js";
 import { TutorialGuideModal, guideActions, useTourSpotlight } from "./components/tutorial-guide.js";
 import { CriticalNodeStrip } from "./gates/critical-node-strip.js";
+import { useSessionGoals, useSessionTools, toolAnswer } from "./gates/plan-and-decision-gate.js";
 import { ConversationWorkspace, ContextInsightPanel, ProjectFilesInspector } from "./workspaces/conversation-workspace.js";
 import { LabWorkflowWorkspace } from "./workspaces/lab-workspace.js";
 import { ManuscriptAndLiteratureWorkspace } from "./workspaces/manuscript-workspace.js";
@@ -39,47 +40,13 @@ import { mountStudioTooltipSystem } from "../ui/studio-primitives.js";
 const React = react(), h = React.createElement;
 const subscribeEvents = eventStreamMod.subscribeEvents || (() => () => {});
 export const SURFACE_TABS = [["/", "对话"], ["/lab", "工作流"], ["/manuscript", "文稿"], ["/settings", "设置"], ["/skills", "技能"], ["/agents", "智能体"], ["/hosts", "主机"], ["/images", "图表"]];
-const isVisibleProject = (p) => p && !p.personal && !String(p.title || "").startsWith(".personal-");
 export { PRIMARY_WORKSPACES, rpcRequest };
 
-export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null }) {
-  const req = customRequest || rpcRequest;
-  const rpcClient = React.useMemo(() => createScopedRpcClient(req), [req]);
-  const store = React.useMemo(
-    () => createWorkbenchStore(initialSnapshot, typeof window !== "undefined" ? currentRoute() : null),
-    [initialSnapshot],
-  );
-  const draftStore = React.useMemo(() => createDraftStore(), []);
-  const delegationDrafts = React.useMemo(() => new Map(), [store]);
-  const state = React.useSyncExternalStore(store.subscribe, store.getSnapshot);
+function useComposerDraft(loader, draftStore, sendingKeys) {
   React.useSyncExternalStore(draftStore.subscribe, draftStore.getSnapshot);
-
-  const [bootstrapDismissed, setBootstrapDismissed] = React.useState({});
-  const [opening, setOpening] = React.useState(!initialSnapshot);
-  const [mentionHits, setMentionHits] = React.useState([]);
   const [attachmentsByChat, setAttachmentsByChat] = React.useState({});
-  const [selection, selectArtifact] = React.useState(null);
-  const { inboxCount } = state;
-  const {
-    theme, themeVer, routeState, projects, activeProject, session, railSnap, attentionQueue, catalog, watermarks,
-    sealedPaths, rightTab, rightWidthPx, leftCollapsed, rightCollapsed, chatFilter, chatSearch, permPreset, homeModel, effortLevel, agentMode, reviewerModel,
-    sideChatOpen, sideChatSeed, sideChatContextFile, procModalOpen, procSummary, cmdPaletteOpen,
-    manuscriptVerified, termOpen, termHeight, tourOpen, tourStep, tourSpotlight,
-  } = state;
-  const triggerSpotlight = useTourSpotlight(store, tourSpotlight, routeState.surface);
-
-  const loader = React.useMemo(() => createWorkbenchLoader(rpcClient, store, draftStore), [rpcClient, store, draftStore]);
-  const curPid = activeProject?.id || "", curCid = session?.id || "";
-  const downloads=useProjectDownloads(curPid,req,null,store,activeProject?.role);
-  const hideDownloads=["/manuscript","/images"].includes(routeState.surface)
-    || (routeState.surface==="/hosts" && routeState.subSection!=="ssh");
-  const {settingsView,fileView} = React.useMemo(() => ({settingsView:createSettingsView(),fileView:{path:""}}),[store,req,curPid]);
   const editorPid = loader.draftProjectId, editorCid = loader.draftChatId;
   const attachmentKey = draftKey(editorPid, editorCid);
-  const views = React.useMemo(()=>({images:{},hosts:{},lab:{},editor:{}}), [store,req,attachmentKey,activeProject?.role]);
-  const sending = state.sendingKeys.includes(attachmentKey);
-  const activeArtifact = selection?.scope === attachmentKey ? selection.item : null;
-  const setActiveArtifact = item => selectArtifact({scope:attachmentKey, item});
   const { files: stagedFiles = [], folder: stagedFolder = null } = attachmentsByChat[attachmentKey] || {};
   function setStagedFiles(update, folder) {
     setAttachmentsByChat((prev) => {
@@ -91,76 +58,45 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
   }
   const draft = draftStore.getDraft(editorPid, editorCid);
   const setDraft = React.useCallback((nextVal) => draftStore.setDraft(editorPid, editorCid, nextVal), [draftStore, editorPid, editorCid]);
-  const liveRef = React.useRef({ pid: curPid, cid: curCid });
-  liveRef.current = { pid: curPid, cid: curCid };
+  return { editorCid, attachmentKey, draft, setDraft, stagedFiles, stagedFolder, setStagedFiles,
+    sending: sendingKeys.includes(attachmentKey) };
+}
 
-  const applyThemeDom = React.useCallback((nextTheme) => {
-    store.patch({ theme: nextTheme });
-    if (typeof document !== "undefined") document.documentElement.classList.toggle("dark", nextTheme === "dark");
-    if (typeof window !== "undefined") window.sciautoDesktop?.setThemeSource?.(nextTheme);
-  }, [store]);
+function useSessionStatus({ session, activeProject, railSnap, routeState }) {
+  const [dismissed, setDismissed] = React.useState({});
+  const key = draftKey(activeProject?.id, session?.id);
+  const dismissBootstrap = () => setDismissed(prev => ({ ...prev, [key]: true }));
+  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  const goals = useSessionGoals(activeProject?.id, session);
+  const inlineWfs = Array.isArray(railSnap?.evolution?.inlineWorkflows) ? railSnap.evolution.inlineWorkflows : [];
+  const {tools:pendingTools,pendingToolsCount} = useSessionTools(activeProject?.id,session);
+  const turnDecision = session?.turnDecision || null;
+  const handoffBoot = session?.handoffBootstrap && !dismissed[key] ? session.handoffBootstrap : null;
+  const livePreview = session?.active && session?.preview ? session.preview : null;
+  const gatedWfCount = inlineWfs.reduce((acc, w) => acc + (Array.isArray(w.gatedNodes) ? w.gatedNodes.length : w.status === "awaiting_human_gate" ? 1 : 0), 0);
+  const staleWfCount = inlineWfs.reduce((acc, w) => acc + (Array.isArray(w.staleNodes) ? w.staleNodes.length : 0), 0);
+  const isPlanReady = session?.options?.mode === "plan" && turnDecision?.kind === "proceed" && !session.active;
+  const recentToolErrors = (Array.isArray(messages.at(-1)?.tools) ? messages.at(-1).tools : []).filter((t) => String(t?.value || t?.result || "").includes('"ok": false') || t?.isError).length;
+  const circuitTripped = Boolean(session?.preview?.circuitBreaker?.tripped || session?.circuitBreaker?.tripped) || recentToolErrors >= 3;
+  const reviewPendingCount = (railSnap?.evolution?.microCandidates?.length || 0) + (railSnap?.memory?.hypothesisProposals?.length || 0);
+  const isHomeEmpty = routeState.surface === "/" && messages.length === 0 && goals.length === 0 && !session?.active && !session?.pendingTurn && !handoffBoot && gatedWfCount === 0 && pendingTools.length === 0 && !turnDecision && !isPlanReady && !circuitTripped;
+  return { messages, goals, pendingTools, pendingToolsCount, turnDecision, handoffBoot, dismissBootstrap, livePreview,
+    gatedWfCount, staleWfCount, isPlanReady, recentToolErrors, circuitTripped, reviewPendingCount, isHomeEmpty };
+}
 
-  const { loadSession, loadRail, loadOverview } = loader;
-  const view = loader.current;
-  const ownsSelection = () => loader.current === view && (!view || loader.matches(curPid, curCid));
-  const canUseCatalog = () => ownsSelection() && Boolean(catalog?.version) && store.getSnapshot().catalog === catalog;
-  const canSendModel = () => !store.getSnapshot().switchingModel && canUseCatalog() && Boolean(sendModel(session, catalog, homeModel));
-  function navigateProject(pid, cid = "", sessionOnly = false) {
-    const path = "/project/" + pid + (cid ? "/chat/" + cid : "");
-    if (initialSnapshot) store.patch({ routeState: { surface: "/", subSection: "", projectId: pid, chatId: cid } });
-    if (navigateTo(path, sessionOnly)) return loader.pending;
-    if (!initialSnapshot) return loader.open(pid, cid, sessionOnly);
-  }
-  function followProject(pid, cid = "") {
-    if (store.getSnapshot().routeState === routeState && ownsSelection()) return navigateProject(pid, cid);
-  }
-  function openWorkflow(projectId,chatId,workflowId) {
-    const target={projectId,chatId,workflowId};
-    if (!initialSnapshot && navigateTo("/lab",true,{sciautoSelection:target})) return;
-    store.patch({routeState:{...parseRoute("/lab"),...target}});
-    if (projectId!==curPid || chatId!==curCid) return loader.open(projectId,chatId,true);
-  }
-
-  React.useEffect(() => {
-    if (!curPid || initialSnapshot) return;
-    let active = true;
-    req("lab-resources", { project: curPid, op: "r18-front", args: { action: "watermarks" } }).then((policy) => {
-      if (active && store.getSnapshot().activeProject?.id === curPid) store.patch({ watermarks: policy, watermarksProject: curPid });
-    }).catch(() => {});
-    loadOverview(curPid);
-    return () => { active = false; };
-  }, [curPid, initialSnapshot, req, store, loadOverview]);
-
+function useWorkbenchStartup({ initialSnapshot, store, req, loader, applyThemeDom, liveRef }) {
+  const [opening, setOpening] = React.useState(!initialSnapshot);
+  const desktopActRef = React.useRef(null);
   React.useEffect(() => {
     if (initialSnapshot) return;
+    setOpening(true);
     let mounted = true;
     applyThemeDom("dark");
-    (async () => {
-      try {
-        const [app, rawList] = await Promise.all([
-          req("appearance", {}).catch(() => ({ theme: "dark", version: null })),
-          req("projects", {}),
-        ]);
-        if (!mounted) return;
-        applyThemeDom(app?.theme === "light" ? "light" : "dark");
-        store.patch({ themeVer: app?.version ?? null });
-        let list = Array.isArray(rawList) ? rawList.filter(isVisibleProject) : [];
-        if (!list.length) {
-          const defProj = await req("ensure-project", {});
-          list = defProj ? [defProj] : [];
-        }
-        if (!mounted) return;
-        store.patch({ projects: list });
-        const cur = store.getSnapshot().routeState;
-        const target = list.find(p => p.id === cur.projectId);
-        const targetPid = target?.id || list[0]?.id;
-        if (targetPid && !loader.current) await loader.open(targetPid, target ? cur.chatId : "");
-      } catch (err) {
+    loadInitialSelection({request:req, store, loader, applyThemeDom, isCurrent:() => mounted})
+      .catch(err => {
         if (mounted) store.patch({ errorBanner: err?.message || "初始化工作台失败" });
-      } finally {
-        if (mounted) setOpening(false);
-      }
-    })();
+      })
+      .finally(() => { if (mounted) setOpening(false); });
 
     const onPop = (ev) => {
       const next = currentRoute();
@@ -168,7 +104,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
       if (next.surface !== "/" && loader.matches(next.projectId, next.chatId)) return;
       if (next.projectId) loader.open(next.projectId, next.chatId, ev?.state?.sessionOnly === true);
     };
-    const onCtxUpdate = () => liveRef.current.pid && loadRail(liveRef.current.pid, liveRef.current.cid), onModelsChanged = () => loader.retryCatalog();
+    const onCtxUpdate = () => liveRef.current.pid && loader.loadRail(liveRef.current.pid, liveRef.current.cid), onModelsChanged = () => loader.retryCatalog();
     const onKey = (e) => {
       if (e.isComposing || e.defaultPrevented) return;
       if (e.ctrlKey && e.key === "`") { e.preventDefault(); store.patch((s) => ({ termOpen: !s.termOpen })); }
@@ -196,33 +132,103 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
         window.removeEventListener("sciauto-desktop-shortcut", onDesktopShortcut);
       }
     };
-  }, []);
+  }, [initialSnapshot,store,req,loader,applyThemeDom]);
+  return { opening, desktopActRef };
+}
+
+export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null }) {
+  const req = customRequest || rpcRequest;
+  const rpcClient = React.useMemo(() => createScopedRpcClient(req), [req]);
+  const store = React.useMemo(
+    () => createWorkbenchStore(initialSnapshot, typeof window !== "undefined" ? currentRoute() : null),
+    [initialSnapshot],
+  );
+  const draftStore = React.useMemo(() => createDraftStore(), []);
+  const delegationDrafts = React.useMemo(() => new Map(), [store]);
+  const state = React.useSyncExternalStore(store.subscribe, store.getSnapshot);
+
+  const [selection, selectArtifact] = React.useState(null);
+  const { inboxCount } = state;
+  const {
+    theme, themeVer, routeState, projects, activeProject, session, railSnap, attentionQueue, catalog, watermarks,
+    sealedPaths, rightTab, rightWidthPx, leftCollapsed, rightCollapsed, chatFilter, chatSearch, permPreset, homeModel, effortLevel, agentMode, reviewerModel,
+    sideChatOpen, sideChatSeed, sideChatContextFile, procModalOpen, procSummary, cmdPaletteOpen,
+    manuscriptVerified, termOpen, termHeight, tourOpen, tourStep, tourSpotlight,
+  } = state;
+  const triggerSpotlight = useTourSpotlight(store, tourSpotlight, routeState.surface);
+
+  const loader = React.useMemo(() => createWorkbenchLoader(rpcClient, store, draftStore), [rpcClient, store, draftStore]);
+  const curPid = activeProject?.id || "", curCid = session?.id || "";
+  const downloads=useProjectDownloads(curPid,req,null,store,activeProject?.role);
+  const hideDownloads=["/manuscript","/images"].includes(routeState.surface)
+    || (routeState.surface==="/hosts" && routeState.subSection!=="ssh");
+  const {settingsView,fileView} = React.useMemo(() => ({settingsView:createSettingsView(),fileView:{path:""}}),[store,req,curPid]);
+  const { editorCid, attachmentKey, draft, setDraft, stagedFiles, stagedFolder, setStagedFiles, sending } =
+    useComposerDraft(loader, draftStore, state.sendingKeys);
+  const views = React.useMemo(()=>({images:{},hosts:{},lab:{},editor:{}}), [store,req,attachmentKey,activeProject?.role]);
+  const stopping = stopPhase(state);
+  const activeArtifact = selection?.scope === attachmentKey ? selection.item : null;
+  const setActiveArtifact = item => selectArtifact({scope:attachmentKey, item});
+  const liveRef = React.useRef({ pid: curPid, cid: curCid });
+  liveRef.current = { pid: curPid, cid: curCid, editing:Boolean(stagedFiles.length || draft || sending) };
+
+  const applyThemeDom = React.useCallback((nextTheme) => {
+    store.patch({ theme: nextTheme });
+    if (typeof document !== "undefined") document.documentElement.classList.toggle("dark", nextTheme === "dark");
+    if (typeof window !== "undefined") window.sciautoDesktop?.setThemeSource?.(nextTheme);
+  }, [store]);
+
+  const { loadSession, loadRail, loadOverview, current: view } = loader;
+  const ownsSelection = () => loader.current === view && (!view || loader.matches(curPid, curCid));
+  const canUseCatalog = () => ownsSelection() && Boolean(catalog?.version) && store.getSnapshot().catalog === catalog;
+  const canSendModel = () => !store.getSnapshot().switchingModel && canUseCatalog() && Boolean(sendModel(session, catalog, homeModel));
+  function navigateProject(pid, cid = "", sessionOnly = false) {
+    if (sessionOnly && state.compact) store.patch({leftCollapsed:true,rightCollapsed:true});
+    const path = "/project/" + pid + (cid ? "/chat/" + cid : "");
+    if (initialSnapshot) store.patch({ routeState: { surface: "/", subSection: "", projectId: pid, chatId: cid } });
+    if (navigateTo(path, sessionOnly)) return loader.pending;
+    if (!initialSnapshot) return loader.open(pid, cid, sessionOnly);
+  }
+  function followProject(pid, cid = "") {
+    if (store.getSnapshot().routeState === routeState && ownsSelection()) return navigateProject(pid, cid);
+  }
+  async function followBranch(create) {
+    if (!writable || !curCid || !ownsSelection()) return;
+    try { await followProject(curPid, await create()); }
+    catch (err) {
+      if (ownsSelection() && store.getSnapshot().routeState === routeState)
+        store.patch({ errorBanner:err?.message || "会话操作未确认，请刷新后核对。" });
+    }
+  }
+  function openWorkflow(projectId,chatId,workflowId) {
+    const target={projectId,chatId,workflowId};
+    if (!initialSnapshot && navigateTo("/lab",true,{sciautoSelection:target})) return;
+    store.patch({routeState:{...parseRoute("/lab"),...target}});
+    if (projectId!==curPid || chatId!==curCid) return loader.open(projectId,chatId,true);
+  }
+
+  React.useEffect(() => {
+    if (!curPid || initialSnapshot) return;
+    let active = true;
+    req("lab-resources", { project: curPid, op: "r18-front", args: { action: "watermarks" } }).then((policy) => {
+      if (active && store.getSnapshot().activeProject?.id === curPid) store.patch({ watermarks: policy, watermarksProject: curPid });
+    }).catch(() => {});
+    loadOverview(curPid);
+    return () => { active = false; };
+  }, [curPid, initialSnapshot, req, store, loadOverview]);
+
+  const { opening, desktopActRef } = useWorkbenchStartup({initialSnapshot,store,req,loader,applyThemeDom,liveRef});
 
   React.useEffect(() => {
     if (initialSnapshot || !curPid) return;
-    const coalescer = createCoalescedSseSync(({ events, topics }) => {
-      if (!loader.matches(curPid, curCid)) return;
-      const handoffEv = events.find((ev) => (ev?.topic === "handoff" || ev?.topic === "session-handoff") && (!ev.chat || ev.chat === curCid));
-      const nextCid = handoffEv?.payload?.targetChat || handoffEv?.payload?.nextChatId;
-      if (handoffEv && nextCid) return navigateProject(curPid, nextCid);
-      if (topics.size === 1 && topics.has("rail") && events.every(ev => ev.chat)) return loadRail(curPid, curCid);
-      if (!curCid) return loader.open(curPid);
-      return Promise.all([loadOverview(curPid), loadSession(curPid, curCid)]);
+    return subscribeSession({ project:curPid, chat:curCid, loader, subscribe:subscribeEvents, navigateProject,
+      followSource() {
+        const current = store.getSnapshot();
+        if (current.routeState.surface !== "/" || liveRef.current.editing || draftStore.getDraft(curPid,curCid)) return null;
+        return current.session;
+      },
     });
-    const unsub = subscribeEvents({ project: curPid, chat: curCid }, (ev) => coalescer.push(ev));
-    return () => { coalescer.dispose(); unsub?.(); };
-  }, [curPid, curCid]);
-
-  React.useEffect(() => {
-    if (initialSnapshot || !curPid) return;
-    const m = draft.match(/(?:^|\s)@([a-zA-Z0-9_./:-]{0,32})$/);
-    if (!m) { if (mentionHits.length) setMentionHits([]); return; }
-    const [scopePrefix, subQuery] = m[1].includes(":") ? m[1].split(":", 2) : ["", m[1]];
-    rpcClient.scopedRequest("mentions", "lab-resources", { project: curPid, op: "r16-mentions", args: { chat: curCid, scope: scopePrefix || null, query: subQuery, limit: 8 } })
-      .then(({ stale, data }) => !stale && setMentionHits(Array.isArray(data?.items) ? data.items : []))
-      .catch(() => setMentionHits([]));
-    return () => rpcClient.abortScope("mentions");
-  }, [draft, curPid, curCid]);
+  }, [curPid, curCid, loader]);
 
   async function stageFileBatch(fileList = []) {
     if (!curPid || !fileList.length || !writable) return;
@@ -231,17 +237,9 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
     if (uploaded.length) setStagedFiles((prev) => [...prev, ...uploaded]);
   }
 
-  async function refreshProjectList(nextPid = curPid, nextCid = curCid) {
-    const rawList = await req("projects", {});
-    const list = Array.isArray(rawList) ? rawList.filter(isVisibleProject) : [];
-    store.patch({ projects: list });
-    const targetPid = list.some((p) => p.id === nextPid) ? nextPid : list[0]?.id || "";
-    if (targetPid) await loader.open(targetPid, nextCid);
-  }
-
   async function handleSubmitPrompt(overrideText = null, decisionPayload = null) {
     const raw = (overrideText !== null ? overrideText : draft).trim();
-    if (!raw || !curPid || store.getSnapshot().switchingModel || !ownsSelection() || (!writable && !readOnlyPrompt(raw))) return;
+    if (!raw || !curPid || store.getSnapshot().switchingModel || stopPhase(store.getSnapshot()) || !ownsSelection() || (!writable && !readOnlyPrompt(raw))) return;
     if (requiresModelCatalog(raw, session, decisionPayload) && !canSendModel()) return;
     await dispatchWorkbenchPrompt({
       rawText: raw, overrideText, decisionPayload, curPid, curCid, activeProject, session, catalog,
@@ -259,23 +257,9 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
   const softPct = activePolicy?.softWatermarkPct ?? null, hardPct = activePolicy?.hardWatermarkPct ?? null;
   const writable = activeProject?.role !== "reader" && ownsSelection();
   const chats = Array.isArray(activeProject?.chats) ? activeProject.chats : [];
-  const filteredChats = chats.filter((c) => (chatFilter !== "attention" || c.active || c.unread) && String(c.title || "未命名会话").toLowerCase().includes(chatSearch.trim().toLowerCase()));
-  const messages = Array.isArray(session?.messages) ? session.messages : [];
-  const goals = Array.isArray(session?.goals) ? session.goals : [];
-  const inlineWfs = Array.isArray(railSnap?.evolution?.inlineWorkflows) ? railSnap.evolution.inlineWorkflows : [];
-  const pendingTools = Array.isArray(session?.toolPermissions?.pending) ? session.toolPermissions.pending : [];
-  const turnDecision = session?.turnDecision || null;
-  const handoffBoot = session?.handoffBootstrap && !bootstrapDismissed[curCid] ? session.handoffBootstrap : null;
-  const livePreview = session?.active && session?.preview ? session.preview : null;
-  const gatedWfCount = inlineWfs.reduce((acc, w) => acc + (Array.isArray(w.gatedNodes) ? w.gatedNodes.length : w.status === "awaiting_human_gate" ? 1 : 0), 0);
-  const staleWfCount = inlineWfs.reduce((acc, w) => acc + (Array.isArray(w.staleNodes) ? w.staleNodes.length : 0), 0);
-  const isPlanReady = session?.options?.mode === "plan" && turnDecision?.kind === "proceed" && !session.active;
-  const recentToolErrors = (Array.isArray(messages.at(-1)?.tools) ? messages.at(-1).tools : []).filter((t) => String(t?.value || t?.result || "").includes('"ok": false') || t?.isError).length;
-  const circuitTripped = Boolean(session?.preview?.circuitBreaker?.tripped || session?.circuitBreaker?.tripped) || recentToolErrors >= 3;
-  const reviewPendingCount = (railSnap?.evolution?.microCandidates?.length || 0) + (railSnap?.memory?.hypothesisProposals?.length || 0);
-  const isHomeEmpty = routeState.surface === "/" && messages.length === 0 && goals.length === 0 && !livePreview && !handoffBoot && gatedWfCount === 0 && pendingTools.length === 0 && !turnDecision && !isPlanReady && !circuitTripped;
+  const { messages, goals, pendingTools, pendingToolsCount, turnDecision, handoffBoot, dismissBootstrap, livePreview,
+    gatedWfCount, staleWfCount, isPlanReady, recentToolErrors, circuitTripped, reviewPendingCount, isHomeEmpty } = useSessionStatus(state);
 
-  const desktopActRef = React.useRef(null);
   const jumpSurface = (path, subSection = "") => {
     // Focusing the visible composer must not restart a pending conversation read.
     if (state.compact) store.patch({leftCollapsed:true,rightCollapsed:true});
@@ -330,7 +314,8 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
     { "data-open-workbench": "true", "data-left-collapsed": String(leftCollapsed), "data-right-collapsed": String(rightCollapsed), "data-wide-split": String(isWideSplit), className: "sciauto-open-shell", style: { "--right-dock-w": `${effectiveRightWidthPx}px` } },
     h(DrawerBackdrop,{store}),
     h(LeftNavigationRail, {
-      theme, routeSurface: routeState.surface, routeSubSection: routeState.subSection, projects, activeProject, curPid, curCid, filteredChats, chatFilter, chatSearch, writable, request: req, inboxCount,
+      theme, routeSurface: routeState.surface, routeSubSection: routeState.subSection, projects, activeProject, curPid, curCid, chatFilter, chatSearch, writable, request: req, inboxCount,
+      ...projectActions({ request: req, store, loader, ownsSelection, navigateProject, curPid, curCid }),
       onToggleTheme: async () => {
         const next = theme === "dark" ? "light" : "dark";
         applyThemeDom(next);
@@ -339,35 +324,33 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
       },
       onOpenCommandPalette: () => store.patch({ cmdPaletteOpen: true, tourOpen: false }),
       onSelectWorkspace: (path) => jumpSurface(path),
-      onCreateProject: async (title) => { const created = await req("create", { name: title }); await refreshProjectList(created.id, ""); },
-      onCloneProject: async (title) => { const cloned = await req("clone-project", { project: curPid, title }); await refreshProjectList(cloned?.id || curPid, ""); store.patch({ noticeBanner: { tone: "ok", text: `已复制项目「${title}」` } }); },
-      onDeleteProject: async (confirmName) => { await req("delete-project", { project: curPid, confirmName }); await refreshProjectList("", ""); store.patch({ noticeBanner: { tone: "ok", text: `已删除项目「${confirmName}」` } }); },
-      onOpenProjectFolder: (pid) => req("host-open", { project: pid }).catch((err) => store.patch({ errorBanner: err?.message || "打开目录失败" })),
       onSelectProject: (pid) => navigateProject(pid),
       onSetChatFilter: (id) => store.patch({ chatFilter: id }),
       onSetChatSearch: (val) => store.patch({ chatSearch: val }),
       onNewChat: handleNewChat,
       onSelectChat: (cid) => navigateProject(curPid, cid, true),
-      onMutateChats: async (deletedCid = "") => { await loader.open(curPid, deletedCid && deletedCid === curCid ? "" : curCid); },
-      onMutateProjects: () => refreshProjectList(curPid, curCid),
-      onForkChat: async (cid) => { const branch = await req("fork-chat", { project: curPid, chat: cid, intent: makeIntent() }); if (branch?.id) await followProject(branch.project || curPid, branch.id); },
+      onForkChat: async cid => {
+        if (!ownsSelection() || !writable) return;
+        await followProject(curPid, await rpcClient.fork(curPid, cid));
+      },
     }),
     h(
       "main",
       { "data-empty-stage": String(isHomeEmpty), className: "sciauto-open-center-stage" },
       h(TopResearchHeader, {
+        key: curPid, curPid,
         projectTitle: activeProject?.title, sessionTitle: session?.title, chats, curCid, writable, composerMounted: routeState.surface === "/", catalog, utilPct, softPct, hardPct, leftCollapsed, rightCollapsed, sideChatOpen, procSummary,
         criticalNodeSlot: h(CriticalNodeStrip, {
-          isPlanReady, turnDecision, pendingToolsCount: pendingTools.length, gatedWfCount, staleWfCount, sealedCount: sealedPaths.length, reviewPendingCount, circuitTripped, manuscriptVerified, attentionQueue,
-          onSelectPlan: () => { jumpSurface("/"); if (!isPlanReady && !turnDecision && !pendingTools.length) setDraft((d) => (d.startsWith("/plan") ? d : `/plan ${d}`)); },
+          isPlanReady, turnDecision, pendingToolsCount, gatedWfCount, staleWfCount, sealedCount: sealedPaths.length, reviewPendingCount, circuitTripped, manuscriptVerified, attentionQueue,
+          onSelectPlan: () => { jumpSurface("/"); if (!isPlanReady && !turnDecision && !pendingToolsCount) setDraft((d) => (d.startsWith("/plan") ? d : `/plan ${d}`)); },
           onSelectLab: () => jumpSurface("/lab"),
           onSelectMemory: () => openRightDock("memory"),
           onSelectManuscript: () => jumpSurface("/manuscript"),
         }),
         onToggleLeft: () => store.patch({ leftCollapsed: !leftCollapsed }),
         onToggleRight: () => store.patch({ rightCollapsed: !rightCollapsed, ...(rightCollapsed && isWideSplit && isNarrowWin() ? { leftCollapsed: true } : {}) }),
-        onSelectChat: (cid) => { jumpSurface("/"); navigateProject(curPid, cid, true); },
-        onCloseAllTabs: () => { jumpSurface("/"); if (curPid) navigateProject(curPid, "", true); },
+        onSelectChat: (cid) => navigateProject(curPid, cid, true),
+        onCloseAllTabs: () => curPid ? navigateProject(curPid, "", true) : jumpSurface("/"),
         onNewChat: handleNewChat,
         onRetryCatalog: () => loader.current === view && loader.retryCatalog(),
         onOpenContext: () => store.patch({ rightCollapsed: false, rightTab: "context" }),
@@ -376,15 +359,13 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
         onOpenProcessMonitor: () => store.patch({ procModalOpen: true }),
         onOpenTour: guide.open,
       }),
-      h(WorkbenchNotices, {store, request:req, draftStore, sending, loadSession,
+      h(WorkbenchNotices, {store, request:req, draftStore, sending, loadSession, stopping,
         storageView:opening || initialSnapshot ? null : settingsView.environment, jumpSurface,
-        onOpenChat:cid => { jumpSurface("/"); navigateProject(curPid,cid,true); }}),
+        onOpenChat:cid => navigateProject(curPid, cid, true) }),
       softPct !== null && utilPct !== null && utilization >= softPct / 100 && h("div", { "data-handoff-banner": "true", className: "flex flex-wrap items-center justify-between gap-2 border-b bg-muted px-4 py-2 text-xs" },
         h("span", { className: "font-medium text-foreground" }, `上下文已用 ${utilPct}%${hardPct !== null && utilization >= hardPct / 100 ? `（已达 ${hardPct}%）` : ""} · 可使用 Process.md 将当前任务交接到新窗口。`),
-        curCid && h(Button, { size: "sm", variant: "default", disabled: !writable, onClick: async () => {
-          try { await followProject(curPid, await rpcClient.handoff(curPid, curCid)); }
-          catch (err) { store.patch({ errorBanner: err?.message || "切换窗口失败" }); }
-        } }, "携带 Process.md 新窗口继续"),
+        curCid && h(Button, { size: "sm", variant: "default", disabled: !writable,
+          onClick: () => followBranch(() => rpcClient.handoff(curPid, curCid)) }, "携带 Process.md 新窗口继续"),
       ),
       h("div", { "data-workspace-surface": routeState.surface, "data-tour-spotlight": ["lab", "vault", "manuscript"].includes(tourSpotlight) ? "true" : undefined, className: "sciauto-stream-scroll" },
         h(ManuscriptAndLiteratureWorkspace, { downloads, environmentView:settingsView.environment, onManageEnvironment:task.open("manuscript"), key: "manuscript:"+attachmentKey, active: routeState.surface === "/manuscript", initialSubSection: routeState.subSection || "", project: activeProject, session, tourSpotlight, request: req, writable, onInsertPrompt: jumpWithPrompt, onManuscriptGatePass: (passed) => store.patch({ manuscriptVerified: Boolean(passed) }), onMutated: () => loadRail(curPid, curCid) }),
@@ -392,7 +373,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
           ? h(MissionAutomationsWorkspace, {
               key: curPid, project: activeProject, projects, initialSection: routeState.subSection || "all", request: req,
               onSummaryChange: (sum) => ownsSelection() && store.patch({ inboxCount: Number(sum?.inboxCount) || 0 }),
-              onOpenSession: (pid, cid) => { jumpSurface("/"); navigateProject(pid, cid, Boolean(cid)); },
+              onOpenSession: (pid, cid) => navigateProject(pid, cid, true),
               onOpenWorkflow: openWorkflow,
             })
           : routeState.surface === "/images"
@@ -405,18 +386,18 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
               : routeState.surface === "/skills"
                 ? h(SkillsDirectoryWorkspace, { project: activeProject, writable, request: req, onInsertSkill: jumpWithPrompt, onManageImports:()=>jumpSurface("/settings/discover") })
                 : routeState.surface === "/lab"
-                  ? h(LabWorkflowWorkspace, { target:routeState, unavailable:catalog?.error, view:views.lab, key: attachmentKey, project: activeProject, session, goals, tourSpotlight, request: req, writable, onInsertPrompt: jumpWithPrompt, onVaultChanged: (paths) => store.patch({ sealedPaths: paths }), onRefreshSession: () => curCid && loadSession(curPid, curCid) })
+                  ? h(LabWorkflowWorkspace, { downloads, target:routeState, unavailable:catalog?.error, view:views.lab, key: attachmentKey, project: activeProject, session, goals, tourSpotlight, request: req, writable, onInsertPrompt: jumpWithPrompt, onVaultChanged: (paths) => store.patch({ sealedPaths: paths }), onRefreshSession: () => curCid && loadSession(curPid, curCid) })
                   : routeState.surface === "/manuscript" ? null
                     : routeState.surface === "/settings"
                       ? h(CapabilitiesAndSettingsWorkspace, { taskReturn:task.back, key: "ws-settings", settingsView, resolvingProject:opening && !curPid, modelActions, initialSection: routeState.subSection || "rules", project: activeProject, session, railSnap, watermarks: projectPolicy, request: req, writable, onInsertSkill: jumpWithPrompt, onWatermarksChanged: (wm) => { if (store.getSnapshot().activeProject?.id === curPid) store.patch({ watermarks: wm, watermarksProject: curPid }); }, onMutated: () => loadRail(curPid, curCid), onNavigateSurface: (path) => jumpSurface(path) })
                       : h(ConversationWorkspace, {
-                          activeProject, session, goals, gatedWfCount, handoffBoot, pendingTools, turnDecision, isPlanReady, recentToolErrors, writable, sending, modelSubmitBlocked: !writable || !canSendModel(), hideStarterDeck: true, theme, planSteps: railSnap?.plan?.steps || [], request: req,
-                          onSetDraft: setDraft, onDismissBootstrap: (cid) => setBootstrapDismissed((p) => ({ ...p, [cid]: true })), onSubmitPrompt: handleSubmitPrompt,
+                          downloads, activeProject, session, goals, gatedWfCount, handoffBoot, pendingTools, turnDecision, isPlanReady, recentToolErrors, writable, sending, modelSubmitBlocked: !writable || !canSendModel(), hideStarterDeck: true, theme, planSteps: railSnap?.plan?.steps || [], request: req,
+                          onSetDraft: setDraft, onDismissBootstrap: dismissBootstrap, onSubmitPrompt: handleSubmitPrompt,
                           onEditResend: (_turn, nextText) => handleSubmitPrompt(nextText),
                           onRegenerateTurn: (_turn, prevPrompt) => prevPrompt && handleSubmitPrompt(prevPrompt),
                           onRewindTurn: turn => openRewind({ store, curPid, curCid }, turn),
-                          onForkTurn: async (turnId) => { const branch = await req("fork-turn", { project: curPid, chat: curCid, intent: makeIntent(), turn: turnId }); if (branch?.id) await followProject(branch.project, branch.id); },
-                          onAnswerTool: async (item, mode) => { await req("answer-tool", { project: curPid, chat: curCid, requestId: item.id, decision: mode, revision: item.revision || 1 }); await loadSession(curPid, curCid); },
+                          onForkTurn: turn => followBranch(() => rpcClient.fork(curPid,curCid,turn)),
+                          onAnswerTool: writable ? toolAnswer({store,request:req,ownsSelection,loadSession,project:curPid,chat:curCid}) : null,
                           onRefreshSession: () => curCid && loadSession(curPid, curCid),
                           onApprovePlan: (extraNote, decision) => isPlanReady && decision?.kind === "proceed" &&
                             handleSubmitPrompt(`批准上述研究方案${extraNote ? `（补充约束：${extraNote}）` : ""}，请按阶段顺序执行并汇报核验结果。`, decision),
@@ -424,11 +405,12 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
                           onOpenArtifact: (art) => { setActiveArtifact(allSessionArtifacts.find((a) => a.id === art?.id) || art); openRightDock("artifact"); },
                         }),
       ),
-      routeState.surface === "/" && h(ResearchComposerDock, { // mentionHits -> [data-mention-popover]
+      routeState.surface === "/" && h(ResearchComposerDock, { // Scope [data-mention-popover] to the verified selection.
         showSetup: isHomeEmpty && !!curPid && !!catalog && writable,
-        submitBlocked: Boolean(state.switchingModel) || (requiresModelCatalog(draft, session) && !canSendModel()),
+        submitBlocked: Boolean(stopping || state.switchingModel) || (requiresModelCatalog(draft, session) && !canSendModel()),
         switchingModel: Boolean(state.switchingModel),
-        draft, stagedFiles, mentionHits, mentionPopoverSlot: null, contextBreakdown, permPreset,
+        draft, stagedFiles, contextBreakdown, permPreset,
+        mentionOwner: view, mentionClient: !initialSnapshot && view?.verified && ownsSelection() ? rpcClient : null,
         effortLevel: session?.options?.effort || effortLevel,
         agentMode: session?.options?.mode === "plan" ? "plan" : agentMode,
         reviewerModel,
@@ -451,7 +433,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
         onOpenConnectors: () => jumpSurface("/settings/connectors"),
         onManageModels: () => jumpSurface("/settings/models"),
         onOpenInstructions: () => jumpSurface("/settings/rules"),
-        onStopTurn: () => req("stop-turn", { project: curPid, chat: curCid, job: session.stopId }).then(() => loadSession(curPid, curCid)),
+        stopping, onStopTurn: () => stopTurn({store,req,ownsSelection,writable,session,curPid,curCid,loadSession}),
         onSubmitPrompt: () => handleSubmitPrompt(),
       }),
       isHomeEmpty && h(IllustratedStarterDeck, {

@@ -220,16 +220,22 @@ def _sync_sticky_set(chat_key: str) -> None:
     _SESSION_STICKY_PACKS[chat_key] = set(ttl_map.keys())
 
 
-def _tool_to_pack_map() -> dict[str, str]:
-    mapping: dict[str, str] = {}
+def _used_packs(used_tools, mounted):
+    """Only mounted packs can renew their TTL. Do not load a catalog for a text-only turn."""
+    used = set(map(str, used_tools or ()))
+    if not used:
+        return set()
+    matched = set()
     for pack in OPTIONAL_PACKS:
         pid = pack["id"]
+        if pid not in mounted:
+            continue
         for mod_name in pack["modules"]:
             mod = _try_import(mod_name)
-            if mod is not None:
-                for s in getattr(mod, "SCHEMAS", ()):
-                    mapping[s["name"]] = pid
-    return mapping
+            if any(s["name"] in used for s in getattr(mod, "SCHEMAS", ())):
+                matched.add(pid)
+                break
+    return matched
 
 
 def activate_session_packs(
@@ -309,13 +315,11 @@ def advance_session_pack_window(
     now_ts = time.time()
     last_ts = _SESSION_LAST_TOUCH_TS.get(ckey, now_ts)
     base_map = _SESSION_PACK_BASE_TTL.setdefault(ckey, {})
-    t2p = _tool_to_pack_map()
-    used_packs = {t2p[str(t)] for t in (used_tools or ()) if str(t) in t2p}
-    for pid in used_packs:
-        if pid in ttl_map:
-            ttl_map[pid] = int(base_map.get(pid) or default_ttl)
+    used_packs = _used_packs(used_tools, ttl_map)
     # Prompt-Cache protection (`TokenEconomizer` quiet window): do not evict tool schemas mid-session while cache is warm!
     if respect_cache_window and (now_ts - last_ts) < CACHE_QUIET_SECONDS:
+        for pid in used_packs:
+            ttl_map[pid] = int(base_map.get(pid) or default_ttl)
         _SESSION_LAST_TOUCH_TS[ckey] = now_ts
         _save_persisted_pack_state(workspace_path, primary, ttl_map, now_ts)
         return {"activePacks": sorted(ttl_map.keys()), "evictedPacks": [], "cacheProtected": True}
@@ -367,16 +371,23 @@ def _try_import(mod_name):
         return None
 
 
-def iter_loaded_optional_modules():
+def _optional_modules(pack_ids=None):
     seen = set()
     for pack in OPTIONAL_PACKS:
+        if pack_ids is not None and pack["id"] not in pack_ids:
+            continue
         for mod_name in pack["modules"]:
             if mod_name in seen:
                 continue
             seen.add(mod_name)
             mod = _try_import(mod_name)
             if mod is not None:
-                yield mod
+                yield mod_name, mod
+
+
+def iter_loaded_optional_modules():
+    for _, mod in _optional_modules():
+        yield mod
 
 
 def load_mcp_bridge():
@@ -386,12 +397,14 @@ def load_mcp_bridge():
 def ensure_all_registered():
     from . import skill_router, tool_permissions
     if not hasattr(tool_permissions, "TOOLS"):
-        return
+        return {}
     tool_permissions.TOOLS[ACTIVATE_TOOL_NAME] = ACTIVATE_TOOL_LABEL
     tool_permissions.TOOLS[skill_router.ACTIVATE_SKILL_NAME] = skill_router.ACTIVATE_SKILL_LABEL
     tool_permissions.TOOLS[skill_router.FIND_TOOLS_NAME] = skill_router.FIND_TOOLS_LABEL
     tool_permissions.TOOLS[skill_router.CALL_TOOL_NAME] = skill_router.CALL_TOOL_LABEL
-    for mod in iter_loaded_optional_modules():
+    modules = {}
+    for name, mod in _optional_modules():
+        modules[name] = mod
         labels = getattr(mod, "LABELS", None)
         if isinstance(labels, dict):
             tool_permissions.TOOLS.update(labels)
@@ -401,6 +414,7 @@ def ensure_all_registered():
             tool_permissions.TOOLS.update(bridge.registered_labels())
         except Exception as _exc:
             logging.getLogger(__name__).debug("optional bridge label registration skipped: %s", _exc)
+    return modules
 
 
 def _pack_terms(pack) -> tuple[str, ...]:
@@ -445,10 +459,14 @@ def build_toolpack_catalog() -> str:
 
 
 def select_pack_ids(*, prompt="", files=(), options=None):
-    opts = options or {}
+    return _selection(prompt, files, options or {})[0]
+
+
+def _selection(prompt, files, opts):
+    """Share one pass over attachment names and the prompt between packs and core tools."""
     explicit = opts.get("toolpacks")
     if explicit == "all" or explicit == ["all"]:
-        return [p["id"] for p in OPTIONAL_PACKS]
+        return [p["id"] for p in OPTIONAL_PACKS], True, "", set()
     selected = set(explicit) if isinstance(explicit, (list, tuple, set)) else set()
     chat_key = str(opts.get("chatId") or "").strip()
     if chat_key:
@@ -468,76 +486,91 @@ def select_pack_ids(*, prompt="", files=(), options=None):
     for pack in OPTIONAL_PACKS:
         if exts.intersection(pack["extensions"]) or (low_prompt and any(term in low_prompt for term in _pack_terms(pack))):
             selected.add(pack["id"])
-    return [p["id"] for p in OPTIONAL_PACKS if p["id"] in selected]
+    return [p["id"] for p in OPTIONAL_PACKS if p["id"] in selected], False, low_prompt, exts
 
 
 def offered_tools(*, prompt="", files=(), options=None, connector=None, extra_schemas=()):
-    from . import agent_tools
-    from . import process_monitor
-    if process_monitor.project_safe_mode((options or {}).get("workspacePath")):
-        from .tool_permissions import READ_ONLY_SAFE_TOOLS
-        return [s for s in agent_tools.SCHEMAS if s["name"] in READ_ONLY_SAFE_TOOLS]
-    agent_tools.ensure_registered()
-    ensure_all_registered()
-    tools = list(extra_schemas)
-    existing = {t["name"] for t in tools}
-    active_ids = set(select_pack_ids(prompt=prompt, files=files, options=options))
-    opts_dict = options or {}
-    mount_all = opts_dict.get("toolpacks") == "all" or opts_dict.get("toolpacks") == ["all"]
-    cache_stable = bool(opts_dict.get("cacheStable", False))
-    low_p = "" if cache_stable else str(prompt or "").casefold()
-    exts = {Path(str(f.get("name", "") if isinstance(f, dict) else f)).suffix.lower() for f in (files or ())}
+    tools, _ = assemble_tools(prompt=prompt, files=files, options=options, connector=connector,
+                              extra_schemas=extra_schemas)
+    return tools
+
+
+def _deferred_core(mount_all, low_p, exts, opts_dict):
     deferred_core = set()
     if not mount_all:
         # Keep `sciauto_dag_workflow` always mounted in the 20-tool core; defer `sciauto_run_r` unless R files/keywords are present!
         if ".r" not in exts and ".rmd" not in exts and not any(k in low_p for k in ("r语言", "rscript", "renv", "ggplot", "bioconductor")):
             deferred_core.add("sciauto_run_r")
-        if not files and not any(k in low_p for k in ("chunk", "attachment", "附件", "日志分块")):
+        if not exts and not any(k in low_p for k in ("chunk", "attachment", "附件", "日志分块")):
             deferred_core.add("sciauto_search_attachment_chunks")
         if not opts_dict.get("contract") and not any(k in low_p for k in ("harness", "驾驭", "契约", "人审门")):
             deferred_core.add("sciauto_harness_manage")
         if not any(k in low_p for k in ("parallel", "并行", "多智能体", "多agent", "subagent", "专家组")):
             deferred_core.add("sciauto_delegate_parallel")
-    for s in agent_tools.SCHEMAS:
-        if s["name"] in deferred_core:
-            continue
-        if s["name"] not in existing:
-            existing.add(s["name"])
-            tools.append(s)
+    return deferred_core
+
+
+def _core_schemas(modules, deferred):
+    from . import agent_tools, skill_router
+    yield from (s for s in agent_tools.SCHEMAS if s["name"] not in deferred)
     dag_schema = getattr(agent_tools, "DAG_WORKFLOW_SCHEMA", None)
-    if isinstance(dag_schema, dict) and dag_schema.get("name") and dag_schema["name"] not in existing:
-        existing.add(dag_schema["name"])
-        tools.append(dag_schema)
-    if ACTIVATE_TOOL_NAME not in existing:
-        existing.add(ACTIVATE_TOOL_NAME)
-        tools.append(ACTIVATE_TOOL_SCHEMA)
-    from . import skill_router
-    for router_schema in (
-        skill_router.ACTIVATE_SKILL_SCHEMA,
-        skill_router.FIND_TOOLS_SCHEMA,
-        skill_router.CALL_TOOL_SCHEMA,
-    ):
-        if router_schema["name"] not in existing:
-            existing.add(router_schema["name"])
-            tools.append(router_schema)
-    mem_mod = _try_import("workbench.ub_quality_and_memory")
-    if mem_mod is not None:
-        for s in getattr(mem_mod, "SCHEMAS", ()):
-            if s["name"] in ("sciauto_memory_store", "sciauto_memory_recall") and s["name"] not in existing:
-                existing.add(s["name"])
-                tools.append(s)
+    if isinstance(dag_schema, dict) and dag_schema.get("name"):
+        yield dag_schema
+    yield ACTIVATE_TOOL_SCHEMA
+    yield skill_router.ACTIVATE_SKILL_SCHEMA
+    yield skill_router.FIND_TOOLS_SCHEMA
+    yield skill_router.CALL_TOOL_SCHEMA
+    mem_mod = modules.get("workbench.ub_quality_and_memory")
+    for schema in getattr(mem_mod, "SCHEMAS", ()):
+        if schema["name"] in ("sciauto_memory_store", "sciauto_memory_recall"):
+            yield schema
+
+
+def _pack_schemas(modules, active_ids):
     for pack in OPTIONAL_PACKS:
         if pack["id"] not in active_ids:
             continue
         for mod_name in pack["modules"]:
-            mod = _try_import(mod_name)
-            if mod is None:
-                continue
-            for s in getattr(mod, "SCHEMAS", ()):
-                if s["name"] not in existing:
-                    existing.add(s["name"])
-                    tools.append(s)
+            yield from getattr(modules.get(mod_name), "SCHEMAS", ())
 
+
+def _local_menu(modules, prompt, files, options, extra_schemas):
+    tools = list(extra_schemas)
+    existing = {t["name"] for t in tools}
+    def add(schemas):
+        for schema in schemas:
+            if schema["name"] not in existing:
+                existing.add(schema["name"])
+                tools.append(schema)
+
+    selected, mount_all, low_p, exts = _selection(prompt, files, options or {})
+    add(_core_schemas(modules, _deferred_core(mount_all, low_p, exts, options or {})))
+    base_count = len(tools)
+    add(_pack_schemas(modules, set(selected)))
+    return tools, existing, base_count
+
+
+def additional_pack_schemas(packs):
+    """Increment over a fresh cache-stable research menu, without project state or connectors."""
+    if not packs:
+        return ()
+    from . import process_monitor
+    if process_monitor.project_safe_mode(None):
+        return ()
+    from . import interactive_controls
+    modules = dict(_optional_modules(set(packs) | {"ub_quality_memory"}))
+    tools, _, start = _local_menu(modules, "", (), {"toolpacks":packs}, [interactive_controls.ASK_QUESTION_SCHEMA])
+    return tuple(tools[start:])
+
+
+def assemble_tools(*, prompt="", files=(), options=None, connector=None, extra_schemas=()):
+    """Return the menu and its local modules for this assembly only. Never cache connectors or results."""
+    from . import agent_tools, process_monitor
+    if process_monitor.project_safe_mode((options or {}).get("workspacePath")):
+        from .tool_permissions import READ_ONLY_SAFE_TOOLS
+        return [s for s in agent_tools.SCHEMAS if s["name"] in READ_ONLY_SAFE_TOOLS], {}
+    modules = agent_tools.ensure_registered()  # Includes optional packs and bridge labels.
+    tools, existing, _ = _local_menu(modules, prompt, files, options, extra_schemas)
     if connector:
         bridge = load_mcp_bridge()
         if bridge is not None and hasattr(bridge, "offered_mcp_schemas"):
@@ -555,12 +588,13 @@ def offered_tools(*, prompt="", files=(), options=None, connector=None, extra_sc
                     raise
         elif isinstance(connector, ProjectConnector):
             raise ValueError("当前工程的 MCP 桥接模块不可用")
-    return tools
+    return tools, modules
 
 
-def find_optional_handler(tool_name):
+def find_optional_handler(tool_name, *, modules=None):
     from . import skill_router
-    ensure_all_registered()
+    if modules is None:
+        modules = ensure_all_registered()
     if tool_name == ACTIVATE_TOOL_NAME:
         return _tool_activate_toolpack
     if tool_name == skill_router.ACTIVATE_SKILL_NAME:
@@ -569,7 +603,7 @@ def find_optional_handler(tool_name):
         return skill_router.find_tools
     if tool_name == skill_router.CALL_TOOL_NAME:
         return skill_router.call_discovered_tool
-    for mod in iter_loaded_optional_modules():
+    for mod in modules.values():
         handlers = getattr(mod, "HANDLERS", None)
         if isinstance(handlers, dict) and tool_name in handlers:
             return handlers[tool_name]

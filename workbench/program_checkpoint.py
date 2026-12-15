@@ -260,9 +260,13 @@ def _run_program(ctx, program, args, handler, limit):
         retries.append(dict(exitCode=75, sequence=end, completed=summary["completed"], total=summary["total"]))
         before = end
     summary.pop("_state_hash", None)
-    result["checkpoint"] = dict(summary, id=program.name, resumed=bool(start or retries), sequence=end,
+    attempted = bool(start or retries)
+    resumed = attempted and not result.get("effectUnknown") and (result.get("ok") is True or end > before)
+    if attempted and not resumed and re.search(r"(?:Python|NumPy|R) runtime changed\.", result.get("stderr") or ""):
+        result.setdefault("error", "断点与当前版本不兼容。请切回原运行环境继续，或另选断点名称重新计算。")
+    result["checkpoint"] = dict(summary, id=program.name, resumeAttempted=attempted, resumed=resumed, sequence=end,
                                 saved=end > start, retryLimit=limit, retryCount=len(retries), retries=retries)
-    if getattr(ctx, "program_expected", None):
+    if resumed and getattr(ctx, "program_expected", None):
         result["checkpoint"]["resumedAfterInterruption"] = True
     return result
 
@@ -273,7 +277,9 @@ def run(ctx, root, language, args, handler):
         return handler(ctx, root, args, None)
     ctx.guard()
     lock = hashlib.sha256(_name(args).encode()).hexdigest()
-    with cross_process_lock(execution_policy.control_directory(root) / f"progress-{lock}", timeout_sec=.3):
+    from .program_recovery import active_grant
+    with active_grant(ctx, limit), cross_process_lock(
+            execution_policy.control_directory(root) / f"progress-{lock}", timeout_sec=.3):
         program = prepare(root, language, args)
         approved = getattr(ctx, "program_input_hashes", None)
         if approved is not None and program.inputs != approved:

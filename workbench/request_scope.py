@@ -14,7 +14,7 @@ _registry={}
 _lock=Lock()
 
 @contextmanager
-def scope(project,lease,chat,job,model,*,child="",rules="",memory="",files=()):
+def scope(project,lease,chat,job,model,*,child="",rules="",memory="",files=(),routing_stage="locked"):
     token=secrets.token_hex(24)
     identity=(str(project.path),json.dumps([lease.sid,lease.generation,chat,child]))
     scope_order=None
@@ -26,6 +26,7 @@ def scope(project,lease,chat,job,model,*,child="",rules="",memory="",files=()):
             db.execute("INSERT INTO context_generations VALUES(?,?,?,1) ON CONFLICT(chat,actor,generation) DO UPDATE SET seq=seq+1",key)
             scope_order=db.execute("SELECT seq FROM context_generations WHERE chat=? AND actor=? AND generation=?",key).fetchone()[0]
     ctx=dict(token=token,model=model,rules=rules,memory=memory,files=files,project=project,lease=lease,chat=chat,job=job,child=child,sequence=0,scope_order=scope_order)
+    ctx["routing_stage"] = routing_stage
     with _lock: _registry[token]=identity
     previous=_active.set(ctx)
     try:
@@ -38,6 +39,11 @@ def token():
     ctx=_active.get()
     return ctx["token"] if ctx else ""
 
+def provider_failover_allowed():
+    ctx = _active.get()
+    return bool(ctx and not ctx["child"] and ctx["routing_stage"] == "balanced")
+
+
 def binding(key):
     with _lock: return _registry.get(key)
 
@@ -46,6 +52,22 @@ def current_sample(job):
     if ctx and not ctx["child"] and ctx["job"] == job:
         return ctx.get("sample")
     return None
+
+
+def _memory_index(messages, memory):
+    """Jobs appends memory to one user prompt. Later tool rounds may add more messages."""
+    if not memory:
+        return None
+    fallback = None
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        content = message.get("content")
+        if isinstance(content, str) and content.endswith(memory):
+            if message.get("role") == "user":
+                return index
+            if fallback is None:
+                fallback = index
+    return fallback  # Preserve existing suffix attribution for legacy message formats.
 
 
 def sampled(body, *, wire_bytes: int | None = None):
@@ -63,14 +85,15 @@ def sampled(body, *, wire_bytes: int | None = None):
     attached = [f"【附件 {f['name']}】\n{f['text']}" for f in files if f.get("name") and f.get("text")]
     attachment_bytes = images = 0
     messages = []
-    memory_seen = False
-    for msg in body.get("messages",[]):
+    has_calls = False
+    source = body.get("messages", [])
+    memory_index = _memory_index(source, memory)
+    for index, msg in enumerate(source):
         item = dict(msg)
         content = item.get("content")
         if isinstance(content,str):
-            if memory and content.endswith(memory):
+            if index == memory_index:
                 content = content[:-len(memory)]
-                memory_seen = True
             for entry in attached:
                 if entry in content:
                     content = content.replace(entry,"",1)
@@ -79,6 +102,8 @@ def sampled(body, *, wire_bytes: int | None = None):
         elif isinstance(content,list):
             kept = []
             for block in content:
+                if not has_calls and isinstance(block, dict) and block.get("type") == "tool_use":
+                    has_calls = True
                 if isinstance(block,dict) and block.get("type")=="image" and block.get("source"):
                     images += 1
                 else:
@@ -86,8 +111,13 @@ def sampled(body, *, wire_bytes: int | None = None):
             item["content"] = kept
         messages.append(item)
     counts=toolpack_router.compute_context_anatomy(model_window=window,system_text=system.replace(rules,"",1) if rules else system,
-        instructions_text=rules,memory_text=memory if memory_seen else "",tools=body.get("tools",()),messages=messages,
+        instructions_text=rules,memory_text=memory if memory_index is not None else "",tools=body.get("tools",()),messages=messages,
         attachments_bytes=attachment_bytes,image_count=images)
+    if has_calls and not ctx["child"]:
+        from .context_reuse import measure
+        reuse = measure(source)
+        if reuse["groups"] or reuse["excluded"]:
+            counts["toolReuse"] = reuse
     ctx["sequence"] += 1
     counts.update(project=ctx["project"].id, chat=ctx["chat"], generation=ctx["lease"].generation,
                   sampledAtMs=time.time_ns()//1000000, scopeOrder=ctx["scope_order"], model=body.get("model"),modelWindow=window,windowSource="catalogue" if window else "unknown",

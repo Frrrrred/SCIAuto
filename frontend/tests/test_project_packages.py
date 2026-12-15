@@ -1,12 +1,15 @@
 """Offline install contract at the same boundary as project code."""
 import base64
+import io
+import json
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from docker import project_packages as pk
+from docker import package_worker, project_packages as pk
 from docker import sandbox_runner as runner
 from local_lab_r16 import handle_r16_resource
 from release.desktop.local_setup import generate_local_compose
@@ -99,6 +102,104 @@ class ProjectPackages(unittest.TestCase):
             folder = pk._scope(self.one,"python")
             pk._prune(folder,pk._state(folder))
             self.assertFalse(runtime.parent.exists())
+
+    def archive(self, name, extra=""):
+        body = f"Package: {name}\nVersion: 1.0\n{extra}\n".encode()
+        path = self.path / f"{name}_1.0.tar.gz"
+        with tarfile.open(path, "w:gz") as bundle:
+            info = tarfile.TarInfo(f"{name}/DESCRIPTION")
+            info.size = len(body)
+            bundle.addfile(info, io.BytesIO(body))
+        return str(path)
+
+    def test_r_archives_install_dependencies_first_without_downloading(self):
+        report = self.archive("Report", "Imports: stats,\n    Core (>= 1)\nSuggests: Optional")
+        core = self.archive("Core", "LinkingTo: Types")
+        types = self.archive("Types", "Depends: R (>= 4.0)")
+        dest = self.path / "runtime"
+        with patch.object(package_worker.shutil,"which",return_value="Rscript"), \
+                patch.object(package_worker,"run",return_value="Core\t1.0\nTypes\t1.0\nReport\t1.0\n") as run:
+            package_worker.r_packages(dest,[report,core,types])
+        steps = [c for c in run.call_args_list if "INSTALL" in c.args]
+        self.assertEqual([c.args[-1] for c in steps],[types,core,report])
+        self.assertEqual(steps[0].kwargs["env"]["R_LIBS"], str(dest))
+
+    def test_wrong_or_incomplete_installed_inventory_never_replaces_the_active_set(self):
+        for lang,filename,actual in [("r","Core_1.0.tar.gz","other"),("python","core_lib-1.0-py3-none-any.whl","other")]:
+            with self.subTest(lang=lang):
+                folder,runtime = self.pin(lang)
+                (runtime.parent/"files").mkdir()
+                staging=folder/"upload"
+                staging.mkdir()
+                (staging/filename).write_bytes(b"fixture")
+                state=pk._state(folder)
+                with patch.object(pk,"_worker",return_value=[{"name":actual,"version":"1.0"}]), \
+                        patch.object(pk,"_freeze") as freeze, self.assertRaisesRegex(ValueError,"清单"):
+                    pk._install(folder,state,lang,[{"name":filename,"size":7}])
+                self.assertEqual(pk._state(folder),state)
+                self.assertTrue(runtime.is_dir())
+                freeze.assert_not_called()
+
+    def test_python_wheel_names_are_compared_using_distribution_normalization(self):
+        folder,runtime = self.pin("python")
+        (runtime.parent/"files").mkdir()
+        staging = folder/"upload"
+        staging.mkdir()
+        filename = "core_lib-1.0-py3-none-any.whl"
+        (staging/filename).write_bytes(b"fixture")
+        with patch.object(pk,"_worker",return_value=[{"name":"Core.Lib","version":"1.0"}]), patch.object(pk,"_freeze"):
+            updated = pk._install(folder,pk._state(folder),"python",[{"name":filename,"size":7}])
+        self.assertEqual(pk._versions(folder,updated["current"])[0]["name"],"Core.Lib")
+
+    def test_circular_r_archives_are_rejected_before_any_install(self):
+        files = [self.archive("A","Imports: B"), self.archive("B","Depends: A")]
+        with patch.object(package_worker.shutil,"which",return_value="Rscript"), \
+                patch.object(package_worker,"run",return_value="") as run:
+            with self.assertRaisesRegex(ValueError,"依赖.*环"):
+                package_worker.r_packages(self.path/"runtime",files)
+            run.assert_not_called()
+
+    def pin(self, lang):
+        folder = pk._scope(self.one,lang)
+        current = "b"*32
+        runtime = folder/current/"runtime"
+        runtime.mkdir(parents=True)
+        if lang=="python":
+            (runtime/"bin").mkdir()
+            (runtime/"bin"/"python").touch()
+        pk._save(folder,"active.json",dict(current=current,revision="a"*64))
+        return folder, runtime
+
+    def test_rpc_receipt_binds_actual_revision_even_when_settings_change_mid_run(self):
+        for lang, exe in (("r","Rscript"),("python","python3")):
+            folder, runtime = self.pin(lang)
+            def execute(cmd, **kwargs):
+                pk._save(folder,"active.json",dict(current=None,revision="d"*64))
+                if lang=="python":
+                    self.assertEqual(cmd[0],str(runtime/"bin"/"python"))
+                else:
+                    self.assertEqual(kwargs["env"]["R_LIBS"],str(runtime))
+                    self.assertEqual(kwargs["env"]["R_LIBS_USER"],str(runtime))
+                return SimpleNamespace(returncode=0,stdout=b"ok",stderr=b"")
+            for kind in (lang,"command"):
+                pk._save(folder,"active.json",dict(current="b"*32,revision="a"*64))
+                with self.subTest(kind=kind,lang=lang), patch.object(runner,"_run_child_subprocess", side_effect=execute), \
+                        patch.object(runner.shutil,"which",return_value=exe):
+                    result=runner._execute_sandbox_inner(self.one,kind,{"code":"print(3)","argv":[exe+".exe","--version"]},30,"science")
+                    self.assertTrue(result["ok"],result)
+                    self.assertEqual(result["runtime"]["packageRevision"],"a"*64)
+                    self.assertIs(result["runtime"]["projectPackages"],True)
+                    self.assertNotIn(str(folder),json.dumps(result))
+
+    def test_missing_active_library_does_not_silently_run_base_r(self):
+        folder=pk._scope(self.one,"r")
+        folder.mkdir(parents=True)
+        pk._save(folder,"active.json",dict(current="b"*32,revision="a"*64))
+        with patch.object(runner,"_run_child_subprocess") as run, patch.object(runner.shutil,"which",return_value="Rscript"):
+            result=runner._execute_sandbox_inner(self.one,"r",{"code":"print(3)"},30,"science")
+        run.assert_not_called()
+        self.assertFalse(result["ok"])
+        self.assertIn("项目",result["error"])
 
     def test_lost_write_access_rejected_before_sending_package(self):
         from contextlib import nullcontext

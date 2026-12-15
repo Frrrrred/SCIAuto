@@ -37,6 +37,48 @@ class VersionArchive(unittest.TestCase):
     setUp=test_data_figures.DataFigures.setUp
     render=test_data_figures.DataFigures.render
 
+    def test_native_xlsx_to_editable_archive_does_not_discover_a_container(self):
+        from workbench.tests.test_xlsx_precision import workbook
+        raw=workbook('<c r="A1" t="str"><v>dose</v></c><c r="B1" t="str"><v>effect</v></c>'+
+                     ''.join(f'</row><row><c r="A{i+1}"><v>{i}</v></c><c r="B{i+1}"><v>{2*i+1}</v></c>'
+                             for i in (1,2,3)))
+        path=self.file.with_suffix(".xlsx")
+        path.write_bytes(raw)
+        item=next(row for row in self.lib.members(self.key,"")["items"] if row["name"]==path.name)
+        with patch("workbench.plot_data.resolve_spss_runtime",side_effect=AssertionError("unexpected container discovery")):
+            meta=self.lib.data_fields(self.key,self.chat,item)
+            chart=self.lib.data_figure(self.key,self.chat,item,meta["sha256"],"d"*32,
+                                       self.spec|{"x":"dose","y":"effect"})
+            record=self.lib.science_version(self.key,self.chat,chart["id"],None)
+            package=self.lib.figure_package(self.key,self.chat,chart["id"],record["version"])
+        self.assertEqual(record["sourceData"]["status"],"current")
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(package["base64"]))) as z:
+            self.assertEqual(z.read("original.xlsx"),raw)
+            stats=json.loads(z.read("manifest.json"))["analysis"]["statistics"]
+            self.assertEqual((stats["n"],stats["slope"],stats["intercept"]),(3,"2","1"))
+
+    def test_chart_status_follows_source_bytes_not_just_its_filename(self):
+        image=self.render()["id"]
+        def read():
+            return self.lib.science_version(self.key,self.chat,image,None)["sourceData"]
+        original=self.file.read_bytes()
+        live=read()
+        self.assertEqual((live["path"],live["sha256"],live["status"]),("test.csv",self.digest,"current"))
+        self.assertEqual(live["stats"]["slope"],"2")
+        from workbench import file_evidence
+        with patch.object(file_evidence,"AUTO_BYTES",len(original)):
+            self.assertEqual(read()["status"],"current")
+        with patch.object(file_evidence,"AUTO_BYTES",len(original)-1), patch("hashlib.file_digest") as digest:
+            self.assertEqual(read()["status"],"deferred")
+            digest.assert_not_called()
+        self.file.write_bytes(original.replace(b"1",b"9"))
+        self.assertEqual(read()["status"],"changed")
+        self.file.write_bytes(original)
+        self.assertEqual(read()["status"],"current")
+        from workbench import hooks
+        with patch.object(hooks,"_list_blind_locks_readonly",return_value=["test.csv"]):
+            self.assertEqual(read()["status"],"unavailable")
+
     def test_selected_snapshot_and_package(self):
         image=self.render(method="mean-sd")["id"]
         head=self.lib.vector_image(self.key,image)
@@ -51,6 +93,9 @@ class VersionArchive(unittest.TestCase):
         for version,svg in ((old,head["svg"]),(new,modified)):
             with patch("workbench.panel_code.render", side_effect=AssertionError("unexpected container")):
                 package=self.lib.figure_package(self.key,self.chat,image,version)
+                self.assertEqual(package["sha256"], archive.digest(base64.b64decode(package["base64"])))
+                self.assertEqual([package[k] for k in ("project","chat","image","version")],
+                                 [self.key,self.chat,image,version])
                 replay = self.lib.science_replay(self.key,self.chat,image,version)
             self.assertEqual(archive.digest(svg.encode()), replay["svgSha256"])
             with zipfile.ZipFile(io.BytesIO(base64.b64decode(package["base64"]))) as z:
@@ -75,6 +120,14 @@ class VersionArchive(unittest.TestCase):
         with patch("workbench.science_plot.calculate",return_value=({}, "wrong")):
             with self.assertRaisesRegex(ValueError,"底图|复算结果"):
                 self.lib.figure_package(self.key,self.chat,image,None)
+
+    def test_export_rejects_statistics_disagreeing_with_reproduced_svg(self):
+        image=self.render()["id"]
+        with self.lib.selected(self.key) as (project,lease,_):
+            with project.transaction(write=True) as db:
+                db.execute("UPDATE data_figures SET stats=? WHERE id=?",(json.dumps({"slope":"999"}),image))
+        with self.assertRaisesRegex(ValueError,"统计"):
+            self.lib.figure_package(self.key,self.chat,image,None)
 
     def test_reject_damaged_archived_program_and_input(self):
         image=self.render()["id"]

@@ -12,7 +12,9 @@ from uuid import uuid4
 
 from sciauto.fs_atomic import atomic_write_bytes, atomic_write_json
 from . import container_rpc, dag_receipts, execution_policy, hooks, identity, program_checkpoint as checkpoints
+from .event_log import host_vault_path
 from .provenance import workspace_vault_dir
+from . import runtime_paths
 
 
 class WorkerRunning(Exception):
@@ -82,29 +84,69 @@ def revoke_container_resumes():
     atomic_write_bytes(hooks.get_host_vault_root() / "program-stop", os.urandom(32))
 
 
-def _stop_generation():
-    if os.environ.get("SCIAUTO_CONTAINER_MODE") == "1":
-        marker = hooks.get_host_vault_root() / "program-stop"
-    elif url := os.environ.get("SCIAUTO_BROWSER_URL_FILE"):
-        marker = Path(url).with_name("program-stop")
-    else:
-        return ""
+def _read_stop_generation(marker):
     try:
-        generation = hashlib.sha256(marker.read_bytes()).hexdigest()
+        info = marker.lstat()
+        if not stat.S_ISREG(info.st_mode) or identity.is_reparse_or_link(marker):
+            raise PermissionError("停止记录不是普通文件，无法核验授权。")
+        with marker.open("rb") as source:
+            raw = source.read(33)
     except FileNotFoundError:
-        generation = ""
+        return ""
+    if len(raw) != 32:
+        raise PermissionError("停止记录异常，请重新停止工作台后再核对授权。")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def stop_generation():
+    """A host-owned revision shared by desktop confirmations, retries and crash recovery."""
     if _container_stopping.is_set():
-        raise ValueError("工作台正在停止，暂停自动续算。")
-    return generation
+        raise PermissionError("工作台正在停止，暂停自动续算。")
+    if os.environ.get("SCIAUTO_CONTAINER_MODE") == "1":
+        return _read_stop_generation(host_vault_path() / "program-stop")
+    if url := os.environ.get("SCIAUTO_BROWSER_URL_FILE"):
+        return _read_stop_generation(Path(url).with_name("program-stop"))
+    return ""
 
 
-def _scope(ctx, control):
+@contextmanager
+def active_grant(ctx, retry_limit):
+    """A stop revokes the entire grant, including gaps between process attempts."""
+    generation = getattr(ctx, "program_stop_generation", None)
+    if generation is None and not (retry_limit or getattr(ctx,"program_recovery",None) or getattr(ctx,"program_expected",None)):
+        yield
+        return
+    if generation is None:
+        generation = stop_generation()
+    previous = ctx.guard
+    launcher = getattr(ctx, "program_launcher_stamp", None)
+
+    def check():
+        previous()
+        if generation != stop_generation():
+            raise PermissionError("工作台已收到停止请求，已取消此次续算。")
+
+    ctx.guard = check
+    try:
+        check()
+        yield
+    finally:
+        ctx.guard = previous
+        ctx.program_launcher_stamp = launcher
+
+
+def _scope(ctx, control, environment):
     lease = ctx.lease
-    return dag_receipts.digest([
+    scope = [
         lease.project, lease.sid, lease.generation, lease.role, ctx.chat_id,
-        execution_policy.generation(control).hex(), _stop_generation(),
+        execution_policy.generation(control).hex(), stop_generation(),
         sys.executable, sys.version, os.environ.get("SCIAUTO_SCIENCE_RPC_URL", ""),
-    ])
+    ]
+    launcher = None
+    if environment == "local":
+        launcher = runtime_paths.python_launcher_stamp()
+        scope.append(launcher)
+    return dag_receipts.digest(scope), launcher
 
 
 def _worker_marker(token):
@@ -128,10 +170,10 @@ def _sidecar_active(program, worker):
     return False
 
 
-def _active(program, worker):
+def _active(program, worker, *, wait_ms=0):
     if "marker" in worker:
         return _sidecar_active(program, worker)
-    return not identity.definitely_exited(worker["pid"], worker["birth"])
+    return not identity.definitely_exited(worker["pid"], worker["birth"], wait_ms=wait_ms)
 
 
 def _matches(program, receipt):
@@ -154,9 +196,11 @@ def _check(ctx, program, receipt):
     signature = checkpoints._workspace_signature(ctx, program, marker=marker)
     if receipt["environment"] == "sandbox" and not container_rpc.can_use_project_sandbox(program.root, is_typeset=False):
         raise ValueError("之前使用的科研沙箱不可用。")
-    if (not signature or receipt["signature"] != signature.hex() or _scope(ctx, control) != receipt["scope"]
+    scope, launcher = _scope(ctx, control, receipt["environment"])
+    if (not signature or receipt["signature"] != signature.hex() or scope != receipt["scope"]
             or not _matches(program, receipt) or _slot(program, receipt["before"]) != receipt["digest"]):
         raise ValueError("程序、输入、断点或工作区已变化，请重新核对。")
+    return launcher
 
 
 class _Watcher:
@@ -165,7 +209,10 @@ class _Watcher:
         self.control = execution_policy.control_directory(program.root)
         claim = ctx.program_claim
         self.ticket = self.control / ("resume-" + claim["op"] + ".json")
-        self.record = dict(scope=_scope(ctx, self.control), owner=claim["owner"], fence=claim["fence"],
+        scope, launcher = _scope(ctx, self.control, ctx.program_recovery)
+        if launcher != ctx.program_launcher_stamp:
+            raise ValueError("科研 Python 已变化，无法创建续算凭据。")
+        self.record = dict(scope=scope, owner=claim["owner"], fence=claim["fence"],
                            guard=_guard(program.root)[2], coordinator=list(identity.current_process()),
                            seal=_seal(program, ctx.program_recovery == "sandbox"),
                            environment=ctx.program_recovery, identity=program.identity, inputs=program.inputs,
@@ -224,7 +271,8 @@ def monitor(ctx, program, signature, before):
     expected = getattr(ctx, "program_expected", None)
     if expected:
         # Revalidate under the exclusive checkpoint lock before executing any code.
-        _check(ctx, program, expected)
+        # Carry the exact verified launcher to the runner, just as on the original dispatch.
+        ctx.program_launcher_stamp = _check(ctx, program, expected)
         if "marker" in expected["worker"]:
             (program.root / _worker_marker(expected["worker"]["marker"])).unlink(missing_ok=True)
     if not signature or not getattr(ctx, "program_recovery", None):
@@ -263,7 +311,9 @@ def redeem(root, db, ctx, state, step, version):
             return None
         language = "python" if step["tool"] == "sciauto_run_python" else "r"
         program = checkpoints._program(root, language, step["args"], polling=True)
-        if _active(program, receipt["worker"]):
+        # Only after the original coordinator is confirmed dead. Windows can
+        # signal its exit slightly before releasing the final Job process.
+        if _active(program, receipt["worker"], wait_ms=150):
             raise WorkerRunning
         _check(ctx, program, receipt)
         _settle_original_guard(program, receipt)

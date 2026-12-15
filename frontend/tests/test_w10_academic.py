@@ -259,14 +259,16 @@ class AcademicPaths(unittest.TestCase):
             self.assertIn('保护范围待发明人确认',doc)
 
     def test_lab_runtime_follows_current_executable_and_engine(self):
+        import sys
         import local_laboratory
         from types import SimpleNamespace
-        # A locally provisioned R outside PATH must not mask the simulated image changes.
+        # Select the simulated image explicitly. A similarly named image is insufficient.
+        self.enterContext(patch("workbench.runtime_paths.locate_science_python", return_value=sys.executable))
         self.enterContext(patch("workbench.runtime_paths._installed_desktop_tool", return_value=None))
         path=self.root/'configured-drawio.exe'
         ok=SimpleNamespace(returncode=0,stdout="r-irkernel:v1")
         off=SimpleNamespace(returncode=1,stdout="")
-        with patch.dict("os.environ",{"SCIAUTO_DRAWIO_EXE":str(path)}),patch("shutil.which",side_effect=lambda n:"offline-docker" if n=="docker" else None),patch("subprocess.run",side_effect=[off,ok,off]):
+        with patch.dict("os.environ",{"SCIAUTO_DRAWIO_EXE":str(path),"SCIAUTO_IMAGE_R_KERNEL":"r-irkernel:v1"}),patch("shutil.which",side_effect=lambda n:"offline-docker" if n=="docker" else None),patch("subprocess.run",side_effect=[off,ok,off]):
             a=local_laboratory.operate(None,None,"status",{})
             path.write_bytes(b"fixture marker for availability")
             b=local_laboratory.operate(None,None,"status",{})

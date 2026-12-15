@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import zipfile
 
+from sciauto.json_codec import strict_loads
 from . import agent_tools, parallel_subagents
 
 TOOLPACK = "researchflow_suite"
@@ -386,7 +387,9 @@ def _private_snapshot_member(relative):
     parts = relative.casefold().split("/")
     name = parts[-1]
     if any(p in {".git",".sciauto",".ssh",".aws",".azure",".gnupg",".kube",".docker",".desktop-state",
-                 ".sciauto_blind_vault"} for p in parts):
+                 ".sciauto_blind_vault",".sciauto-progress"} for p in parts):
+        return True
+    if name.startswith(".sciauto-progress-") and name.endswith(".bin"):
         return True
     if name in {".env.example",".env.sample",".env.template"}:
         return False
@@ -395,7 +398,7 @@ def _private_snapshot_member(relative):
                         "secrets.json","id_rsa","id_dsa","id_ed25519","id_ecdsa"})
 
 
-def _snapshot_members(root,root_key,omitted,parts=()):
+def _snapshot_members(root,root_key,omitted,parts=(),*,snapshot=True):
     from . import member_io,scoped_handles as fs
     with member_io.directory(root,parts,root_key) as parent:
         for name,flags in sorted(fs.entries(parent)):
@@ -409,10 +412,14 @@ def _snapshot_members(root,root_key,omitted,parts=()):
                     omitted.append({"path":rel+"/","reason":"linked directory"})
                     continue
                 with fs.child_fd(parent,name,share=3) as child:
-                    if any(n.casefold()==".sciauto" for n,_ in fs.entries(child)):
+                    names = {n.casefold() for n,_ in fs.entries(child) if n.casefold() in (".sciauto","pyvenv.cfg")}
+                    if ".sciauto" in names:
                         omitted.append({"path":rel+"/","reason":"independent project"})
                         continue
-                    yield from _snapshot_members(root,root_key,omitted,(*parts,name))
+                    if snapshot and (name == "__pycache__" or "pyvenv.cfg" in names):
+                        omitted.append({"path":rel+"/","reason":"Python cache or virtual environment"})
+                        continue
+                    yield from _snapshot_members(root,root_key,omitted,(*parts,name),snapshot=snapshot)
             elif flags & fs.REPARSE:
                 raise ValueError("无法验证链接文件：" + rel)
             else:
@@ -461,7 +468,7 @@ def export_evidence_bundle(project_root, output_rel=None, contract="workflow", *
     staging = TemporaryFile(mode="w+b")
     try:
         with zipfile.ZipFile(staging, "w", zipfile.ZIP_DEFLATED) as zf:
-            for rel, parent in _snapshot_members(root,root_key,omitted):
+            for rel, parent in _snapshot_members(root,root_key,omitted,snapshot=run_record is None):
                 entry = root / rel
                 if entry == target_resolved:
                     omitted.append({"path":rel,"reason":"export destination"})
@@ -552,6 +559,42 @@ def _record_digest(record):
     return hashlib.sha256(json.dumps(record,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()).hexdigest()
 
 
+def _check_run_members(record, observed):
+    if not isinstance(record.get("run"), str) or not record["run"].strip():
+        return False
+    required = record.get("required")
+    if not isinstance(required, list) or not required:
+        return False
+    files = {}
+    for item in required:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            return False
+        path,sha = item["path"],item.get("sha")
+        if not isinstance(sha, str) or _private_snapshot_member(path):
+            return False
+        name = "workspace/" + path
+        if "archivePath" in item:
+            name = "inputs/" + sha + "/" + path
+            if item["archivePath"] != name:
+                return False
+        if name in files and files[name] != sha:
+            return False
+        files[name] = sha
+    return files == {row["path"]:row["sha256"] for row in observed}
+
+
+def _check_manifest_kind(manifest):
+    # Early v2 snapshots did not always carry the optional kind field.
+    version = manifest.get("schemaVersion",2)
+    if type(version) is not int or version != 2:
+        return False
+    run = "runRecord" in manifest
+    if run != ("runRecordSha256" in manifest) or run and not isinstance(manifest["runRecord"],dict):
+        return False
+    expected = "run-bundle" if run else "project-snapshot"
+    return manifest.get("kind",expected) == expected
+
+
 def verify_evidence_bundle(zip_path, *, expected_record=None, expected_run_digest=None):
     zfile = Path(zip_path)
     from .archive_budget import ArchiveBudget
@@ -582,13 +625,16 @@ def verify_evidence_bundle(zip_path, *, expected_record=None, expected_run_diges
                 if zf.getinfo("manifest.json").file_size > budget.manifest:
                     raise ValueError("归档清单超限")
                 with zf.open("manifest.json") as src:
-                    manifest = json.loads(b"".join(budget.chunks(src,budget.manifest)).decode("utf-8"))
+                    manifest = strict_loads(b"".join(budget.chunks(src,budget.manifest)).decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 return {"ok": False, "error": f"manifest.json 解析失败: {exc}", "tampered": ["manifest.json"]}
             if not isinstance(manifest, dict) or manifest.get("format") != "researchflow.cs.evidence.v2":
                 return {"ok": False, "error": "复现包格式版本不匹配", "tampered": ["manifest.format"]}
+            if not _check_manifest_kind(manifest):
+                return {"ok":False,"error":"清单版本或归档类型与运行记录不符","tampered":["manifest.kind"]}
             manifest_files = manifest.get("files")
-            if not isinstance(manifest_files, list) or len(manifest_files) > len(infos) or manifest.get("fileCount") != len(manifest_files):
+            if (not isinstance(manifest_files,list) or len(manifest_files) > len(infos)
+                    or type(manifest.get("fileCount")) is not int or manifest["fileCount"] != len(manifest_files)):
                 return {"ok": False, "error": "manifest 文件清单结构或计数不匹配", "tampered": ["manifest.files"]}
 
             expected_arcs = set()
@@ -615,7 +661,7 @@ def verify_evidence_bundle(zip_path, *, expected_record=None, expected_run_diges
                         size += len(chunk)
                 actual_sha = h.hexdigest()
                 observed.append({"path":arc, "sha256":actual_sha, "bytes":size})
-                if actual_sha != fmeta.get("sha256") or size != fmeta.get("bytes"):
+                if actual_sha != fmeta.get("sha256") or type(fmeta.get("bytes")) is not int or size != fmeta["bytes"]:
                     tampered.append(arc)
 
             record = manifest.get("runRecord")
@@ -624,11 +670,9 @@ def verify_evidence_bundle(zip_path, *, expected_record=None, expected_run_diges
                 (expected_run_digest is not None and run_digest != expected_run_digest)):
                 tampered.append("manifest.expectedRun")
             if record is not None:
-                versions = {r["path"]:r["sha256"] for r in observed}
-                if _record_digest(record) != manifest.get("runRecordSha256") or not isinstance(record,dict):
+                if _record_digest(record) != manifest.get("runRecordSha256") or record.get("contract",manifest.get("contract")) != manifest.get("contract"):
                     tampered.append("manifest.runRecord")
-                elif any(not isinstance(r,dict) or not isinstance(r.get("sha"),str) or versions.get(r.get("archivePath","workspace/"+str(r.get("path")))) != r["sha"]
-                         for r in record.get("required",[])):
+                elif not _check_run_members(record, observed):
                     tampered.append("manifest.required")
             unindexed = sorted(names - {"manifest.json"} - expected_arcs)
             for extra_arc in unindexed:

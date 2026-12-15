@@ -14,6 +14,7 @@ from __future__ import annotations
 import codecs
 from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
+import hashlib
 import http.client
 import ipaddress
 import io
@@ -972,23 +973,34 @@ def _read_model_document(resp, is_cancelled):
     return _model_frame(bulk)
 
 
+def _verify_reply_model(frame, protocol, expected_slug):
+    from .cc_responses import _verify_model
+
+    _verify_model(frame, expected_slug)
+    if protocol == "anthropic_compatible" and isinstance(frame.get("message"), dict):
+        _verify_model(frame["message"], expected_slug)
+    if protocol == "gemini" and "modelVersion" in frame:
+        slug = "models/" + expected_slug.removeprefix("models/")
+        _verify_model({"model": frame["modelVersion"]}, slug)
+
+
 def _read_model_reply(resp, reply, protocol, is_cancelled, *, expected_slug=None):
     native = protocol == "anthropic_compatible"
     forward = reply.gemini if protocol == "gemini" else reply.openai
 
-    def consume(frame):
+    def consume(frame, event=None):
         if expected_slug:
-            from .cc_responses import _verify_model
-            _verify_model(frame, expected_slug)
+            _verify_reply_model(frame, protocol, expected_slug)
+        if native:
+            if event is None:
+                return reply.anthropic_document(frame)
+            return reply.anthropic_event(frame, event)
         forward(frame)
 
     ctype = (resp.getheader("Content-Type") or "").lower()
     if "application/json" in ctype and "text/event-stream" not in ctype:
         doc = _read_model_document(resp, is_cancelled)
-        if native:
-            reply.anthropic_document(doc)
-        else:
-            consume(doc)
+        consume(doc)
         reply.finish(True)
         return
 
@@ -1013,15 +1025,19 @@ def _read_stream_events(resp, reply, is_cancelled, native, consume):
             reply.finish(True)
             return
         frame = _model_frame(data)
-        if native:
-            if reply.anthropic_event(frame, event):
-                return
-        else:
-            consume(frame)
+        if consume(frame, event):
+            return
         event = ""
     if native:
         raise ValueError("模型响应缺少结束事件")
     reply.finish(False)
+
+
+def _route_digest(provider, slug):
+    # Bind the destination, never credentials, budget counters or display preferences.
+    endpoint = str(provider.get("baseUrl") or "").strip().rstrip("/")
+    identity = [provider["id"], slug, provider.get("protocol") or "ollama", endpoint]
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
 
 class ProviderHub:
@@ -1696,6 +1712,7 @@ class ProviderHub:
                     {
                         "type": "model",
                         "id": full_id,
+                        "sciautoRouteSha256": _route_digest(p, slug),
                         "display_name": display[:500],
                         "description": desc[:500],
                     }
@@ -1751,6 +1768,8 @@ class ProviderHub:
         downstream_sock: Any,
         *,
         is_cancelled: Callable[[], bool] = lambda: False,
+        allow_failover: bool = True,
+        expected_route: str = "",
     ) -> None:
         model_id = str(body.get("model") or "").strip()
         _ensure_not_bare_external_paid_relay(model_id)
@@ -1758,6 +1777,12 @@ class ProviderHub:
         if not candidates or candidates[0][0].get("id") != model_id.partition("--")[0].removeprefix("hub-"):
             raise DomainError("model_unavailable", "该模型渠道未启用或已移除，请刷新模型目录。", http_status=404)
 
+        # Compare with the same copied provider record used to build the outbound request.
+        if expected_route and _route_digest(*candidates[0]) != expected_route:
+            raise DomainError("route_changed", "模型渠道已变化，请刷新并重新选择。", http_status=409)
+        # Bind the route before checking budgets. A locked, exhausted primary must stop here.
+        if not allow_failover:
+            candidates = candidates[:1]
         usage_by_prov = self._query_native_rollups()["byProvider"]
         eligible: list[tuple[dict[str, Any], str]] = []
         budget_reasons: list[str] = []
@@ -1806,7 +1831,7 @@ class ProviderHub:
             api_key = str(provider.get("apiKey") or "").strip()
             host_tag = f"hub:{provider['id']}"
             try:
-                telemetry.record_dispatch(host_tag, model_id)
+                telemetry.record_dispatch(host_tag, f"hub-{provider['id']}--{slug}")
                 self._stream_provider(protocol=protocol, provider=provider, outbound_base=outbound_base, api_key=api_key,
                                       slug=slug, returned_model=model_id, host_tag=host_tag, body=body,
                                       send=send_downstream, is_cancelled=is_cancelled)
@@ -1814,8 +1839,11 @@ class ProviderHub:
             except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
                 return
             except Exception as exc:
-                # Fail over to next queued provider ONLY if no SSE bytes were sent yet
-                if not headers_sent and idx + 1 < len(eligible):
+                # A timeout or invalid 200 may already have cost a turn. Never replay it.
+                retryable = isinstance(exc, ConnectionRefusedError) or (
+                    isinstance(exc, _UpstreamBudgetOrStatusError) and exc.status in (429, 502, 503, 504, 529)
+                )
+                if retryable and not headers_sent and idx + 1 < len(eligible):
                     continue
                 err_msg = (str(exc).replace(api_key, mask_api_key(api_key)) if api_key else str(exc))[:400]
                 send_downstream(_sse_bytes("error", {"type": "error", "error": {"type": "api_error", "message": err_msg}}))
@@ -1844,13 +1872,14 @@ class ProviderHub:
                 raise _UpstreamBudgetOrStatusError(resp.status, f"上游模型服务返回 HTTP {resp.status}")
             reply = _ModelReply(returned_model, send)
             try:
-                _read_model_reply(resp, reply, protocol, is_cancelled)
+                _read_model_reply(resp, reply, protocol, is_cancelled, expected_slug=slug)
             except (TypeError, ValueError, AttributeError, IndexError, KeyError) as exc:
                 raise ValueError("上游模型响应无效或未完整结束，请检查模型渠道") from exc
             tokens = {key: reply.usage.get(key) for key in ("input_tokens", "output_tokens")}
             tokens["cache_read_tokens"] = reply.cache
             self.record_provider_usage(provider=provider, slug=slug, **tokens)
-            telemetry.record_gateway_round(host=host_tag, model=returned_model, **tokens,
+            telemetry.record_gateway_round(host=host_tag, model=f"hub-{provider['id']}--{slug}",
+                                           requested_model=returned_model, **tokens,
                                            thinking=reply.thinking, tool_count=reply.tool_count, stream_mode="live")
 
 

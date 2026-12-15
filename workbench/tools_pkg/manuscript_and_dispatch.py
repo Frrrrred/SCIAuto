@@ -15,14 +15,19 @@ from workbench import member_io, research_engine
 
 from .workspace_fs import _tool_edit_file, _tool_list_files, _tool_read_file, _tool_write_file
 from .compute_and_http import _tool_literature_read, _tool_literature_search, _tool_notebook_cell, _tool_run_command, _tool_run_python, _tool_run_r
-def _collect_manuscript_package(root, main_rel):
+
+
+def _manuscript_members(root, main_rel):
     from workbench import hooks, provenance
+    from workbench.manuscript_driver import ASSET_SUFFIXES, TEXT_SUFFIXES
+
+    excluded = {main_rel.casefold(), Path(main_rel).with_suffix(".pdf").as_posix().casefold(), "main.pdf"}
 
     ledger = provenance.ProvenanceLedger(root)
     active_b_locks = ledger.list_blind_locks()
-    files = {}
     for entry in root.rglob("*"):
-        if ".sciauto" in entry.parts:
+        suf = entry.suffix.lower()
+        if ".sciauto" in entry.parts or suf not in TEXT_SUFFIXES + ASSET_SUFFIXES:
             continue
         try:
             rel_parts = entry.relative_to(root).parts
@@ -36,7 +41,9 @@ def _collect_manuscript_package(root, main_rel):
                 continue
             rel = "/".join(rel_parts)
             if (
-                rel == main_rel
+                rel.casefold() in excluded
+                or hooks._is_raw_protected_rel(rel, root)
+                or hooks._is_control_plane_protected_rel(rel, root)
                 or ledger.is_blind_locked(rel)
                 or _is_blind_locked_nfc_nfd(rel, active_b_locks)
                 or hooks._is_host_exec_persistence_rel(rel, root)
@@ -46,22 +53,80 @@ def _collect_manuscript_package(root, main_rel):
             lst = os.lstat(entry)
             if lst.st_nlink > 1:
                 continue
-            suf = entry.suffix.lower()
-            if suf in (".bib", ".sty", ".cls", ".tex", ".typ", ".csv", ".png", ".jpg", ".jpeg", ".pdf", ".svg") and lst.st_size <= 4 * 1024 * 1024:
-                if suf in (".tex", ".bib", ".typ", ".csv"):
-                    files[rel] = entry.read_text("utf-8-sig")
-                else:
-                    files[rel] = base64.b64encode(entry.read_bytes()).decode("ascii")
-                if len(files) >= 32:
-                    break
-        except (OSError, PermissionError, ValueError, UnicodeDecodeError):
+        except (OSError, ValueError):
             continue
-    return {"entry": main_rel, "files": files}
+        yield entry, rel, lst.st_size, suf in TEXT_SUFFIXES
 
+
+def _collect_manuscript_package(root, main_rel):
+    # Leave space for the PDF, SyncTeX and scratch files on the 128 MiB tmpfs.
+    max_files, max_bytes, max_text = 64, 64 << 20, 16 << 20
+    used = 0
+    warnings = []
+    files = {}
+    for entry, rel, size, is_text in _manuscript_members(root, main_rel):
+        if len(files) >= max_files:
+            warnings.append(f"附件已达到 {max_files} 个，后续文件未打包")
+            break
+        if is_text and size > max_text:
+            warnings.append(f"{rel} 超过 16 MiB 文本上限，未打包")
+            continue
+        if used + size > max_bytes:
+            warnings.append(f"{rel} 超出附件总量 64 MiB 上限，未打包")
+            continue
+        try:
+            if is_text:
+                files[rel] = entry.read_text("utf-8-sig")
+            else:
+                files[rel] = base64.b64encode(entry.read_bytes()).decode("ascii")
+            used += size
+        except UnicodeDecodeError:
+            warnings.append(f"{rel} 不是有效的 UTF-8 文本，未打包")
+        except OSError:
+            warnings.append(f"{rel} 无法读取，未打包")
+    return {"entry": main_rel, "files": files, "warnings": warnings}
+
+
+def _typeset_receipt(rpc):
+    if (not isinstance(rpc, dict) or type(rpc.get("ok")) is not bool
+            or rpc.get("effectUnknown") or rpc.get("effectState") == "effect_unknown"):
+        return {"ok": False, "effectState": "effect_unknown", "error": "未收到排版回执，请先核对工程中的 PDF。"}
+    status = rpc.get("exitCode", 0)
+    if not rpc["ok"] or type(status) is not int or status or rpc.get("error"):
+        return {"ok":False,"error":rpc.get("error") or rpc.get("stderr") or "计算沙箱排版失败",
+                "log":rpc.get("stdout","")}
+    return {"ok":True, "pdf":rpc.get("pdfBase64",""), "log":rpc.get("stdout",""),
+            "engine":"sciauto-typesetter-rpc","steps":rpc.get("steps",[])}
+
+
+def _compile_manuscript_source(ctx, root, rel_posix, kind, source):
+    from workbench import container_rpc
+
+    ctx.guard()
+    if container_rpc.can_use_project_sandbox(root, is_typeset=True):
+        snaps = _guard_blind_placeholders(root)
+        try:
+            rpc = container_rpc.try_project_sandbox_exec(root, kind=f"typeset_{kind}", path=rel_posix, timeout_sec=90)
+        finally:
+            _restore_blind_placeholders(snaps)
+        return _typeset_receipt(rpc)
+    pkg = _collect_manuscript_package(root, rel_posix)
+    warnings = pkg.pop("warnings", [])
+    ctx.guard()
+    result = research_engine.run("compile", {"kind": kind, "source": source, "package": pkg})
+    return {**result, "packageWarnings": warnings} if warnings else result
+
+
+def _compiled_pdf_bytes(result):
+    try:
+        pdf = base64.b64decode(result.get("pdf") or "", validate=True)
+    except (TypeError, ValueError):
+        return None
+    return pdf if pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF") else None
 
 
 def _tool_compile_manuscript(ctx, args):
-    from workbench import hooks, provenance
+    from workbench import hooks, provenance, manuscript_snapshot
 
     kind = args["kind"]
     if kind not in ("tex", "typ"):
@@ -103,7 +168,8 @@ def _tool_compile_manuscript(ctx, args):
         source = raw_source
         should_write_src = True
     elif target.is_file():
-        source = target.read_text("utf-8-sig")
+        raw_input = target.read_bytes()
+        source = raw_input.decode("utf-8-sig")
         should_write_src = False
     else:
         raise ValueError(f"未找到文稿源文件: {rel_posix}")
@@ -134,29 +200,23 @@ def _tool_compile_manuscript(ctx, args):
                 ledger.record_session_creation(rel_posix, run_id=str(ctx.job_id), sha256=hashlib.sha256(after).hexdigest())
             except (OSError, ValueError, RuntimeError):
                 pass
-    pkg = _collect_manuscript_package(root, rel_posix)
+    source_sha = hashlib.sha256(after if should_write_src else raw_input).hexdigest()
+    package, bib_sha = manuscript_snapshot.bibliography(root, rel_posix, source)
+    output_stamp = manuscript_snapshot.file_stamp(pdf_target_pre)
+    result = _compile_manuscript_source(ctx, root, rel_posix, kind, source)
     ctx.guard()
-    from workbench import container_rpc
-
-    result = None
-    if container_rpc.can_use_project_sandbox(root, is_typeset=True):
-        snaps = _guard_blind_placeholders(root)
-        try:
-            rpc_ts = container_rpc.try_project_sandbox_exec(root, kind=f"typeset_{kind}", path=rel_posix, timeout_sec=90)
-        finally:
-            _restore_blind_placeholders(snaps)
-        if rpc_ts is not None and rpc_ts.get("ok"):
-            result = {
-                "ok": True,
-                "pdf": rpc_ts.get("pdfBase64", ""),
-                "log": rpc_ts.get("stdout", ""),
-                "engine": "sciauto-typesetter-rpc",
-            }
-    if result is None:
-        result = research_engine.run("compile", {"kind": kind, "source": source, "package": pkg})
-    pdf_rel = None
-    if result.get("ok") and result.get("pdf"):
-        pdf_bytes = base64.b64decode(result["pdf"])
+    pdf_bytes = _compiled_pdf_bytes(result) if result.get("ok") else None
+    legacy = result.get("engine") == "sciauto-typesetter-rpc" and not result.get("steps")
+    status = manuscript_snapshot.publication_status(
+        root, rel_posix, source_sha, bib_sha, output_stamp, pdf_bytes if legacy else None)
+    if status in {"changed", "stale"}:
+        return dict(ok=False, kind=kind, path=rel_posix, pdfPath=None,
+                    error="旧版排版容器返回了原有 PDF，无法确认本次输出。" if status=="stale" else
+                    "排版期间文稿、参考库或 PDF 已发生变化，请重新核对后再编译。")
+    pdf_rel = pdf_cand_rel if status == "published" else None
+    if result.get("ok") and not pdf_bytes:
+        result = {**result, "ok": False, "pdf": "", "error": "编译器未返回完整的 PDF，请检查排版日志。"}
+    if pdf_bytes and pdf_rel is None:
         pdf_target = target.with_suffix(".pdf")
         if pdf_target.exists() or pdf_target.is_symlink():
             _check_not_reparse(pdf_target)
@@ -176,12 +236,17 @@ def _tool_compile_manuscript(ctx, args):
                 ledger.record_session_creation(pdf_rel, run_id=str(ctx.job_id), sha256=hashlib.sha256(pdf_bytes).hexdigest())
             except (OSError, ValueError, RuntimeError):
                 pass
-    ctx.manuscripts.append({"kind": kind, "source": source, "result": result})
+    evidence = dict(sourceSha256=source_sha,bibliographySha256=bib_sha)
+    if pdf_bytes:
+        evidence["pdfSha256"] = hashlib.sha256(pdf_bytes).hexdigest()
+    ctx.manuscripts.append({"kind": kind, "source": source, "package":package, "result": {**result,**evidence}})
     return {
         "ok": bool(result.get("ok")),
         "kind": kind,
         "path": rel_posix,
         "pdfPath": pdf_rel,
+        **evidence,
+        **{key: result[key] for key in ("packageWarnings", "effectState") if key in result},
         "error": result.get("error"),
     }
 
@@ -469,6 +534,7 @@ def execute_tool(ctx, name, args):
                 tool_name=name,
                 args=args,
                 active_run_ids=run_ids,
+                reviewed_digests=getattr(ctx,"program_input_hashes",None),
                 static_mode=eff_static_mode,
                 consent_source=str(getattr(ctx, "consent_source", "none") or "none"),
                 named_targets=tuple(getattr(ctx, "named_targets", ()) or ()),

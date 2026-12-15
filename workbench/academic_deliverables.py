@@ -339,6 +339,12 @@ def _parse_bibtex_entries(raw_bib: str):
     return entries
 
 
+def _fetch_citation_record(url):
+    if url.startswith("https://export.arxiv.org/api/query?"):
+        return agent_tools._http_get_text(url)
+    return agent_tools._http_get_json(url)
+
+
 def _tool_verify_references(ctx, args):
     raw_bib = str(args.get("bibtex") or "")
     source_path = None
@@ -360,7 +366,7 @@ def _tool_verify_references(ctx, args):
     results = []
     for entry in entries:
         ctx.guard()
-        results.append(citation_audit.verify(entry,agent_tools._http_get_json))
+        results.append(citation_audit.verify(entry, _fetch_citation_record))
 
     hallucinated = [r["key"] for r in results if r["status"] != "verified"]
     return {

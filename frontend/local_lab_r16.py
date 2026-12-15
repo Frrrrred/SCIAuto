@@ -21,11 +21,42 @@ def _doctor_snapshot(lib, refresh, runtime):
             "checks": [*report["checks"], storage]}
 
 
-def _cached_doctor_check(lib, *, refresh) -> dict:
+def _science_route(lib, project, runtime):
+    """Scope the cached probe to the runner that can serve this project."""
+    from workbench import container_rpc
+
+    container, services = runtime
+    other = tuple(service for service in services if service[0] != "science-runner")
+    if len(other) == len(services):
+        return runtime, None
+    # Inspecting setup without a project must never create the default workspace.
+    if not project or project == "default":
+        return runtime, "service"
+    with lib.lane_reader(project) as (opened, _, _):
+        mapped = container_rpc.can_use_project_sandbox(opened.path, is_typeset=False)
+    if mapped:
+        return runtime, "project"
+    return (container, other), "unmapped"
+
+
+def _scoped_status(report, scope, r_available):
+    # The same cached service report can represent setup or a mapped project.
+    result = deepcopy(report)
+    if scope:
+        result["scienceScope"] = scope
+    if "scienceCapabilities" in result:
+        result["scienceCapabilities"]["projectR"] = r_available is True if scope == "project" else None
+    if scope in ("service", "unmapped") and "agentRReady" in report:
+        result["agentRReady"] = False
+    return result
+
+
+def _cached_doctor_check(lib, *, refresh, project=None) -> dict:
     from workbench import process_monitor
 
-    runtime = process_monitor.diagnostic_runtime()
-    key = (os.environ.get("PATH", ""), process_monitor.is_safe_mode(lib), id(lib.endpoint),
+    runtime, scope = _science_route(lib, project, process_monitor.diagnostic_runtime())
+    key = (os.environ.get("PATH", ""), process_monitor.runtime_paths.locate_science_python(),
+           process_monitor.is_safe_mode(lib), id(lib.endpoint),
            process_monitor.gateway_observations(), runtime, getattr(lib, "personal_path", None))
     report = process_monitor.cached_probe(
         _DOCTOR_CACHE, key, lambda: _doctor_snapshot(lib, refresh, runtime),
@@ -34,7 +65,8 @@ def _cached_doctor_check(lib, *, refresh) -> dict:
         import local_laboratory
 
         local_laboratory.invalidate_runtime_status()
-    return deepcopy(report)
+    r_available = any(c["id"] == "r" and c["status"] == "ok" for c in report["checks"])
+    return _scoped_status(report, scope, r_available)
 
 
 def _r16_flag(args, name, default=None):
@@ -329,7 +361,7 @@ def handle_r16_resource(lib, key, op, args) -> dict:
         if args.get("action") == "science-image":
             from workbench.process_monitor import science_image_status
             return science_image_status()
-        return _cached_doctor_check(lib, refresh=_r16_flag(args, "refresh", False))
+        return _cached_doctor_check(lib, refresh=_r16_flag(args, "refresh", False), project=key)
     if op == "r16-project-ops":
         return _r16_project(lib, key, args)
     routes = {"r16-permission-preset": _r16_preset, "r16-handoff": _r16_handoff, "r16-dag": _r16_dag}

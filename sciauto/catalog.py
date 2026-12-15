@@ -3,7 +3,7 @@
 import json
 import re
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 MAX_CATALOG_BYTES = 1 << 20
@@ -64,6 +64,7 @@ class PublishedModel:
     id: str
     display_name: str
     window_label: str = ""
+    route_sha256: str = field(default="", repr=False)
 
 
 def _unique_fields(pairs):
@@ -115,7 +116,10 @@ def _published_model(row):
     name = row.get("display_name", key)
     if not _public_text(name, 512):
         raise CatalogError("invalid model display name")
-    return PublishedModel(key, name, _window_label(row.get("description")))
+    route = row.get("sciautoRouteSha256", "")
+    if not isinstance(route, str) or (route and not re.fullmatch("[a-f0-9]{64}", route)):
+        raise CatalogError("invalid provider route revision")
+    return PublishedModel(key, name, _window_label(row.get("description")), route)
 
 
 def _window_label(description):

@@ -10,6 +10,7 @@
 from __future__ import annotations
 import logging
 
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
@@ -810,23 +811,8 @@ def _repair_selection_syntax(src: str, file_path: str = "", diagnostic: str = ""
 
 
 def _verify_citations_and_equations(workspace: Path | None, src: str, file_path: str = "") -> tuple[str, str]:
-    cites: list[str] = []
-    for grp in re.findall(r"\\cite[a-zA-Z]*\{([^}]*)\}", src):
-        for k in grp.split(","):
-            if k.strip():
-                cites.append(k.strip())
-    for k in re.findall(r"@([A-Za-z0-9_:-]{3,40})", src):
-        if file_path.lower().endswith(".typ"):
-            cites.append(k)
-
-    known_bib_keys: set[str] = set()
-    if workspace is not None and Path(workspace).is_dir():
-        for bib in Path(workspace).rglob("*.bib"):
-            try:
-                txt = bib.read_text(encoding="utf-8", errors="replace")
-                known_bib_keys.update(m.group(1).strip() for m in re.finditer(r"@\w+\s*\{\s*([^,\s]+)", txt))
-            except OSError:
-                continue
+    cites = _extract_citation_keys_from_snippet(src, file_path)
+    known_bib_keys = _known_workspace_bib_keys(workspace) if cites else set()
 
     revised = src
     # Normalize non-breaking tie before \cite and \ref in TeX
@@ -838,8 +824,10 @@ def _verify_citations_and_equations(workspace: Path | None, src: str, file_path:
     missing = [c for c in cites if known_bib_keys and c not in known_bib_keys]
     if missing:
         summary = f"检出 {len(missing)} 个未在工程 .bib 中登记的引文键：{', '.join(missing[:6])}"
+    elif cites and not known_bib_keys:
+        summary = f"检测到 {len(cites)} 处引文，未找到可核对的 .bib 条目"
     elif cites:
-        summary = f"已核验 {len(cites)} 处引文标签与公式括号闭合（全部匹配）"
+        summary = f"{len(cites)} 处引文键均在工程 .bib 中有记录，尚未核对文献内容"
     else:
         summary = "已核验选区公式分隔符与括号配对闭合"
     if fix_notes:
@@ -847,20 +835,52 @@ def _verify_citations_and_equations(workspace: Path | None, src: str, file_path:
     return revised, summary
 
 
-_SCI_NUM_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_\\])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?(?![A-Za-z0-9_])")
+_SCI_NUM_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_\\])[-+−]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+−]?\d+)?")
+_RELATION = re.compile(
+    r"(?P<label>\\?[A-Za-zΑ-ω][A-Za-zΑ-ω0-9_]*)?\s*"
+    r"(?P<op><=|>=|!=|==|[=<>≤≥≠±≈]|\\(?:leq?|geq?|neq?|pm|approx))\s*$"
+)
+_OPERATORS = {r"\le": "≤", r"\leq": "≤", "<=": "≤", r"\ge": "≥", r"\geq": "≥", ">=": "≥",
+              r"\ne": "≠", r"\neq": "≠", "!=": "≠", r"\pm": "±", r"\approx": "≈"}
+_UNIT = re.compile(
+    r"(?:\s|~|\\[,;! ])*(?:\\(?:mathrm|text|unit|si)\s*\{)?"
+    r"(\\?%|‰|°[CF]?|℃|[毫微纳千厘分]?[克米升秒]|小时|分钟|"
+    r"(?:[A-Za-zµμΩ]+(?:\^?-?[0-9]+|[²³])?)(?:/[A-Za-zµμΩ]+(?:\^?-?[0-9]+|[²³])?)*)"
+)
+_SCI_UNIT = re.compile(
+    r"(?:[fpnuµμmcdkMGT]?(?:mol|kat|Hz|Pa|W|V|A|K|J|N|m|g|s|L|l|M|Ω|F|B|b|eV|rad|U)|"
+    r"min|h|hr|d|wk|yr|Da|kDa|dB|rpm|ppm|ppb|bp|kb|Mb|mmHg|atm|bar|cal|kcal)"
+)
+_TEX_CITATION = re.compile(r"\\[a-zA-Z]*cite[a-zA-Z]*\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^{}]*)\}", re.I)
+_AT_CITATION = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9_:-]+(?:[./][A-Za-z0-9_:-]+)*)")
 
 
 def _extract_citation_keys_from_snippet(text: str, file_path: str = "") -> list[str]:
-    keys: list[str] = []
-    for grp in re.findall(r"\\cite[a-zA-Z]*\{([^}]*)\}", text or ""):
-        for k in grp.split(","):
-            ks = k.strip()
-            if ks:
-                keys.append(ks)
-    if file_path.lower().endswith((".typ", ".md")):
-        for k in re.findall(r"(?<![A-Za-z0-9_])@([A-Za-z0-9_:-]{3,40})", text or ""):
-            keys.append(k)
+    keys = [key.strip() for group in _TEX_CITATION.findall(text or "")
+            for key in group.split(",") if key.strip()]
+    if file_path.lower().endswith((".typ", ".md", ".qmd", ".rmd")):
+        keys.extend(_AT_CITATION.findall(text or ""))
     return keys
+
+
+def _quantity_tokens(text: str) -> list[tuple[str, str, str]]:
+    """Keep order and local bindings. This is a change detector, not a unit converter."""
+    tokens = []
+    for match in _SCI_NUM_LITERAL_RE.finditer(text):
+        relation = _RELATION.search(text[max(0, match.start()-80):match.start()])
+        label = op = unit = ""
+        if relation:
+            label, op = relation.groups()
+            op = _OPERATORS.get(op, op)
+        suffix = _UNIT.match(text, match.end())
+        if suffix:
+            candidate = suffix[1].replace("µ", "μ").replace(r"\%", "%")
+            # Ignore ordinary prose after a number, e.g. "12 subjects".
+            head = re.split(r"[/^0-9²³-]", candidate, maxsplit=1)[0]
+            if not head.isascii() or not head.isalpha() or _SCI_UNIT.fullmatch(head):
+                unit = candidate
+        tokens.append((label or "", op, match[0].replace("−", "-") + unit))
+    return tokens
 
 
 def _known_workspace_bib_keys(workspace: Path | None) -> set[str]:
@@ -877,6 +897,20 @@ def _known_workspace_bib_keys(workspace: Path | None) -> set[str]:
     return known
 
 
+def _quantity_warning(before, after, instruction):
+    if before == after:
+        return ""
+    index = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b), min(len(before), len(after)))
+    if len(before) == len(after):
+        old, new = before[index], after[index]
+        if (old[:2] == new[:2] and _literal_replacement(instruction) == (old[2], new[2])
+                and before[index+1:] == after[index+1:]):
+            return ""
+    original = "".join(before[index]) if index < len(before) else "无"
+    proposed = "".join(after[index]) if index < len(after) else "无"
+    return f"数值、单位、对应变量或比较关系有变化，首处为 {original} → {proposed}。请核对整段结果。"
+
+
 def verify_selection_invariants(
     workspace: Path | None,
     orig_text: str,
@@ -886,45 +920,26 @@ def verify_selection_invariants(
     instruction: str = "",
     file_path: str = "",
 ) -> tuple[bool, list[str]]:
-    """Deterministic hard-gate verifying experimental numbers and citation keys were not silently mutated."""
-    if orig_text == candidate_text or action in ("explain", "fix_error"):
+    """Flag material differences for explicit review, including fix and explain actions."""
+    if orig_text == candidate_text:
         return True, []
 
-    inst = str(instruction or "")
-    orig_nums = _SCI_NUM_LITERAL_RE.findall(orig_text)
-    cand_nums = _SCI_NUM_LITERAL_RE.findall(candidate_text)
     warnings: list[str] = []
+    issue = _quantity_warning(_quantity_tokens(orig_text), _quantity_tokens(candidate_text), instruction)
+    if issue:
+        warnings.append(issue)
 
-    if sorted(orig_nums) != sorted(cand_nums):
-        orig_set = set(orig_nums)
-        cand_set = set(cand_nums)
-        missing_nums = [n for n in dict.fromkeys(orig_nums) if orig_nums.count(n) > cand_nums.count(n)]
-        added_nums = [n for n in dict.fromkeys(cand_nums) if cand_nums.count(n) > orig_nums.count(n)]
-        explicit_num_edit = bool(
-            inst
-            and any(tok in inst for tok in (*missing_nums, *added_nums))
-            and any(w in inst.lower() for w in ("改", "换", "替换", "更新", "设为", "调整", "replace", "change", "set", "update"))
-        )
-        if not explicit_num_edit and (missing_nums or added_nums):
-            before_desc = ", ".join(missing_nums[:4]) or "（原无数值）"
-            after_desc = ", ".join(added_nums[:4]) or "（数值被移除）"
-            warnings.append(f"检测到实验数值发生漂移：{before_desc} -> {after_desc}，请核对原始实验数据真值")
-
-    orig_cites = _extract_citation_keys_from_snippet(orig_text, file_path=file_path)
-    cand_cites = _extract_citation_keys_from_snippet(candidate_text, file_path=file_path)
-    if sorted(set(orig_cites)) != sorted(set(cand_cites)):
-        known_bib = _known_workspace_bib_keys(workspace)
-        dropped = [c for c in dict.fromkeys(orig_cites) if c not in cand_cites and c not in inst]
-        added = [c for c in dict.fromkeys(cand_cites) if c not in orig_cites]
-        unauthorized_added = [c for c in added if c not in inst and (not known_bib or c not in known_bib)]
-        if dropped:
-            warnings.append(f"检测到原有引文键被意外移除：{', '.join(dropped[:5])}")
-        if unauthorized_added:
-            warnings.append(f"检测到新增未授权引文键：{', '.join(unauthorized_added[:5])}（疑似模型幻觉）")
-        elif added and not any(w in inst.lower() for w in ("引", "cite", "citation", "参考")):
-            warnings.append(f"检测到新增引文键：{', '.join(added[:5])}，请核对文献出处")
-
-    return len(warnings) == 0, warnings
+    orig_cites = _extract_citation_keys_from_snippet(orig_text, file_path)
+    cand_cites = _extract_citation_keys_from_snippet(candidate_text, file_path)
+    if orig_cites != cand_cites:
+        old_keys, new_keys = Counter(orig_cites), Counter(cand_cites)
+        if dropped := list(old_keys - new_keys):
+            warnings.append(f"引文被移除或次数减少：{', '.join(dropped[:5])}")
+        if added := list(new_keys - old_keys):
+            warnings.append(f"引文新增或次数增加：{', '.join(added[:5])}，请核对出处")
+        if old_keys == new_keys:
+            warnings.append("引文顺序发生变化，请核对每项结论的出处")
+    return not warnings, warnings
 
 
 def _unwrap_model_replacement(raw_output: str, orig_src: str) -> str:
@@ -1003,6 +1018,15 @@ def _invoke_model_inline_transform(
     return transformed, summary
 
 
+def _literal_replacement(inst: str) -> tuple[str, str] | None:
+    inst = str(inst or "").strip()
+    # 1. Explicit literal replacement patterns: 将 A 改为/替换为 B | 把 A 换成 B | replace A with B
+    zh_rep = re.match(r"^(?:请)?(?:将|把)\s*[`\"'「『]?(.+?)[`\"'」』]?\s*(?:改为|替换为|换成|更新为)\s*[`\"'「『]?(.+?)[`\"'」』]?$", inst)
+    en_rep = re.match(r"^replace\s+[`\"']?(.+?)[`\"']?\s+with\s+[`\"']?(.+?)[`\"']?$", inst, flags=re.I)
+    match = zh_rep or en_rep
+    return match.groups() if match else None
+
+
 def _try_deterministic_custom_instruction(
     workspace: Path | None, src: str, instruction: str, file_path: str = ""
 ) -> tuple[bool, str, str]:
@@ -1010,12 +1034,8 @@ def _try_deterministic_custom_instruction(
     if not inst:
         return True, src, "未输入自定义指令"
 
-    # 1. Explicit literal replacement patterns: 将 A 改为/替换为 B | 把 A 换成 B | replace A with B
-    zh_rep = re.match(r"^(?:请)?(?:将|把)\s*[`\"'「『]?(.+?)[`\"'」』]?\s*(?:改为|替换为|换成|更新为)\s*[`\"'「『]?(.+?)[`\"'」』]?$", inst)
-    en_rep = re.match(r"^replace\s+[`\"']?(.+?)[`\"']?\s+with\s+[`\"']?(.+?)[`\"']?$", inst, flags=re.I)
-    m_rep = zh_rep or en_rep
-    if m_rep:
-        old_tok, new_tok = m_rep.group(1), m_rep.group(2)
+    if pair := _literal_replacement(inst):
+        old_tok, new_tok = pair
         if old_tok in src:
             return True, src.replace(old_tok, new_tok), f"已按指令将「{old_tok}」替换为「{new_tok}」"
 
@@ -1212,51 +1232,64 @@ def transform_inline_selection(
     }
 
 
-def _resolve_authorized_inline_requester(lib, project, lease, jobs, safe_args: dict):
-    inline_port = getattr(lib, "inline_transform_answer", None)
-    if not callable(inline_port):
-        return None, ""
+def _inline_binding(project, lease, jobs, chat, wanted):
+    if not chat:
+        return wanted, None
+    if project is None:
+        raise ValueError("缺少会话所属工程")
+    with project.transaction() as db:
+        project.authorize(db, lease, "read")
+        row = jobs._chat(db, lease, chat)
+        if not row["model"]:
+            return wanted, None
+        if wanted and row["model"] != wanted:
+            raise ValueError("会话模型已改变")
+        return row["model"], row["label"]
+
+
+def _inline_choice(lib, project, lease, jobs, args):
+    from .models import is_paid_relay_model, recommend_model
+
+    # Catalogue discovery can block. Read the current conversation after that wait.
+    catalogue = lib.manager.catalogue(lib.endpoint)
+    wanted, label = _inline_binding(project, lease, jobs, str(args.get("chat") or "").strip(),
+                                    str(args.get("model") or "").strip())
+    wanted = wanted or recommend_model(catalogue, automatic=True)
+    chosen = next((m for m in catalogue.items if m.id == wanted and (label is None or m.display_name == label)), None)
+    if chosen is None or is_paid_relay_model(chosen.id, chosen.display_name):
+        return None, None
+    return catalogue, chosen
+
+
+class _InlineUnavailable(Exception):
+    """An unavailable route can still use local rules, never another model."""
+
+
+def _inline_result(lib, project, lease, jobs, args, kwargs):
+    selected = ""
+    workspace = project.path if project is not None else None
+
+    def request(messages, system):
+        nonlocal selected
+        try:
+            catalogue, model = _inline_choice(lib, project, lease, jobs, args)
+        except (OSError, KeyError, ValueError, AttributeError, RuntimeError):
+            catalogue, model = None, None
+        if model is None:
+            raise _InlineUnavailable("所选模型或会话已不可用，请刷新目录并重新选择。")
+        selected = model.id
+        try:
+            return lib.inline_transform_answer(project, lease, model, catalogue, messages, system)
+        except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+            raise _InlineUnavailable("所选模型未返回有效结果，未切换渠道。请核对模型连接。") from exc
+
     try:
-        from .models import is_paid_relay_model, recommend_model
-
-        cat = lib.manager.catalogue(lib.endpoint)
-        items = tuple(
-            m for m in (getattr(cat, "items", None) or ()) if not is_paid_relay_model(m.id, getattr(m, "display_name", ""))
-        )
-        if not items:
-            return None, ""
-        by_id = {m.id: m for m in items}
-        wanted_id = str(safe_args.get("model") or "").strip()
-        if not wanted_id and project is not None and lease is not None and jobs is not None:
-            chat_id = str(safe_args.get("chat") or "").strip()
-            try:
-                with project.transaction() as db:
-                    if chat_id:
-                        row = jobs._chat(db, lease, chat_id)
-                        if row and row["model"] in by_id:
-                            wanted_id = row["model"]
-                    if not wanted_id:
-                        recent = db.execute(
-                            "SELECT model FROM chats WHERE actor=? AND model IS NOT NULL AND model != '' ORDER BY rowid DESC LIMIT 1",
-                            (lease.sid,),
-                        ).fetchone()
-                        if recent and recent[0] in by_id:
-                            wanted_id = str(recent[0])
-            except (OSError, KeyError, ValueError, RuntimeError):
-                wanted_id = ""
-        chosen = by_id.get(wanted_id)
-        if chosen is None:
-            rec_id = recommend_model(cat)
-            chosen = by_id.get(rec_id) if rec_id else items[0]
-        if chosen is None:
-            return None, ""
-
-        def _call_model(messages: list[dict], system: str) -> str:
-            return inline_port(project, lease, chosen, cat, messages, system)
-
-        return _call_model, chosen.id
-    except (OSError, KeyError, ValueError, TypeError, AttributeError, RuntimeError):
-        return None, ""
+        result = transform_inline_selection(workspace, model_requester=request, **kwargs)
+    except _InlineUnavailable as exc:
+        result = transform_inline_selection(workspace, model_requester=None, **kwargs)
+        result["explanation"] = str(exc) if result["requiresModel"] else f"{exc} {result['explanation']}"
+    result["selectedModel"] = selected if result["executionMode"] == "authorized_model" else ""
+    return result
 
 
 def handle_inline_edit(lib, project_key: str, args: dict) -> dict:
@@ -1270,38 +1303,8 @@ def handle_inline_edit(lib, project_key: str, args: dict) -> dict:
         prefix_context=str(safe_args.get("prefixContext") or ""),
         suffix_context=str(safe_args.get("suffixContext") or ""),
     )
-    if project_key:
-        try:
-            target_key = lib._home_target_key(project_key)
-        except Exception:
-            target_key = ""
-        if target_key:
-            try:
-                with lib.selected(target_key) as (project, lease, jobs):
-                    project.check(lease, "read")
-                    requester, chosen_model_id = _resolve_authorized_inline_requester(lib, project, lease, jobs, safe_args)
-                    try:
-                        out = transform_inline_selection(project.path, model_requester=requester, **common_kwargs)
-                        out["selectedModel"] = chosen_model_id if out.get("executionMode") == "authorized_model" else ""
-                        return out
-                    except Exception:
-                        if requester is not None:
-                            out = transform_inline_selection(project.path, model_requester=None, **common_kwargs)
-                            out["selectedModel"] = ""
-                            return out
-                        raise
-            except ValueError:
-                raise
-            except (OSError, KeyError, PermissionError, RuntimeError, AttributeError):
-                pass  # silent-ok: fallback to project-independent inline transform when project handle is unavailable
-    requester, chosen_model_id = _resolve_authorized_inline_requester(lib, None, None, None, safe_args)
-    try:
-        out = transform_inline_selection(None, model_requester=requester, **common_kwargs)
-        out["selectedModel"] = chosen_model_id if out.get("executionMode") == "authorized_model" else ""
-        return out
-    except Exception:
-        if requester is not None:
-            out = transform_inline_selection(None, model_requester=None, **common_kwargs)
-            out["selectedModel"] = ""
-            return out
-        raise
+    if not project_key:
+        return _inline_result(lib, None, None, None, safe_args, common_kwargs)
+    with lib.selected(lib._home_target_key(project_key)) as (project, lease, jobs):
+        project.check(lease, "read")
+        return _inline_result(lib, project, lease, jobs, safe_args, common_kwargs)

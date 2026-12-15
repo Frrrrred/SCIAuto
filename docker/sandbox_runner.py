@@ -357,76 +357,113 @@ def _ensure_tmp_cache_dir() -> None:
         pass
 
 
+def _build_file(path, limit):
+    """Never follow a compiler-created link or read a device as the sandbox supervisor."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if path.is_symlink():
+        raise ValueError("Invalid typesetter output")
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+            raise ValueError("Invalid typesetter output")
+        raw = stream.read(st.st_size + 1)
+        if len(raw) != st.st_size:
+            raise ValueError("Typesetter output changed")
+        return raw
+
+
+def _run_xelatex(run, binary, source, out):
+    # A unique job name also prevents TeX from picking up an obsolete .bbl in the source tree.
+    job = "sciauto-" + uuid4().hex
+    pdf = out / (job + ".pdf")
+    cmd = [binary, "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error",
+           "-jobname=" + job, "-output-directory", str(out), str(source)]
+    cp = run(cmd)
+    if cp.returncode:
+        return cp, pdf
+    backend = None
+    if (out / (job + ".bcf")).is_file():
+        backend = "biber"
+    elif any(b"\\bibdata{" in _build_file(aux, 16 << 20) for aux in out.glob("*.aux")):
+        backend = "bibtex"
+    if backend:
+        executable = shutil.which(backend)
+        if not executable:
+            return subprocess.CompletedProcess(cmd, 127, b"", f"Missing bibliography tool: {backend}".encode()), pdf
+        cp = run([executable, job], cwd=out)
+        if cp.returncode:
+            return cp, pdf
+        if not (out / (job + ".bbl")).is_file():
+            return subprocess.CompletedProcess(cmd, 1, b"", b"Missing bibliography output"), pdf
+        cp = run(cmd)
+    if not cp.returncode and (backend or b"Rerun to get" in cp.stdout):
+        cp = run(cmd)
+    return cp, pdf
+
+
+def _typeset_result(cp, path, role, steps):
+    result = dict(ok=False, exitCode=cp.returncode, stdout=cp.stdout.decode("utf-8", "replace"),
+                  stderr=cp.stderr.decode("utf-8", "replace"), pdfBase64="", role=role, steps=steps)
+    if cp.returncode:
+        return result
+    issue = re.search(r"(?im)^(?:LaTeX|Package (?:natbib|biblatex)) Warning: [^\n]*(?:undefined|multiply defined|rerun Biber)[^\n]*", result["stdout"])
+    if issue:
+        return {**result, "exitCode": 1, "stderr": issue[0][:500]}
+    try:
+        raw = _build_file(path, 128 << 20)
+    except (OSError, ValueError):
+        raw = b""
+    if not raw.startswith(b"%PDF-") or not raw.rstrip().endswith(b"%%EOF"):
+        return {**result, "exitCode": 1, "stderr": "No complete PDF from this compile"}
+    return {**result, "ok": True, "pdfBase64": base64.b64encode(raw).decode("ascii")}
+
+
+def _compile_document(run, source, out, is_typ):
+    pdf = out / source.with_suffix(".pdf").name
+    if is_typ:
+        binary = shutil.which("typst")
+        cmd = [binary, "compile"] if binary else [sys.executable, "-I", "-B", "-c",
+            "import pathlib, sys, typst; pathlib.Path(sys.argv[2]).write_bytes(typst.compile(sys.argv[1]))"]
+        return run([*cmd, str(source), str(pdf)]), pdf
+    tectonic = shutil.which("tectonic")
+    xelatex = shutil.which("xelatex")
+    if tectonic and not (xelatex and os.environ.get("NO_PROXY", "").strip() == "*"):
+        cp = run([tectonic, "-X", "compile", "--outdir", str(out), str(source)])
+        if not cp.returncode or not xelatex:
+            return cp, pdf
+    if xelatex:
+        return _run_xelatex(run, xelatex, source, out)
+    return subprocess.CompletedProcess([], 127, b"", b"Neither tectonic nor xelatex is installed"), pdf
+
+
 def _run_typeset(proj_dir: Path, file_rel: str, kind: str, timeout_sec: int, role: str) -> dict:
-    src_file = _resolve_contained_file(proj_dir, file_rel)
-    if not src_file.is_file():
+    source = _resolve_contained_file(proj_dir, file_rel)
+    if not source.is_file():
         return {"ok": False, "exitCode": 2, "stdout": "", "stderr": f"Source manuscript not found: {file_rel}", "role": role}
-    ext = src_file.suffix.lower()
-    is_typ = kind == "typeset_typ" or (kind == "typeset" and ext == ".typ")
-    pdf_path = src_file.with_suffix(".pdf")
+    is_typ = kind == "typeset_typ" or (kind == "typeset" and source.suffix.lower() == ".typ")
     _ensure_tmp_cache_dir()
     env = _scrubbed_env()
+    steps = []
+    deadline = time.monotonic() + timeout_sec
 
-    if is_typ:
-        typst_bin = shutil.which("typst")
-        if typst_bin:
-            cmd = [typst_bin, "compile", str(src_file), str(pdf_path)]
-        else:
-            cmd = [
-                sys.executable,
-                "-I",
-                "-B",
-                "-c",
-                "import pathlib, sys, typst; pathlib.Path(sys.argv[2]).write_bytes(typst.compile(sys.argv[1]))",
-                str(src_file),
-                str(pdf_path),
-            ]
-        cp = _run_child_subprocess(cmd, cwd=proj_dir, env=env, timeout_sec=timeout_sec)
-        pdf_b64 = base64.b64encode(pdf_path.read_bytes()).decode("ascii") if cp.returncode == 0 and pdf_path.is_file() else ""
-        return {
-            "ok": cp.returncode == 0,
-            "exitCode": cp.returncode,
-            "stdout": cp.stdout.decode("utf-8", "replace") or (f"Compiled {file_rel} via typst" if cp.returncode == 0 else ""),
-            "stderr": cp.stderr.decode("utf-8", "replace"),
-            "pdfBase64": pdf_b64,
-            "role": role,
-        }
+    def run(cmd, *, cwd=source.parent):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(cmd, timeout_sec)
+        steps.append(Path(cmd[0]).stem.lower())
+        return _run_child_subprocess(cmd, cwd=cwd, env=env, timeout_sec=remaining)
 
-    tectonic_bin = shutil.which("tectonic")
-    xelatex_bin = shutil.which("xelatex")
-    xelatex_cmd = (
-        [xelatex_bin, "-interaction=nonstopmode", "-halt-on-error", "-output-directory", str(src_file.parent), str(src_file)]
-        if xelatex_bin
-        else None
-    )
-    air_gapped = os.environ.get("NO_PROXY", "").strip() == "*"
-    used_xelatex = False
-    if air_gapped and xelatex_cmd:
-        cp = _run_child_subprocess(xelatex_cmd, cwd=proj_dir, env=env, timeout_sec=timeout_sec)
-        used_xelatex = True
-    elif tectonic_bin:
-        cp = _run_child_subprocess([tectonic_bin, "-X", "compile", str(src_file)], cwd=proj_dir, env=env, timeout_sec=timeout_sec)
-        if cp.returncode != 0 and xelatex_cmd:
-            cp = _run_child_subprocess(xelatex_cmd, cwd=proj_dir, env=env, timeout_sec=timeout_sec)
-            used_xelatex = True
-    elif xelatex_cmd:
-        cp = _run_child_subprocess(xelatex_cmd, cwd=proj_dir, env=env, timeout_sec=timeout_sec)
-        used_xelatex = True
-    else:
-        return {"ok": False, "exitCode": 127, "stdout": "", "stderr": "Neither tectonic nor xelatex is installed", "role": role}
-
-    if used_xelatex and cp.returncode == 0 and xelatex_cmd and b"Rerun to get" in cp.stdout:
-        cp = _run_child_subprocess(xelatex_cmd, cwd=proj_dir, env=env, timeout_sec=timeout_sec)
-
-    pdf_b64 = base64.b64encode(pdf_path.read_bytes()).decode("ascii") if cp.returncode == 0 and pdf_path.is_file() else ""
-    return {
-        "ok": cp.returncode == 0,
-        "exitCode": cp.returncode,
-        "stdout": cp.stdout.decode("utf-8", "replace"),
-        "stderr": cp.stderr.decode("utf-8", "replace"),
-        "pdfBase64": pdf_b64,
-        "role": role,
-    }
+    # Only the requesting workbench may publish a new edition to the project.
+    with tempfile.TemporaryDirectory(prefix="sciauto-typeset-") as tmp:
+        ident = _resolve_sandbox_exec_identity()
+        if ident:
+            os.chown(tmp, -1, ident[1])
+            os.chmod(tmp, 0o770)
+        if not is_typ:
+            search = os.pathsep.join(dict.fromkeys((str(source.parent), str(proj_dir), "")))
+            env.update(BIBINPUTS=search, BSTINPUTS=search, TEXINPUTS=search)
+        cp, pdf = _compile_document(run, source, Path(tmp), is_typ)
+        return _typeset_result(cp, pdf, role, steps)
 
 
 def _snapshot_control_plane(proj_dir: Path) -> dict[str, bytes]:
@@ -555,16 +592,23 @@ def execute_sandbox_payload(workspace_root: Path, payload: dict, default_role: s
 def _execute_sandbox_inner(proj_dir: Path, kind: str, payload: dict, timeout_sec: int, default_role: str) -> dict:
     env = _scrubbed_env()
     argv = payload.get("argv")
-    cmd = str(argv[0]).lower() if kind == "command" and isinstance(argv, list) and argv else kind
+    cmd = Path(str(argv[0]).strip()).stem.casefold() if kind == "command" and isinstance(argv, list) and argv else kind
     if default_role == "science" and cmd in ("r", "rscript", "python", "python3"):
         language = "r" if cmd in ("r", "rscript") else "python"
-        with project_packages.runtime(proj_dir, language) as runtime:
+        with project_packages.runtime_snapshot(proj_dir, language) as (runtime, revision):
             python = sys.executable
-            if runtime and language == "r":
-                env["R_LIBS_USER"] = str(runtime)
-            elif runtime:
-                python = str(runtime / "bin/python")
-            return _execute_program(proj_dir, kind, payload, timeout_sec, default_role, env, python)
+            if runtime:
+                if not runtime.is_dir() or (language == "python" and not (runtime / "bin/python").is_file()):
+                    return {"ok": False, "error": "项目依赖版本已缺失，请检查项目包或回退。", "exitCode": 126}
+                if language == "r":
+                    env["R_LIBS"] = env["R_LIBS_USER"] = str(runtime)
+                else:
+                    python = str(runtime / "bin/python")
+            result = _execute_program(proj_dir, kind, payload, timeout_sec, default_role, env, python)
+            facts = dict(language=language, packageRevision=revision, projectPackages=runtime is not None)
+            if language == "python" and runtime is None:
+                facts["version"] = sys.version.split()[0]
+            return {**result, "runtime": facts}
     return _execute_program(proj_dir, kind, payload, timeout_sec, default_role, env, sys.executable)
 
 
@@ -661,9 +705,11 @@ def _probe_output(argv: list[str]) -> str:
 def _sandbox_capabilities(role: str) -> dict:
     # Caller input never becomes probe code or an executable name.
     source = (
-        "import importlib.util,json; "
+        "import importlib.util,json,statistics; values=(2,4,6); "
         "names='numpy scipy pandas matplotlib sklearn sympy pypdf pyreadstat typst onnxruntime'.split(); "
-        "print(json.dumps({m:importlib.util.find_spec(m) is not None for m in names}))"
+        "report={m:importlib.util.find_spec(m) is not None for m in names}; "
+        "report['sample']=dict(mean=statistics.mean(values),stdev=statistics.stdev(values)); "
+        "print(json.dumps(report))"
     )
     raw = _probe_output([sys.executable, "-I", "-B", "-c", source])
     try:
@@ -672,9 +718,12 @@ def _sandbox_capabilities(role: str) -> dict:
         modules = {}
     if not isinstance(modules, dict):
         modules = {}
+    sample = modules.pop("sample", None)
     tools = {"python": bool(modules)}
     result = {"ok": True, "role": role, "tools": tools, "pythonModules": modules,
               "pythonVersion": sys.version.split()[0]}
+    if sample is not None:
+        result["sample"] = sample
     if role == "science":
         exe = shutil.which("Rscript")
         version = _probe_output([exe, "--vanilla", "-e", "cat(as.character(getRversion()))"]) if exe else ""

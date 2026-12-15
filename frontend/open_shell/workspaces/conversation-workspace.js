@@ -14,7 +14,7 @@ import { extractTurnArtifacts, ArtifactInlineCard } from "../../ui/generative-ar
 import { PierreSplitDiffReviewer, OpenSessionChangesSummaryBar } from "../../ui/split-diff-reviewer.js";
 import { AnimatedHeroEmblem, RadialContextMeter, IllustratedStarterDeck } from "../components/visual-graphics.js";
 import { computeContextBreakdown } from "../store/workbench-store.js";
-import { ToolPermissionGateCard, AskQuestionDecisionCard, PlanProceedGateCard } from "../gates/plan-and-decision-gate.js";
+import { GoalControls, ToolPermissionGateCard, AskQuestionDecisionCard, PlanProceedGateCard } from "../gates/plan-and-decision-gate.js";
 import { CircuitBreakerGateCard } from "../gates/circuit-breaker-gate.js";
 
 const React = react(),
@@ -37,19 +37,67 @@ function pickStepGlyph(tool = {}) {
   return BookSvg;
 }
 
-function parseToolRecord(tool = {}) {
-  const value = tool.value ?? tool.result ?? "";
-  const rawVal = typeof value === "string" ? value : JSON.stringify(value);
-  let record = null;
-  try {
-    record = JSON.parse(rawVal);
-  } catch {
-    record = null;
-  }
-  return { rawVal, record };
+// Full JSON stays in rawVal for the drawer. Keep only fields used by the timeline
+// and artifact links, so hidden result tables don't live twice for the whole chat.
+function displayRecord(record, command, stdout) {
+  if (!record || typeof record !== "object") return record;
+  const { effectUnknown, effectState, ok, exitCode, path, output, tool, status, actionId, title,
+    diff, hunks, addedLines, deletedLines, duration, summary, label } = record;
+  return { effectUnknown, effectState, ok, exitCode, path, output, tool, status, actionId, title,
+    diff, hunks, addedLines, deletedLines, duration, summary, label,
+    command:record.command, stdout:(command || record.command) && !stdout ? record.stdout : undefined,
+    container:Boolean(record.producer?.container), compute:computeSummary(record) };
 }
 
-function inferDeliverables(msg = {}) {
+function parseToolRecord(tool, previous) {
+  const {id, name, command, stdout} = tool;
+  const rawVal = tool.value ?? tool.result ?? "";
+  if (previous && previous.rawVal === rawVal && previous.id === id && previous.name === name &&
+      previous.command === command && previous.stdout === stdout) return previous;
+  let record = rawVal;
+  if (typeof rawVal === "string") {
+    try { record = JSON.parse(rawVal); }
+    catch { record = null; }
+  }
+  return { id, name, command, stdout, rawVal, record:displayRecord(record,command,stdout), revision:{} };
+}
+
+function useToolRecords(messages, project, chat) {
+  // Keep only the currently rendered history. Rebuilt snapshots often contain
+  // byte-identical receipts, so comparing the array references alone is insufficient.
+  const cache = React.useMemo(() => ({ rows:[] }), [project,chat]);
+  const rows = messages.map((msg, index) => {
+    const tools = Array.isArray(msg.tools) ? msg.tools : msg.tool ? [msg.tool] : [];
+    if (!tools.length || msg.role === "user") return null;
+    const prior = cache.rows[index];
+    const turn = msg.turn || msg.messageId;
+    const parsed = tools.map((tool,i) => parseToolRecord(tool, prior?.turn === turn ? prior?.parsed[i] : null));
+    return {turn, parsed};
+  });
+  cache.rows = rows;
+  return rows;
+}
+
+function executionState(record) {
+  if (record?.effectUnknown || record?.effectState === "effect_unknown") return "结果未知";
+  if (record?.ok === true && record.exitCode === 0) return "成功";
+  const failed = Number.isInteger(record?.exitCode) && record.exitCode !== 0;
+  return failed ? "失败（退出码 " + record.exitCode + "）" : record?.ok === false ? "失败" : "未确认";
+}
+
+function computeSummary(record) {
+  const runtime = record?.runtime;
+  const host = {project_rpc:"项目沙箱", staged_docker:"临时容器", host:"本机"}[record?.transport];
+  if (!runtime || typeof host !== "string") return "";
+  const state = executionState(record);
+  const lang = {python:"Python", r:"R"}[runtime.language] || "命令";
+  const version = /^\d+\.\d+\.\d+$/.test(runtime.version) ? " " + runtime.version : "";
+  const packageType = runtime.projectPackages ? "项目包" : runtime.language==="python" && record.transport==="host" ? "依赖包摘要" : "";
+  const packages = packageType && /^[0-9a-f]{64}$/.test(runtime.packageRevision) ? packageType+" "+runtime.packageRevision.slice(0,8) : "";
+  return [state, host, lang + version, packages, Number.isFinite(runtime.elapsedMs) && runtime.elapsedMs + " ms"].filter(Boolean).join(" · ");
+}
+
+function inferDeliverables(msg, tools, parsed) {
   const out = [];
   const seen = new Set();
   function pushItem(item) {
@@ -91,14 +139,13 @@ function inferDeliverables(msg = {}) {
   for (const d of Array.isArray(msg.deliverables) ? msg.deliverables : []) pushItem(d);
   for (const a of Array.isArray(msg.artifacts) ? msg.artifacts : []) pushItem(typeof a === "string" ? { path: a } : a);
 
-  const rawTools = Array.isArray(msg.tools) ? msg.tools : msg.tool ? [msg.tool] : [];
-  for (const t of rawTools) {
-    const { record } = parseToolRecord(t);
+  for (const [index,t] of tools.entries()) {
+    const { record } = parsed[index];
     if (t.deliverable) pushItem(t.deliverable);
     const candPath = t.path || record?.output || record?.path || "";
     if (candPath && /\.(pdf|tex|typ|figure|svg|png|ipynb)$/i.test(String(candPath))) {
       const cli = ["sciauto_cli_factory", "bound_scientific_cli"].includes(t.name) || record?.tool === "typst.compile";
-      const verified = cli && record?.status === "verified" && record.actionId && record.output && record.producer?.container;
+      const verified = cli && record?.status === "verified" && record.actionId && record.output && record.container;
       pushItem({
         path: String(candPath),
         title: t.deliverableTitle || record?.title || String(candPath).split("/").pop(),
@@ -110,23 +157,36 @@ function inferDeliverables(msg = {}) {
   return out;
 }
 
-function WorkedStepsTimeline({ tools = [], projectId = "", chatId = "", writable = true, request = null, onInsertPrompt = null, onDownloadArtifact }) {
+function ToolOutput({ value, kind, className, revision }) {
+  const [expanded, setExpanded] = React.useState(null);
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  const long = text.length > 2048;
+  const current = React.useMemo(() => ({}), [revision,text]);
+  const full = expanded === current;
+  const shown = long && !full ? text.slice(0, 768) + "\n… 已折叠中段 …\n" + text.slice(-512) : text;
+  return h("div", null,
+    h("pre", { className, tabIndex: 0 }, shown),
+    long && h("button", { type: "button", className: "sciauto-steps-toggle", "aria-expanded": full,
+      "data-expand-output": kind, onClick: () => setExpanded(full ? null : current) },
+      full ? "收起全文" : kind === "terminal" ? "展开全部终端输出" : "展开完整回执"));
+}
+
+function WorkedStepsTimeline({ tools = [], parsed, projectId = "", chatId = "", writable = true, request = null, onInsertPrompt = null, onDownloadArtifact }) {
   const [open, setOpen] = React.useState(true);
-  const [expandedRow, setExpandedRow] = React.useState(-1);
+  const [expandedRow, setExpandedRow] = React.useState(null);
 
   if (!Array.isArray(tools) || tools.length === 0) return null;
 
-  const terminalSample = tools.find((t) => {
-    const { record } = parseToolRecord(t);
-    return Boolean(t.command || record?.command);
-  });
-  const termParsed = terminalSample ? parseToolRecord(terminalSample) : null;
+  const index = tools.findIndex((t, i) => t.command || parsed[i].record?.command);
+  const terminalSample = tools[index];
+  const termParsed = parsed[index];
+  const state = executionState(termParsed?.record ?? terminalSample);
   const termCmd = terminalSample?.command || termParsed?.record?.command || "";
   const termStdout = terminalSample?.stdout || termParsed?.record?.stdout || "";
 
   const diffSamples = tools
-    .map((t) => {
-      const { record } = parseToolRecord(t);
+    .map((t, i) => {
+      const { record } = parsed[i];
       const diffText =
         t.diff ||
         record?.diff ||
@@ -164,14 +224,14 @@ function WorkedStepsTimeline({ tools = [], projectId = "", chatId = "", writable
         "ul",
         { className: "sciauto-worked-list" },
         tools.map((t, ti) => {
-          const { rawVal, record } = parseToolRecord(t);
+          const { rawVal, record } = parsed[ti];
           const cli = ["sciauto_cli_factory", "bound_scientific_cli"].includes(t.name) || record?.tool === "typst.compile";
-          const verified = cli && record?.status === "verified" && record.actionId && record.output && record.producer?.container;
+          const verified = cli && record?.status === "verified" && record.actionId && record.output && record.container;
           const StepIcon = pickStepGlyph(t);
           const addLines = Number(t.diffAdd ?? record?.addedLines ?? 0);
           const delLines = Number(t.diffDel ?? record?.deletedLines ?? 0);
           const duration = t.duration || record?.duration || "";
-          const rowOpen = expandedRow === ti;
+          const rowOpen = expandedRow === parsed[ti].revision;
           const summary = humanizeToolName(t.name, t.summary || record?.summary || t.label || record?.label || "");
           return h(
             "li",
@@ -184,7 +244,7 @@ function WorkedStepsTimeline({ tools = [], projectId = "", chatId = "", writable
                 {
                   type: "button",
                   "aria-expanded": rowOpen,
-                  onClick: () => setExpandedRow(rowOpen ? -1 : ti),
+                  onClick: () => setExpandedRow(rowOpen ? null : parsed[ti].revision),
                   className: "sciauto-worked-hit",
                 },
                 h(StepIcon, { className: "size-3.5 shrink-0 text-muted-foreground" }),
@@ -195,6 +255,7 @@ function WorkedStepsTimeline({ tools = [], projectId = "", chatId = "", writable
                 { className: "sciauto-worked-metrics" },
                 addLines > 0 && h("span", { className: "sciauto-diff-add" }, `+${addLines}`),
                 delLines > 0 && h("span", { className: "sciauto-diff-del" }, `-${delLines}`),
+                record?.compute && h("span", {className:"sciauto-step-duration sciauto-compute-summary"}, record.compute),
                 cli && !verified && h("span", { className: "sciauto-step-duration" }, "包装器预览 · 尚无执行回执"),
                 verified &&
                   h(
@@ -212,11 +273,7 @@ function WorkedStepsTimeline({ tools = [], projectId = "", chatId = "", writable
             ),
             rowOpen &&
               rawVal &&
-              h(
-                "pre",
-                { className: "sciauto-step-raw-drawer" },
-                rawVal,
-              ),
+              h(ToolOutput, { className: "sciauto-step-raw-drawer", kind:"receipt", value:rawVal }),
           );
         }),
       ),
@@ -230,12 +287,12 @@ function WorkedStepsTimeline({ tools = [], projectId = "", chatId = "", writable
           h("span", { className: "sciauto-inline-term-prompt" }, "$"),
           h("code", { className: "truncate" }, termCmd),
         ),
-        termStdout && h("pre", { className: "sciauto-inline-term-out" }, termStdout),
+        termStdout && h(ToolOutput, { className:"sciauto-inline-term-out", kind:"terminal", value:termStdout, revision:termParsed.revision }),
         h(
           "span",
           { className: "sciauto-inline-term-pill" },
-          h("span", { className: "sciauto-led sciauto-led-ok" }),
-          "Completed",
+          h("span", { className: state === "成功" ? "sciauto-led sciauto-led-ok" : "sciauto-led" }),
+          state,
         ),
       ),
     diffSamples.map((df, dIdx) =>
@@ -262,6 +319,33 @@ function WorkedStepsTimeline({ tools = [], projectId = "", chatId = "", writable
       ),
     ),
   );
+}
+
+const toolGroups = {agent:"Agent",skill:"技能",mcp:"MCP",router:"工具路由"};
+
+function reuseCounts(row) {
+  if (!row) return false;
+  return [row.successes,row.changed,row.repeats,row.repeatedBytes].every(n=>Number.isSafeInteger(n) && n>=0)
+    && row.repeats+row.changed<row.successes && (row.repeats>0 || row.repeatedBytes===0);
+}
+
+function ToolReuse({session,project}) {
+  const sample=session?.contextSample;
+  if (!project?.id || !session?.id || sample?.project!==project.id || sample.chat!==session.id) return null;
+  const report=sample?.source==="sent-request" && sample.toolReuse;
+  if (!report?.groups) return null;
+  const rows=Object.keys(toolGroups).filter(key=>reuseCounts(report.groups[key]));
+  const total=field=>rows.reduce((count,key)=>count+report.groups[key][field],0);
+  if (!total("repeats") && !total("changed")) return null;
+  return h("details",{className:"space-y-1 text-[11px] text-muted-foreground"},
+    h("summary",{className:"cursor-pointer"},"工具返回 · 重复 "+total("repeats")+" 次 · 同参变化 "+total("changed")+" 次"),
+    rows.map(key=>{
+      const row=report.groups[key];
+      return h("p",{key},toolGroups[key]+" · 重复 "+row.repeats+" 次（"+row.repeatedBytes.toLocaleString("en-US")+
+        " 字节） · 同参变化 "+row.changed+" 次");
+    }),
+    Number.isSafeInteger(report.excluded) && report.excluded>0 && h("p",null,"另有 "+report.excluded+" 次未计入。"),
+    h("p",null,"仅统计本次请求。相同工具和参数与上次成功返回的文本比较，不会自动复用结果。"));
 }
 
 export function ContextInsightPanel({ session, project, watermarks, spotlight = false, request, handoff, onHandoffCreated }) {
@@ -412,6 +496,7 @@ export function ContextInsightPanel({ session, project, watermarks, spotlight = 
         ),
       ),
     ),
+    h(ToolReuse,{session,project}),
     policy?.autoHandoff === false && h("p", { role: "status", className: "sciauto-chip" }, "自动接续已关闭"),
     depth >= policy?.maxRelayDepth && h("p", { role: "status", className: "sciauto-chip" }, "接续深度已达上限"),
     session?.handoffPublication && h("p", { role: "status", className: "text-[11px] text-muted-foreground" }, "交接单 " + session.handoffPublication),
@@ -585,7 +670,94 @@ export function ContextInsightPanel({ session, project, watermarks, spotlight = 
 
 export { ProjectFilesInspector };
 
+function HandoffCard({ session, project, handoffBoot, onDismissBootstrap, onRefreshSession, request, writable, sending }) {
+  const [continuation, setContinuation] = React.useState(null);
+  const [showFirst, setShowFirst] = React.useState("");
+  const [feedback, setFeedback] = React.useState("");
+  const flight = React.useRef(null);
+  React.useLayoutEffect(() => () => { flight.current = null; }, []);
+  const currentContinuation = session?.ownContinuation?.continuationStatus ? session.ownContinuation : continuation;
+  const inspect = Boolean(currentContinuation?.continuationJobId || currentContinuation?.continuationStatus || feedback);
+
+  async function continueFirst() {
+    if (flight.current || sending || !session?.id || !project || (session.project && session.project !== project)) return;
+    const chat = session.id;
+    const ticket = flight.current = {};
+    setFeedback("pending");
+    try {
+      if (!inspect) {
+        if (!writable) return;
+        const out = await request("lab-resources", { project, op:"r16-handoff", args:{action:"continue-first",chat} });
+        if (flight.current !== ticket) return;
+        if (out?.ok === false || !out?.continuationStatus || (out.project && out.project !== project) ||
+            (out.chat && out.chat !== chat)) throw Error("续作回执不匹配");
+        setContinuation(out);
+      }
+      setShowFirst(chat);
+      await onRefreshSession?.();
+      if (flight.current === ticket) setFeedback("");
+    } catch {
+      if (flight.current === ticket) setFeedback("unconfirmed");
+    } finally {
+      if (flight.current === ticket) flight.current = null;
+    }
+  }
+
+  return h(
+        "section",
+        { "data-handoff-bootstrap-card": "true", className: "sciauto-rail-card space-y-2 text-xs" },
+        h(
+          "div",
+          { className: "flex flex-wrap items-center justify-between gap-2" },
+          h("strong", { className: "text-foreground" }, `继承自 ${handoffBoot.handoffPath || "Process.md"}`),
+          h(
+            "div",
+            { className: "flex items-center gap-1.5" },
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "outline",
+                onClick: () => {
+                  onDismissBootstrap?.(session.id);
+                  document.querySelector(".sciauto-composer textarea,textarea[placeholder]")?.focus();
+                },
+              },
+              "忽略",
+            ),
+            h(
+              Button,
+              {
+                size: "sm",
+                variant: "default",
+                disabled: sending || feedback === "pending" || (!writable && !inspect),
+                onClick: continueFirst,
+              },
+              currentContinuation?.reason === "done"
+                ? "查看结果"
+                : inspect
+                  ? "查看状态"
+                  : "继续执行",
+            ),
+          ),
+        ),
+        feedback === "unconfirmed" && h("p",{role:"alert"},"续作结果未确认，请查看状态后再决定是否继续。"),
+        showFirst === session?.id &&
+          currentContinuation &&
+          h(
+            "article",
+            { role: "status", "aria-label": "首续作结果" },
+            h("p", null, [currentContinuation.continuationJobId, currentContinuation.continuationStatus, currentContinuation.reason].filter(Boolean).join(" · ")),
+            (session?.messages || [])
+              .filter((m) => m.turn === currentContinuation.continuationJobId)
+              .map((m, i) => h("p", { key: i }, typeof m.content === "string" ? m.content : m.text)),
+          ),
+        h("p", { className: "line-clamp-2 text-muted-foreground" }, handoffBoot.bootstrapPrompt.slice(0, 220)),
+      );
+}
+
 export function ConversationWorkspace({
+  downloads,
   activeProject,
   session,
   goals = [],
@@ -619,25 +791,6 @@ export function ConversationWorkspace({
   const [editingTurnKey, setEditingTurnKey] = React.useState("");
   const [editingDraft, setEditingDraft] = React.useState("");
   const [copiedTurnKey, setCopiedTurnKey] = React.useState("");
-  const [continuation, setContinuation] = React.useState(null);
-  const currentContinuation = session?.ownContinuation?.continuationJobId
-    ? session.ownContinuation
-    : continuation?.chat === session?.id
-      ? continuation
-      : session?.ownContinuation;
-  const [showFirst, setShowFirst] = React.useState("");
-
-  async function continueFirst() {
-    const chat = session.id;
-    try {
-      const out = await request("lab-resources", { project: activeProject.id, op: "r16-handoff", args: { action: "continue-first", chat } });
-      setContinuation({ ...out, chat });
-      setShowFirst(chat);
-      await onRefreshSession?.();
-    } catch (err) {
-      setReceiptError(err.message);
-    }
-  }
 
   async function downloadReceiptArtifact(actionId) {
     try {
@@ -656,74 +809,28 @@ export function ConversationWorkspace({
   const messages = Array.isArray(session?.messages) ? session.messages : [];
   const livePreview = session?.active && session?.preview ? session.preview : null;
   const sessionArtifacts = React.useMemo(() => extractTurnArtifacts(messages), [messages]);
+  const receipts = useToolRecords(messages, activeProject?.id, session?.id);
 
   return h(
     "div",
     { "data-surface": "workbench", className: "sciauto-reading-column" },
     receiptError && h("p", { role: "alert", className: "sciauto-banner-error rounded-lg px-3 py-1.5 text-xs" }, receiptError),
-    handoffBoot?.bootstrapPrompt &&
-      h(
-        "section",
-        { "data-handoff-bootstrap-card": "true", className: "sciauto-rail-card space-y-2 text-xs" },
-        h(
-          "div",
-          { className: "flex flex-wrap items-center justify-between gap-2" },
-          h("strong", { className: "text-foreground" }, `继承自 ${handoffBoot.handoffPath || "Process.md"}`),
-          h(
-            "div",
-            { className: "flex items-center gap-1.5" },
-            h(
-              Button,
-              {
-                size: "sm",
-                variant: "outline",
-                onClick: () => {
-                  onDismissBootstrap?.(session.id);
-                  document.querySelector(".sciauto-composer textarea,textarea[placeholder]")?.focus();
-                },
-              },
-              "忽略",
-            ),
-            h(
-              Button,
-              {
-                size: "sm",
-                variant: "default",
-                disabled: sending || !writable,
-                onClick: continueFirst,
-              },
-              currentContinuation?.reason === "done"
-                ? "查看结果"
-                : currentContinuation?.continuationJobId
-                  ? "查看状态"
-                  : "继续执行",
-            ),
-          ),
-        ),
-        showFirst === session?.id &&
-          currentContinuation &&
-          h(
-            "article",
-            { role: "status", "aria-label": "首续作结果" },
-            h("p", null, [currentContinuation.continuationJobId, currentContinuation.continuationStatus, currentContinuation.reason].filter(Boolean).join(" · ")),
-            (session?.messages || [])
-              .filter((m) => m.turn === currentContinuation.continuationJobId)
-              .map((m, i) => h("p", { key: i }, typeof m.content === "string" ? m.content : m.text)),
-          ),
-        h("p", { className: "line-clamp-2 text-muted-foreground" }, handoffBoot.bootstrapPrompt.slice(0, 220)),
-      ),
+    handoffBoot?.bootstrapPrompt && h(HandoffCard,{
+      key: JSON.stringify([activeProject?.id, session?.id, handoffBoot.sourceChat]),
+      session, project:activeProject?.id, handoffBoot, onDismissBootstrap, onRefreshSession, request, writable, sending,
+    }),
 
     gatedWfCount > 0 &&
       h(
         ErrorBoundary,
         { fallbackTitle: "实验断点面板加载异常" },
-        h(InlineWorkflowsPanel, { project: activeProject, session, request, writable }),
+        h(InlineWorkflowsPanel, { downloads, project: activeProject, session, request, writable }),
       ),
 
     goals.map((goal) =>
       h(
         ErrorBoundary,
-        { key: goal.id, fallbackTitle: `目标工作流 ${goal.id} 渲染异常` },
+        { key: JSON.stringify([activeProject?.id, session?.id, goal.id]), fallbackTitle: `目标工作流 ${goal.id} 渲染异常` },
         h(
           "div",
           { className: "sciauto-rail-card space-y-2" },
@@ -731,31 +838,7 @@ export function ConversationWorkspace({
             "div",
             { className: "flex flex-wrap items-center justify-between gap-2 text-xs" },
             h("strong", { className: "text-foreground" }, `工作流 · ${goal.objective || goal.id}`),
-            h(
-              "div",
-              { className: "flex items-center gap-1" },
-              h("span", { className: "sciauto-host-tag font-mono" }, goal.status || "ready"),
-              goal.status === "running"
-                ? h(
-                    Button,
-                    {
-                      size: "sm",
-                      variant: "outline",
-                      onClick: () => request("stop-goal", { project: activeProject.id, chat: session.id, goal: goal.id }).then(onRefreshSession),
-                    },
-                    "暂停",
-                  )
-                : goal.status !== "complete" &&
-                  h(
-                    Button,
-                    {
-                      size: "sm",
-                      variant: "secondary",
-                      onClick: () => request("resume-goal", { project: activeProject.id, chat: session.id, goal: goal.id }).then(onRefreshSession),
-                    },
-                    "继续执行",
-                  ),
-            ),
+            h(GoalControls, { goal, session, project:activeProject?.id, writable, request, onRefreshSession }),
           ),
           h(DagTopologyGraph, {
             goal,
@@ -886,7 +969,8 @@ export function ConversationWorkspace({
           }
 
           const msgTools = Array.isArray(msg.tools) ? msg.tools : msg.tool ? [msg.tool] : [];
-          const deliverables = inferDeliverables(msg);
+          const parsed = receipts[idx]?.parsed;
+          const deliverables = inferDeliverables(msg, msgTools, parsed);
           const elapsedText =
             msg.elapsedLabel ||
             (Number.isFinite(msg.elapsedMs) && msg.elapsedMs > 0 ? `${(msg.elapsedMs / 1000).toFixed(1)}s` : "");
@@ -928,9 +1012,15 @@ export function ConversationWorkspace({
                   ),
               ),
             ),
+            Array.isArray(msg.toolLoad?.names) && msg.toolLoad.names.length > 0 &&
+              h("details", {className:"text-xs text-muted-foreground", "data-loaded-tools":"true"},
+                h("summary", {className:"cursor-pointer"}, "主模型首批可用工具 " + msg.toolLoad.names.length +
+                  " 项 · 定义约 " + msg.toolLoad.schemaTokens + " Token"),
+                h("div", {className:"break-words py-1"}, msg.toolLoad.names.join("、"))),
             msgTools.length > 0 &&
               h(WorkedStepsTimeline, {
-                tools: msgTools,
+                key: JSON.stringify([activeProject?.id, session?.id, msg.turn || idx]),
+                tools: msgTools, parsed,
                 projectId: activeProject?.id || "",
                 chatId: session?.id || "",
                 writable,
@@ -1103,7 +1193,8 @@ export function ConversationWorkspace({
         livePreview.content && renderMarkdownBlocks(livePreview.content, { theme, onOpenArtifact }),
       ),
 
-    h(ToolPermissionGateCard, { pendingTools, onAnswer: onAnswerTool }),
+    h(ToolPermissionGateCard, { key:JSON.stringify([activeProject?.id,session?.id]), pendingTools,
+      onAnswer:writable ? onAnswerTool : null, onRefresh:onRefreshSession }),
     h(AskQuestionDecisionCard, {
       turnDecision,
       sending: sending || modelSubmitBlocked,

@@ -177,10 +177,13 @@ def _verify_history(ctrl):
             store._stream_verified(digest)
 
 
-def copy_instructions(source, stage, handles, *, include_history: bool = True):
+def copy_instructions(source, stage, handles, *, include_history: bool = True, local_clone=False):
     parent = handles.enter_context(local_agent_file.control_folder(source))
     members = set(names(parent,False))
     disallowed = {m for m in members if not _is_permitted_control_entry(m)}
+    if local_clone:
+        # Validated separately. Remote transfers keep their original allowlist.
+        disallowed.discard("workflows")
     if disallowed:
         raise Busy("工程控制目录有未完成的写入或未识别的文件")
     if "AGENTS.md" in members:
@@ -222,7 +225,8 @@ def restore_history(source, db, fresh):
         db.execute("""UPDATE replay_tasks SET port=NULL,owner=NULL,state=CASE
             WHEN state IN ('complete','failed') THEN state ELSE 'detached' END""")
         db.execute("DELETE FROM replay_grants")
-    for table in ("mcp_connectors","ssh_hosts","ssh_host_trust","desktop_preferences","endpoint","migration_receipt"):
+    for table in ("mcp_connectors","ssh_hosts","ssh_host_trust","desktop_preferences","endpoint",
+                  "migration_receipt","semantic_recovery"):
         if exists(db,table):
             db.execute(f"DELETE FROM {table}")
 
@@ -271,15 +275,73 @@ def migration_guard(source):
         yield
 
 
-def publish(source, db, root, stamp, path, proof, history):
+def _settled(source,db,name,raw):
+    try:
+        state = json.loads(raw)
+        nodes = state["tasks"]
+        return (state["id"]==name[:-5] and state["actor"]==source.owner and state["status"]=="complete"
+                and isinstance(nodes,dict) and nodes and isinstance(state["done"], list)
+                and len(state["done"])==len(nodes) and set(state["done"])==set(nodes)
+                and isinstance(state["chatId"],str) and state["chatId"]
+                and not state.get("nodeStates") and not state.get("pending")
+                and db.execute("SELECT 1 FROM chats WHERE id=? AND actor=?",
+                               (state["chatId"],source.owner)).fetchone() is not None)
+    except (ValueError,TypeError,KeyError):
+        return False
+
+
+def _clone_workflows(source,db,destination=None):
+    """Read only stable completed checkpoints. Never import locks or unfinished writes."""
+    from workbench import dag_executor as dag, rule_files, scoped_handles as fs
+    from local_research_impact import CHECKPOINT_BYTES
+    if exists(db,"dag_operations") and db.execute(
+            "SELECT 1 FROM dag_operations WHERE state IN ('dispatched','unknown','accepted') LIMIT 1").fetchone():
+        raise Busy("工作流仍有执行中或待核对的任务，请先核对执行记录。")
+    if exists(db,"workflow_versions") and db.execute(
+            "SELECT 1 FROM workflow_versions WHERE status='pending' LIMIT 1").fetchone():
+        raise Busy("请先完成或恢复尚未写完的科研成果。")
+    try:
+        with rule_files.directory(source.path,[".sciauto","workflows"],source) as folder:
+            members = list(fs.entries(folder))
+    except FileNotFoundError:
+        return {}
+    records = {}
+    for name,flags in members:
+        if name in (".",".."):
+            continue
+        if flags & (fs.REPARSE|fs.DIRECTORY):
+            raise Busy("工作流目录含有链接或子目录。")
+        if name.startswith(".") and any(name.endswith(ext) and dag.WF_ID_RE.fullmatch(name[1:-len(ext)])
+                                        for ext in (".json.sciauto.lock",".dispatch.sciauto.lock")):
+            continue
+        if not name.endswith(".json") or not dag.WF_ID_RE.fullmatch(name[:-5]):
+            raise Busy("工作流目录有未完成的写入或未识别的文件。")
+        status,raw = rule_files.read(source.path,".sciauto/workflows/"+name,source,limit=CHECKPOINT_BYTES)
+        if status!="ok" or not _settled(source,db,name,raw):
+            raise Busy("仅能克隆属于当前账户且所有步骤均已完成的工作流。")
+        records[name] = hashlib.sha256(raw).digest()
+        if destination is not None:
+            destination.mkdir(exist_ok=True)
+            with (destination/name).open("xb") as f:
+                f.write(raw)
+            if file_digest(destination/name)!=records[name]:
+                raise OSError("目标工作流内容不一致")
+    return records
+
+
+def publish(source, db, root, stamp, path, proof, history, *, local_clone=False):
     with migration_guard(source), tempfile.TemporaryDirectory(dir=root) as tmp, ExitStack() as handles:
         stage = Path(tmp)/path.name
         with Project.create(stage) as fresh:
             files, inventory = copy_tree(source,stage)
-            copy_instructions(source,fresh,handles,include_history=history)
+            copy_instructions(source,fresh,handles,include_history=history,local_clone=local_clone)
+            if local_clone:
+                workflows = _clone_workflows(source,db,fresh.control/"workflows" if history else None)
             copy_records(source,db,fresh,history)
             result = receipt(fresh,proof,files)
         verify_copy(source,stage,inventory)
+        if local_clone and _clone_workflows(source,db)!=workflows:
+            raise Busy("克隆期间工作流已改变，请重试。")
         if directory_key(root)!=stamp:
             raise Busy("迁移期间目录已改变，请重试")
         stage.rename(path)
@@ -301,11 +363,13 @@ def clone_project(library, key: str, new_name: str, *, include_history: bool = T
     stamp = directory_key(library.root)
     proof = json.dumps(["clone", key, stamp, new_name, bool(include_history), uuid4().hex], ensure_ascii=False)
     with Project.open(src) as project:
+        if project.id != key:
+            raise PermissionError("源工程身份已改变")
         lease = project.enter()
         with project.transaction(write=True) as db:
             project.authorize(db, lease, "manage")
             check_quiet(db)
-            res = publish(project, db, library.root, stamp, dest, proof, bool(include_history))
+            res = publish(project, db, library.root, stamp, dest, proof, bool(include_history),local_clone=True)
     matched = next((p for p in library.projects() if p["id"] == res["project"]), None)
     return matched or {"id": res["project"], "title": new_name, "workdir": str(dest), "files": res["files"]}
 

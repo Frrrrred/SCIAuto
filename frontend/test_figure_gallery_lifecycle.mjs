@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {rpcRequest} from "./open_shell/api/rpc-client.js";
+import {createHash} from "node:crypto";
 import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
 
 const [{FigureArchiveGallery}] = await loadShell("workspaces/manuscript-suite.js");
 const button = (box, text) => box.all().find(el => el.tagName === "BUTTON" && el.textContent === text);
 const tag = (box, name) => box.all().find(el => el.tagName === name);
 const items = (...ids) => ({items: ids.map(id => ({id,version:"v1"}))});
-const detail = id => ({id,version:"v1",svg:"<svg/>"});
+const detail = id => ({id,version:"v1",svg:"<svg/>",scienceChat:"c"});
 
 async function gallery(t, request, figures=[], extra={}) {
   const {box, root, find}=mount(t);
@@ -22,19 +24,63 @@ async function gallery(t, request, figures=[], extra={}) {
   return {draw,box,uploads,card:id=>find("data-figure-card",id)};
 }
 
+test("gallery sends the owning chat and exports decoded ZIP bytes through real RPC decoding",async t=>{
+  const zip=Buffer.from("PK\x03\x04payload");
+  const digest=createHash("sha256").update(zip).digest("hex");
+  const calls=[],files=[];
+  const downloads={enqueueExport:(...file)=>{files.push(file);return true;}};
+  let sha256=digest;
+  t.mock.method(globalThis,"fetch",async(url,options)=>{
+    const args=JSON.parse(options.body);
+    calls.push(args);
+    return Response.json({name:"archive.figure",base64:zip.toString("base64"),sha256,...args});
+  });
+  const {box}=await gallery(t,async(op,args,signal)=>{
+    if(op==="vectors")return items("sample");
+    if(op==="vector")return {...detail("sample"),scienceChat:"owner"};
+    return rpcRequest(op,args,signal);
+  },[],{downloads});
+  assert.match(box.textContent,/原始数据/);
+  button(box,".figure 包").fire("click");
+  for(let i=0;i<30&&!files.length;i++)await tick(3);
+  assert.deepEqual(calls,[{project:"p",image:"sample",chat:"owner",version:"v1"}]);
+  assert.equal(files[0][0],"archive.figure");
+  assert.deepEqual(Buffer.from(await files[0][1].arrayBuffer()),zip);
+  sha256="0".repeat(64);
+  button(box,".figure 包").fire("click");
+  for(let i=0;i<30&&!box.all().some(e=>e.attrs.role==="alert");i++)await tick(3);
+  assert.equal(files.length,1);
+  assert.match(box.textContent,/摘要/);
+});
+
+test("an ordinary vector exports its original SVG without asking for an archive",async t=>{
+  const files=[];
+  const {box}=await gallery(t,async op=>{
+    if(op==="vectors")return items("plain");
+    assert.equal(op,"vector");
+    return {id:"plain",version:"v1",svg:"<svg/>"};
+  },[],{downloads:{enqueueExport:(...file)=>{files.push(file);return true;}}});
+  button(box,"导出").fire("click");await tick();
+  assert.equal(files[0][0],"plain.svg");
+  assert.equal(await files[0][1].text(),"<svg/>");
+});
+
 test("same ID vector and raster remain independently downloadable",async t=>{
-  const {box,uploads}=await gallery(t,async op=>{
+  const saved=[];
+  const {box}=await gallery(t,async op=>{
     if(op==="vectors")return items("same");
     if(op==="vector")return detail("same");
     if(op==="image-data")return {png:"YWJj"};
-    if(op==="figure-package")return {name:"archive.figure",base64:"UEsD"};
-  },[{id:"same"}]);
+    if(op==="figure-package")return {name:"archive.figure",base64:"UEsDBA=="};
+  },[{id:"same"}],{downloads:{enqueueExport:(...file)=>{saved.push(file);return true;}}});
   assert.equal(box.all().filter(e=>e.tagName==="ARTICLE").length,2);
   button(box,"导出").fire("click");
   await tick();
   button(box,".figure 包").fire("click");
   await tick();
-  assert.deepEqual(uploads,[["same.png","data:image/png;base64,YWJj"],["archive.figure","data:application/zip;base64,UEsD"]]);
+  assert.deepEqual(saved.map(row=>row[0]),["same.png","archive.figure"]);
+  assert.equal(saved[0][1],"YWJj");
+  assert.equal(await saved[1][1].text(),"PK\x03\x04");
 });
 
 test("a batch slot beyond the preview limit fetches its own pixels once on demand",async t=>{
@@ -55,13 +101,13 @@ test("a batch slot beyond the preview limit fetches its own pixels once on deman
 });
 
 test("wrong versions and wrong package identity never get downloaded",async t=>{
-  let receipt={version:"v2",base64:"UEsD"};
+  let receipt={version:"v2",base64:"UEsDBA=="};
   const {box,uploads}=await gallery(t,async op=>{
     if(op==="vectors")return items("fig");
     if(op==="vector")return detail("fig");
     return receipt;
   });
-  for(const wrong of [receipt,{image:"other",base64:"UEsD"},{project:"other",base64:"UEsD"},{}]){
+  for(const wrong of [receipt,{image:"other",base64:"UEsDBA=="},{project:"other",base64:"UEsDBA=="},{base64:"YmFk"},{}]){
     receipt=wrong;
     button(box,".figure 包").fire("click");
     await tick();

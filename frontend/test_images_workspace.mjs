@@ -288,3 +288,127 @@ test("a restored reference must still match its original version before a genera
   assert.equal(ui.button("生成位图").disabled,false);
   assert.equal(ui.label("图件生成描述").value,"sketch");
 });
+
+async function chartStudio(t,handlers={},props={}) {
+  const source={name:"means.csv",path:"trial/means.csv",ticket:"ticket"};
+  const fields=[{name:"site",numeric:false},...["x","y"].map(name=>({name,label:name,numeric:true}))];
+  const meta={path:source.path,sha256:"4".repeat(64),fields,rows:3};
+  const stats={slope:"2",intercept:"1",n:3,r2:"1"};
+  const record={id:"native",version:"v1",svg,scienceChat:"c"};
+  let made=false;
+  const ui=await gallery(t,{
+    members:({path})=>({items:path?[source]:[{name:"trial",path:"trial",directory:true},{name:".sciauto-progress",path:".sciauto-progress",directory:true}]}),
+    "image-gallery":()=>({items:[]}),
+    "data-fields":()=>meta,
+    "data-figure":()=>{made=true;return {id:record.id,stats};},
+    vectors:()=>({items:made?[{id:"older"},record]:[]}),
+    vector:({image})=>image===record.id?record:{id:image,svg},
+    "science-version":()=>({...record,sourceData:{path:source.path,sha256:meta.sha256,status:"current",stats}}),
+    ...handlers
+  },{writable:true,...props});
+  Object.getPrototypeOf(ui.box).showModal=function(){this.open=true;};
+  assert.ok(ui.button("数据绘图"),"缺少工程表格绘图入口");
+  await ui.click(ui.button("数据绘图"));
+  async function choose() {
+    await ui.click(ui.button("选择数据文件"));
+    await ui.click(ui.button("▸ trial"));
+    await ui.click(ui.button("means.csv"));
+  }
+  return {...ui,choose,meta,source,record};
+}
+
+test("local table plot uses the selected member, opens the new figure and never invokes a model",async t=>{
+  const ui=await chartStudio(t);
+  assert.equal(ui.calls("data-fields").length,0);
+  await ui.choose();
+  assert.match(ui.box.textContent,/3 行/);
+  assert.ok(ui.button("生成可编辑图件").attrs.disabled!==undefined);
+  await ui.edit("X 字段","x");
+  await ui.edit("Y 字段","y");
+  await ui.edit("Y 单位","cm");
+  await ui.click(ui.button("生成可编辑图件"));
+  const {intent,...args}=ui.calls("data-figure")[0].args;
+  assert.match(intent,/^[a-f0-9]{32}$/);
+  assert.deepEqual(args,{project:"p",chat:"c",item:ui.source,checksum:ui.meta.sha256,
+    settings:{x:"x",y:"y",xUnit:"",yUnit:"cm",method:"ols"}});
+  assert.equal(ui.calls("vector").at(-1).args.image,"native");
+  assert.match(ui.box.textContent,/已存入工程图库/);
+  assert.match(ui.box.textContent,/斜率 2/);
+  assert.match(ui.box.textContent,/截距 1/);
+  assert.ok(ui.button("导出 .figure 包"));
+  for (const name of ["new-vector","generate-image","lab-resources","select-member"]) assert.equal(ui.calls(name).length,0);
+});
+
+test("only a fresh matching metadata response can enable plotting, and readers cannot dispatch",async t=>{
+  const ui=await chartStudio(t,{"data-fields":()=>({...ui.meta,path:"elsewhere.csv"})});
+  await ui.choose();
+  assert.match(ui.box.textContent,/字段.*不符/);
+  assert.ok(!ui.label("X 字段"));
+  await ui.draw({writable:false});
+  assert.ok(!ui.button("选择数据文件"));
+  assert.ok(!ui.button("生成可编辑图件"));
+  assert.equal(ui.calls("data-figure").length,0);
+});
+
+test("changing chat discards late replies and no chart is dispatched by a stale action",async t=>{
+  const wait=Promise.withResolvers();
+  const ui=await chartStudio(t,{"data-fields":()=>wait.promise});
+  await ui.choose();
+  await ui.draw({session:{id:"other"}});
+  assert.equal(ui.calls("data-fields")[0].signal.aborted,true);
+  wait.resolve(ui.meta);
+  await tick();
+  assert.doesNotMatch(ui.box.textContent,/means.csv/);
+  assert.equal(ui.calls("data-figure").length,0);
+});
+
+test("an uncertain chart submission reuses its intent until the parameters change",async t=>{
+  const ui=await chartStudio(t,{"data-figure":()=>{throw Error("未收到回执");}});
+  await ui.choose();
+  await ui.edit("X 字段","x");
+  await ui.edit("Y 字段","y");
+  for(let n=0;n<2;n++) await ui.click(ui.button("生成可编辑图件"));
+  await ui.edit("图形","mean-sd");
+  await ui.click(ui.button("生成可编辑图件"));
+  const [first,retry,edited]=ui.calls("data-figure").map(call=>call.args);
+  assert.equal(first.intent,retry.intent);
+  assert.notEqual(first.intent,edited.intent);
+  assert.equal(edited.settings.method,"mean-sd");
+});
+
+test("plot picker hides the internal checkpoint directory",async t=>{
+  const ui=await chartStudio(t);
+  await ui.click(ui.button("选择数据文件"));
+  assert.doesNotMatch(ui.box.textContent,/sciauto-progress/);
+  assert.ok(ui.button("▸ trial"));
+});
+
+test("a stored SVG edit record must never populate executable Python source",async t=>{
+  const ui=await gallery(t,{
+    vectors:()=>({items:[{id:"old"}]}),vector:()=>({id:"old",svg,version:"v1",scienceChat:"c"}),
+    "science-version":()=>({id:"old",version:"v1",svg,source:'{"replacements":[],"baseSha256":"sha"}'})
+  });
+  await ui.click(ui.button("Python 绘图脚本"));
+  assert.equal(ui.label("Python 绘图源码").value,"");
+  assert.equal(ui.calls("lab-resources").length,0);
+});
+
+test("matching direct data does not hide a changed upstream input",async t=>{
+  const ui=await gallery(t,{
+    vectors:()=>({items:[{id:"old"}]}), vector:()=>({id:"old",svg,version:"v1",scienceChat:"c"}),
+    "science-version":()=>({id:"old",version:"v1",svg,sourceData:{path:"means.csv",sha256:"f".repeat(64),
+      status:"current",upstream:{status:"changed",workflowId:"series"}}})
+  });
+  assert.match(ui.box.textContent,/上游.*series.*复核/);
+  assert.equal(ui.calls("data-figure").length,0);
+});
+
+test("an archived plot still opens with a visible changed-source warning",async t=>{
+  const ui=await gallery(t,{
+    vectors:()=>({items:[{id:"old"}]}),vector:()=>({id:"old",svg,version:"v1",scienceChat:"c"}),
+    "science-version":()=>({id:"old",version:"v1",svg,sourceData:{path:"a.csv",sha256:"f".repeat(64),status:"changed"}})
+  });
+  assert.match(ui.box.textContent,/源文件已变化/);
+  assert.ok(ui.button("导出 .figure 包"));
+  assert.equal(ui.calls("data-figure").length,0);
+});

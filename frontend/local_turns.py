@@ -198,25 +198,49 @@ def research_selection(project,lease,options,files,trust_for=None):
     return [item for item in files if item is not connectors[0]],selection
 
 
+def _inbox_state(db, lease, chat, model, preferences):
+    from workbench import turn_decisions
+    row = db.execute("""SELECT id,status,stopped,generation FROM jobs WHERE chat=? AND actor=?
+        AND status IN ('queued','armed','sent','unknown')""",(chat,lease.sid)).fetchone()
+    result = {"options": turns.settings(db,chat,model), "active": row and row["status"],
+              "handoffPolicy": handoff_policy.effective(db,preferences,chat),
+              "turnDecision": turn_decisions.current(db,lease,chat,model)}
+    target = None
+    if turns.exists(db,"clean_handoffs"):
+        target = db.execute("SELECT chat,result FROM clean_handoffs WHERE source=? ORDER BY rowid DESC LIMIT 1",(chat,)).fetchone()
+        if target:
+            result["handoffTargetChat"] = target[0]
+    if turns.exists(db,"context_samples"):
+        sample=db.execute("SELECT s.stats FROM context_samples s WHERE s.chat=? AND s.actor=? AND s.generation=? AND s.job=(SELECT id FROM jobs WHERE chat=s.chat AND actor=s.actor AND generation=s.generation ORDER BY rowid DESC LIMIT 1)",(chat,lease.sid,lease.generation)).fetchone()
+        sample=json.loads(sample[0]) if sample else {}
+        result["contextSample"]=sample if sample.get("model")==model else None
+    return result, row, target
+
+
+def inbox_summary(db, jobs, lease, chat, preferences):
+    from workbench import tool_permissions
+    model = jobs._chat(db, lease, chat)["model"]
+    result, _, _ = _inbox_state(db, lease, chat, model, preferences)
+    # The full tool history decorates these same scoped calls with display labels.
+    calls = tool_permissions.listing(db, tool_permissions.scope(chat,lease))["calls"]
+    result["toolPermissions"] = {"calls": calls}
+    return result
+
+
 def view(db, jobs, lease, chat, model, preferences):
     import local_goal_store
     import local_file_changes
     import local_tool_permissions
     jobs._chat(db, lease, chat)
-    row = db.execute("""SELECT id,status,stopped,generation FROM jobs WHERE chat=? AND actor=?
-        AND status IN ('queued','armed','sent','unknown')""",(chat,lease.sid)).fetchone()
-    result = {"options":turns.settings(db,chat,model),"active":row and row["status"],"stopId":None,
-              "messages":turns.history(db,chat,display=True)}
+    result, row, target = _inbox_state(db, lease, chat, model, preferences)
+    result.update(stopId=None, messages=turns.history(db,chat,display=True))
     result["pendingTurn"] = turns.pending_receipt(db, lease, chat)
     result["ownContinuation"] = local_relay.public(local_relay.status(db,lease,chat))
     result.update(result["ownContinuation"])
-    if turns.exists(db,"clean_handoffs"):
-        target=db.execute("SELECT chat,result FROM clean_handoffs WHERE source=? ORDER BY rowid DESC LIMIT 1",(chat,)).fetchone()
-        if target:
-            result["handoffTargetChat"]=target[0]
-            original=json.loads(target[1])
-            result.update({k:original[k] for k in ("continuationStatus","reason") if k in original})
-            result.update(local_relay.public(local_relay.status(db,lease,target[0])))
+    if target:
+        original=json.loads(target[1])
+        result.update({k:original[k] for k in ("continuationStatus","reason") if k in original})
+        result.update(local_relay.public(local_relay.status(db,lease,target[0])))
     if row and not row["stopped"] and row["generation"] == lease.generation:
         if row["status"]!="unknown" and lease.role!="reader":
             result["stopId"]=row["id"]
@@ -234,19 +258,12 @@ def view(db, jobs, lease, chat, model, preferences):
     result["fileChanges"]=local_file_changes.history(db,lease,chat)
     result["toolPermissions"]=local_tool_permissions.history(db,chat,lease,result["goals"])
     result["toolEventStream"]={"head":tool_events.head(db,lease,chat),"generation":lease.generation}
-    from workbench import turn_decisions
-    if turns.exists(db,"context_samples"):
-        sample=db.execute("SELECT s.stats FROM context_samples s WHERE s.chat=? AND s.actor=? AND s.generation=? AND s.job=(SELECT id FROM jobs WHERE chat=s.chat AND actor=s.actor AND generation=s.generation ORDER BY rowid DESC LIMIT 1)",(chat,lease.sid,lease.generation)).fetchone()
-        sample=json.loads(sample[0]) if sample else {}
-        result["contextSample"]=sample if sample.get("model")==model else None
     sample = result.get("contextSample") or {}
     handoff = None
     if sample.get("job") and turns.exists(db,"handoff_publications"):
         handoff = db.execute("SELECT status FROM handoff_publications WHERE job=?",(sample["job"],)).fetchone()
     result["handoffPublication"] = handoff[0] if handoff else None
-    result["handoffPolicy"] = handoff_policy.effective(db,preferences,chat)
     result["autoHandoffEnabled"] = result["handoffPolicy"]["autoHandoff"]
-    result["turnDecision"] = turn_decisions.current(db,lease,chat,model)
     return result | local_delegation.overview(db,chat) | {"join":local_delegation.local_join.latest(db,chat,lease),
             "supplements":supplements.listing(db,lease,chat),"dataFigures":local_data_figures.chat_figures(db,chat)}
 

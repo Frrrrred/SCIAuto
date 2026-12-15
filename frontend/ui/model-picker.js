@@ -1585,10 +1585,9 @@ export function StudioModelPicker({
 
   const safeItems = Array.isArray(items) ? items : [];
   const activeItem = safeItems.find((m) => m.id === activeModelId) || null;
-  const displayLabel =
-    activeItem?.label ||
-    activeLabel ||
-    (activeModelId ? activeModelId : safeItems.length > 0 ? safeItems[0].label || safeItems[0].id : "连接模型");
+  const displayLabel = activeModelId
+    ? activeItem?.label || activeLabel || activeModelId
+    : safeItems.length ? "选择模型" : "连接模型";
   const activeGroup = activeItem ? classifyModelGroup(activeItem) : null;
   const activeDetail = activeModelId && activeModelId!==displayLabel ? displayLabel+" · "+activeModelId : displayLabel;
 
@@ -1713,7 +1712,7 @@ export function StudioModelPicker({
     groupIndex.get(grp.key).rows.push(m);
   }
 
-  const balancedTarget = recommendations?.balanced?.model || "";
+  const balancedTarget = safeItems.find(item => item.id === recommendations?.balanced?.model);
   const popoverNode =
     open &&
     h(
@@ -1769,8 +1768,10 @@ export function StudioModelPicker({
               {
                 type: "button",
                 "data-stage-choice": "locked",
-                "data-active": String((routingStage || "locked") === "locked"),
-                onClick: () => activeModelId && onChooseStage("locked"),
+                "data-active": String(!!activeItem && (routingStage || "locked") === "locked"),
+                disabled: !activeItem,
+                title: "锁定所选型号，直连渠道不可用时停止发送",
+                onClick: () => activeItem && onChooseStage("locked"),
                 className: "sciauto-studio-stage-btn",
               },
               "锁定型号",
@@ -1781,8 +1782,10 @@ export function StudioModelPicker({
                 type: "button",
                 "data-stage-choice": "balanced",
                 "data-active": String(routingStage === "balanced"),
-                disabled: !balancedTarget && !recommendations?.balanced,
+                disabled: !balancedTarget,
+                title: "按阶段推荐模型，额度不足时允许使用可用的备用渠道",
                 onClick: () => {
+                  if (!balancedTarget) return;
                   onChooseStage("balanced");
                   setOpen(false);
                 },
@@ -1914,7 +1917,8 @@ export function StudioModelPicker({
         "aria-label": "切换模型",
         "aria-expanded": open,
         disabled,
-        "data-sciauto-tip": isEmpty ? `接入 ${PROXY_NAME}、直连渠道或本地 Ollama` : `当前模型：${activeDetail}`,
+        "data-sciauto-tip": isEmpty ? `接入 ${PROXY_NAME}、直连渠道或本地 Ollama`
+          : activeItem ? `当前模型：${activeDetail}` : "请选择可用模型后发送",
         onClick: toggleOpen,
         className: `sciauto-model-pill-trigger sciauto-studio-model-trigger shrink-0 ${isEmpty ? "is-empty" : ""}`.trim(),
       },

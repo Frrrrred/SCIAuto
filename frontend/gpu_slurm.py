@@ -256,6 +256,10 @@ def _check_batch_replay(saved, req, target):
         raise ValueError("已有操作记录与本次请求不符")
 
 
+_RESUMABLE_STATES = {"FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED"}
+_TERMINAL_STATES = _RESUMABLE_STATES | {"COMPLETED", "CANCELLED", "BOOT_FAIL", "DEADLINE"}
+
+
 def _check_batch_terminal(root, saved, req):
     job = req.get("resumeJob")
     if not job or saved.get("jobId") != job:
@@ -263,7 +267,7 @@ def _check_batch_terminal(root, saved, req):
     live = status(root, {"jobId": job})
     if (live.get("schedulerVerified") is not True or live.get("jobId") != job
             or live.get("sessionScope") != req["sessionScope"]
-            or live.get("state") not in {"FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED"}):
+            or live.get("state") not in _RESUMABLE_STATES):
         raise ValueError("仅允许在已核实原作业异常终止后确认续算")
 
 
@@ -459,6 +463,17 @@ def cancel(root, req, *, mark_replay=False):
     return receipt
 
 
+def _accounting_rows(root, saved, lines):
+    identity=[saved["jobName"],getpass.getuser(),saved["idleCheck"]["partition"],str(root)]
+    for row in lines.splitlines():
+        values=row.rstrip("|").split("|")
+        if len(values)!=10 or values[0]!=saved["jobId"] or values[6:]!=identity:
+            continue
+        _,state,code,nodes,seconds,resources=values[:6]
+        if nodes==saved["idleCheck"]["node"] or (state=="PENDING" and nodes in ("","None assigned","(null)")):
+            yield dict(state=state,exitCode=code,nodes=nodes,elapsedSeconds=seconds,allocatedTRES=resources)
+
+
 def status(root, req=None):
     record=registration_path(directory(root),(req or {}).get("jobId"))
     if not record.exists():
@@ -472,16 +487,13 @@ def status(root, req=None):
     job=saved["jobId"]
     line=lookup("sacct","-n","-X","-P","-j",job,"-o","JobIDRaw,State,ExitCode,NodeList,ElapsedRaw,AllocTRES,JobName%80,User,Partition,WorkDir%512")
     checked=datetime.datetime.now(datetime.timezone.utc).isoformat()
-    identity=[saved["jobName"],getpass.getuser(),saved["idleCheck"]["partition"],str(root)]
-    accounting = None
-    for row in line.splitlines():
-        values=row.rstrip("|").split("|")
-        if (len(values)==10 and values[0]==job and values[6:]==identity
-                and (values[3]==saved["idleCheck"]["node"] or
-                     (values[1]=="PENDING" and values[3] in ("","None assigned","(null)")))):
-            _,state,code,nodes,seconds,resources=values[:6]
-            accounting = dict(state=state,exitCode=code,nodes=nodes,elapsedSeconds=seconds,allocatedTRES=resources)
-            break
+    rows = list(_accounting_rows(root, saved, line))
+    # Requeues can produce both an interrupted and an active row for one job.
+    # Only the controller can disambiguate conflicting accounting records.
+    if len({(row["state"], row["exitCode"]) for row in rows}) > 1:
+        history.update(statusSource="sacct", state="unknown")
+        rows = []
+    accounting = rows[-1] if rows else None
     try:
         current=live_job(root,saved)
         live_state = field(current,"JobState")
@@ -494,7 +506,7 @@ def status(root, req=None):
     except ValueError:
         if accounting:
             state = accounting["state"]
-            if state.split(" ",1)[0] in {"COMPLETED","CANCELLED","FAILED","TIMEOUT","OUT_OF_MEMORY","NODE_FAIL","BOOT_FAIL","DEADLINE"}:
+            if state.split(" ",1)[0] in _TERMINAL_STATES:
                 return dict(saved,**accounting,schedulerVerified=True,checkedAt=checked,statusSource="sacct")
             history.update(statusSource="sacct",accountingState=state,state=state)
         return history

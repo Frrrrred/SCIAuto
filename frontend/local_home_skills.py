@@ -1,7 +1,7 @@
 """Expose explicitly installed, user-invocable Markdown skills within a registered project."""
 import hashlib
 import re
-from workbench import turns
+from workbench import skill_sources, turns
 from workbench.project import SkillUnavailable
 
 import local_members
@@ -63,18 +63,25 @@ def catalog(project,lease,secret,describe=None,*,skip_final_check=False):
     return result
 
 
+def check_selection(secret,slug,selected,info):
+    if info["stamp"] == selected.get(slug):
+        return
+    if info.get("origin") == "local-installed":
+        from local_installed_skills import _stamp_for
+        draft_stamp = _stamp_for(secret,None,slug,info["localDir"]+"\n"+info["source"])
+        if draft_stamp == selected.get(slug):
+            return
+    raise SkillUnavailable("技能版本已改变，请重新选择")
+
+
 def instructions(project,lease,secret,prompt,selected,*,resolve=None,sources=None):
     result=[]
+    sources = [] if sources is None else sources
     for slug in dict.fromkeys(MENTION.findall(prompt)):
         info,body=resolve(slug) if resolve else skill(project,lease,secret,slug)
-        if info["stamp"] != selected.get(slug):
-            if info.get("origin") != "local-installed":
-                raise SkillUnavailable("技能版本已改变，请重新选择")
-            from local_installed_skills import _stamp_for
-            draft_stamp = _stamp_for(secret,None,slug,info["localDir"]+"\n"+info["source"])
-            if draft_stamp != selected.get(slug):
-                raise SkillUnavailable("技能版本已改变，请重新选择")
-        if sources is not None:sources.append({k:info[k] for k in ("slug","scope","version","source","packageDigest","revision","cost","sourceKind") if k in info})
+        check_selection(secret,slug,selected,info)
+        if not skill_sources.append_once(sources,info):
+            continue
         label="主机技能" if info["scope"]=="host" else "工程技能"
         result.append(f"【{label} {slug}】\n{body}")
     return result

@@ -1,6 +1,9 @@
 """Unprivileged offline installer and package inventory worker."""
 import importlib.metadata as metadata
 import json
+from graphlib import CycleError, TopologicalSorter
+import re
+import tarfile
 import os
 from pathlib import Path
 import shutil
@@ -43,14 +46,56 @@ def python_packages(dest, files):
     return packages
 
 
+def _r_requirements(path):
+    """Read only the package DESCRIPTION. Never extract the uploaded archive here."""
+    try:
+        with tarfile.open(path, "r|gz") as archive:
+            for member in archive:
+                if member.offset_data > 64 * 1024**2:
+                    break
+                if not member.isfile() or not re.fullmatch(r"(?:\./)?[^/]+/DESCRIPTION", member.name):
+                    continue
+                if member.size > 512 * 1024:
+                    break
+                raw = archive.extractfile(member).read().decode("utf-8-sig", errors="replace")
+                lines = re.sub(r"\r?\n[ \t]+", " ", raw)
+                fields = dict(re.findall(r"(?m)^([A-Za-z]+):[ \t]*(.*)$", lines))
+                name = fields.get("Package", "").strip()
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9.]*", name):
+                    break
+                required = set()
+                for key in ("Depends", "Imports", "LinkingTo"):
+                    for item in fields.get(key, "").split(","):
+                        required.add(item.partition("(")[0].strip())
+                return name, required
+    except tarfile.TarError as exc:
+        raise ValueError("无法读取 R 源码包") from exc
+    raise ValueError(f"无法确认 {Path(path).name} 的 DESCRIPTION 依赖信息")
+
+
+def _ordered_r_archives(files):
+    packages = {}
+    for path in files:
+        name, required = _r_requirements(path)
+        if name in packages:
+            raise ValueError(f"R 源码包重复：{name}")
+        packages[name] = path, required
+    # Only order explicitly supplied packages. R verifies versions and system dependencies.
+    graph = {name: sorted(required & packages.keys()) for name, (_,required) in sorted(packages.items())}
+    try:
+        return [packages[name][0] for name in TopologicalSorter(graph).static_order()]
+    except CycleError as exc:
+        raise ValueError("R 项目包依赖存在循环：" + " → ".join(exc.args[1])) from exc
+
+
 def r_packages(dest, files):
     rscript = shutil.which("Rscript")
     if not rscript:
         raise ValueError("计算沙箱未安装 R")
     env = dict(os.environ)
     if dest:
-        env["R_LIBS_USER"] = str(dest)
-        for archive in files:
+        env["R_LIBS"] = env["R_LIBS_USER"] = str(dest)
+        for archive in _ordered_r_archives(files):
             run("R", "CMD", "INSTALL", "--no-multiarch", "--no-docs", "-l", dest, archive, env=env)
     query = """lib <- commandArgs(TRUE)
 if (!length(lib)) lib <- .libPaths()

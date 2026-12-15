@@ -53,9 +53,26 @@ def schema(db):
         image TEXT REFERENCES data_figures(id),version TEXT,svg TEXT NOT NULL,PRIMARY KEY(image,version))""")
 
 
+def visible_condition(db):
+    if not turns.exists(db,"rewound_figures"):
+        return ""
+    return "AND NOT EXISTS(SELECT 1 FROM rewound_figures r WHERE r.chat=f.chat AND r.image=f.id)"
+
+
+def manuscript_figures(db,chat):
+    """Offer a bounded list of native charts without reading the SVGs or statistics."""
+    if not turns.exists(db,"data_figures"):
+        return []
+    rows=db.execute(f"""SELECT f.id,v.prompt,v.version FROM data_figures f JOIN vector_images v
+        ON v.id=f.id WHERE f.chat=? {visible_condition(db)} AND
+        CASE WHEN json_valid(f.recipe) THEN json_extract(f.recipe,'$.layout') IS NULL ELSE 0 END
+        ORDER BY f.rowid DESC LIMIT 100""",(chat,))
+    return [dict(row) for row in rows]
+
+
 def chat_figures(db,chat):
     if not turns.exists(db,"data_figures"):return []
-    condition = "AND NOT EXISTS(SELECT 1 FROM rewound_figures r WHERE r.chat=f.chat AND r.image=f.id)" if turns.exists(db,"rewound_figures") else ""
+    condition = visible_condition(db)
     rows=db.execute(f"""SELECT f.id,f.recipe,f.stats,v.prompt,v.version FROM data_figures f JOIN vector_images v
                     ON f.id=v.id WHERE chat=? {condition} ORDER BY f.rowid DESC""",(chat,))
     return [dict(id=r["id"],recipe=json.loads(r["recipe"]),stats=json.loads(r["stats"]),prompt=r["prompt"],version=r["version"]) for r in rows]
@@ -83,18 +100,22 @@ def write(project,lease,jobs,chat,key,recipe,stats,svg,data,remember=None):
         schema(db)
         previous=prior(db,key,recipe)
         if previous:return previous
-        spec=recipe["settings"]
-        method={"ols":"线性回归","mean-sd":"均值 ± 样本标准差","panels":"观测值与残差","panel-lines":"观测曲线与残差 · 图例"}[spec["method"]]
-        title=f"{recipe['path']} · {spec['y']} / {spec['x']} · {method}"
-        if recipe.get("rowBlock"):
-            first,last=recipe["rowRange"]
-            title+=f" · 第 {first}–{last} 行 / 共 {recipe['totalRows']} 行"
-        figure_store.insert(db,key,title,local_vectors.valid_svg(svg))
-        db.execute("INSERT OR IGNORE INTO plot_sources VALUES(?,?)",(recipe["sha256"],data))
-        db.execute("INSERT INTO data_figures VALUES(?,?,?,?,?,?)",
-                   (key,chat,recipe["sha256"],json.dumps(recipe,ensure_ascii=False),json.dumps(stats),svg))
+        insert_chart(db, chat, key, recipe, stats, svg, data)
         if remember:remember(db)
         return {"id":key,"stats":stats}
+
+
+def insert_chart(db, chat, key, recipe, stats, svg, data):
+    spec=recipe["settings"]
+    method={"ols":"线性回归","mean-sd":"均值 ± 样本标准差","panels":"观测值与残差","panel-lines":"观测曲线与残差 · 图例"}[spec["method"]]
+    title=f"{recipe['path']} · {spec['y']} / {spec['x']} · {method}"
+    if recipe.get("rowBlock"):
+        first,last=recipe["rowRange"]
+        title+=f" · 第 {first}–{last} 行 / 共 {recipe['totalRows']} 行"
+    figure_store.insert(db,key,title,local_vectors.valid_svg(svg))
+    db.execute("INSERT OR IGNORE INTO plot_sources VALUES(?,?)",(recipe["sha256"],data))
+    db.execute("INSERT INTO data_figures VALUES(?,?,?,?,?,?)",
+               (key,chat,recipe["sha256"],json.dumps(recipe,ensure_ascii=False),json.dumps(stats),svg))
 
 
 def options(settings):

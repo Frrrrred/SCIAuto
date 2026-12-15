@@ -1,6 +1,8 @@
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { activeProgram, nodeBatch, ProgramProgress, useProgramRefresh } from "./program-progress.js";
 import { ProgramReview, scriptReview } from "./program-review.js";
+import { useRecompute, ClaimComparison } from "./workflow-recompute.js";
+export { ClaimComparison, readTopology, currentEvidence, reviewNodes };
 import { t as Button } from "./sciauto-button-primitive.js";
 import * as _studioPrim from "./studio-primitives.js";
 const StudioSelect = _studioPrim.StudioSelect || _studioPrim.t;
@@ -129,7 +131,7 @@ function positionLayers(nodes) {
   });
 }
 
-export function DagTopologyGraph({ topology, goal, writable = false, onNodeAction, workflowRevision }) {
+export function DagTopologyGraph({ topology, goal, writable = false, onNodeAction, workflowRevision, changedNodes = [] }) {
   const computed = React.useMemo(
     () => (topology?.nodes?.length ? topology : buildClientTopology(goal?.tasks || {}, goal || {})),
     [topology, goal],
@@ -143,6 +145,9 @@ export function DagTopologyGraph({ topology, goal, writable = false, onNodeActio
   const anchors = React.useRef(new Map()).current;
   const nodes = React.useMemo(()=>positionLayers(computed.nodes || []),[computed]);
   const edges = computed.edges || [];
+  const paletteFor = node => changedNodes.includes(node.id)
+    ? {...NODE_COLORS.stale, badge:"文件待核对"}
+    : NODE_COLORS[node.status] || NODE_COLORS.todo;
   if (!nodes.length) return null;
 
   const posMap = new Map(nodes.map((n) => [n.id, n]));
@@ -265,7 +270,7 @@ export function DagTopologyGraph({ topology, goal, writable = false, onNodeActio
           });
         }),
         nodes.map((node) => {
-          const palette = NODE_COLORS[node.status] || NODE_COLORS.todo;
+          const palette = paletteFor(node);
           const isSelected = activeNode?.id === node.id;
           const gatePin = node.requiresHumanApproval ? "⏸ " : "";
           const scopeTag = Array.isArray(node.writeScope) && node.writeScope.length > 0 ? "写入文件" : node.tool ? "只读" : "";
@@ -316,7 +321,7 @@ export function DagTopologyGraph({ topology, goal, writable = false, onNodeActio
             h(
               "text",
               { x: 10, y: 37, fill: "var(--muted-foreground, #52525b)", fontSize: 10 },
-              nodeBatch(node) || `${palette.badge}${scopeTag ? " · " + scopeTag : ""}`,
+              (!changedNodes.includes(node.id) && nodeBatch(node)) || `${palette.badge}${scopeTag ? " · " + scopeTag : ""}`,
             ),
           );
         }),
@@ -333,7 +338,7 @@ export function DagTopologyGraph({ topology, goal, writable = false, onNodeActio
             "div",
             { className: "min-w-0 flex flex-wrap items-center gap-1.5" },
             h("strong", { className: "font-mono text-xs text-foreground break-all" }, [...new Set([activeNode.id,activeNode.title].filter(Boolean))].join(" · ")),
-            h("span", { className: "text-[11px] text-muted-foreground" }, `状态：${(NODE_COLORS[activeNode.status] || NODE_COLORS.todo).badge}`),
+            h("span", { className: "text-[11px] text-muted-foreground" }, `状态：${paletteFor(activeNode).badge}`),
             activeNode.pilotAssessment && h("output",{"aria-label":"先导证据"},JSON.stringify(activeNode.pilotAssessment)),
             activeScope.length > 0
               ? h("span", { className: "sciauto-chip max-w-full truncate", title:activeScope.join(", ") },
@@ -556,7 +561,7 @@ export function InlineWorkflowsPanel(props) {
   return h(ProjectWorkflows,{...props,key:JSON.stringify([props.project?.id,props.session?.id])});
 }
 
-function ProjectWorkflows({ project, session, request, writable = false, showBuilder = false, initialWorkflowId="",graphDraft }) {
+function ProjectWorkflows({ downloads, project, session, request, writable = false, showBuilder = false, initialWorkflowId="",graphDraft }) {
   const [workflows, setWorkflows] = React.useState([]);
   const [pickedId, setPickedId] = React.useState("");
   const [problem, setProblem] = React.useState("");
@@ -615,7 +620,7 @@ function ProjectWorkflows({ project, session, request, writable = false, showBui
     if(graphDraft) {graphDraft.requested="";graphDraft.picked=id;}
     setPickedId(id);
   }
-  return h(WorkflowBody,{key:pickedId,project,session,request,writable,workflows,pickedId,setPickedId:select,
+  return h(WorkflowBody,{key:pickedId,downloads,project,session,request,writable,workflows,pickedId,setPickedId:select,
     loadList,problem,retry:()=>loadList(requestedId()),nodeEditor:drafts.get(pickedId),setNodeEditor});
 }
 
@@ -635,9 +640,9 @@ function recoveryNotice(recovery,unknown) {
   return prefix+(recovery.state==="complete" ? "流程已完成。" : "请确认后再运行后续步骤。");
 }
 
-async function readTopology(request,project,session,workflowId) {
+async function readTopology(request,project,session,workflowId,verify) {
   const topo=await request("lab-resources",{project:project.id,op:"r18-front",
-    args:{action:"workflow-topology",workflowId,chat:session?.id || ""}});
+    args:{action:"workflow-topology",workflowId,chat:session?.id || "",...verify}});
   if (topo?.workflowId && topo.workflowId!==workflowId) throw Error("流程图与当前流程不符");
   return topo;
 }
@@ -646,7 +651,138 @@ function hasRunningProgram(topology) {
   return topology?.status!=="complete" && topology?.nodes?.some(runningProgram);
 }
 
-function WorkflowBody({project,session,request,writable,workflows,pickedId,setPickedId,loadList,problem,retry,nodeEditor,setNodeEditor}) {
+const sha256=value=>typeof value==="string" && /^[a-f0-9]{64}$/.test(value);
+const exactFields=(object,names)=>object && typeof object==="object" && !Array.isArray(object) &&
+  Object.keys(object).every(key=>names.includes(key));
+
+function validFiles(files) {
+  return files && typeof files==="object" && !Array.isArray(files) &&
+    Object.entries(files).every(([path,hash])=>sha256(hash) && !/^[a-z]:|\\|\0/i.test(path) &&
+      path.split("/").every(part=>part && part!=="." && part!==".."));
+}
+
+function validReceipt(row) {
+  if (!exactFields(row,["id","tool","inputs","outputs","operationId","inputSha","attempt","codeSha256","runtime"]) ||
+      typeof row.tool!=="string" || !row.tool || !sha256(row.operationId) || !sha256(row.inputSha) ||
+      !Number.isSafeInteger(row.attempt) || row.attempt<1 || !validFiles(row.inputs) || !validFiles(row.outputs) ||
+      ("codeSha256" in row && !sha256(row.codeSha256))) return false;
+  if (!("runtime" in row)) return true;
+  const rt=row.runtime;
+  const hashes=["launcherPathSha256","inputSha256","packageRevision"];
+  return exactFields(rt,["language","version","transport","elapsedMs","projectPackages",...hashes]) &&
+    ["host","staged_docker","project_rpc"].includes(rt.transport) &&
+    hashes.every(field=>!(field in rt) || sha256(rt[field])) &&
+    ["language","version"].every(field=>!(field in rt) || (typeof rt[field]==="string" && /^[\w.-]+$/.test(rt[field]))) &&
+    (!("elapsedMs" in rt) || Number.isFinite(rt.elapsedMs)) &&
+    (!("projectPackages" in rt) || typeof rt.projectPackages==="boolean");
+}
+
+const dependencyReasons={
+  undeclared_input:"脚本可能读取未声明的文件，请核对输入清单。",
+  dynamic_input:"动态输入路径无法确认，请核对脚本和实际读取的文件。",
+  definition_changed:"脚本、参数或声明与执行回执不一致，请核对原流程。"
+};
+
+function dependencyNotice(graph,issues){
+  const issue=Array.isArray(issues) && issues[0];
+  if(!issue || typeof issue.node!=="string" || !Array.isArray(graph.nodes) ||
+      !graph.nodes.some(row=>row?.id===issue.node) || typeof issue.reason!=="string" ||
+      !Object.hasOwn(dependencyReasons,issue.reason))return "";
+  const line=Number.isSafeInteger(issue.line) && issue.line>0 ? " · 第 "+issue.line+" 行" : "";
+  return "步骤 "+issue.node+line+" · "+dependencyReasons[issue.reason];
+}
+
+function currentEvidence(graph, workflowId, revision) {
+  const data=graph?.evidence;
+  if (!data || data.format!=="sciauto.workflow-evidence.v1" || graph.status!=="complete" ||
+      graph.workflowId!==workflowId || graph.workflowRevision!==revision ||
+      data.workflowId!==workflowId || data.workflowRevision!==revision) return null;
+  if (data.status==="changed" && !Array.isArray(data.changedNodes)) return null;
+  if (data.status==="unverified") return {status:data.status,
+    dependencyNotice:dependencyNotice(graph,data.dependencyIssues)};
+  if (data.status!=="verified") return data;
+  if (!exactFields(data,["format","workflowId","workflowRevision","checkedAt","status","fileCount","nodes"]) ||
+      !Number.isFinite(Date.parse(data.checkedAt)) || !Array.isArray(graph.nodes)) return null;
+  const keys=new Map(graph.nodes.map(node=>[node.id,node.tool]));
+  if (!keys.size || keys.size!==graph.nodes.length || !Array.isArray(data.nodes) ||
+      !data.nodes.every(row=>validReceipt(row) && row.tool===keys.get(row.id) && keys.delete(row.id)) ||
+      keys.size || !Number.isInteger(data.fileCount) || data.fileCount<0) return null;
+  return data;
+}
+
+const shortVersion=value=>String(value).slice(0,8);
+
+function LinkedManuscript({doc,plots}) {
+  return h("div",{className:"pt-1"},
+    h("strong",null,(doc.kind==="typ"?"Typst":"LaTeX")+" v"+doc.rev),
+    doc.attachments.map(({id,name,version},i)=>{
+      const plot=plots.get(id);
+      return plot && h("p",{key:i,className:plot.affected?"text-destructive":""},
+        name+" 与图 "+shortVersion(id)+(version===plot.version?" 当前图版":" 历史图版")+" "+shortVersion(version)+
+        " 内容一致"+(plot.affected?" · 待复核":""));
+    }),
+    doc.bibliography.map(({name,rev,latest})=>h("p",{key:name},name+
+      (rev?" · 文献库 v"+rev+(rev===latest?"":"，当前 v"+latest):" · 未匹配工程文献库"))));
+}
+
+function sameInspection(data,impact) {
+  return data && impact && data.workflowId===impact.workflowId && data.workflowRevision===impact.workflowRevision &&
+    data.checkedAt===impact.checkedAt && ["verified","changed"].includes(data.status) &&
+    [impact.changes,impact.figures,impact.manuscripts].every(Array.isArray);
+}
+
+function reviewNodes(data,impact) {
+  if (!sameInspection(data,impact) || !Number.isFinite(Date.parse(data.checkedAt))) return null;
+  const raw=data.status==="changed"?data.changedNodes:[];
+  const {changedNodes,pendingNodes}=impact;
+  if (!Array.isArray(changedNodes) || !Array.isArray(pendingNodes) ||
+      changedNodes.length!==raw.length || changedNodes.some((id,i)=>raw[i]!==id)) return null;
+  const ids=new Set(raw);
+  return pendingNodes.every(id=>ids.delete(id)) ? pendingNodes : null;
+}
+
+function ResultLinks({data,impact}) {
+  if (!sameInspection(data,impact)) return null;
+  const {changes,figures,manuscripts}=impact;
+  const plots=new Map(figures.map(item=>[item.id,item]));
+  return h("div",{className:"space-y-1 border-l-2 pl-3 text-xs break-words","aria-label":"关联成果"},
+    h("strong",null,"关联成果 · "+figures.length+" 张图 · "+manuscripts.length+" 份已保存稿件"),
+    h("div",{className:"max-h-56 space-y-1 overflow-auto"},
+      changes.map(({node,path,role,status},i)=>h("p",{key:i},
+        path+" "+(status==="missing"?"缺失":"已变更")+" · "+node+(role==="input"?" 的输入":" 的输出"))),
+      figures.map(item=>h("p",{key:item.id,className:item.affected?"text-destructive":""},
+        item.node+(item.role==="input"?" 输入 ":" 输出 ")+item.path+" → 图 "+shortVersion(item.id)+
+        (item.affected?" · 待复核":" · 此流程未发现影响"))),
+      manuscripts.map(doc=>h(LinkedManuscript,{key:doc.kind,doc,plots}))),
+    h("p",{className:"text-muted-foreground"},"按本会话的文件路径与摘要匹配图件。稿件仅核对最新保存版的附件，正文引用和 PDF 内容需另行确认。"),
+    impact.partial && h("p",{role:"status"},"仅显示部分结果。存在未能核对的版本、图件或附件。"));
+}
+
+function evidenceMessage(data,changedNodes) {
+  if(data?.status==="unverified" && data.dependencyNotice)return data.dependencyNotice;
+  return changedNodes.length ? "输入或输出文件已变化，请核对受影响的步骤 " + changedNodes.join("、") :
+    data?.status==="changed" ? "已核验采用版本，文件与原始执行记录的差异已确认。" :
+    data?.status==="deferred" ? "含大文件，尚未核对内容。" :
+    data?.status==="verified" ? (data.fileCount ? "已核对 "+data.fileCount+" 个文件及对应执行回执" : "已核对执行回执，流程未声明文件") :
+    "仅有历史完成记录，尚未核实当前文件与执行回执。";
+}
+
+function EvidenceStatus({data,changedNodes,busy,onCheck,canExport,canInspect}) {
+  const changed=changedNodes.length>0 || !!data?.dependencyNotice;
+  const verified=data?.status==="verified";
+  const text=evidenceMessage(data,changedNodes);
+  return h("div",{className:"flex flex-wrap items-center gap-2 text-xs"},
+    h("span",{role:changed?"alert":"status",className:changed?"sciauto-banner-error":"text-muted-foreground"},text),
+    h(Button,{type:"button",size:"sm",variant:"ghost",disabled:busy,onClick:()=>onCheck(false)},"重新核对"),
+    canInspect && h(Button,{type:"button",size:"sm",variant:"outline",disabled:busy,
+      title:"读取当前流程文件，核对本会话图件和稿件附件，不重跑流程。",
+      onClick:()=>onCheck(false,true)},"核对关联成果"),
+    verified && canExport && h(Button,{type:"button",size:"sm",variant:"outline",disabled:busy,
+      title:"重新核对后下载 JSON，含工程相对路径、输入输出摘要和执行信息，不含文件正文。",
+      onClick:()=>onCheck(true)},"导出运行清单"));
+}
+
+function WorkflowBody({downloads,project,session,request,writable,workflows,pickedId,setPickedId,loadList,problem,retry,nodeEditor,setNodeEditor}) {
   const [topology,setTopology]=React.useState(null);
   const [inspected,setInspected]=React.useState(null);
   const [failure,setError]=React.useState("");
@@ -776,6 +912,36 @@ function WorkflowBody({project,session,request,writable,workflows,pickedId,setPi
     }
   }
 
+  async function checkEvidence(save, includeImpact=false) {
+    if (pending.current || !curWf?.workflowRevision || curWf.id!==pickedId) return;
+    const workflowRevision=curWf.workflowRevision;
+    const stamp=++revision.current;
+    pending.current=true;
+    setBusy(true);
+    setError("");
+    try {
+      const graph=await readTopology(request,project,session,pickedId,{verifyFiles:true,workflowRevision,...(includeImpact?{includeImpact}:{})});
+      if (stamp!==revision.current) return;
+      const data=currentEvidence(graph,pickedId,workflowRevision);
+      if (!data) throw Error("流程版本不符或回执不完整，请刷新流程。");
+      setTopology(graph);
+      if (includeImpact && !data.dependencyNotice && !sameInspection(data,graph.impact))
+        setError("缺少可核实的执行或关联记录，请确认原始会话与流程版本。");
+      if (save && data.status==="verified") {
+        const blob=new Blob([JSON.stringify(data,null,2)+"\n"],{type:"application/json"});
+        if (!downloads.enqueueExport(pickedId+"-evidence.json",blob,"application/json"))
+          throw Error("无法加入下载队列，请重新导出。");
+      }
+    } catch(err) {
+      if (stamp===revision.current) {
+        setTopology(prev=>prev && {...prev,evidence:null});
+        setError(err?.message || "核对流程失败");
+      }
+    } finally {
+      if (stamp===revision.current) {pending.current=false;setBusy(false);}
+    }
+  }
+
   async function submitNodeEditor(e) {
     e.preventDefault();
     if (!nodeEditor || !pickedId) return;
@@ -809,6 +975,12 @@ function WorkflowBody({project,session,request,writable,workflows,pickedId,setPi
   const canRun = !review && writable && pickedId && curWf?.id === pickedId && curWf.status !== "complete" && !unknown &&
     (!recovering || recovery?.state==="review");
   const checkpoint=curWf?.workflowRevision ? {workflowRevision:curWf.workflowRevision} : {};
+  const evidence=currentEvidence(topology,pickedId,curWf?.workflowRevision);
+  const changedNodes=reviewNodes(evidence,topology?.impact) ?? evidence?.changedNodes ?? [];
+  const needsRestore=topology?.lastVersion?.status==="pending" &&
+    topology.lastVersion.workflowRevision===curWf?.workflowRevision;
+  const recompute=useRecompute({request,project,session,writable,workflow:curWf?.id===pickedId?curWf:null,
+    graph:topology,evidence:changedNodes.length?evidence:null,downloads,revision,pending,busy,setBusy,setError,setTopology});
   return h(
     "section",
     { "data-inline-dag-panel": "true", "aria-busy":busy, className: "sciauto-rail-card space-y-2 text-xs" },
@@ -817,7 +989,7 @@ function WorkflowBody({project,session,request,writable,workflows,pickedId,setPi
       { className: "flex flex-wrap items-center justify-between gap-2" },
       h("strong", { className: "font-semibold text-foreground" }, workflows.length ? `任务流程 (${workflows.length})` : "流程图"),
       curWf?.totalCount>0 && Number.isInteger(curWf.doneCount) &&
-        h("span",{className:"text-muted-foreground tabular-nums"},"已完成 "+curWf.doneCount+"/"+curWf.totalCount+" 个节点"),
+        h("span",{className:"text-muted-foreground tabular-nums"},(changedNodes.length ? "已执行 " : "已完成 ")+curWf.doneCount+"/"+curWf.totalCount+" 个节点"),
       h(
         "div",
         { className: "flex min-w-0 max-w-full flex-wrap items-center gap-1" },
@@ -833,7 +1005,7 @@ function WorkflowBody({project,session,request,writable,workflows,pickedId,setPi
             },
             workflows.map((w) => h("option", { key: w.id, value: w.id }, workflowLabel(w))),
           ),
-        !review && writable &&
+        !review && !recompute.reviewing && !needsRestore && writable &&
           pickedId &&
           h(
             Button,
@@ -869,6 +1041,12 @@ function WorkflowBody({project,session,request,writable,workflows,pickedId,setPi
             executing.current || live ? "执行中…" : "▶ 运行就绪步骤"),
       ),
     ),
+    !recompute.reviewing && curWf?.status==="complete" && curWf.id===pickedId && curWf.workflowRevision && topology?.status==="complete" &&
+      h(EvidenceStatus,{data:evidence,changedNodes,busy,onCheck:checkEvidence,
+        canInspect:!!session?.id && (!curWf.chatId || curWf.chatId===session.id),
+        canExport:typeof downloads?.enqueueExport==="function"}),
+    !busy && !recompute.reviewing && h(ResultLinks,{data:evidence,impact:topology?.impact}),
+    !review && recompute.panel,
     review && writable && h(ProgramReview,{key:review.approval.reviewId,review,cancel:()=>answerReview(false),
       confirm:selected=>answerReview(true,selected)}),
     progressError && h("p",{role:"status",className:"text-[11px] text-muted-foreground"},progressError),
@@ -878,7 +1056,7 @@ function WorkflowBody({project,session,request,writable,workflows,pickedId,setPi
     curWf?.objective && h("p", { className: "text-[11px] text-muted-foreground" }, curWf.objective),
     error && h("p", { role: "alert", className: "text-destructive" }, error),
     problem && h(Button,{size:"sm",variant:"outline",onClick:retry},"刷新清单"),
-    !review && writable && nodeEditor &&
+    !review && !recompute.reviewing && !needsRestore && writable && nodeEditor &&
       h(
         "form",
         { onSubmit: submitNodeEditor, className: "space-y-2 rounded-xl border bg-background/80 p-2.5" },
@@ -962,9 +1140,9 @@ function WorkflowBody({project,session,request,writable,workflows,pickedId,setPi
         ),
         h("span", { className: "text-[11px] text-muted-foreground" }, "暂无流程"),
       ),
-    topology && h(DagTopologyGraph, { topology, writable:writable && !review, onNodeAction: runNodeOp,
+    topology && !recompute.reviewing && h(DagTopologyGraph, { topology, changedNodes, writable:writable && !review && !needsRestore, onNodeAction: runNodeOp,
       workflowRevision:topology.workflowRevision || curWf?.workflowRevision }),
-    !review && inspected &&
+    !review && !recompute.reviewing && inspected &&
       h(
         "div",
         { className: "space-y-1.5 rounded-xl border bg-background/80 p-2.5 text-[11px]" },

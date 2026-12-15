@@ -1,16 +1,14 @@
 """Cooperative recovery runs through the actual Python and R tool handlers."""
-from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
 import random
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
-from unittest import TestCase, skipUnless
+from unittest import TestCase
 from unittest.mock import patch
 
-from workbench import agent_tools as tools, container_rpc, dag_executor as dag
+from workbench import agent_tools as tools, container_rpc, dag_executor as dag, runtime_paths
 
 
 PYTHON_EXAMPLE = """from __future__ import annotations
@@ -58,8 +56,10 @@ class ProgramCheckpoint(TestCase):
         self.assertEqual(again["stdout"].splitlines(), ["start 6", str(baseline)])
         self.assertEqual(again["checkpoint"]["sequence"], 6)
 
-    @skipUnless(find_spec("numpy"), "NumPy is optional")
     def test_numpy_first_import_after_load_and_missing_runtime(self):
+        from workbench.capability_matrix import python_report
+        if not python_report()["modules"]["numpy"]:
+            self.skipTest("NumPy is optional in the selected scientific environment")
         code = """import os
 s = sci_load({"iteration":0,"total":0})
 import numpy as np
@@ -80,7 +80,7 @@ print(s["total"])
         saved = slot.read_bytes()
         from workbench.program_checkpoint import prepare
         program = prepare(self.root, "python", {**self.args, "code": code})
-        missing = subprocess.run([sys.executable, "-I", "-S", "-B", "-"], input=program.code.encode(),
+        missing = subprocess.run([runtime_paths.execution_python(), "-I", "-S", "-B", "-"], input=program.code.encode(),
                                  cwd=self.root, capture_output=True, timeout=15)
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn(b"numpy", missing.stderr)
@@ -105,6 +105,24 @@ print(s["total"])
         self.assertIn("start 2", self.run_python()["stdout"])
         self.assertIn("start 6", self.run_python()["stdout"])
         self.assertEqual(old.read_bytes(), saved)
+
+    def test_incompatible_older_checkpoint_is_preserved_without_claiming_recovery(self):
+        from workbench.program_checkpoint import MAX_STATE, prepare
+        from workbench.program_runtime import _sci_encode
+        program = prepare(self.root, "python", self.args)
+        slot = self.root/program.relative
+        slot.parent.mkdir(parents=True,exist_ok=True)
+        # A valid checkpoint envelope with a different Python runtime identity.
+        saved = _sci_encode(lambda state:dict(runtime=["cpython",3,0,0],state=state),
+                            {"iteration":2,"total":15},MAX_STATE,program.identity,2,b"")
+        slot.write_bytes(saved)
+        failed = self.run_python()
+        self.assertIn("Python runtime changed",failed["stderr"])
+        self.assertFalse(failed["ok"])
+        self.assertFalse(failed["checkpoint"]["resumed"])
+        self.assertFalse(failed["checkpoint"]["saved"])
+        self.assertIn("原运行环境",failed["error"])
+        self.assertEqual(slot.read_bytes(),saved)
 
     def test_runtime_rejects_lost_updates_and_double_loads(self):
         from workbench.program_runtime import _sci_program
@@ -249,7 +267,7 @@ if v == 0:
             stage_root = Path(argv[argv.index("-v")+1].removesuffix(":/workspace"))
             (stage_root/"interrupt").touch()
             (stage_root/"partial.txt").write_text("unfinished")
-            proc = subprocess.run([sys.executable, "-I", "-B", "-"], cwd=stage_root,
+            proc = subprocess.run([runtime_paths.execution_python(), "-I", "-B", "-"], cwd=stage_root,
                                   input=stdin_bytes, capture_output=True, timeout=15)
             self.assertEqual(proc.returncode, 73, proc.stderr)
             raise TimeoutError("脚本或命令执行超时")

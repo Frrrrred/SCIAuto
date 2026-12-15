@@ -1,3 +1,69 @@
+export const isVisibleProject = p => p && !p.personal && !String(p.title || "").startsWith(".personal-");
+
+export async function loadInitialSelection({ request, store, loader, applyThemeDom, isCurrent }) {
+  const [appearance, inventory] = await Promise.all([
+    request("appearance", {}).catch(() => ({theme:"dark", version:null})),
+    request("projects", {}),
+  ]);
+  if (!isCurrent()) return;
+  applyThemeDom(appearance?.theme === "light" ? "light" : "dark");
+  store.patch({themeVer:appearance?.version ?? null});
+  if (!Array.isArray(inventory) || inventory.some(p => typeof p?.id !== "string" || !p.id.trim()))
+    throw Error("无法核实工程清单，请刷新工作台。");
+  const projects = inventory.filter(isVisibleProject);
+  if (!projects.length) {
+    const fallback = await request("ensure-project", {});
+    if (!isCurrent()) return;
+    if (fallback?.id) projects.push(fallback);
+  }
+  store.patch({ projects });
+  const route = store.getSnapshot().routeState;
+  const selected = projects.find(p => p.id === route.projectId);
+  const pid = selected?.id || projects[0]?.id;
+  if (pid && !loader.current) await loader.open(pid, selected ? route.chatId : "");
+}
+
+// A completed sidebar edit may refresh only the selection that started it.
+export function projectActions({ request, store, loader, ownsSelection, navigateProject, curPid, curCid }) {
+  async function refresh(pid, cid, notice) {
+    if (!ownsSelection()) return;
+    const raw = await request("projects", {});
+    if (!ownsSelection()) return;
+    if (!Array.isArray(raw)) throw Error("未能核实工程清单，请刷新后检查操作结果。");
+    const projects = raw.filter(isVisibleProject);
+    const present = projects.some(p => p.id === pid);
+    if (pid && pid !== curPid && !present) throw Error("工程清单中未找到新工程，请刷新后检查操作结果。");
+    store.patch({ projects });
+    const target = present ? pid : projects[0]?.id;
+    if (!target) return;
+    const opening = target === curPid ? loader.open(target, cid) : navigateProject(target, "");
+    const owner = loader.current;
+    await opening;
+    if (notice && loader.current === owner && store.getSnapshot().activeProject?.id === target)
+      store.patch({ noticeBanner: { tone: "ok", text: notice } });
+  }
+
+  async function change(action, args, notice) {
+    if (!ownsSelection()) return;
+    const reply = await request(action, args);
+    if (!ownsSelection()) return;
+    const remove = action === "delete-project";
+    if (reply?.ok === false || (!remove && !reply?.id)) throw Error(reply?.message || "未确认工程操作结果，请刷新后检查。");
+    return refresh(remove ? "" : reply.id, "", notice);
+  }
+
+  return {
+    onCreateProject: name => change("create", { name }),
+    onCloneProject: title => change("clone-project", { project: curPid, title }, "已复制项目「"+title+"」"),
+    onDeleteProject: confirmName => change("delete-project", { project: curPid, confirmName }, "已删除项目「"+confirmName+"」"),
+    onOpenProjectFolder: pid => request("host-open", { project: pid }).catch(err => {
+      if (ownsSelection()) store.patch({ errorBanner: err?.message || "打开目录失败" });
+    }),
+    onMutateChats: deleted => ownsSelection() && loader.open(curPid, deleted === curCid ? "" : curCid),
+    onMutateProjects: () => refresh(curPid, curCid),
+  };
+}
+
 // Own all reads for one project/chat selection, including dependent model and rail requests.
 export function createWorkbenchLoader(client, store, drafts) {
   let current = null;
@@ -22,7 +88,7 @@ export function createWorkbenchLoader(client, store, drafts) {
     if (!matches(pid)) return;
     const { stale, data } = await client.scopedRead("overview", read => Promise.all([
       read("process-monitor", { project: pid }).catch(() => null),
-      read("mission-control", { project: pid, op: "snapshot", args: {} }).catch(() => null),
+      read("mission-control", { project: pid, op: "snapshot", args: { inboxCountOnly: true } }).catch(() => null),
     ]));
     if (stale || !matches(pid)) return;
     const [monitor, mission] = data;
@@ -89,11 +155,21 @@ export function createWorkbenchLoader(client, store, drafts) {
       ]));
       if (stale || owner !== current) return;
       const [session, project] = data;
-      if (session?.id !== cid || (session.project && session.project !== pid)) throw new Error("读取的会话与当前选择不符");
+      if (session?.id !== cid || session.project !== pid) throw new Error("读取的会话与当前选择不符");
       if (afterRewind && (project?.id !== pid || !project.chats?.some(c => c.id === cid)))
         throw Error("回退后的工程与当前会话不符");
       const rawPreset = session.toolPermissions?.preset;
-      store.patch({ session, permPreset: rawPreset || "inherit", ...(afterRewind && { activeProject:project }) });
+      owner.verified = true;
+      const summary = project || store.getSnapshot().activeProject;
+      const chat = summary?.chats?.find(item => item.id === cid);
+      const changed = chat && Object.hasOwn(session,"active") && session.active !== chat.active;
+      const activeProject = changed ? { ...summary, chats: summary.chats.map(item =>
+        item === chat ? { ...item, active:session.active } : item) } : summary;
+      store.patch(state => ({ session, permPreset: rawPreset || "inherit",
+        ...((afterRewind || changed) && { activeProject }),
+        ...(state.stoppingTurns?.length && { stoppingTurns: state.stoppingTurns.filter(turn =>
+          turn.project !== pid || turn.chat !== cid || (session.active && session.stopId === turn.job)) }),
+      }));
       await Promise.all([loadCatalog(owner), loadRail(pid, cid)]);
     } catch (err) {
       if (current === owner) {
@@ -128,6 +204,7 @@ export function createWorkbenchLoader(client, store, drafts) {
       const { pid: draftPid, cid: draftCid } = draftOwner();
       if (!draftPid) landing = null;
       owner.cid = cid;
+      if (!cid) owner.verified = true;
       if (!draftCid) drafts.claimHomeDraft(draftPid, pid, cid);
       const changed = store.getSnapshot().activeProject?.id !== pid;
       store.patch({ activeProject: opened,
@@ -141,17 +218,19 @@ export function createWorkbenchLoader(client, store, drafts) {
   }
 
   function open(pid, cid = "", sessionOnly = false) {
-    client.abortAll();
-    if (!current && drafts.getDraft("", "")) landing = { pid, cid };
-    current = { pid, cid };
     const { activeProject: project, session } = store.getSnapshot();
+    const knownChat = sessionOnly && cid && project?.id === pid && project.chats?.some(c => c.id === cid);
+    // The overview effect runs only when the project changes, never on a chat switch.
+    client.abortAll(knownChat && matches(pid) ? "overview" : undefined);
+    if (!current && drafts.getDraft("", "")) landing = { pid, cid };
+    // A retained session is for display while this new selection is still unverified.
+    current = { pid, cid, verified: false };
     const keepSession = project?.id === pid && session?.id === cid;
     store.patch({ catalog: null, switchingModel:false, errorBanner: "", ...clearedRail(),
       ...(project?.id !== pid && { activeProject: null, procSummary: { totalActive: 0, safeMode: false }, inboxCount: 0 }),
       ...(!keepSession && { session: null, permPreset: "inherit", sideChatContextFile: "",
         sideChatOpen: false, sideChatSeed: "", manuscriptVerified: false, noticeBanner: null }) });
-    pending = sessionOnly && project?.id === pid && project.chats?.some(c => c.id === cid)
-      ? loadSession(pid, cid) : loadProject(current);
+    pending = knownChat ? loadSession(pid, cid) : loadProject(current);
     return pending;
   }
 

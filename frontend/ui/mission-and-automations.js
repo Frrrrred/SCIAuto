@@ -878,7 +878,7 @@ export function MissionAndAutomationsHub({
                     ? "检索主题（如 cryo-EM heterogeneity）"
                     : newTpl === "custom_research_patrol"
                       ? "目标通配符（如 results/*.json）"
-                      : "文稿路径（如 paper/main.tex，可留空）",
+                      : tplRow?.paramSchema?.manuscriptPath || "主文稿相对路径（如 paper/main.tex）",
                 className: "sciauto-mc-input",
               }),
             newTpl === "custom_research_patrol" &&
@@ -1085,8 +1085,10 @@ export function MissionAndAutomationsHub({
             { "data-citation-coverage-tiers": "true", className: "flex flex-wrap gap-2 py-1.5 text-xs" },
             h(
               "span",
-              { className: "sciauto-mc-status-pill", "data-tone": "ok" },
-              `外部权威已核实：${(receiptDrawer.run.metrics.citationTiers.external_verified || []).length}`,
+              { className: "sciauto-mc-status-pill", "data-tone": receiptDrawer.run.metrics.citationAuditVersion >= 3 ? "ok" : "attention" },
+              receiptDrawer.run.metrics.citationAuditVersion >= 3
+                ? `已核对题名与年份：${(receiptDrawer.run.metrics.citationTiers.external_verified || []).length}`
+                : "旧版引文回执，建议重新巡检",
             ),
             h(
               "span",

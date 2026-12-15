@@ -199,9 +199,15 @@ internal static partial class Desktop {
         if (File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "python-probed")))
             throw new Exception("Resolving the desktop UI started Python");
         string composeFile = Path.Combine(stateDir, "compose.active.json");
-        if (ComposeRendererMatches(composeFile, null)) throw new Exception("Missing Compose accepted");
+        var profile = new Dictionary<string, object>();
+        var standard = BuildLocalComposeObject(new List<string>(), "1.0.0", 56632);
+        var explicitDist = BuildLocalComposeObject(new List<string>(), "1.0.0", 56632, stateDir);
+        if (ComposeMatches(composeFile, standard, profile)) throw new Exception("Missing Compose accepted");
         File.WriteAllText(composeFile, "{\"services\":");
-        if (ComposeRendererMatches(composeFile, null)) throw new Exception("Truncated Compose accepted");
+        try {
+            ComposeMatches(composeFile, standard, profile);
+            throw new Exception("Truncated Compose accepted");
+        } catch (IOException) { }
         foreach (bool mounted in new[] { false, true }) {
             var compose = BuildLocalComposeObject(new List<string>(), "1.0.0", 56632, mounted ? stateDir : null);
             var web = JsonSection(JsonSection(compose, "services"), "sciauto-web");
@@ -210,9 +216,8 @@ internal static partial class Desktop {
                 if (referenced) env["SCIAUTO_DIST_DIR"] = "/opt/sciauto-dist";
                 else env.Remove("SCIAUTO_DIST_DIR");
                 WriteJson(composeFile, compose);
-                if (ComposeRendererMatches(composeFile, null) != (!mounted && !referenced) ||
-                    ComposeRendererMatches(composeFile, stateDir) != (mounted && referenced) ||
-                    ComposeRendererMatches(composeFile, root))
+                if (ComposeMatches(composeFile, standard, profile) != (!mounted && !referenced) ||
+                    ComposeMatches(composeFile, explicitDist, profile) != (mounted && referenced))
                     throw new Exception("Docker renderer mount and environment mismatch");
             }
         }

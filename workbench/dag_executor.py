@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import cache
 from graphlib import TopologicalSorter
 import hashlib
 import json
@@ -217,18 +218,41 @@ def _lookup_dot_path(obj: object, dot_path: str) -> tuple[bool, object]:
     return True, cur
 
 
-def _resolve_node_dataflow_args(value: object, node_outputs: dict[str, dict], *, preview=False) -> object:
+def _matches_result(result, receipt):
+    if not isinstance(result, dict) or result.get("ok", True) is not True:
+        return False
+    if result.get("error") or result.get("effectState"):
+        return False
+    if any(result.get(k) != receipt.get(k) for k in ("operationId", "attempt", "inputSha")):
+        return False
+    return "resultSha" not in receipt or receipt["resultSha"] == dag_receipts.digest(result)
+
+
+def _current_result(state, node):
+    # Retiring a node preserves historical events, but revokes their use as inputs.
+    if node not in state.get("done", ()) or state.get("nodeStates", {}).get(node):
+        return None
+    receipt = state.get("nodeReceipts", {}).get(node, {})
+    if state.get("ledgerVersion"):
+        epoch = state.get("nodeEpochs", {}).get(node, 0)
+        expected = dag_receipts.operation_id(state["id"], node, epoch, receipt.get("inputSha"))
+        if receipt.get("operationId") != expected:
+            return None
+    event = goal_plan._latest_tool_event_for(state, node) or {}
+    result = event.get("result")
+    return result if _matches_result(result, receipt) else None
+
+
+def _resolve_node_dataflow_args(value, lookup, *, preview=False) -> object:
     """Resolve `{{nodes.<id>.output.<field>}}` bindings across DAG waves."""
-    if preview and not node_outputs:
-        return value
     if isinstance(value, str):
         exact = _DATAFLOW_REF_RE.fullmatch(value.strip())
         if exact:
-            found, resolved = _lookup_dot_path(node_outputs.get(exact.group(1)), exact.group(2))
+            found, resolved = lookup(exact)
             if found:
-                return resolved
+                return deepcopy(resolved)
         def _sub(m: re.Match) -> str:
-            ok_v, res_v = _lookup_dot_path(node_outputs.get(m.group(1)), m.group(2))
+            ok_v, res_v = lookup(m)
             if not ok_v or res_v is None:
                 if preview:
                     return m.group(0)
@@ -237,20 +261,72 @@ def _resolve_node_dataflow_args(value: object, node_outputs: dict[str, dict], *,
 
         return _DATAFLOW_REF_RE.sub(_sub, value)
     if isinstance(value, list):
-        return [_resolve_node_dataflow_args(v, node_outputs, preview=preview) for v in value]
+        return [_resolve_node_dataflow_args(v, lookup, preview=preview) for v in value]
     if isinstance(value, dict):
-        return {k: _resolve_node_dataflow_args(v, node_outputs, preview=preview) for k, v in value.items()}
+        return {k: _resolve_node_dataflow_args(v, lookup, preview=preview) for k, v in value.items()}
     return value
 
 
 def _resolved_step(step, state, *, preview=False):
-    args = _resolve_node_dataflow_args(step.get("args") or {}, state.get("nodeOutputs") or {}, preview=preview)
+    @cache
+    def current(node):
+        return _current_result(state, node)
+
+    def lookup(match):
+        node, path = match.groups()
+        result = current(node)
+        if result and _binding_may_be_truncated(state, node, result, path):
+            if preview:
+                return False, None
+            raise ValueError(f"DAG 上游节点 {node} 的内容可能已截断，请缩小读取范围或传递文件路径")
+        return _lookup_dot_path(result, path)
+
+    args = _resolve_node_dataflow_args(step.get("args") or {}, lookup, preview=preview)
     if step.get("tool") in ("sciauto_run_python", "sciauto_run_r") and "checkpoint_id" in args:
         # The DAG must not reuse a completed job after an input changed, and
         # the program must not restore a stale loop state after invalidation.
         inputs = goal_plan.step_inputs(dict(step, args=args), state["tasks"][step["id"]])
         args = dict(args, checkpoint_inputs=sorted(inputs))
     return dict(step, args=args)
+
+
+def _binding_may_be_truncated(state, node, result, path):
+    value = result.get(path)
+    if not isinstance(value, str):
+        return False
+    receipt = state.get("nodeReceipts", {}).get(node)
+    # A pre-digest event could itself contain the 4,000-character preview.
+    if receipt and "resultSha" not in receipt and len(value) == 4000:
+        return True
+    if path != "content":
+        return False
+    action = state.get("retryActions", {}).get(node, {})
+    return _text_page_incomplete(result, action.get("args", {}))
+
+
+def _text_page_incomplete(result, args):
+    end = result.get("endLine") or 0
+    more = end < (result.get("totalLines") or 0)
+    if more and not (args.get("start_line") or args.get("end_line")):
+        return True
+    if "contentTruncated" in result:
+        return result["contentTruncated"] is not False
+    value = result["content"]
+    if "scanStatus" not in result:
+        return bool(result.get("truncated")) or ("totalLines" in result and len(value) == 16000)
+    return _legacy_page_incomplete(result, args, end, more)
+
+
+def _legacy_page_incomplete(result, args, end, more):
+    # Legacy paged reads also set truncated when another page follows.
+    if result["scanStatus"] != "complete":
+        return True
+    if not result.get("truncated"):
+        return False
+    if not more or len(result["content"]) >= 32000:
+        return True
+    requested = args.get("end_line") or end
+    return not str(requested).isdecimal() or int(requested) > end
 
 
 _ACTIVE_STEPS = set()
@@ -396,7 +472,11 @@ def _confirmed_write(args, result, digests):
 
 def _confirm_outputs(step, args, result, changes, before, digests):
     producer = dict(result.get("outputDigests") or {})
-    producer.update({r["path"]: r["newsha"] for r in changes if "newsha" in r})
+    recorded = {r["path"]: r["newsha"] for r in changes if "newsha" in r}
+    for name in step.get("outputs", ()):
+        if any(name in source and source[name] != digests.get(name) for source in (producer, recorded)):
+            raise ValueError("输出文件与生产者回执不符：" + name)
+    producer.update(recorded)
     if step["tool"] == "sciauto_write_file" and before:
         producer.update(_confirmed_write(args, result, digests))
     for name in step.get("outputs", ()):
@@ -526,13 +606,48 @@ def _upgrade_legacy(state):
     state["ledgerVersion"] = 1
 
 
-def _input_identity(root, step, state, *, with_hashes=False):
+def _input_identity(root, step, state, *, with_hashes=False, read_digest=sha256_file):
     meta = state["tasks"][step["id"]]
     parents = {p: state["nodeReceipts"].get(p, {}).get("operationId") for p in meta.get("after", ())}
-    return dag_receipts.input_version(root, step, meta, parents, with_hashes=with_hashes)
+    return dag_receipts.input_version(root, step, meta, parents, with_hashes=with_hashes, read_digest=read_digest)
+
+
+def _restore_missing_event(root, ctx, state, step, receipt):
+    sid = step["id"]
+    if state.get("nodeStates", {}).get(sid):
+        return
+    if "resultSha" in receipt and _current_result(state, sid) is not None:
+        return
+    with dag_receipts.transaction(root, ctx) as db:
+        result = dag_receipts.completed_result(db, state, sid, receipt)
+    if not _matches_result(result, receipt):
+        return
+    if "resultSha" not in receipt:
+        receipt["resultSha"] = dag_receipts.digest(result)
+    if _current_result(state, sid) is None:
+        _record_tool_event(state, step, result)
+
+
+def _step_access(step, state):
+    scope = goal_plan.step_scope(step, state["tasks"][step["id"]])
+    # A writeScope can coexist with separately declared outputs.
+    scope["write"] = list(dict.fromkeys([*scope["write"], *step.get("outputs", ())]))
+    return scope
+
+
+def _check_step_files(root, state, steps):
+    def paths():
+        for step in steps:
+            scope = _step_access(_resolved_step(step, state, preview=True), state)
+            yield from scope["read"]
+            yield from scope["write"]
+    if steps:
+        _check_pending_versions(root, None, paths=paths())
 
 
 def _restore_checkpoint(root, ctx, state):
+    prior = state.get("retryActions", {})
+    _check_step_files(root, state, [prior[n] for n in (*state["done"], *state.get("runningNodes", ())) if n in prior])
     receipts = state.setdefault("nodeReceipts", {})
     state.setdefault("nodeEpochs", {})
     if not state.get("ledgerVersion"):
@@ -552,6 +667,8 @@ def _restore_checkpoint(root, ctx, state):
             changed = True
         if changed:
             _rerun_branch(state, sid)
+        else:
+            _restore_missing_event(root, ctx, state, step, receipt)
     _rebuild_topological_pending(state)
 
 
@@ -629,17 +746,51 @@ def _execute_claim(child, step, tasks, query, async_submit):
     return result, outcome
 
 
+def _finish_inputs(root, step, reads, result, outcome):
+    if outcome != "done":
+        return outcome
+    # A step may deliberately update its own declared output in place.
+    written = {normcase(rel) for rel in step.get("outputs", ())}
+    inputs = {rel:sha for rel,sha in reads.items() if normcase(rel) not in written}
+    try:
+        changed = _changed_output(root, inputs)
+    except (OSError, ValueError):
+        changed = True
+    if changed:
+        result.update(ok=False, error="执行期间输入文件已变化或不可读，请核对产物后再运行。")
+        return "failed"
+    # Keep each declared version in the same committed result as the aggregate
+    # identity. This lets a later read-only audit localize a change.
+    result["inputDigests"] = dict(reads)
+    return outcome
+
+
+def _check_upstream_outputs(state, reads):
+    """A file replaced between two waves must not become a new, trusted input."""
+    pending = {normcase(rel): digest for rel, digest in reads.items()}
+    for key in reversed(state["done"]):
+        if not pending:
+            break
+        for rel, digest in state.get("outputDigests", {}).get(key, {}).items():
+            if pending.pop(normcase(rel), digest) != digest:
+                raise ValueError("上游输出文件已变化，请核对后再运行：" + rel)
+
+
 def _run_node(root, ctx, state, step, *, recover_only=False):
     from . import dag_pilot
 
     started = time.monotonic()
     step = _resolved_step(step, state)
     sid, tool, args = step["id"], step["tool"], step["args"]
-    version, reads = _input_identity(root, step, state)
+    version, reads = _input_identity(root, step, state, with_hashes=True)
+    _check_upstream_outputs(state, reads)
     # Reject a late edit before recording the intent to execute this step.
     review = getattr(ctx, "desktop_review", None)
     grant = review.grant_for(step, version) if review is not None and not recover_only else None
-    writes = goal_plan.infer_step_write_scope(step, state["tasks"][sid])
+    scope = _step_access(step, state)
+    writes = scope["write"]
+    # Keep the original canonical order for interrupted read receipts.
+    read_scope = list(dict.fromkeys([*goal_plan.access_scope([], reads)["read"], *scope["read"]]))
     async_submit = tool == "sciauto_async_job" and args.get("action", "submit") == "submit"
     reconcile = (getattr(ctx, "dag_reconcilers", None) or {}).get(tool)
     if async_submit:
@@ -653,12 +804,15 @@ def _run_node(root, ctx, state, step, *, recover_only=False):
         if not async_submit:
             reconcile = None
     with dag_receipts.transaction(root, ctx) as db:
+        # Recheck after desktop review, before redeeming a restart or claiming an operation.
+        dag_receipts.require_settled(db, [*read_scope, *writes])
         if recover_only:
             db.execute("PRAGMA busy_timeout=350")
             if tool in _LANGUAGES and "checkpoint_id" in args:
                 from .program_recovery import redeem
                 resume = redeem(root, db, ctx, state, step, version)
-        claim = dag_receipts.claim(db, state["id"], sid, state["nodeEpochs"].get(sid, 0), version, writes, reads,
+        claim = dag_receipts.claim(db, state["id"], sid, state["nodeEpochs"].get(sid, 0), version, writes,
+                                   read_scope,
                                    safe=safe or bool(resume), queryable=callable(reconcile), recover_only=recover_only,
                                    local_read=tool == "sciauto_read_file",
                                    supersedes=None if recover_only else state.get("explicitReplacements", {}).get(sid))
@@ -667,6 +821,7 @@ def _run_node(root, ctx, state, step, *, recover_only=False):
             # together with the result if the dashboard cannot commit the receipt.
             child = _child_context(root, ctx, claim["op"])
             result, outcome = _execute_claim(child, step, state["tasks"], None, False)
+            outcome = _finish_inputs(root, step, reads, result, outcome)
             result.update(durationMs=round((time.monotonic() - started) * 1000, 2), inputSha=version)
             return dag_receipts.record(db, claim, result, outcome), child
     if claim["mode"] == "hold":
@@ -690,6 +845,7 @@ def _run_node(root, ctx, state, step, *, recover_only=False):
         child.program_expected = resume
     with _executing_step(root, state["id"], sid):
         result, outcome = _execute_claim(child, step, state["tasks"], query, async_submit)
+        outcome = _finish_inputs(root, step, reads, result, outcome)
     result.update(durationMs=round((time.monotonic() - started) * 1000, 2), inputSha=version)
     with dag_receipts.transaction(root, ctx) as db:
         return dag_receipts.record(db, claim, result, outcome), child
@@ -715,6 +871,11 @@ def _dispatch_wave(root, ctx, state, wave, workers):
         return list(pool.map(run, wave))
 
 
+def _record_tool_event(state, step, result):
+    events = state.setdefault("events", [])
+    events.append({"kind": "工具", "sequence": len(events) + 1, "detail": {**deepcopy(step), "result": result}})
+
+
 def _project_node(state, ctx, step, result, child):
     sid = step["id"]
     if result.get("operationId"):
@@ -731,6 +892,8 @@ def _project_node(state, ctx, step, result, child):
     else:
         state["done"].append(sid)
         statuses.pop(sid, None)
+        if result.get("operationId"):
+            state["nodeReceipts"][sid]["resultSha"] = dag_receipts.digest(result)
         if result.get("outputDigests"):
             state.setdefault("outputDigests", {})[sid] = result["outputDigests"]
         state.setdefault("nodeOutputs", {})[sid] = _compact_node_output(result)
@@ -740,8 +903,7 @@ def _project_node(state, ctx, step, result, child):
             ctx.file_changes.extend(child.file_changes)
             ctx.manuscripts.extend(child.manuscripts)
             ctx.delegations.extend(child.delegations)
-    events = state.setdefault("events", [])
-    events.append({"kind": "工具", "sequence": len(events) + 1, "detail": {**deepcopy(step), "result": result}})
+    _record_tool_event(state, step, result)
     return failed
 
 
@@ -802,6 +964,12 @@ def _run_waves(project_path: Path, parent_ctx, state: dict, max_concurrency: int
         wave = _approved_wave(project_path, state, max_concurrency)
         if not wave:
             break
+        try:
+            _check_step_files(project_path, state, wave)
+        except dag_receipts.Unsettled:
+            if waves:
+                _finish_waves(project_path, parent_ctx, state, True)
+            raise
         review = getattr(parent_ctx, "desktop_review", None)
         if review is not None:
             from .program_review import reviewable
@@ -1063,11 +1231,31 @@ def _run_workflow_from_rpc(
     return state
 
 
-def workflow_lock(root,wf_id,*,timeout_sec=10.0):
+def _check_pending_versions(root, workflow_id, *, paths=None):
+    from contextlib import closing
+    from . import turns
+    path = Path(root) / ".sciauto/project.sqlite3"
+    if not path.is_file():
+        return
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+        if paths is not None:
+            db.row_factory = sqlite3.Row
+            return dag_receipts.require_settled(db, paths)
+        if turns.exists(db, "workflow_versions") and db.execute(
+                "SELECT 1 FROM workflow_versions WHERE workflow=? AND status='pending' LIMIT 1",
+                (workflow_id,)).fetchone():
+            raise PermissionError("上次成果写入中断，请先在成果版本中核对并恢复原件。")
+
+
+@contextmanager
+def workflow_lock(root, wf_id, *, timeout_sec=10.0, restoring=False):
     from sciauto.fs_atomic import cross_process_lock
     # Windows mandatory byte locks must not intersect snapshot reads of the empty lock file.
-    return cross_process_lock(_workflow_file(root,wf_id).with_suffix(".dispatch"),byte_offset=1<<32,
-                              timeout_sec=timeout_sec)
+    target = _workflow_file(root,wf_id).with_suffix(".dispatch")
+    with cross_process_lock(target, byte_offset=1<<32, timeout_sec=timeout_sec):
+        if not restoring:
+            _check_pending_versions(root, wf_id)
+        yield
 
 
 def check_workflow_scope(project_path,state,lease,chat=None):
@@ -1167,6 +1355,8 @@ def _recover_wave(root, ctx, state):
             continue
         try:
             result, child = _run_node(root, ctx, state, step, recover_only=True)
+        except dag_receipts.Unsettled:
+            raise
         except (FileNotFoundError, ValueError):
             result = None
         if result is None:
@@ -1246,6 +1436,8 @@ def _workflow_summary(state):
 
 def _preview_workflow(root, ctx, args, maximum):
     state = _build_or_merge_workflow_state(root, ctx, args, preview=True)
+    check_workflow_scope(root, state, getattr(ctx, "lease", None), getattr(ctx, "chat_id", None))
+    _check_step_files(root, state, state["pending"])
     topology = compute_topology_summary(state)
     planned = []
     while wave := _select_next_wave(state, maximum):

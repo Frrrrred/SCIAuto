@@ -279,6 +279,43 @@ internal static class BootstrapLayout {
         UserInstall.Publish(stage,app,new[]{"desktop.env"},()=>{},true);
         Check(File.ReadAllText(env)=="custom","keep user Docker settings during an update");
         Check(!UserInstall.CanRemove(env), "preserve modified Docker settings on uninstall");
+        string approved;
+        using (var hash=SHA256.Create())
+            approved=BitConverter.ToString(hash.ComputeHash(File.ReadAllBytes(env))).Replace("-","");
+        string keep="--keep-desktop-env="+approved;
+        Check(Setup.EnvironmentApproval(new[]{"--quiet",keep})==approved,"explicit quiet restore");
+        foreach (var invalid in new[]{new[]{keep}, new[]{"--quiet",keep,"--msi"},new[]{"--quiet",keep+"0"},
+                                      new[]{"--quiet","--keep-desktop-env="+new string('z',64)}}) {
+            try {
+                Setup.EnvironmentApproval(invalid);
+                throw new Exception("mixed or malformed environment approval accepted");
+            } catch (ArgumentException) { }
+        }
+        foreach (string digest in new[]{null,new string('0',64)}) {
+            try {
+                using (UserInstall.HoldEnvironment(app,digest,null)) { }
+                throw new Exception("unconfirmed environment reused");
+            } catch (IOException) { }
+        }
+        using (var consent=UserInstall.HoldEnvironment(app,approved,null)) {
+            try {
+                File.WriteAllText(env,"changed");
+                throw new Exception("retained environment must stay stable");
+            } catch (IOException) { }
+            UserInstall.Publish(stage,app,new[]{"desktop.env"},()=>{},false,retained:consent);
+            try {
+                UserInstall.Publish(stage,app,new[]{"desktop.env","SCIAuto.exe"},()=>{},false,retained:consent);
+                throw new Exception("approval of settings allowed a binary collision");
+            } catch (IOException) { }
+        }
+        Check(File.ReadAllText(env)=="custom","reinstall keeps approved settings byte-identical");
+        using (var consent=UserInstall.HoldEnvironment(app,null,p=>p==env))
+            Check(consent!=null,"interactive confirmation shares the file guard");
+        File.WriteAllText(env,"changed");
+        try {
+            using (UserInstall.HoldEnvironment(app,approved,null)) { }
+            throw new Exception("stale digest accepted");
+        } catch (IOException) { }
         try {
             UserInstall.SafePath(app, @"..\research.txt");
             throw new Exception("unsafe path allowed");

@@ -89,10 +89,14 @@ function toolArgs({properties,required},fields,raw) {
 }
 
 function callResult(reply,tool) {
-  if(reply?.ok!==true || reply.tool!==tool || reply.result?.tool!==tool ||
-     typeof reply.result.isError!=="boolean" || !Array.isArray(reply.result.content))
+  const result=reply?.result;
+  const structured=result?.structuredContent;
+  if(typeof reply?.ok!=="boolean" || reply.tool!==tool || result?.tool!==tool ||
+     typeof result.isError!=="boolean" || !Array.isArray(result.content) ||
+     (!reply.ok && !result.isError) ||
+     (!result.isError && !result.content.length && (!structured || typeof structured!=="object" || Array.isArray(structured))))
     throw Error("MCP 调用回执不完整或工具不符，请先核对执行状态");
-  return {output:JSON.stringify(reply.result,null,2)};
+  return {output:(result.isError?"MCP 工具执行失败\n":"")+JSON.stringify(result,null,2)};
 }
 
 function ToolFields({schema,busy,invoke,clear}) {

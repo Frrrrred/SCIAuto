@@ -20,6 +20,9 @@ def version(catalogue):
     endpoint = catalogue.endpoint
     identity = [endpoint.image, endpoint.digest, endpoint.port, catalogue.process,
                 [(m.id, m.display_name, m.window_label) for m in catalogue.items]]
+    routes = [(m.id, m.route_sha256) for m in catalogue.items if getattr(m, "route_sha256", "")]
+    if routes:
+        identity.append(routes)
     return sha256(json.dumps(identity).encode()).hexdigest()
 
 

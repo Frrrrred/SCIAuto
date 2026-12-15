@@ -200,6 +200,7 @@ def _is_forbidden_batch_scancel(
     norm_args: dict,
     allowed_job_ids: set[str] | tuple[str, ...] = (),
     workspace_path=None,
+    reviewed_tables=None,
 ) -> bool:
     """Policy-layer scancel verifier (paired with CPython sys.addaudithook + Slurm-host Docker isolation in `agent_tools`)."""
     from workbench import hooks
@@ -207,7 +208,7 @@ def _is_forbidden_batch_scancel(
     allowed_set = {str(j).strip() for j in (allowed_job_ids or ()) if str(j).strip()}
     script_blobs: list[str] = []
     src_blob = _collect_subprocess_source_text(
-        norm_args, workspace_path=workspace_path, script_texts_out=script_blobs, tool_name=tool_name
+        norm_args, workspace_path=workspace_path, script_texts_out=script_blobs, tool_name=tool_name, reviewed_tables=reviewed_tables
     )
     if "__SCIAUTO_INVALID_PS_ENC__" in src_blob:
         return True

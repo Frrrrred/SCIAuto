@@ -41,6 +41,20 @@ class PdfAndReleaseRpcTests(unittest.TestCase):
         self.assertEqual([base64.b64decode(item) for item in result["pages"]], [b"\x01", b"\x02"])
         return result["pageCount"]
 
+    def test_requested_page_range_reaches_the_last_page(self):
+        def command(argv, **kwargs):
+            if argv[0] == "pdfinfo":
+                return subprocess.CompletedProcess(argv, 0, stdout=b"Pages: 23\n")
+            self.assertEqual(argv[argv.index("-f")+1],"23")
+            self.assertEqual(argv[argv.index("-l")+1],"23")
+            Path(f"{argv[-1]}-23.png").write_bytes(b"last")
+            return subprocess.CompletedProcess(argv,0)
+        with patch.dict(sys.modules,pypdfium2=None,pymupdf=None,fitz=None), patch("subprocess.run",command):
+            response = _handle_render_pdf_pages(None,None,dict(
+                pdfBase64=base64.b64encode(b"%PDF-1.7").decode(),maxPages=1,firstPage=23))
+        self.assertEqual(response["pageCount"],23)
+        self.assertEqual(base64.b64decode(response["pages"][0]),b"last")
+
     def test_truncated_preview_keeps_actual_document_size(self):
         self.assertEqual(self.render(b"Title: example\nPages:       23\r\n"), 23)
 

@@ -332,6 +332,8 @@ def populate_slim_runtime_dir(
     wheel_sha = sanitize_runtime_wheel(raw_wheel, clean_wheel, extra=extras)
 
     shutil.copyfile(HERE / "local_setup.py", out_dir / "local_setup.py")
+    # Freeze both halves of the POSIX CLI contract before packaging on another host.
+    (out_dir / "launch.sh").write_bytes((HERE / "launch.sh").read_bytes().replace(b"\r\n", b"\n"))
     shutil.copyfile(HERE / "install_runtime.py", out_dir / "install_runtime.py")
     tray_ico_src = repo_root / "release/SCIAutoTray.ico"
     if not tray_ico_src.is_file():
@@ -388,7 +390,9 @@ def populate_slim_runtime_dir(
         "wheelBytes": clean_wheel.stat().st_size,
         "desktopTools": dict(DESKTOP_TOOLS) if extras else {},
         "localSetupSHA256": sha256_file(out_dir / "local_setup.py"),
+        "unixLauncherSHA256": sha256_file(out_dir / "launch.sh"),
         "installRuntimeSHA256": sha256_file(out_dir / "install_runtime.py"),
+        "dockerignoreSHA256": sha256_file(out_dir / ".dockerignore"),
         "trayIcon": "SCIAutoTray.ico",
         "trayIconSHA256": sha256_file(out_dir / "SCIAutoTray.ico"),
         "supportedModes": ["local-python", "local-docker"],

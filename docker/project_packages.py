@@ -50,6 +50,7 @@ def _versions(folder, revision):
 
 def _response(folder, language, state):
     return {"ok": True, "revision": state["revision"], "canRollback": "prior" in state,
+            **({"dependencyOrder": "description"} if language == "r" else {}),
             "packages": _versions(folder, state["current"]), "basePackages": _base_packages(language)}
 
 
@@ -58,7 +59,11 @@ def _archive_key(name, language):
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{1,199}", name) or not name.endswith(suffix):
         raise ValueError("请选择与运行环境匹配的 " + suffix + " 文件")
     key = name[:-len(suffix)].split("-" if language == "python" else "_")[0]
-    return re.sub(r"[-_.]+", "-", key).lower() if language == "python" else key
+    return _package_key(key, language)
+
+
+def _package_key(name, language):
+    return re.sub(r"[-_.]+", "-", name).lower() if language == "python" else name
 
 
 def _begin(folder, language, files):
@@ -154,6 +159,9 @@ def _prepare(folder, current, language, files, revision):
         paths.append(dest)
     target = revision / "runtime"
     result = _worker(language, target, paths)
+    installed = {_package_key(item["name"], language) for item in result}
+    if installed != sources.keys() or len(installed) != len(result):
+        raise ValueError("实际安装的包清单与所选安装包不符，已保留原版本。")
     # Subsequent research jobs must not be able to change an installed package.
     _freeze(target)
     return result
@@ -249,18 +257,25 @@ def manage(project, args):
 
 
 @contextmanager
-def runtime(project, language):
+def runtime_snapshot(project, language):
     folder = _scope(project, language)
     with _LOCK:
-        current = _state(folder)["current"]
+        state = _state(folder)
+        current = state["current"]
         path = folder / current if current else None
         if path:
             _READERS[path] = _READERS.get(path, 0) + 1
     try:
-        yield path / "runtime" if path else None
+        yield (path / "runtime" if path else None), state["revision"]
     finally:
         if path:
             with _LOCK:
                 _READERS[path] -= 1
                 if not _READERS[path]:
                     del _READERS[path]
+
+
+@contextmanager
+def runtime(project, language):
+    with runtime_snapshot(project, language) as (path, _):
+        yield path

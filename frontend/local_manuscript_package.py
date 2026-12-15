@@ -5,6 +5,7 @@ import re
 from pathlib import PurePosixPath
 
 from workbench.plot_data import DataError
+from workbench.manuscript_snapshot import store
 
 TEXT = {"tex":(".tex", ".bib", ".cls", ".sty", ".bst"), "typ":(".typ", ".csv", ".bib")}
 IMAGES = (".png", ".jpg", ".jpeg")
@@ -13,7 +14,6 @@ MAX_BYTES = 128 << 20
 MAX_TEXT_ELASTIC = 16 << 20
 # JSON may escape each single-byte control character as six ASCII bytes.
 MAX_SAVE_ENVELOPE = 6 * (MAX_BYTES + MAX_TEXT_ELASTIC) + 65536
-TABLE = "CREATE TABLE IF NOT EXISTS manuscript_packages(chat TEXT,kind TEXT,rev INTEGER,data TEXT NOT NULL,PRIMARY KEY(chat,kind,rev))"
 
 
 def source_limit(kind):
@@ -94,12 +94,6 @@ def lookup(db, chat, kind, rev):
         return None
     row = db.execute("SELECT data FROM manuscript_packages WHERE chat=? AND kind=? AND rev=?", (chat,kind,rev)).fetchone()
     return json.loads(row[0]) if row else None
-
-
-def store(db, chat, kind, rev, package):
-    if package is not None:
-        db.execute(TABLE)
-        db.execute("INSERT INTO manuscript_packages VALUES(?,?,?,?)",(chat,kind,rev,json.dumps(package,ensure_ascii=False)))
 
 
 def store_build(db, scope, result):

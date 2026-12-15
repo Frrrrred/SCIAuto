@@ -452,6 +452,7 @@ def operate(path, req, key):
             import remote_blocks
             return dict(remote_blocks.download(path,req,member),generation=current[2],role=subject,credentialTag=key[:16])
         if req["op"] in ("gpu-preflight","gpu-submit","gpu-status","gpu-cancel"):
+            require(req.get("expected")==current[2],"工程副本授权代次已变化，请重新核对工程副本")
             import gpu_slurm
             if req["op"]=="gpu-preflight":
                 res=gpu_slurm._normalize_resources(req)

@@ -52,15 +52,21 @@ export function requiresModelCatalog(text, session, decision = null) {
   return !localCommand(text.trim(), session?.id) && !isSupplement(session, decision);
 }
 
+async function newChatId(request,project) {
+  const created = await request("new-chat", { project });
+  if (created?.ok === false || !hasReceiptId(created) || created.project !== project)
+    throw Error("无法确认新会话，请核对工程会话列表。");
+  return created.id;
+}
+
 export async function createConversation(store,request,project,follow,ownsSelection) {
   const state=store.getSnapshot();
   if (!project || state.creatingChat) return;
   if (!ownsSelection()) return;
   store.patch({creatingChat:true,errorBanner:""});
   try {
-    const created=await request("new-chat",{project});
-    if (!created?.id) throw Error("新建对话未返回会话编号");
-    await follow(project,created.id);
+    const id=await newChatId(request,project);
+    if (ownsSelection()) await follow(project,id);
   } catch (err) {
     if (ownsSelection()) store.patch({errorBanner:err?.message || "新建对话失败"});
   } finally {
@@ -176,18 +182,57 @@ export async function changePermissionPreset(req, store, project, session, prese
   });
 }
 
+function sameTurn(state, target) {
+  const { activeProject, session } = state;
+  return target && session?.active && activeProject?.id === target.project &&
+    session.id === target.chat && session.stopId === target.job;
+}
+
+export function stopPhase(state) {
+  // A stop can retire the job token while the backend still reports an active
+  // job. Without that token a supplement would become a new prompt.
+  if (typeof state.session?.active === "string" && state.session.active && !state.session.stopId &&
+      state.activeProject?.role !== "reader") return "unconfirmed";
+  const turn = state.stoppingTurns?.find(item => sameTurn(state, item));
+  return turn?.requested ? "requested" : turn ? "pending" : "";
+}
+
+export async function stopTurn({ store, req, ownsSelection, writable, session, curPid, curCid, loadSession }) {
+  const target = { project: curPid, chat: curCid, job: session?.stopId };
+  const current = () => ownsSelection() && sameTurn(store.getSnapshot(), target);
+  if (!writable || !curPid || !curCid || !target.job || !current() || stopPhase(store.getSnapshot())) return;
+  store.patch(s => ({ stoppingTurns: [...(s.stoppingTurns || []), target], errorBanner: "" }));
+  try {
+    const reply = await req("stop-turn", target);
+    if (!current()) return;
+    if (reply?.ok === false || reply?.requested !== true ||
+        Object.keys(target).some(k => Object.hasOwn(reply,k) && reply[k] !== target[k])) throw Error();
+    // The server accepted a stop request. Only a conversation read confirms completion.
+    await loadSession(curPid, curCid);
+    if (current()) store.patch(s => ({
+      stoppingTurns: s.stoppingTurns.map(item => item === target ? { ...target, requested:true } : item),
+    }));
+  } catch {
+    if (current()) store.patch({ errorBanner: "未确认停止，请核对任务状态后再决定是否重试。草稿和附件已保留。" });
+  } finally {
+    store.patch(s => ({ stoppingTurns: s.stoppingTurns.filter(turn => turn !== target) }));
+  }
+}
+
 export async function dispatchWorkbenchPrompt(input) {
   const { curPid, curCid, store, ownsSelection = () => true } = input;
   const raw = input.rawText.trim();
   const key = draftKey(curPid, curCid);
   const pending = store.getSnapshot ? store.getSnapshot().sendingKeys : [];
   if (!raw || !curPid || pending.includes(key)) return;
+  const submitted = draftCleanup(input, raw);
   store.patch({ sendingKeys: [...pending, key], errorBanner: "" });
   try {
-    await dispatch({ ...input, ownsSelection }, raw);
+    await dispatch({ ...input, ownsSelection }, raw, submitted.clear);
   } catch (err) {
     if (ownsSelection()) store.patch({ errorBanner: err?.message || "提交请求未成功" });
   } finally {
+    submitted.release?.();
     store.patch(({ sendingKeys }) => ({ sendingKeys: sendingKeys.filter(k => k !== key) }));
   }
 }
@@ -244,6 +289,7 @@ const receiptStates = new Map(Object.entries({
   ready:"已创建，等待启动", resume:"已中断，等待恢复",
 }));
 
+export const taskStatusLabel = status => receiptStates.get(status) || "状态待确认";
 const terminal = status => ["done","failed","stopped"].includes(status);
 const unconfirmed = status => ["queued","armed","sent","unknown"].includes(status);
 
@@ -359,9 +405,8 @@ const commands = {
   "/vibe-init": initializeProject,
   "/compact": compactSession,
   async "/clear"({ req, curPid, ownsSelection, followProject }) {
-    const created = await req("new-chat", { project: curPid });
-    if (!hasReceiptId(created) || created.project !== curPid) throw Error("无法确认新会话，请核对工程会话列表。");
-    if (ownsSelection()) await followProject(curPid, created.id);
+    const id = await newChatId(req, curPid);
+    if (ownsSelection()) await followProject(curPid, id);
   },
   "/permissions"({ req, store, curPid, session, ownsSelection }, preset) {
     if (!["ask", "auto_edit", "sandbox_auto"].includes(preset)) throw Error("请选择 ask、auto_edit 或 sandbox_auto。");
@@ -371,9 +416,13 @@ const commands = {
 
 function draftCleanup({ draftStore, curPid, curCid, overrideText, decisionPayload }, raw) {
   const original = draftStore?.getDraft?.(curPid, curCid);
-  if (overrideText !== null || decisionPayload || original?.trim() !== raw) return () => {};
-  return () => {
-    if (draftStore.getDraft(curPid, curCid) === original) draftStore.clearDraft(curPid, curCid);
+  if (overrideText !== null || decisionPayload || original?.trim() !== raw) return { clear() {} };
+  // An edited draft is a new message even when the user eventually types the same text.
+  let edited = false;
+  const unchanged = () => draftStore.getDraft(curPid, curCid) === original;
+  return {
+    release: draftStore.subscribe?.(() => { if (!unchanged()) edited = true; }),
+    clear() { if (!edited && unchanged()) draftStore.clearDraft(curPid, curCid); },
   };
 }
 
@@ -389,6 +438,7 @@ function reserveIntent({ draftStore, curPid, curCid }, action, body) {
 
 function verifyEcho(result, request) {
   if (!result) return;
+  if (result.ok === false) throw Error(result.message || "未确认任务状态，已保留草稿和附件。");
   const expected = { project: request.project, intent: request.intent, chat: request.chat ?? result.id };
   for (const [key, value] of Object.entries(expected)) {
     if (Object.hasOwn(result, key) && result[key] !== value) throw Error("回执与本次提交不符，请核对任务状态。");
@@ -503,9 +553,8 @@ function requireCurrentChat(input) {
     throw Error("请先核对当前会话的首发状态，已保留草稿和附件。");
 }
 
-async function dispatch(input, raw) {
+async function dispatch(input, raw, clearSubmittedDraft) {
   const { curCid, session, catalog } = input;
-  const clearSubmittedDraft = draftCleanup(input, raw);
   const command = localCommand(raw, curCid);
   if (command) {
     await commands[command](input, raw.slice(command.length).trim());

@@ -145,6 +145,29 @@ class SlurmFlow(TestCase):
             self.assertFalse(self.agent(action="preflight",target_node="compute17",partition="science")["schedulerVerified"])
         self.assertEqual(self.scheduler.effects,[])
 
+    def test_stale_copy_generation_cannot_submit_a_job(self):
+        transport = local_ssh_transport.project_request
+        def stale(row, password, request):
+            return transport(row, password, dict(request, expected=request["expected"]+1))
+        with patch.object(local_ssh_transport, "project_request", stale):
+            with self.assertRaisesRegex(ValueError, "代次"):
+                self.action("submit")
+        self.assertFalse(self.scheduler.effects)
+
+    def test_conflicting_accounting_rows_cannot_release_another_attempt(self):
+        self.action("submit")
+        job = self.scheduler.job
+        def query(tool, *args):
+            if tool == "sacct":
+                return "\n".join("|".join(["721", state, "0:0", "compute17", "2", "cpu=1",
+                                           job["JobName"], getpass.getuser(), "science", str(self.copy)])
+                                 for state in ("PREEMPTED", "RUNNING"))
+            raise ValueError("controller unavailable")
+        with patch.object(gpu_slurm,"command",query):
+            status = self.action("status")
+        self.assertFalse(status["schedulerVerified"])
+        self.assertEqual(status["state"], "unknown")
+
     def test_accounting_lag_uses_controller_then_labels_history(self):
         self.action("submit")
         self.scheduler.job.update(JobState="COMPLETED")

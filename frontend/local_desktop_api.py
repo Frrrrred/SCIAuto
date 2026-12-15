@@ -150,6 +150,7 @@ class DesktopApi:
     diarize_audio = _chat_rpc(_desk("diarize_audio"), "resource", "items")
     research_dataset = _chat_rpc(_desk("dataset"))
 
+    science_attachment = _chat_rpc(_fig_call("local_figure_archive", "FigureArchive", "attachment"), "image", "version")
     science_version = _chat_rpc(_fig_call("local_figure_archive", "FigureArchive", "record"), "image", "version")
     science_replay = _chat_rpc(_fig_call("local_figure_archive", "FigureArchive", "replay"), "image", "version")
     figure_package = _chat_rpc(_fig_call("local_figure_archive", "FigureArchive", "export"), "image", "version")
@@ -272,7 +273,7 @@ class DesktopApi:
     )
     rename_member = _rpc(_lib_call("local_rename", "rename_member"), "project", "folder", "item", "name")
     replay_task = _chat_rpc(_lib_call("local_replay", "route"), "op", "args")
-    move_sidebar = _rpc(_lib_call("local_sidebar", "move"), "kind", "item", "before")
+    move_sidebar = _rpc(_lib_call("local_sidebar", "move"), "kind", "item", "before", "project", "beforeProject")
     set_archived = _chat_rpc(_lib_call("local_sidebar", "archive"), "archived", route="archive")
     ssh_terminal = _rpc(_lib_call("local_ssh_terminal", "remote_terminal"), "alias", "version", "project", "op", "args")
     tool_policy = _chat_rpc(_lib_call("local_tool_permissions", "set_policy"), "tool", "mode", "revision")

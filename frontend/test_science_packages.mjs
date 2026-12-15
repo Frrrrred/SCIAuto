@@ -46,6 +46,30 @@ async function screen(t,handle=()=>empty,doctor=report()){
   return {card,choose,click,action,calls,box,render,find};
 }
 
+test("a service-only snapshot cannot read packages on a default project",async t=>{
+  const doctor={...report(),scienceScope:"service"};
+  const v=await screen(t,()=>empty,doctor);
+  await v.render("default");
+  await v.card("r");
+  assert.equal(v.calls.length,0);
+  assert.equal(v.find("aria-label","项目包管理"),undefined);
+  assert.match(v.box.textContent,/选择项目/);
+});
+
+test("desktop only opens mapped project packages, without writes in read-only sessions",async t=>{
+  const doctor={...report(),containerMode:false,scienceScope:"project"};
+  const v=await screen(t,()=>empty,doctor);
+  await v.render("example",false);
+  await v.card("python");
+  assert.equal(v.action("files"),undefined);
+  assert.deepEqual(v.calls,[{project:"example",action:"list",language:"python"}]);
+  doctor.scienceScope="unmapped";
+  doctor.checks=doctor.checks.filter(c=>c.id!=="container_sidecars");
+  await v.render("detached");
+  assert.equal(v.find("aria-label","项目包管理"),undefined);
+  assert.equal(v.calls.length,1);
+});
+
 test("the execution container owns tool status and the project package inventory",async t=>{
   const v=await screen(t);
   await v.card("tex_typst");
@@ -175,6 +199,16 @@ test("file count, size, duplicates and invalid acknowledgements fail before inst
   await v.click(v.action("confirm"));
   assert.match(v.box.textContent,/接收不完整/);
   assert.deepEqual(v.calls.map(a=>a.action),["list","begin","chunk"]);
+});
+
+test("updated R runtime orders project dependencies and identifies the active revision", async t=>{
+  const v=await screen(t,()=>({...added,dependencyOrder:"description"}));
+  await v.card("r");
+  assert.ok(v.box.textContent.includes(added.revision.slice(0,12)));
+  await v.choose(new File(["abc"],"app_1.tar.gz"),new File(["abc"],"util_1.tar.gz"));
+  assert.match(v.box.textContent,/自动.*依赖/);
+  assert.equal(v.action("earlier-1"),undefined);
+  assert.ok(v.action("confirm"));
 });
 
 test("safe mode preserves package inspection without exposing upload or rollback",async t=>{

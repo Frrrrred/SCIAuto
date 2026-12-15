@@ -131,6 +131,32 @@ test("paired costs are shown only for the host, absence of a ledger is never pre
   assert.match(limited.box.textContent,/暂无用量/);
 });
 
+test("composer cannot show the first channel as selected when sending requires a choice",async t=>{
+  const [{ResearchComposerDock},{sendModel}] = await loadShell("components/shell-chrome.js","api/turn-submit.js");
+  const v=mount(t);
+  const catalog={items,recommended:null,version:"test"};
+  assert.equal(sendModel({},catalog),"");
+  v.root.render(h(ResearchComposerDock,{draft:"Test",catalog,catalogReady:true,writable:true,
+    request:async()=>status(ready)}));
+  await tick();
+  const trigger=v.find("data-composer-model-trigger","true");
+  assert.match(trigger.textContent,/选择模型/);
+  assert.doesNotMatch(trigger.attrs["data-sciauto-tip"],/当前模型|Alpha/);
+});
+
+test("picker cannot lock a missing selection or activate an unavailable recommendation",async t=>{
+  const v=mount(t), stages=[];
+  v.root.render(h(StudioModelPicker,{items,request:async()=>status(ready),onChooseStage:x=>stages.push(x),
+    recommendations:{balanced:{model:"unpublished"}}}));
+  await click(v.find("data-composer-model-trigger","true"));
+  for(const name of ["locked","balanced"]) {
+    const button=v.find("data-stage-choice",name);
+    assert.ok(button.disabled);
+    await click(button);
+  }
+  assert.deepEqual(stages,[]);
+});
+
 test("picker filters CC Switch models in place and a rejected choice remains retryable",async t=>{
   const v=mount(t), reloads=[];
   v.root.render(h(StudioModelPicker,{items,request:async()=>status(ready),onManageModels:()=>{},

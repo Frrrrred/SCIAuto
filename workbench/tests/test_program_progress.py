@@ -4,12 +4,11 @@ import json
 from pathlib import Path
 import random
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from workbench import agent_tools as tools, container_rpc, program_checkpoint as checkpoint
+from workbench import agent_tools as tools, container_rpc, program_checkpoint as checkpoint, runtime_paths
 
 
 BATCH_CODE = """import random, time, os
@@ -175,6 +174,43 @@ class Progress(TestCase):
         self.assertEqual(calls, [True])
         self.assertEqual(self.ctx.program_retry_count, 0)
 
+    def test_container_stop_probe_is_read_only_and_rejects_incomplete_records(self):
+        import os
+        from workbench import program_recovery
+        vault = self.root/"service-state"
+        with patch.dict(os.environ,SCIAUTO_CONTAINER_MODE="1",SCIAUTO_BLIND_VAULT_DIR=str(vault)):
+            self.assertEqual(program_recovery.stop_generation(),"")
+            self.assertFalse(vault.exists())
+            vault.mkdir()
+            for size in (0,31,33):
+                with self.subTest(size=size), self.assertRaises(PermissionError):
+                    (vault/"program-stop").write_bytes(b"x"*size)
+                    program_recovery.stop_generation()
+            (vault/"program-stop").write_bytes(b"x"*32)
+            self.assertEqual(program_recovery.stop_generation(),hashlib.sha256(b"x"*32).hexdigest())
+
+    def test_intentional_stop_between_attempts_prevents_any_retry(self):
+        import os
+        with TemporaryDirectory() as state, patch.dict(os.environ,SCIAUTO_BROWSER_URL_FILE=str(Path(state)/"browser-url")):
+            self.ctx.program_retry_limit = 2
+            previous_guard = self.ctx.guard
+            calls = []
+            def stop(ctx, root, args, program):
+                calls.append(ctx.program_retry_count)
+                result = tools._run_python_program(ctx, root, args, program)
+                (Path(state)/"program-stop").write_bytes(os.urandom(32))
+                return result
+
+            args = dict(self.args,code=RETRY_CODE,checkpoint_retries=2)
+            with self.assertRaisesRegex(PermissionError, "停止"):
+                checkpoint.run(self.ctx,self.root,"python",args,stop)
+            self.assertEqual(calls,[0])
+            self.assertIs(self.ctx.guard,previous_guard)
+            self.assertEqual(self.inspect(code=RETRY_CODE)["completed"],1)
+            # A subsequent explicit request is not the cancelled automatic retry.
+            result = self.execute(code=RETRY_CODE)
+            self.assertEqual(result["checkpoint"]["completed"],2)
+
     def test_exception_on_retry_keeps_original_type_and_count(self):
         self.ctx.program_retry_limit = 2
         def fail_second(ctx, root, args, program):
@@ -192,7 +228,7 @@ class Progress(TestCase):
         self.assertEqual([file.name for file in self.root.iterdir()], ["data.txt"])
         program = checkpoint.prepare(self.root, "python", self.args)
         (self.root/"hold").touch()
-        with subprocess.Popen([sys.executable, "-I", "-B", "-"], cwd=self.root,
+        with subprocess.Popen([runtime_paths.execution_python(), "-I", "-B", "-"], cwd=self.root,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             try:
                 child.stdin.write(program.code.encode())
@@ -301,7 +337,7 @@ sci_run_batches(4 if os.path.isfile("extra") else 3, 0, step)
     def test_staged_progress_is_visible_but_not_committed_until_verified(self):
         def stage(argv, root, guard, timeout, *, stdin_bytes, **options):
             stage_root = Path(argv[argv.index("-v")+1].removesuffix(":/workspace"))
-            result = subprocess.run([sys.executable, "-I", "-B", "-"], cwd=stage_root,
+            result = subprocess.run([runtime_paths.execution_python(), "-I", "-B", "-"], cwd=stage_root,
                                     input=stdin_bytes, capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             guard()

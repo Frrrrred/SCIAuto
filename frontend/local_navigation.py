@@ -73,6 +73,12 @@ def edit(project, lease, chat, title, pinned):
     return {"id":chat,"title":title.strip(),"pinned":pinned}
 
 
+def check_pending_versions(db, chat):
+    from workbench.project import Busy
+    if db.execute("SELECT 1 FROM workflow_versions WHERE chat=? AND status='pending' LIMIT 1", (chat,)).fetchone():
+        raise Busy("存在尚未恢复的科研成果，请先核对并恢复原件。")
+
+
 def delete_task(project, lease, chat):
     """Permanently remove an idle chat and its owned turn/metadata rows from `project.sqlite3`."""
     from workbench.project import Busy
@@ -88,6 +94,8 @@ def delete_task(project, lease, chat):
         if active:
             raise Busy("会话正在运行或状态未确认，请先停止后再永久删除")
         existing_tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "workflow_versions" in existing_tables:
+            check_pending_versions(db, chat)
         if "research_goals" in existing_tables and db.execute("""SELECT 1 FROM research_goals WHERE chat=?
                 AND coalesce(json_extract(state,'$.status'),'unknown') NOT IN ('done','stopped','failed') LIMIT 1""",
                 (chat,)).fetchone():

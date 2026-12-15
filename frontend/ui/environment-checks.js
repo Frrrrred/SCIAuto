@@ -17,15 +17,35 @@ function checkObservation(check) {
   return partsOf(check).every(part=>part?.id && typeof part.ok==="boolean");
 }
 
-function containerChecks(checks) {
+function runnerConfirms(service,tool,container) {
+  // Older desktop probes could report a host tool instead of the runner.
+  const capable=service.capabilities?.[tool];
+  return service.ok && (capable===true || (container && capable===undefined));
+}
+
+function withService(row,service,container) {
+  if (!service) return row;
+  if (service.id==="science-runner" && row.status==="ok") {
+    const tool=row.id==="python" ? "python" : "Rscript";
+    if (!runnerConfirms(service,tool,container)) {
+      return {...row,service,status:"warn",sample:null,
+        detail:row.label+"未通过检测，请核对计算沙箱后重新检测。"};
+    }
+  }
+  return {...row,service};
+}
+
+function containerChecks(checks,container) {
   const reported=checks.find(row=>row.id==="container_sidecars");
   // The server lists configured services only. Absence says nothing about their health.
+  if (!reported && !container) return checks;
   if (!reported) return [...checks,{
     id:"container_sidecars",label:"容器沙箱服务",status:"optional",detail:"未检测到已配置的服务",
   }];
   return checks.map(row=>{
+    if (!container && !["python","r"].includes(row.id)) return row;
     const service=partsOf(reported).find(part=>services[part.id]?.short && services[part.id].target===(row.id==="python"?"r":row.id));
-    return service ? {...row,service} : row;
+    return withService(row,service,container);
   });
 }
 
@@ -35,7 +55,7 @@ async function readEnvironment(request, project, force) {
   });
   if (!Array.isArray(result?.checks) || !result.checks.length) throw Error("未收到环境检查结果");
   if (!result.checks.every(checkObservation)) throw Error("环境检测结果不完整，请重新检测。");
-  return result.containerMode===true ? {...result,checks:containerChecks(result.checks)} : result;
+  return {...result,checks:containerChecks(result.checks,result.containerMode===true)};
 }
 
 async function sampleEnvironment(request, project, force) {
@@ -140,12 +160,12 @@ const hostGuidance = {
   gateway: "在模型连接中管理服务商、凭据和可用模型。",
   python: "更换 Python 解释器前，请等任务完成，在托盘选择「停止服务并退出」，再从开始菜单打开「配置 SCIAuto 环境」，选择 Python 3.11 或更高版本。",
   docker: "此处只检查 Docker 命令。启动本机引擎后，点「检查科学镜像」核对镜像是否可用，不会自动下载。",
-  r: "在运行工作台的主机安装 R，将 Rscript 所在目录加入 PATH。也可改用 Docker 计算沙箱。",
+  r: "请将 Rscript 所在目录加入 PATH，以便受控命令调用本机 R。Agent 的 R 脚本工具使用计算沙箱或 R 容器镜像。",
   container_sidecars: "这里列出已配置的服务。可在 Docker 配置中增补文献检索、离线计算或排版沙箱。",
 };
 const containerGuidance = {
   ...hostGuidance,
-  python: "当前解释器位于工作台容器。切换到本机 Python 前，请等任务结束后从托盘停止服务。",
+  python: "当前解释器位于工作台容器。配置计算沙箱后，将检测沙箱内的解释器。切换到本机 Python 前，请等任务结束后从托盘停止服务。",
   docker: "工作台运行在 Docker 中。请在宿主机管理引擎和容器服务。",
   r: "要在计算沙箱运行 R，请在 Docker 配置中勾选「离线计算沙箱」并构建。沙箱在线仅表示服务可连接。",
   tex_typst: "XeLaTeX 可由排版沙箱提供。在 Docker 配置中勾选「排版沙箱」并构建，Python Typst 单独检测。",
@@ -471,7 +491,8 @@ function Measurements({check, container}) {
       part.id === "xelatex" && part.detail && h("code", null, displayDetail(part)))));
 }
 
-function SandboxStatus({check}) {
+function SandboxStatus({check,managed}) {
+  if (!managed) return null;
   const service = check.service?.id || Object.keys(services).find(id=>services[id].short && services[id].target===check.id);
   if (!service) return null;
   const sidecar = check.service;
@@ -542,7 +563,7 @@ function installMessage(action,check,{pending,problem,doctor}) {
   if (result==="pending") return "请在桌面窗口确认安装 "+label+"，结束后自动检测。";
   if (pending) return "正在重新检测 "+label+"…";
   if (problem) return "未能确认 "+label+" 的状态，请重新检测。";
-  if (doctor.containerMode!==false || doctor.platform!==action.platform) return "运行环境已切换，无法确认本机 "+label+" 的安装结果。";
+  if (check.service || doctor.containerMode!==false || doctor.platform!==action.platform) return "运行环境已切换，无法确认本机 "+label+" 的安装结果。";
   if (toolDetected(check,tool)) return detectedTool(tool,result);
   if (offerMacCommand(doctor,action,check)) return "仍未检测到 Typst，可重试或展开上方说明复制安装命令。";
   return installOutcomes[result] || "仍未检测到 "+label+"，请检查安装结果后重新检测。";
@@ -783,7 +804,8 @@ function DependencyActions({check,environment,tools,missing}) {
 }
 
 function EnvironmentActions({check,environment,container,onManageModels,writable,nativePython,tools,missing}) {
-  const id=globalThis.sciautoDesktop?.platform==="darwin" ? check.id : configureTarget(check);
+  const id=check.service?.id==="science-runner" && !container ? "r" :
+    globalThis.sciautoDesktop?.platform==="darwin" ? check.id : configureTarget(check);
   return h("div", {className:"sciauto-env-actions"},
     check.id === "gateway" && onManageModels &&
       h(Button, {type:"button", size:"sm", onClick:onManageModels}, "管理模型连接"),
@@ -820,12 +842,28 @@ function TypstFallback({name,platform,view,tools}) {
   return h(TypstSetup,{key:platform+name,name,view,mac});
 }
 
+function supportsProjectPackages(doctor,check) {
+  if (check.id!=="python" && check.id!=="r") return false;
+  if (doctor.scienceScope!=null) return doctor.scienceScope==="project";
+  return doctor.containerMode===true;
+}
+
+function verifiedSample(check) {
+  return check.id==="python" && check.status==="ok" && check.sample?.mean===4 && check.sample?.stdev===2;
+}
+
+function VerifiedSample({check}) {
+  if (!verifiedSample(check)) return null;
+  return h("p",null,"示例数据 2、4、6 计算通过，均值 4，样本标准差 2。仅检查基础解释器，不读取项目数据。");
+}
+
 function EnvironmentDetails({check, environment, onManageModels, writable}) {
   const {doctor} = environment;
   const container = doctor.containerMode === true;
-  const nativePython = offersPythonSetup(check,container,writable);
+  const managed = container || !!check.service;
+  const nativePython = offersPythonSetup(check,managed,writable);
   const typstTarget = desktopTypstTarget(doctor,check,writable);
-  const missing=nativePython ? [] : missingDownloads(check,container);
+  const missing=nativePython ? [] : missingDownloads(check,managed);
   const tools=nativeTools(doctor,check,writable,typstTarget,missing);
   const panel = React.useRef(null);
   React.useEffect(() => { panel.current?.scrollIntoView?.({block:"nearest"}); }, [check.id]);
@@ -833,9 +871,10 @@ function EnvironmentDetails({check, environment, onManageModels, writable}) {
     "aria-label":check.label + "管理"},
     h("strong", null, check.label),
     check.id==="docker" && !container ? h(DockerSteps,{check,image:environment.view.snapshot().image}) : h(Measurements,{check,container}),
-    container && h(SandboxStatus, {check}),
+    h(VerifiedSample,{check}),
+    h(SandboxStatus, {check,managed}),
     guidance(check,doctor,environment.view,nativePython,tools),
-    container && ["python","r"].includes(check.id) && h(SciencePackages,{language:check.id,environment,writable}),
+    supportsProjectPackages(doctor,check) && h(SciencePackages,{language:check.id,environment,writable}),
     typstTarget && h(TypstFallback,{name:typstTarget,platform:doctor.platform,view:environment.view,tools}),
     h(EnvironmentActions,{check,environment,container,onManageModels,writable,nativePython,tools,missing}));
 }
@@ -853,6 +892,58 @@ function EnvironmentHeader({doctor, pending, refresh, taskReturn}) {
         pending ? "检测中…" : "重新检测")));
 }
 
+const moduleNames={numpy:"NumPy",scipy:"SciPy",pandas:"pandas",matplotlib:"Matplotlib",pyreadstat:"pyreadstat"};
+const scopeNames={project:"项目计算沙箱",service:"仅服务检测",unmapped:"仅工作台环境"};
+
+function ModuleChecks({modules}) {
+  const found=[],missing=[],unknown=[];
+  for(const [id,name] of Object.entries(moduleNames)) {
+    const value=modules?.[id];
+    (value===true?found:value===false?missing:unknown).push(name);
+  }
+  return h("div",{className:"flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground"},
+    found.length>0 && h("span",null,"已检测到 "+found.join("、")),
+    missing.length>0 && h("span",null,"未安装 "+missing.join("、")),
+    unknown.length>0 && h("span",null,"未核验 "+unknown.join("、")));
+}
+
+function sampleStatus(python,sample,scope) {
+  if (python?.status!=="ok" || sample==="failed") return "Python 未通过检测";
+  if (["project","service"].includes(scope) && !runnerConfirms(python.service || {},"python",false))
+    return "基础样例未核验";
+  return sample==="verified" && verifiedSample(python) ? "基础样例通过" : "基础样例未核验";
+}
+
+function ProjectR({doctor}) {
+  if (doctor.scienceScope!=="project") return null;
+  const r=doctor.checks.find(c=>c.id==="r");
+  const detected=doctor.scienceCapabilities.projectR===true && r?.status==="ok" &&
+    runnerConfirms(r.service || {},"Rscript",false);
+  return h("span",null,detected?"项目 Rscript 已检测到":"项目 Rscript 待核验");
+}
+
+function ScienceCapabilities({doctor}) {
+  const data=doctor?.scienceCapabilities;
+  if (!data) return null;
+  const scope=doctor.scienceScope;
+  const python=doctor.checks.find(c=>c.id==="python");
+  const status=sampleStatus(python,data.sample,scope);
+  return h("section",{"aria-label":"科研能力",className:"space-y-1 rounded-lg border p-2 break-words"},
+    h("div",{className:"flex flex-wrap items-center gap-x-3 gap-y-1"},
+      h("strong",null,scopeNames[scope] || "工作台 Python"),
+      h("span",null,status), h(ProjectR,{doctor})),
+    python?.status==="ok" && data.sample!=="failed" && h(ModuleChecks,{modules:data.modules}),
+    doctor.safeMode===true && h("p",{role:"status"},"安全模式下部分任务受限。"));
+}
+
+function ScienceScopeNotice({doctor}) {
+  if (doctor?.scienceScope==="unmapped") return h("p",{role:"status"},
+    "当前项目未接入计算沙箱。请核对项目目录映射和服务授权后重新检测。下方显示工作台所在环境的工具。");
+  if (doctor?.scienceScope==="service") return h("p",{role:"status"},
+    "当前仅检查沙箱服务。选择项目后再核对执行环境和项目包。");
+  return null;
+}
+
 export function EnvironmentChecks({environment, writable, onManageModels, taskReturn}) {
   const {doctor, pending, problem, view} = environment;
   const {selected,image,action} = React.useSyncExternalStore(view.subscribe,view.snapshot);
@@ -861,6 +952,8 @@ export function EnvironmentChecks({environment, writable, onManageModels, taskRe
   const current = checks.find(check=>check.id === selected);
   return h("section", {"aria-label":"环境管理",className:"sciauto-environment space-y-3 text-xs"},
     h(EnvironmentHeader,{...environment,taskReturn}),
+    h(ScienceScopeNotice,{doctor}),
+    !problem && !pending && h(ScienceCapabilities,{doctor}),
     problem && h("div", {role:"alert", className:"sciauto-env-alert"},
       doctor && "保留上次检测结果。", problem),
     !doctor && pending && h("span", {role:"status"}, "正在检测运行环境…"),

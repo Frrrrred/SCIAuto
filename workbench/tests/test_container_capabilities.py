@@ -40,6 +40,11 @@ class CapabilityClient(unittest.TestCase):
         self.connection.request.side_effect = TimeoutError("private")
         self.assertEqual(rpc.check_sandbox_capabilities("http://sandbox"), {"ok": False})
 
+    def test_malformed_or_duplicate_tool_catalogue_cannot_certify_mcp(self):
+        for tools in ([{"name":"one"},None],[{"name":"one"},{"name":"one"}],[{"name":" "}]):
+            self.reply.read.return_value=json.dumps({"id":1,"result":{"tools":tools}}).encode()
+            self.assertFalse(rpc.check_paper_tools("http://paper")["ok"])
+
     def test_paper_only_lists_tools_and_drops_response_text(self):
         self.reply.read.return_value = b'{"id":1,"result":{"tools":[{"name":"private"}]}}'
         self.assertEqual(rpc.check_paper_tools("http://paper"), {"ok": True, "toolCount": 1})

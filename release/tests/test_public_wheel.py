@@ -21,7 +21,8 @@ class PublicWheel(unittest.TestCase):
                 p.parent.mkdir(parents=True,exist_ok=True)
                 p.write_bytes((source/name).read_bytes())
             forbidden = ("frontend/preview-login.png","release/renderer-inventory.json",
-                         "workbench/memory_weights/tokenizer.json")
+                         "workbench/memory_weights/tokenizer.json","workbench/tests/test_internal.py",
+                         "workbench/test_local.py")
             for name in forbidden:
                 for base in (root,root/"build/lib"):
                     p = base/name

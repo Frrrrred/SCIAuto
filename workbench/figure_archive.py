@@ -53,5 +53,7 @@ def encoded_package(manifest, files):
         bundle.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         for name, content in files.items():
             bundle.writestr(name, content)
+    content = stream.getvalue()
     return {"name": f'SCIAuto-{manifest["image"][:8]}-{manifest["version"][:8]}.figure',
-            "base64": base64.b64encode(stream.getvalue()).decode("ascii")}
+            **{key: manifest[key] for key in ("project", "chat", "image", "version")},
+            "sha256": digest(content), "base64": base64.b64encode(content).decode("ascii")}

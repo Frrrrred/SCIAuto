@@ -175,7 +175,7 @@ def _deny_hook(guard: str, reason: str) -> dict:
     return {"allowed": False, "guard": guard, "reason": reason}
 
 
-def run_pre_tool_hooks(workspace_path: str | Path | None, tool_name: str, args: dict) -> dict:
+def run_pre_tool_hooks(workspace_path: str | Path | None, tool_name: str, args: dict, *, reviewed_tables=None) -> dict:
     if workspace_path is not None:
         lock_msg = _is_workspace_emergency_locked(Path(workspace_path).resolve())
         if lock_msg:
@@ -189,7 +189,8 @@ def run_pre_tool_hooks(workspace_path: str | Path | None, tool_name: str, args: 
     if tool_name in SUBPROCESS_TOOL_NAMES:
         from workbench import tool_permissions as _tp
 
-        sub_check_chunks: list[str] = [_tp._collect_subprocess_source_text(args, workspace_path=workspace_path)]
+        review = {"tool_name":tool_name,"reviewed_tables":reviewed_tables} if reviewed_tables else {}
+        sub_check_chunks: list[str] = [_tp._collect_subprocess_source_text(args, workspace_path=workspace_path, **review)]
         for k in ("code", "script", "command", "cmd", "source"):
             val = args.get(k)
             if isinstance(val, str) and val:

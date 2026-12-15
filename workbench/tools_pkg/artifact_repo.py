@@ -52,10 +52,12 @@ def save_turn_artifacts(
                 ),
             )
     if manuscripts and chat_id:
+        from workbench.manuscript_snapshot import store
         for ms in manuscripts:
             row = db.execute("SELECT COALESCE(MAX(rev), 0) FROM manuscripts WHERE chat=? AND kind=?", (chat_id, ms["kind"])).fetchone()
             rev = (row[0] if row else 0) + 1
             db.execute("INSERT INTO manuscripts VALUES(?,?,?,?)", (chat_id, ms["kind"], rev, ms["source"]))
+            store(db, chat_id, ms["kind"], rev, ms.get("package"))
             db.execute(
                 "INSERT OR REPLACE INTO manuscript_builds VALUES(?,?,?,?)",
                 (chat_id, ms["kind"], rev, json.dumps(ms["result"], ensure_ascii=False)),

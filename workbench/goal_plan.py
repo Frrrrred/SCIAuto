@@ -130,9 +130,10 @@ def steps_write_conflict(left: dict, right: dict, tasks: dict | None = None) -> 
 
 TOOLS = ("inspect", "table", "chart", "verify")
 def _agent_schemas():
-    from .toolpack_router import offered_tools
+    from .toolpack_router import assemble_tools
     # All local packs already dispatchable in agent goals, subject to their runtime permission checks.
-    return {s["name"]: s for s in offered_tools(options={"toolpacks": "all"}) if agent_tools.is_known_tool(s["name"])}
+    schemas, modules = assemble_tools(options={"toolpacks": "all"})
+    return {s["name"]: s for s in schemas if agent_tools.is_known_tool(s["name"], modules=modules)}
 
 
 

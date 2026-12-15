@@ -230,7 +230,11 @@ def _tool_read_file(ctx, args):
 def _read_member(stream, size, target, rel_posix, args):
     ext = target.suffix.lower()
     if size > MAX_READ_BYTES:
-        if ext not in (".pdf", ".xlsx", ".csv", ".tsv", ".sav", ".zsav", ".docx"):
+        if ext in (".csv", ".tsv"):
+            from workbench import table_precision
+            table = table_precision.streamed(stream, size, ext, 250, args.get("display_decimals"))
+            return dict(ok=True, path=rel_posix, dataUsable=True, **table)
+        if ext not in (".pdf", ".xlsx", ".sav", ".zsav", ".docx"):
             from workbench.text_pages import page
             return page(stream,size,rel_posix,args)
         raise ValueError("单次读取文件超过 8 MiB，请使用 Python 脚本流式处理")
@@ -265,6 +269,7 @@ def _read_member(stream, size, target, rel_posix, args):
         "startLine": start,
         "endLine": end,
         "content": numbered[:16000],
+        "contentTruncated": len(numbered) > 16000,
     }
 
 

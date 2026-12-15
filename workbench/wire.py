@@ -2,6 +2,7 @@
 import io
 import select
 import json
+import re
 import socket
 from . import request_scope
 
@@ -19,7 +20,7 @@ MAX_MESSAGE_PAYLOAD_BYTES = 32 << 20
 MAX_SSE_STREAM_BYTES = 64 << 20
 
 
-def _packet_and_size(port, body, *, max_bytes=None, owner=None):
+def _packet_and_size(port, body, *, max_bytes=None, owner=None, model=None):
     method, path, media = ("GET", "/v1/models", "application/json") if body is None else ("POST", "/v1/messages", "text/event-stream")
     payload = b"" if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
     limit = max_bytes if max_bytes is not None else (
@@ -34,14 +35,22 @@ def _packet_and_size(port, body, *, max_bytes=None, owner=None):
             raise ValueError("Gateway owner and destination do not match")
         head.extend(gateway_headers(owner))
     if body is not None:
+        # This local header is consumed by our gateway, never included in a provider payload.
+        route = getattr(model, "route_sha256", "")
+        if route:
+            if model.id != body.get("model") or not re.fullmatch("[a-f0-9]{64}", route):
+                raise ValueError("模型渠道与请求不一致，请刷新并重新选择。")
+            head.append("X-SCIAuto-Provider-Route: " + route)
+        if str(body.get("model", "")).startswith("hub-") and request_scope.provider_failover_allowed():
+            head.append("X-SCIAuto-Provider-Failover: balanced")
         if str(body.get("model", "")).startswith("agy-") and request_scope.token():
             head.append("X-SCIAuto-Scope: " + request_scope.token())
         head.extend(["Content-Type: application/json", f"Content-Length: {len(payload)}"])
     return ("\r\n".join(head) + "\r\n\r\n").encode("ascii") + payload, media, len(payload)
 
 
-def packet_for(port, body, *, max_bytes=None, owner=None):
-    pkt, media, _ = _packet_and_size(port, body, max_bytes=max_bytes, owner=owner)
+def packet_for(port, body, *, max_bytes=None, owner=None, model=None):
+    pkt, media, _ = _packet_and_size(port, body, max_bytes=max_bytes, owner=owner, model=model)
     return pkt, media
 
 
@@ -129,7 +138,9 @@ def read_reply(reader, owner, model, receipt, publish, usage=None):
     if media != b"text/event-stream":
         raise CatalogError("模型回复的内容类型无效")
     try:
-        answer = parse_chunks(parts, upstream(model), publish, usage if usage is not None else getattr(receipt, "usage", None))
+        # A routed selection must not accept a cheaper sibling from the same model family.
+        answer = parse_chunks(parts, upstream(model), publish, usage if usage is not None else getattr(receipt, "usage", None),
+                              strict_model=model.id.startswith(("ccs-", "agy-", "codex-", "hub-")))
     except (CompleteReplyMismatch, ProviderTerminalError):
         receipt.message_complete = receipt.http_complete
         raise
@@ -139,7 +150,7 @@ def read_reply(reader, owner, model, receipt, publish, usage=None):
 
 def streaming(owner, body, model, send, receipt, publish, check, *, usage=None):
     require_local_gateway(owner, body.get("model", ""))
-    packet, _, wire_bytes = _packet_and_size(owner.port, body, owner=owner)
+    packet, _, wire_bytes = _packet_and_size(owner.port, body, owner=owner, model=model)
     owner.check_listener()
     with socket.create_connection(("127.0.0.1", owner.port), timeout=10) as sock:
         owner.check_peer(sock.getsockname()[1])

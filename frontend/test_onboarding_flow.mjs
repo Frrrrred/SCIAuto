@@ -46,6 +46,21 @@ test("guide follows a workspace switch and only focuses the active composer", as
   assert.equal(frames.size,0);
 });
 
+test("stale guide action cannot advance the bookmark or touch the next project",async()=>{
+  const [{guideActions}]=await loadShell("components/tutorial-guide.js");
+  const events=[];
+  const record=value=>events.push(value);
+  const initial={tourOpen:true,activeProject:{id:"first"},session:{id:"one"}};
+  let snapshot=initial;
+  const guide=guideActions({store:{patch:record,getSnapshot:()=>snapshot},tourStep:0,jumpSurface:record,setDraft:record,
+    triggerSpotlight:record,ownsSelection:()=>true});
+  for (snapshot of [{...initial,activeProject:{id:"second"}},{...initial,session:{id:"two"}},{...initial,tourOpen:false}]) {
+    guide.visit({...TOUR_STEPS[0].target,resumeAt:1});
+    guide.visit({...TOUR_STEPS[2].target,resumeAt:3});
+  }
+  assert.deepEqual(events,[]);
+});
+
 test("tour preserves drafts, advances after visits and offers an explicit end", async t => {
   const {root, find, box} = mount(t);
   const visits = [];
@@ -274,6 +289,33 @@ async function liveWorkbench(t) {
   };
 }
 
+test("a malformed project inventory does not authorize automatic project creation",async t=>{
+  const ui=await liveWorkbench(t),calls=[];
+  ui.render(async op=>{
+    calls.push(op);
+    return op==="projects"?{ok:false}:{};
+  });
+  await tick();
+  assert.ok(!calls.includes("ensure-project"));
+  assert.match(ui.box.textContent,/工程清单/);
+});
+
+test("replacing a workbench connection retires startup and event listeners from the old bridge",async t=>{
+  const ui=await liveWorkbench(t),old=Promise.withResolvers(),reads=[];
+  const bridge=source=>async(op,{project,chat})=>{
+    if(op==="projects")return source==="old"?old.promise:[{id:"new"}];
+    if(op==="open"){reads.push([source,project]);return {id:project,role:"owner",chats:[{id:"one"}]};}
+    if(op==="conversation")return {id:chat,project,messages:[]};
+    return {version:"v",items:[]};
+  };
+  ui.render(bridge("old"));await tick();
+  ui.render(bridge("new"));await tick();
+  old.resolve([{id:"old"}]);await tick();
+  assert.deepEqual(reads,[["new","new"]]);
+  await ui.go("/project/next/chat/one");
+  assert.deepEqual(reads,[["new","new"],["new","next"]]);
+});
+
 test("environment shortcuts require the current selection and reject an unrelated URL", async t => {
   const [{useTaskEnvironment}] = await loadShell("workspaces/settings-workspace.js");
   const {root} = mount(t), previous = globalThis.window;
@@ -350,6 +392,39 @@ test("environment management remains accessible without a project after startup 
   });
   await t.waitFor(()=>assert.ok(ui.find("data-environment-check","r")));
 });
+
+for (const entry of ["task tab", "sidebar task", "pinned task"]) {
+test(`a ${entry} in another workspace opens just the selected conversation in one history step`, async t => {
+  const { render, go, find, path } = await liveWorkbench(t);
+  globalThis.PopStateEvent = class extends Event {
+    constructor(type, options) { super(type); this.state = options.state; }
+  };
+  const project = { id:"p", chats:[{id:"one", pinned:entry === "pinned task"}, {id:"two"}] };
+  const reads = [], entries = [];
+  render(async (op, args) => {
+    if (op === "projects") return [project];
+    if (op === "open" || op === "conversation" || op === "models") reads.push([op, args.chat]);
+    if (op === "open") return project;
+    if (op === "conversation") return { project:"p", id:args.chat, messages:[] };
+    return {version:"v", items:[]};
+  });
+  await t.waitFor(() => assert.ok(find("data-task-pill","one")));
+  await go("/project/p/chat/two");
+  await t.waitFor(() => assert.equal(find("data-task-pill","two")?.attrs["data-active"], "true"));
+  find("data-workspace-nav","/hosts").fire("click");
+  await tick();
+  assert.equal(path(), "/hosts");
+  reads.length = 0;
+  const push = window.history.pushState;
+  window.history.pushState = (...args) => { entries.push(args[2]); push(...args); };
+  const target = entry === "task tab" ? find("data-task-pill","one")
+    : find("data-session-popover-host","one").all().find(e => e.tagName === "BUTTON");
+  target.fire("click");
+  await t.waitFor(() => assert.equal(find("data-task-pill","one")?.attrs["data-active"], "true"));
+  assert.deepEqual(reads, [["conversation","one"], ["models","one"]]);
+  assert.deepEqual(entries, ["/project/p/chat/one"]);
+});
+}
 
 test("reload of a settings page retains its project and chat without reopening on each tab click", async t => {
   const {render, go, box, find, path} = await liveWorkbench(t);
@@ -608,6 +683,526 @@ test("a search survives a detour and a citation to chat, with no duplicate dispa
   assert.doesNotMatch(ui.box.textContent,/Private result|Trial paper/);
 });
 
+async function sidebarDesk(t,respond,role="owner"){
+  const ui=await liveWorkbench(t),calls=[];
+  const projects=["a","b"].map(id=>({id,title:id,role,chats:[
+    {id:"one",title:id+" One"},{id:"two",title:id+" Two",pinned:true,unread:true},
+  ]}));
+  ui.render(async(op,args)=>{
+    calls.push([op,args]);
+    const reply=respond(op,args);
+    if(reply!==undefined)return reply;
+    if(op==="projects")return projects;
+    if(op==="open")return projects.find(p=>p.id===args.project);
+    if(op==="conversation")return {id:args.chat,project:args.project,messages:[]};
+    return {version:"v",items:[]};
+  });
+  const find=label=>ui.find("aria-label",label);
+  const click=async label=>{const b=find(label);assert.ok(b,label);b.fire("click");await tick();};
+  await t.waitFor(()=>assert.equal(ui.find("data-task-pill","one")?.attrs["data-active"],"true"));
+  return {...ui,calls,click,label:find,async switchProject(){
+    await ui.go("/project/b/chat/one");
+    await t.waitFor(()=>assert.ok(find("会话操作菜单：b One")));
+  }};
+}
+
+test("a delayed sidebar pin cannot reopen the previous project or put its error on the next chat",async t=>{
+  for(const failed of [false,true]){
+    const save=Promise.withResolvers();
+    const ui=await sidebarDesk(t,op=>op==="edit-task"?save.promise:undefined);
+    await ui.click("会话操作菜单：a One");await ui.click("置顶会话");
+    await ui.switchProject();
+    if(failed)save.reject(Error("old selection error"));else save.resolve({ok:true});
+    await tick();await tick();
+    assert.deepEqual(ui.calls.filter(([op])=>op==="open").map(([,a])=>a.project),["a","b"]);
+    assert.ok(ui.label("会话操作菜单：b One"));
+    assert.doesNotMatch(ui.box.textContent,/old selection error/);
+  }
+});
+
+test("a sidebar rename form cannot migrate to a project with the same chat id",async t=>{
+  const ui=await sidebarDesk(t,()=>{});
+  await ui.click("会话操作菜单：a One");await ui.click("重命名会话");
+  const submit=ui.label("编辑会话标题").parentNode.events.submit;
+  await ui.switchProject();
+  assert.ok(!ui.label("编辑会话标题"));
+  await submit({preventDefault(){}});
+  assert.equal(ui.calls.filter(([op])=>op==="edit-task").length,0);
+});
+
+test("a late project-list refresh after cloning never redirects the newer selection",async t=>{
+  const list=Promise.withResolvers();
+  let cloned=false;
+  const ui=await sidebarDesk(t,op=>{
+    if(op==="clone-project"){cloned=true;return {id:"copy"};}
+    if(op==="projects" && cloned)return list.promise;
+  });
+  await ui.click("切换研究空间与工程");
+  ui.box.all().find(e=>e.tagName==="BUTTON" && e.textContent==="复制项目").fire("click");await tick();
+  ui.label("克隆工程名称").parentNode.parentNode.fire("submit");await tick();
+  assert.equal(cloned,true);
+  await ui.switchProject();
+  list.resolve([{id:"copy",title:"late project"}]);await tick();await tick();
+  assert.ok(ui.label("会话操作菜单：b One"));
+  assert.doesNotMatch(ui.box.textContent,/late project|已复制项目/);
+  assert.deepEqual(ui.calls.filter(([op])=>op==="open").map(([,a])=>a.project),["a","b"]);
+});
+
+test("the two fork buttons share one intent through a lost or foreign reply",async t=>{
+  const first=Promise.withResolvers(),calls=[];
+  const ui=await sidebarDesk(t,(op,args)=>{
+    if(op==="conversation")return {id:args.chat,project:args.project,
+      messages:[{role:"assistant",turn:"sample",content:"Synthetic text"}]};
+    if(op==="fork-turn"){
+      calls.push(args);
+      if(calls.length===1)return first.promise;
+      return {project:calls.length===2?"b":"a",id:"two"};
+    }
+  });
+  ui.label("从此条回复创建分支探索").fire("click");
+  await ui.click("从此轮分叉新会话");
+  assert.equal(calls.length,1);
+  first.reject(Error("未收到回复"));await tick();
+  assert.match(ui.box.textContent,/未收到回复/);
+  await ui.click("从此轮分叉新会话");
+  assert.match(ui.box.textContent,/未确认分叉/);
+  assert.ok(ui.label("会话操作菜单：a One"));
+  await ui.click("从此条回复创建分支探索");
+  assert.equal(calls.length,3);
+  assert.equal(new Set(calls.map(item=>item.intent)).size,1);
+  assert.equal(ui.path(),"/project/a/chat/two");
+});
+
+test("a late handoff failure cannot surface after a switch to a cloned project",async t=>{
+  const lost=Promise.withResolvers();
+  const ui=await sidebarDesk(t,(op,args)=>{
+    if(op==="conversation")return {id:args.chat,project:args.project,
+      messages:[],contextPressure:{utilization:0.9},handoffPolicy:{softWatermarkPct:80}};
+    if(args.args?.action==="watermarks")return {softWatermarkPct:80};
+    if(args.args?.action==="clean-window-handoff")return lost.promise;
+  });
+  ui.find("data-handoff-banner","true").all().find(el=>el.tagName==="BUTTON").fire("click");
+  await tick();
+  assert.equal(ui.calls.filter(([,args])=>args.args?.action==="clean-window-handoff").length,1);
+  await ui.switchProject();
+  lost.reject(Error("旧窗口交接错误"));await tick();
+  assert.doesNotMatch(ui.box.textContent,/旧窗口交接错误/);
+});
+
+const permissionCall={id:"ask",tool:"sciauto_run_python",status:"pending",revision:0,job:"sample",
+  input:JSON.stringify({code:"print(42)"}),expires:4102444800};
+
+async function permissionDesk(t,respond,{role="owner",row=permissionCall}={}){
+  let calls=[row,{...permissionCall,id:"old",status:"done"}];
+  const ui=await sidebarDesk(t,(op,args)=>{
+    if(op==="conversation")return {id:args.chat,project:args.project,messages:[],
+      toolPermissions:{calls,tools:{sciauto_run_python:"运行 Python"},pending:[{id:"legacy",summary:"旧待办"}]}};
+    if(op==="answer-tool")return respond(args,reply=>{calls=reply.calls;});
+  },role);
+  return {...ui,button:text=>ui.box.all().find(e=>e.tagName==="BUTTON"&&e.textContent===text),
+    decisions:()=>ui.calls.filter(([op])=>op==="answer-tool").map(([,args])=>args)};
+}
+
+test("the workbench answers only the pending call, once, preserving revision zero",async t=>{
+  const result=Promise.withResolvers();
+  const ui=await permissionDesk(t,async(args,save)=>{
+    const reply=await result.promise;
+    save(reply);
+    return reply;
+  });
+  const card=ui.find("data-permission-request","ask");
+  assert.ok(card);
+  assert.match(card.textContent,/运行 Python.*print\(42\)/s);
+  assert.ok(!ui.find("data-permission-request","old"));
+  assert.doesNotMatch(ui.box.textContent,/本会话始终允许|旧待办/);
+  const allow=ui.button("允许本次"),deny=ui.button("拒绝");
+  allow.fire("click");deny.fire("click");await tick();
+  assert.deepEqual(ui.decisions(),[{project:"a",chat:"one",requestId:"ask",decision:"allow",revision:0}]);
+  result.resolve({calls:[{...permissionCall,status:"allowed",revision:1}]});
+  await t.waitFor(()=>assert.ok(!ui.find("data-permission-request","ask")));
+  assert.equal(ui.calls.filter(([op])=>op==="conversation").length,2);
+});
+
+test("ambiguous permission replies require a read; no replay or stale cross-project feedback",async t=>{
+  const late=Promise.withResolvers();
+  const ui=await permissionDesk(t,args=>args.decision==="deny"?
+    {calls:[{...permissionCall,status:"denied",revision:1,input:"{}"}]}:late.promise);
+  ui.button("拒绝").fire("click");await tick();
+  assert.match(ui.box.textContent,/未确认授权结果/);
+  assert.ok(!ui.button("允许本次"));
+  ui.button("刷新授权状态").fire("click");await tick();
+  assert.equal(ui.decisions().length,1);
+  ui.button("允许本次").fire("click");await tick();
+  await ui.switchProject();
+  const reads=ui.calls.length;
+  late.reject(Error("late"));await tick();
+  assert.equal(ui.calls.length,reads);
+  assert.doesNotMatch(ui.box.textContent,/未确认授权结果|late/);
+});
+
+test("a permission receipt explicitly assigned to another project is not a confirmation",async t=>{
+  const ui=await permissionDesk(t,()=>({project:"b",calls:[{...permissionCall,status:"denied",revision:1}]}));
+  ui.button("拒绝").fire("click");await tick();
+  assert.match(ui.box.textContent,/未确认授权结果/);
+  assert.equal(ui.calls.filter(([op])=>op==="conversation").length,1);
+});
+
+test("reader and incomplete or expired tool calls cannot be approved",async t=>{
+  for (const opts of [{role:"reader"},{role:"unknown"},...[{revision:null},{expires:1},{input:""},{job:""}].map(bad=>({row:{...permissionCall,...bad}}))]){
+    const ui=await permissionDesk(t,()=>{},opts);
+    assert.ok(!ui.button("允许本次")&&!ui.button("拒绝"));
+    assert.equal(ui.decisions().length,0);
+  }
+});
+
+test("permission decisions stay locked across workspace changes until a fresh read",async t=>{
+  const late=Promise.withResolvers();
+  const ui=await permissionDesk(t,()=>late.promise);
+  ui.button("允许本次").fire("click");await tick();
+  for(const path of ["/lab","/"]){
+    ui.find("data-workspace-nav",path).fire("click");await tick();
+  }
+  ui.button("拒绝")?.fire("click");await tick();
+  assert.equal(ui.decisions().length,1);
+  late.reject(Error("lost"));await tick();
+  assert.ok(ui.button("刷新授权状态"));
+  assert.ok(!ui.button("允许本次"));
+});
+
+test("permission actions visibly expire while the conversation stays open",async t=>{
+  const ui=await permissionDesk(t,()=>{}, {row:{...permissionCall,expires:Date.now()/1000+1}});
+  assert.ok(ui.button("允许本次"));
+  await t.waitFor(()=>assert.ok(!ui.button("允许本次")), {timeout:2000});
+  assert.match(ui.box.textContent,/已过期/);
+  assert.equal(ui.decisions().length,0);
+  assert.equal(ui.calls.filter(([op])=>op==="conversation").length,1);
+});
+
+test("permission revocation targets only the current allowed or running call, even after the request deadline",async t=>{
+  for(const status of ["allowed","running"]){
+    const row={...permissionCall,status,expires:1,revision:1};
+    const ui=await permissionDesk(t,(args,save)=>{
+      const reply={calls:[{...row,status:"revoked",revision:2}]};
+      save(reply);return reply;
+    },{row});
+    const revoke=ui.button("撤回本次授权");
+    assert.ok(revoke);
+    assert.ok(!ui.button("允许本次")&&!ui.button("拒绝"));
+    assert.doesNotMatch(ui.box.textContent,/决策待认/);
+    revoke.fire("click");revoke.fire("click");await tick();
+    assert.deepEqual(ui.decisions(),[{project:"a",chat:"one",requestId:"ask",decision:"revoke",revision:1}]);
+    assert.ok(!ui.button("撤回本次授权"));
+  }
+});
+
+test("permission revocation never confirms a different status or allows a reader to write",async t=>{
+  const row={...permissionCall,status:"running",revision:2};
+  const reader=await permissionDesk(t,()=>{}, {row,role:"reader"});
+  assert.ok(!reader.button("撤回本次授权"));
+  const ui=await permissionDesk(t,()=>({calls:[{...row,status:"done",revision:3}]}),{row});
+  ui.button("撤回本次授权").fire("click");await tick();
+  assert.ok(ui.button("刷新授权状态"));
+  assert.equal(ui.decisions().length,1);
+});
+
+test("a goal reply naming another chat cannot clear the current goal lock",async t=>{
+  const ui=await sidebarDesk(t,(op,args)=>{
+    if(op==="conversation")return {id:args.chat,project:args.project,messages:[],
+      goals:[{id:"g",status:"running",availableActions:["stop"]}]};
+    if(op==="stop-goal")return {id:"g",chat:"two"};
+  });
+  const button=label=>ui.box.all().find(el=>el.tagName==="BUTTON"&&el.textContent===label);
+  button("停止目标").fire("click");await tick();
+  assert.ok(button("刷新目标状态"));
+  assert.equal(ui.calls.filter(([op])=>op==="conversation").length,1);
+});
+
+test("a rejected sidebar fork shows a useful error without opening an unverified chat",async t=>{
+  const ui=await sidebarDesk(t,op=>op==="fork-chat"?{ok:false,id:"old",message:"分叉未获确认"}:undefined);
+  await ui.click("会话操作菜单：a One");await ui.click("分叉会话");
+  assert.match(ui.box.textContent,/分叉未获确认/);
+  assert.deepEqual(ui.calls.filter(([op])=>op==="open").map(([,a])=>a.project),["a"]);
+});
+
+test("sidebar filters combine pinned and active rows without rereading the project",async t=>{
+  const ui=await sidebarDesk(t,()=>{});
+  await ui.click("仅看运行或待办任务");await ui.click("筛选当前项目任务");
+  const input=ui.label("搜索研究会话");
+  input.value="  TWO ";input.fire("input");await tick();
+  assert.ok(ui.label("会话操作菜单：a Two"));
+  assert.ok(!ui.label("会话操作菜单：a One"));
+  input.value="no match";input.fire("input");await tick();
+  ui.box.all().find(e=>e.tagName==="BUTTON" && e.textContent==="清除筛选").fire("click");await tick();
+  assert.ok(ui.label("会话操作菜单：a One") && ui.label("会话操作菜单：a Two"));
+  assert.equal(ui.calls.filter(([op])=>op==="open").length,1);
+});
+
+test("an obsolete archive response cannot replace a reopened list",async t=>{
+  let reads=0;
+  const previous=Promise.withResolvers();
+  const ui=await sidebarDesk(t,op=>op==="archives"?(++reads===1?previous.promise:{tasks:[{id:"new",title:"current archive"}]}):undefined);
+  for(let i=0;i<3;i++)await ui.click("已归档会话箱");
+  previous.resolve({tasks:[{id:"old",title:"obsolete archive"}]});await tick();
+  assert.match(ui.box.textContent,/current archive/);
+  assert.doesNotMatch(ui.box.textContent,/obsolete archive/);
+  assert.equal(reads,2);
+});
+
+test("archived clones show their own project and a missing project never restores into the selection",async t=>{
+  const tasks=["a","b"].map(project=>({id:"same",project,projectTitle:"工程"+project,title:"同名分析"}));
+  tasks.push({id:"same",title:"未标识"});
+  const ui=await sidebarDesk(t,op=>op==="archives"?{tasks}:op==="archive"?{archived:false}:undefined);
+  await ui.click("已归档会话箱");
+  const rows=ui.box.all().filter(el=>el.tagName==="LI" && el.textContent.includes("同名分析"));
+  assert.deepEqual(rows.map(row=>row.textContent.includes("工程a")?"a":row.textContent.includes("工程b")?"b":"?"),["a","b"]);
+  assert.match(ui.box.textContent,/未标识.*工程未确认/);
+  const buttons=ui.box.all().filter(el=>el.attrs["aria-label"]?.startsWith("恢复归档会话"));
+  assert.equal(buttons.length,2);
+  buttons.find(el=>el.attrs["aria-label"].includes("工程b")).fire("click");
+  await tick();
+  assert.deepEqual(ui.calls.filter(([op])=>op==="archive"),[["archive",{project:"b",chat:"same",archived:false}]]);
+  assert.equal(ui.calls.filter(([op])=>op==="open").length,1);
+});
+
+function dragTransfer(){
+  const data=new Map();
+  return {setData:(type,value)=>data.set(type,value),getData:type=>data.get(type)||""};
+}
+
+test("only a live same-project drag can sort tasks, and keyboard sorting scopes both ids",async t=>{
+  const ui=await sidebarDesk(t,(op,args)=>{
+    if(op==="open")return {id:args.project,role:"owner",chats:[{id:"one",title:args.project+" One"},{id:"two"}]};
+    if(op==="move-sidebar")return {moved:args.item};
+  });
+  const row=id=>ui.find("data-sidebar-item",id);
+  const moves=()=>ui.calls.filter(([op])=>op==="move-sidebar").map(([,args])=>args);
+  const foreign=dragTransfer();
+  foreign.setData("text/plain",JSON.stringify({kind:"tasks",id:"two",group:"chats-a"}));
+  row("one").fire("drop",{dataTransfer:foreign});
+  assert.deepEqual(moves(),[]);
+  const drag=()=>{const dataTransfer=dragTransfer();row("two").fire("dragstart",{dataTransfer});return dataTransfer;};
+  const drop=dataTransfer=>row("one").fire("drop",{dataTransfer});
+  const cancelled=drag();
+  row("two").fire("dragend");
+  drop(cancelled);
+  const stale=drag();
+  await ui.switchProject();
+  drop(stale);
+  await ui.go("/project/a/chat/one");
+  await t.waitFor(()=>assert.ok(ui.label("会话操作菜单：a One")));
+  drop(stale);
+  drag();
+  drop(cancelled);
+  assert.deepEqual(moves(),[]);
+  const valid=drag();
+  drop(valid);drop(valid);await tick();
+  const move={kind:"tasks",item:"two",before:"one",project:"a",beforeProject:"a"};
+  assert.deepEqual(moves(),[move]);
+  const next={sidebarGroup:"chats-a",sidebarItem:"two",sidebarProject:"b"};
+  const down=()=>row("one").fire("keydown",{altKey:true,key:"ArrowDown",currentTarget:{nextElementSibling:{dataset:next}}});
+  down();
+  assert.deepEqual(moves(),[move]);
+  next.sidebarProject="a";
+  down();
+  assert.deepEqual(moves(),[move,move]);
+});
+
+test("a duplicate chat id in another project does not inherit open tabs or an unscoped fork",async t=>{
+  const previous=Object.getOwnPropertyDescriptor(globalThis,"sessionStorage");
+  const tabs=new Map([["sciauto.tabs",JSON.stringify(["one","two"])]]);
+  Object.defineProperty(globalThis,"sessionStorage",{configurable:true,value:{
+    getItem:key=>tabs.get(key)??null,setItem:(key,value)=>tabs.set(key,value),
+  }});
+  t.after(()=>{if(previous)Object.defineProperty(globalThis,"sessionStorage",previous);else delete globalThis.sessionStorage;});
+  const ui=await sidebarDesk(t,op=>op==="fork-chat"?{id:"two"}:undefined);
+  await ui.go("/project/a/chat/two");
+  await t.waitFor(()=>assert.ok(ui.find("data-tab","two")));
+  await ui.switchProject();
+  assert.ok(!ui.find("data-tab","two"));
+  await ui.click("会话操作菜单：b One");await ui.click("分叉会话");
+  assert.match(ui.box.textContent,/未确认分叉/);
+  assert.equal(ui.find("data-task-pill","one").attrs["data-active"],"true");
+});
+
+test("switching to the lab cannot submit the same goal twice or drop its uncertain result",async t=>{
+  const pending=Promise.withResolvers(),actions=[];
+  const ui=await sidebarDesk(t,(op,args)=>{
+    if(op==="conversation")return {project:args.project,id:args.chat,messages:[],
+      goals:[{id:"g",status:"resume",availableActions:["resume"],objective:"合成目标"}]};
+    if(op==="resume-goal"){actions.push(args);return pending.promise;}
+    if(args.args?.action==="workflows-list")return {workflows:[]};
+  });
+  const button=text=>ui.box.all().find(el=>el.tagName==="BUTTON"&&el.textContent===text);
+  button("继续执行").fire("click");await tick();
+  ui.find("data-workspace-nav","/lab").fire("click");await tick();
+  button("继续执行")?.fire("click");
+  assert.equal(actions.length,1);
+  assert.ok(button("正在提交…"));
+  pending.reject(Error("lost response"));await tick();
+  assert.ok(button("刷新目标状态"));
+  await ui.go("/project/b/chat/one");
+  assert.ok(button("继续执行"));
+  assert.ok(!button("刷新目标状态"));
+});
+
+test("goal actions follow verified availability, protect terminal states and explain an ambiguous stop",async t=>{
+  const [{ConversationWorkspace}]=await loadShell("workspaces/conversation-workspace.js");
+  const {box,root}=mount(t),calls=[],pending=Promise.withResolvers();
+  let refreshed=0;
+  const render=(status,availableActions,writable=true,project="a")=>{
+    const goal={id:"g",status,availableActions,objective:"合成分析"};
+    root.render(h(ConversationWorkspace,{activeProject:{id:project},session:{project,id:"one",messages:[]},
+      goals:[goal],writable,onRefreshSession:()=>{refreshed++;},
+      request:(op,args)=>{calls.push([op,args]);return pending.promise;}}));
+  };
+  const button=text=>box.all().find(el=>el.tagName==="BUTTON"&&el.textContent===text);
+  for (const [status,label] of [["failed","执行失败"],["stopped","已停止"],["done","已完成"],["unknown","状态待确认"]]){
+    render(status,[]);
+    assert.ok(box.textContent.includes(label),status);
+    assert.ok(!button("继续执行")&&!button("停止目标"));
+  }
+  render("resume",["resume"],false);
+  assert.ok(!button("继续执行"));
+  render("resume",["resume"]);
+  assert.ok(button("继续执行"));
+  render("running",["stop"]);
+  const stop=button("停止目标");
+  stop.fire("click");stop.fire("click");
+  assert.deepEqual(calls,[["stop-goal",{project:"a",chat:"one",goal:"g"}]]);
+  pending.resolve({id:"other"});await tick();
+  assert.match(box.textContent,/未确认.*刷新/);
+  assert.equal(refreshed,0);
+  render("running",["stop"],true,"b");
+  assert.doesNotMatch(box.textContent,/未确认.*刷新/);
+});
+
+test("read-only sidebar keyboard and drop controls never dispatch a reorder",async t=>{
+  const ui=await sidebarDesk(t,()=>{},"reader");
+  const row=ui.find("data-sidebar-item","one"),group=row.attrs["data-sidebar-group"];
+  row.fire("keydown",{key:"ArrowUp",altKey:true,currentTarget:{previousElementSibling:{dataset:{sidebarGroup:group,sidebarItem:"other"}}}});
+  row.fire("drop",{dataTransfer:{getData:()=>JSON.stringify({kind:"tasks",id:"other",group})}});
+  await tick();
+  assert.equal(ui.calls.filter(([op])=>op==="move-sidebar").length,0);
+});
+
+const mentionReply=value=>({items:[{kind:"file",value,label:"@file:"+value}]});
+async function mentionDesk(t,lookup,conversation) {
+  const ui=await liveWorkbench(t),calls=[];
+  const projects=["a","b"].map(id=>({id,title:id,role:"owner",chats:[{id:"one"},{id:"two"}]}));
+  ui.render(async (op,{project,chat,op:action,args},signal)=>{
+    if(op==="projects")return projects;
+    if(op==="open")return projects.find(p=>p.id===project);
+    if(op==="conversation")return conversation?.(project,chat) ?? {project,id:chat,messages:[]};
+    if(action==="r16-mentions"){
+      calls.push({project,...args,signal});
+      return lookup(project,args);
+    }
+    return {version:"v",items:[]};
+  });
+  await t.waitFor(()=>assert.equal(ui.find("data-task-pill","one")?.attrs["data-active"],"true"));
+  return {...ui,calls,async type(value){ui.input().value=value;ui.input().fire("input");await tick();}};
+}
+
+test("mention suggestions never cross pending chat or project boundaries, even for identical drafts",async t=>{
+  const opening=Promise.withResolvers(),hits=Promise.withResolvers();
+  let returning=false;
+  const ui=await mentionDesk(t,(project,{chat})=>returning?hits.promise:mentionReply(project+"-"+chat+".csv"),
+    (project,chat)=>returning && project==="a" && chat==="one" ? opening.promise : undefined);
+  const draft="分析 @file:sample";
+  await ui.type(draft);
+  await t.waitFor(()=>assert.match(ui.box.textContent,/@file:a-one.csv/));
+  await ui.go("/project/b/chat/one");await ui.type(draft);
+  await t.waitFor(()=>assert.match(ui.box.textContent,/@file:b-one.csv/));
+  returning=true;
+  await ui.go("/project/a/chat/one");
+  await t.waitFor(()=>assert.equal(ui.input().value,draft));
+  assert.doesNotMatch(ui.box.textContent,/@file:b-one.csv/);
+  ui.input().fire("keydown",{key:"Tab"});await tick();
+  assert.equal(ui.input().value,draft);
+  assert.deepEqual(ui.calls.map(x=>[x.project,x.chat]),[["a","one"],["b","one"]]);
+  opening.resolve({id:"one",project:"a",messages:[]});
+  await t.waitFor(()=>assert.equal(ui.calls.length,3));
+  hits.resolve(mentionReply("a-current.csv"));
+  await t.waitFor(()=>assert.match(ui.box.textContent,/@file:a-current.csv/));
+  assert.deepEqual(ui.calls.map(x=>x.chat),["one","one","one"]);
+});
+
+test("a verified empty project still supports pre-chat mentions and IME composition never accepts a suggestion",async t=>{
+  const ui=await liveWorkbench(t),opened=Promise.withResolvers(),requests=[];
+  const project={id:"empty",role:"owner",chats:[]};
+  ui.render(async(op,payload)=>{
+    if(op==="projects")return [project];
+    if(op==="open")return opened.promise;
+    if(payload.op==="r16-mentions"){
+      requests.push(payload);
+      return mentionReply("table.csv");
+    }
+    return {version:"v",items:[]};
+  });
+  ui.input().value="@file:tab";ui.input().fire("input");await tick();
+  assert.deepEqual(requests,[]);
+  opened.resolve(project);
+  await t.waitFor(()=>assert.match(ui.box.textContent,/@file:table.csv/));
+  assert.deepEqual(requests,[{project:"empty",op:"r16-mentions",args:{chat:"",scope:"file",query:"tab",limit:8}}]);
+  ui.input().fire("keydown",{key:"Enter",isComposing:true});await tick();
+  assert.equal(ui.input().value,"@file:tab");
+  ui.input().fire("keydown",{key:"Enter"});await tick();
+  assert.equal(ui.input().value,"@file:table.csv ");
+});
+
+test("reopening the same chat waits for a verified conversation before looking up an existing mention",async t=>{
+  const delayed=Promise.withResolvers(),reply=Promise.withResolvers();
+  let reopening=false;
+  const ui=await mentionDesk(t,()=>reopening?mentionReply("fresh.csv"):reply.promise,
+    ()=>reopening?delayed.promise:undefined);
+  await ui.type("@file:study");
+  await t.waitFor(()=>assert.equal(ui.calls.length,1));
+  await ui.go("/hosts");
+  assert.equal(ui.calls[0].signal.aborted,true);
+  reopening=true;
+  await ui.go("/project/a/chat/one");
+  reply.resolve(mentionReply("stale.csv"));await tick();
+  assert.equal(ui.input().value,"@file:study");
+  assert.equal(ui.calls.length,1);
+  assert.doesNotMatch(ui.box.textContent,/@file:(stale|fresh).csv/);
+  delayed.resolve({project:"a",id:"one",messages:[]});
+  await t.waitFor(()=>assert.match(ui.box.textContent,/@file:fresh.csv/));
+  assert.equal(ui.calls.length,2);
+});
+
+test("only a change to the active mention needs another lookup and late matches cannot replace it",async t=>{
+  const slow=Promise.withResolvers();
+  const ui=await mentionDesk(t,(_,args)=>args.query==="old"?slow.promise:mentionReply(args.query+".csv"));
+  await ui.type("原文 @file:old");
+  await ui.type("另一段文字 @file:old");
+  assert.equal(ui.calls.length,1);
+  await ui.type("另一段文字 @file:new");
+  assert.ok(ui.calls[0].signal.aborted);
+  await t.waitFor(()=>assert.match(ui.box.textContent,/@file:new.csv/));
+  slow.resolve(mentionReply("old.csv"));await tick();
+  assert.doesNotMatch(ui.box.textContent,/@file:old.csv/);
+  await ui.type("保持换行\n@file:new");
+  assert.deepEqual(ui.calls.map(x=>[x.scope,x.query,x.limit]),[["file","old",8],["file","new",8]]);
+  ui.input().fire("keydown",{key:"Tab"});await tick();
+  assert.equal(ui.input().value,"保持换行\n@file:new.csv ");
+});
+
+test("changing the active query immediately retires selectable hits and Escape is local to this chat",async t=>{
+  const slow=Promise.withResolvers();
+  const ui=await mentionDesk(t,(_,args)=>args.query==="pending" && args.chat==="one"?slow.promise:mentionReply(args.chat+".csv"));
+  await ui.type("@file:study");
+  await t.waitFor(()=>assert.match(ui.box.textContent,/@file:one.csv/));
+  await ui.type("@file:pending");
+  assert.doesNotMatch(ui.box.textContent,/@file:one.csv/);
+  slow.resolve(mentionReply("first.csv"));
+  await t.waitFor(()=>assert.match(ui.box.textContent,/@file:first.csv/));
+  ui.input().fire("keydown",{key:"Escape"});await tick();
+  assert.ok(!ui.find("data-mention-popover","true"));
+  await ui.go("/project/a/chat/two");await ui.type("@file:pending");
+  await t.waitFor(()=>assert.match(ui.box.textContent,/@file:two.csv/));
+  assert.doesNotMatch(ui.box.textContent,/@file:first.csv/);
+});
+
 test("a draft typed during project loading stays with that project through navigation and retry", async t => {
   const {render, input, go, find} = await liveWorkbench(t);
   const slow = Promise.withResolvers(), entered = Promise.withResolvers();
@@ -643,6 +1238,140 @@ test("a draft typed during project loading stays with that project through navig
   await t.waitFor(() => assert.equal(input().value, "private draft A"));
   await go("/project/b/chat/second");
   await t.waitFor(() => assert.equal(input().value, "private draft B"));
+});
+
+async function activeTurnDesk(t,stop,role="owner"){
+  const ui=await liveWorkbench(t),stops=[],reads=[];
+  const projects=["a","b"].map(id=>({id,title:id,role,chats:[{id:"one",title:"Task",active:true}]}));
+  let active=true,stopId="job";
+  ui.render(async(op,payload)=>{
+    const {project,chat}=payload;
+    if(op==="projects")return projects;
+    if(op==="open")return projects.find(p=>p.id===project);
+    if(op==="conversation"){
+      reads.push([project,chat]);
+      return {id:chat,project,active,stopId:active?stopId:null,messages:[]};
+    }
+    if(op==="stop-turn"){stops.push(payload);return stop();}
+    return {version:"v",items:[]};
+  });
+  const label=name=>ui.find("aria-label",name);
+  await t.waitFor(()=>assert.ok(label("发送补充")));
+  ui.input().value="未发送补充";ui.input().fire("input");await tick();
+  return {...ui,label,reads,stops,finish(){active=null;},unconfirmed(){active="sent";stopId=null;}};
+}
+
+test("a dismissed handoff belongs to a project as well as a chat",async t=>{
+  const ui=await liveWorkbench(t);
+  const projects=["a","b"].map(id=>({id,role:"owner",chats:[{id:"one"}]}));
+  ui.render(async(op,{project,chat})=>{
+    if(op==="projects")return projects;
+    if(op==="open")return projects.find(p=>p.id===project);
+    if(op==="conversation")return {project,id:chat,messages:[],handoffBootstrap:{bootstrapPrompt:"handoff-"+project}};
+    return {version:"v",items:[]};
+  });
+  await t.waitFor(()=>assert.match(ui.box.textContent,/handoff-a/));
+  const previous=globalThis.document;
+  try{
+    globalThis.document={querySelector:()=>null};
+    ui.box.all().find(e=>e.tagName==="BUTTON" && e.textContent==="忽略").fire("click");
+  }finally{if(previous===undefined)delete globalThis.document;else globalThis.document=previous;}
+  await tick();
+  assert.doesNotMatch(ui.box.textContent,/handoff-a/);
+  await ui.go("/project/b/chat/one");
+  assert.match(ui.box.textContent,/handoff-b/);
+  await ui.go("/project/a/chat/one");
+  assert.doesNotMatch(ui.box.textContent,/handoff-a/);
+});
+
+test("after a stop the server can retire the stop token before confirming the job has ended",async t=>{
+  const ui=await activeTurnDesk(t,()=>({requested:true}));
+  ui.unconfirmed();
+  ui.label("停止当前回合").fire("click");await tick();
+  const refresh=ui.box.all().find(e=>e.tagName==="BUTTON"&&e.textContent==="刷新任务状态");
+  assert.ok(refresh);
+  assert.ok(!ui.label("停止当前回合"));
+  assert.match(ui.box.textContent,/任务尚未确认结束/);
+  ui.input().fire("keydown",{key:"Enter"});await tick();
+  assert.equal(ui.input().value,"未发送补充");
+  ui.finish();
+  refresh.fire("click");await tick();
+  assert.ok(ui.label("发送研究指令"));
+});
+
+test("an accepted stop awaiting completion is not an empty workspace or a model setup problem",async t=>{
+  const ui=await activeTurnDesk(t,()=>({requested:true}));
+  ui.label("停止当前回合").fire("click");await tick();
+  await t.waitFor(()=>assert.ok(ui.label("等待任务停止")));
+  assert.ok(ui.find("data-empty-stage","false"));
+  assert.match(ui.box.textContent,/任务尚未确认结束/);
+  assert.doesNotMatch(ui.box.textContent,/配置模型/);
+  ui.input().fire("keydown",{key:"Enter"});await tick();
+  assert.equal(ui.input().value,"未发送补充");
+  ui.finish();
+  ui.box.all().find(e=>e.tagName==="BUTTON" && e.textContent==="刷新任务状态").fire("click");
+  await t.waitFor(()=>assert.ok(ui.label("发送研究指令")));
+  assert.equal(ui.stops.length,1);
+  assert.doesNotMatch(ui.box.textContent,/任务尚未确认结束/);
+});
+
+test("stop uses one request and refreshes the sidebar without discarding the unsent supplement",async t=>{
+  const reply=Promise.withResolvers(),ui=await activeTurnDesk(t,()=>reply.promise);
+  const button=ui.label("停止当前回合");
+  button.fire("click");button.fire("click");await tick();
+  assert.deepEqual(ui.stops,[{project:"a",chat:"one",job:"job"}]);
+  assert.ok(ui.label("正在请求停止"));
+  ui.finish();reply.resolve({requested:true});
+  await t.waitFor(()=>assert.ok(ui.label("发送研究指令")));
+  assert.doesNotMatch(ui.find("data-session-popover-host","one").textContent,/运行中/);
+  assert.equal(ui.input().value,"未发送补充");
+  assert.equal(ui.reads.length,2);
+});
+
+test("rejected and interrupted stops preserve input and allow a deliberate retry",async t=>{
+  let attempts=0;
+  const ui=await activeTurnDesk(t,()=>{
+    if(++attempts===1)return {requested:false};
+    if(attempts===2)throw Error("connection interrupted");
+    return {requested:true};
+  });
+  for(let i=0;i<2;i++){
+    ui.label("停止当前回合").fire("click");await tick();
+    assert.match(ui.box.textContent,/未确认停止/);
+    assert.equal(ui.input().value,"未发送补充");
+    assert.equal(ui.reads.length,1);
+  }
+  ui.finish();ui.label("停止当前回合").fire("click");
+  await t.waitFor(()=>assert.ok(ui.label("发送研究指令")));
+  assert.equal(attempts,3);
+});
+
+test("a stop receipt arriving after reopening cannot reload a newer selection of the same task",async t=>{
+  const late=Promise.withResolvers(),ui=await activeTurnDesk(t,()=>late.promise);
+  ui.label("停止当前回合").fire("click");
+  await ui.go("/project/b/chat/one");await ui.go("/project/a/chat/one");
+  const count=ui.reads.length;
+  late.resolve({requested:true});await tick();await tick();
+  assert.equal(ui.reads.length,count);
+  assert.equal(ui.input().value,"未发送补充");
+});
+
+test("distinct projects can wait for stop confirmation independently even with the same job and chat ids",async t=>{
+  const ui=await activeTurnDesk(t,()=>({requested:true}));
+  ui.label("停止当前回合").fire("click");await tick();
+  await t.waitFor(()=>assert.ok(ui.label("等待任务停止")));
+  await ui.go("/project/b/chat/one");
+  ui.label("停止当前回合").fire("click");await tick();
+  await t.waitFor(()=>assert.ok(ui.label("等待任务停止")));
+  await ui.go("/project/a/chat/one");
+  assert.ok(ui.label("等待任务停止"));
+  assert.deepEqual(ui.stops.map(a=>a.project),["a","b"]);
+});
+
+test("readers have no control for stopping an active turn",async t=>{
+  const ui=await activeTurnDesk(t,()=>({requested:true}),"reader");
+  assert.ok(!ui.label("停止当前回合"));
+  assert.deepEqual(ui.stops,[]);
 });
 
 test("pending submissions block duplicate sends only in the originating conversation", async t => {
@@ -788,7 +1517,7 @@ async function exercisePendingChat(t, from) {
   if (from === "/") assert.equal(opens, 1);
   else assert.equal(path(), "/project/p/chat/c");
   reopen.resolve(project);
-  chat.resolve({id:"c", messages:[]});
+  chat.resolve({project:"p",id:"c", messages:[]});
   await tick();
   assert.equal(input().value, "unsent");
 }

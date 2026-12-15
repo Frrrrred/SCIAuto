@@ -287,6 +287,7 @@ class LocalSetupInstallerTest(unittest.TestCase):
             manifest = bundle("one", "workbench/manuscript_driver.py")
             with mock.patch.object(setup, "ensure_host_pair_daemon", return_value=None), \
                     mock.patch.object(setup, "ensure_local_renderer_dist", return_value=None), \
+                    mock.patch.object(setup, "_is_port_reachable", return_value=False), \
                     mock.patch.object(setup.subprocess, "run", side_effect=docker):
                 profile = setup.provision_local_docker_env(**args, roles=setup.CANONICAL_ROLES)
                 self.assertEqual(builds, list(setup.CANONICAL_ROLES))
@@ -330,12 +331,12 @@ class LocalSetupInstallerTest(unittest.TestCase):
                     setup.provision_local_docker_env(**args, roles=setup.CANONICAL_ROLES, port=56655)
                 self.assertEqual(images, active)
                 fail = None
-                write = setup._write_if_changed
-                def disk_full(path, content):
-                    if path.name == "setup-profile.json":
+                replace = os.replace
+                def disk_full(src, dst):
+                    if dst == state / "setup-profile.json":
                         raise OSError("disk full")
-                    write(path, content)
-                with mock.patch.object(setup, "_write_if_changed", side_effect=disk_full), self.assertRaises(OSError):
+                    replace(src, dst)
+                with mock.patch.object(setup.os, "replace", side_effect=disk_full), self.assertRaisesRegex(OSError,"disk full"):
                     setup.provision_local_docker_env(**args, roles=setup.CANONICAL_ROLES, port=56655)
                 self.assertEqual(images, active)
                 self.assertEqual(compose.read_bytes(), original)
@@ -498,6 +499,106 @@ class LocalSetupInstallerTest(unittest.TestCase):
                 self.assertTrue(target.is_file())
                 self.assertEqual(target.read_text("utf-8").strip(), url)
             self.assertFalse(target.exists())
+
+    def test_slim_packagers_reject_mixed_components_before_staging(self):
+        from types import SimpleNamespace
+        from release.desktop import build_slim_runtime, package_unix, windows_package
+
+        with TemporaryDirectory(prefix="科研 打包 ") as tmp:
+            root = Path(tmp)
+            rt = root / "runtime"
+            manifest = build_slim_runtime.populate_slim_runtime_dir(
+                repo_root=_REPO, raw_wheel=self._make_synthetic_wheel(root), out_dir=rt,
+                version="1.0.0", application_commit="a"*40, distribution_commit="b"*40, platform="linux/amd64")
+            args = SimpleNamespace(runtime=rt, work=root/"build", out=root/"output")
+            target = root/"staged"
+            def reject(name):
+                with self.assertRaisesRegex(ValueError, re.escape(name)):
+                    package_unix.stage(rt, target, "amd64")
+                self.assertFalse(target.exists())
+                with self.assertRaisesRegex(ValueError, re.escape(name)):
+                    windows_package.build(args)
+                self.assertFalse(args.work.exists() or args.out.exists())
+
+            for name in (manifest["wheel"], "install_runtime.py", "local_setup.py",
+                         ".dockerignore", manifest["roles"]["science"]["dockerfile"]):
+                with self.subTest(name=name):
+                    original = (rt/name).read_bytes()
+                    (rt/name).write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                    reject(name)
+                    (rt/name).write_bytes(original)
+            icon = (rt/"SCIAutoTray.ico").read_bytes()
+            (rt/"SCIAutoTray.ico").write_bytes(b"old")
+            with self.assertRaisesRegex(ValueError, "SCIAutoTray.ico"):
+                windows_package.build(args)
+            self.assertFalse(args.work.exists() or args.out.exists())
+            (rt/"SCIAutoTray.ico").write_bytes(icon)
+            legacy = {k:v for k,v in manifest.items() if k not in ("schemaVersion", "localSetupSHA256")}
+            (rt/"components.json").write_text(json.dumps(legacy), "utf8")
+            reject("local_setup.py")
+            (rt/"components.json").write_text(json.dumps(dict(manifest, schemaVersion=99)), "utf8")
+            reject("schemaVersion")
+            roles = manifest["roles"]
+            roles["paper"]["dockerfile"] = roles["science"]["dockerfile"]
+            (rt/"components.json").write_text(json.dumps(manifest), "utf8")
+            reject("paper")
+
+    def test_packaging_keeps_only_declared_recipes_and_pins_the_validated_bytes(self):
+        from types import SimpleNamespace
+        from release.desktop import build_slim_runtime, windows_package, package_unix
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = root / "runtime"
+            manifest = build_slim_runtime.populate_slim_runtime_dir(
+                repo_root=_REPO, raw_wheel=self._make_synthetic_wheel(root), out_dir=rt,
+                version="1.0.0", application_commit="a"*40, distribution_commit="b"*40, platform="linux/amd64")
+            (rt/"docker-recipe/Dockerfile.retired").write_bytes(b"obsolete")
+            package_unix.stage(rt,root/"unix","amd64")
+            def inspect(args, stage, raw):
+                (rt/"install_runtime.py").write_bytes(b"changed after preflight")
+                self.assertEqual(raw, manifest)
+                for dest in (stage, root/"unix"):
+                    self.assertFalse((dest/"docker-recipe/Dockerfile.retired").exists())
+                    self.assertEqual(hashlib.sha256((dest/"install_runtime.py").read_bytes()).hexdigest(),
+                                     raw["installRuntimeSHA256"])
+                    self.assertEqual((dest/raw["wheel"]).read_bytes(), (rt/raw["wheel"]).read_bytes())
+            with mock.patch.object(windows_package, "_build_snapshot", side_effect=inspect) as compile_stage:
+                windows_package.build(SimpleNamespace(runtime=rt))
+                compile_stage.assert_called_once()
+
+    def test_unix_stage_pins_setup_and_launcher_to_the_same_snapshot(self):
+        from release.desktop import package_unix
+        from release.desktop.build_slim_runtime import populate_slim_runtime_dir
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = root / "runtime"
+            manifest = populate_slim_runtime_dir(
+                repo_root=_REPO, raw_wheel=self._make_synthetic_wheel(root), out_dir=rt,
+                version="1.0.0", application_commit="a"*40, distribution_commit="b"*40, platform="linux/amd64")
+            source = root / "other-source"
+            source.mkdir()
+            (source / "local_setup.py").write_bytes(b"wrong version")
+            (source / "launch.sh").write_bytes(b"wrong version")
+            with mock.patch.object(package_unix, "HERE", source):
+                package_unix.stage(rt,root/"dest","amd64")
+            shell = (root/"dest"/"launch.sh").read_bytes()
+            self.assertIn(b"--apply-project",shell)
+            self.assertNotIn(b"\\r",shell)
+            self.assertEqual(hashlib.sha256(shell).hexdigest(),manifest["unixLauncherSHA256"])
+            for file in ("local_setup.py","launch.sh"):
+                original = (rt / file).read_bytes()
+                (rt / file).write_bytes(b"stale content")
+                target = root / ("bad-" + file)
+                with self.subTest(file=file),self.assertRaisesRegex(ValueError,file):
+                    package_unix.stage(rt,target,"amd64")
+                self.assertFalse(target.exists())
+                (rt / file).write_bytes(original)
+            # Unpaired older bundles only work with their matching setup source.
+            manifest.pop("unixLauncherSHA256")
+            (rt/"components.json").write_text(json.dumps(manifest),encoding="utf8")
+            package_unix.stage(rt,root/"old","amd64")
+            with mock.patch.object(package_unix,"HERE",source), self.assertRaisesRegex(ValueError,"local_setup.py"):
+                package_unix.stage(rt,root/"incompatible","amd64")
 
     def test_unix_stage_slim_runtime_and_debian_copyright(self):
         from release.desktop import package_unix

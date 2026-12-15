@@ -39,6 +39,33 @@ function conversation() {
   return fixture;
 }
 
+test("a new draft with the same text survives completion, unrelated edits do not retain a sent draft",async()=>{
+  for(const same of [true,false]){
+    const {input,send,draft}=conversation(),reply=Promise.withResolvers();
+    const pending=send(async(op,body)=>{
+      if(op==="ack-turn")return {acknowledged:true};
+      await reply.promise;
+      return {...receipt,intent:body.intent};
+    });
+    const chat=same?"new":"other";
+    input.draftStore.setDraft("p",chat,"");
+    input.draftStore.setDraft("p",chat,"second question");
+    reply.resolve();await pending;
+    assert.equal(draft(),same?"second question":"");
+    assert.equal(input.stagedFiles.length,0);
+  }
+});
+
+test("an explicit failure cannot consume a draft or attachment even alongside an old success status",async()=>{
+  const {input,send,draft,calls,opened}=conversation();
+  await send((op,body)=>({...receipt,intent:body.intent,ok:false,message:"会话请求已拒绝"}));
+  assert.equal(draft(),"second question");
+  assert.equal(input.stagedFiles.length,1);
+  assert.deepEqual(calls.map(([op])=>op),["send-turn"]);
+  assert.deepEqual(opened,[]);
+  assert.match(input.store.getSnapshot().errorBanner,/已拒绝/);
+});
+
 test("a follow-up with a lost reply checks the original chat and never sends the prompt twice", async () => {
   for (const error of [null, new TypeError("offline"), new SyntaxError("truncated"), Object.assign(Error(),{status:502})]) {
     const {send, calls, opened, draft, input} = conversation();

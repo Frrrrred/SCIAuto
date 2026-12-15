@@ -28,13 +28,28 @@ function Storage({info,clear,cancel,button}) {
       button(confirm?"保留缓存":"收起",confirm?()=>ask(false):cancel,"ghost")));
 }
 
-function checkpointText(info) {
+function checkProgress(info) {
   if (!info || !byteCount(info.completed) || !(info.total===null && info.completed===0 ||
       byteCount(info.total) && info.total>=info.completed && info.total>0)) throw Error("未能核对批次进度。");
-  if (info.finished) return "分批计算已完成，可刷新文件查看结果。";
+  if (info.finished && info.completed!==info.total) throw Error("批次进度与结束回执不符。");
+}
+
+function checkpointText(info) {
+  checkProgress(info);
   if (info.running) return "原计算仍在运行，请稍后查看进度。";
+  if (info.reason) return info.reason;
+  if (info.completed===info.total)
+    return info.finished && info.exitCode===0 ? "分批计算已完成，可刷新文件查看结果。" : "批次已保存，请核对脚本结束回执和最终输出。";
+  if (info.attempt && !info.available) return "没有可继续的断点，请核对已有输出。";
   if (info.available) return "已保存 "+info.completed+" / "+info.total+" 批，可从第 "+(info.completed+1)+" 批继续。";
   return "请使用含 sci_run_batches 的脚本，计算结束前请勿写入其他文件。";
+}
+
+function canStart(info) {
+  if (!info) return true;
+  if (info.running || info.finished || info.reason) return false;
+  return info.available ? validId(info.attempt) && info.completed<info.total :
+    info.attempt===null && info.total===null && info.completed===0;
 }
 
 function chooser(label,value,rows,onChange,disabled) {
@@ -86,7 +101,7 @@ function useCopy({host,project,password,request,queue,bindBatch,chat}) {
   const panel=React.useRef(null);
   const {busy,status,error,start,guard}=useOperation();
   const {alias,version}=host;
-  React.useLayoutEffect(()=>()=>bindBatch?.(null),[copy?.snapshot,copy?.script,!!copy?.checkpoint,bindBatch]);
+  React.useLayoutEffect(()=>()=>bindBatch?.(null),[copy?.snapshot,copy?.script,copy?.checkpoint,bindBatch]);
   async function call(op,target={},current=copy) {
     const payload={alias,version,project,op,password:op==="copy-history"?"":password,target};
     if (current) payload.target.snapshot=current.snapshot;
@@ -145,7 +160,8 @@ function useCopy({host,project,password,request,queue,bindBatch,chat}) {
     const script=scripts.includes(current.script)?current.script:scripts[0];
     const output=paths.find(p=>p.startsWith("files/") && !current.files?.includes(p.slice(6)) && !interpreter(p));
     const paused=large.find(p=>current.downloads?.includes(p));
-    update({...current,scripts,script,paths,large,path:paused||output||paths[0]});
+    update({...current,scripts,script,paths,large,path:paused||output||paths[0],
+      checkpoint:script===current.script?current.checkpoint:null});
     if (paused) return "已选中上次未取回的文件，可从已校验的位置继续。";
     return paths.length?"已读取 "+paths.length+" 个远程文件。":"远程副本中暂无文件。";
   }
@@ -173,25 +189,35 @@ function useCopy({host,project,password,request,queue,bindBatch,chat}) {
       update({...copy,storage});
     });
   }
+  function awaitCheckpoint() {
+    update({...copy,checkpoint:{completed:0,total:null,reason:"请刷新断点，核对上次执行状态后再继续。"}});
+  }
   function inspect(mode) {
     if (mode==="plain") return update({...copy,checkpoint:null});
     return start("正在读取断点…",async()=>{
+      awaitCheckpoint();
       const checkpoint=await call("batch-progress",{batchScript:copy.script});
-      checkpointText(checkpoint);
+      checkProgress(checkpoint);
       update({...copy,checkpoint});
     });
   }
   function run() {
     return start("正在计算，请等待服务器回执…",async()=>{
       const command=[interpreter(copy.script),"./"+copy.script];
-      const extra=copy.checkpoint ? {batchScript:copy.script,batchAttempt:makeIntent(),timeoutSec:3600}:{timeoutSec:120};
+      if (!canStart(copy.checkpoint) || copy.checkpoint?.mode==="slurm") throw Error("请先核对已有计算。");
+      const extra=copy.checkpoint ? {batchScript:copy.script,batchAttempt:makeIntent(),priorAttempt:copy.checkpoint.attempt,timeoutSec:3600}:{timeoutSec:120};
+      if (copy.checkpoint) awaitCheckpoint();
       const reply=await call("run-command",{command,...extra});
       if (JSON.stringify(reply.command)!==JSON.stringify(command) || !Number.isInteger(reply.exitCode))
         throw Error("无法确认计算结果，请先刷新文件，避免重复提交。");
       const report={...copy,storage:null,output:[reply.stdout,reply.stderr].filter(Boolean).join("\n").slice(-4000)};
       if (copy.checkpoint) {
-        report.checkpoint=await call("batch-progress",{batchScript:copy.script});
-        checkpointText(report.checkpoint);
+        const saved=reply.checkpoint || await call("batch-progress",{batchScript:copy.script});
+        checkProgress(saved);
+        if (saved.attempt!==extra.batchAttempt || saved.mode!=="workstation" ||
+            saved.exitCode!==reply.exitCode || (reply.exitCode===0 && !saved.finished))
+          throw Error("计算回执与本次批次不符，请刷新断点。");
+        report.checkpoint=saved;
       }
       update(report);
       const message=reply.exitCode===0?"计算完成。":"计算失败，退出码 "+reply.exitCode+"。";
@@ -214,7 +240,7 @@ function useCopy({host,project,password,request,queue,bindBatch,chat}) {
       open(copy);
     }};
     bindBatch({alias,version,chat,snapshot:copy.snapshot,remoteId:copy.remoteId,script:batchScript(copy.script),results,
-      batchScript:copy.checkpoint?copy.script:null,recover:copy.checkpoint?.mode==="slurm",
+      batchScript:copy.checkpoint?copy.script:null,recover:copy.checkpoint?.mode==="slurm",checkpoint:copy.checkpoint,
       inspect:()=>{panel.current?.scrollIntoView?.({block:"nearest"});inspect("batch");}});
   }
   return {busy,status,error,copy,history,previous,run,retrieve,open,panel,transfer,schedule,inspect,manage,
@@ -244,9 +270,9 @@ function CopyActions({project,host,...props}) {
       h("code",{title:"~/sciauto-r3-"+copy.remoteId+"/files"},"副本 "+copy.remoteId.slice(0,8)),
       copy.scripts.length>0 && chooser("远程脚本",copy.script,copy.scripts.map(s=>[s,s]),script=>select({script}),!!busy),
       copy.script && chooser("脚本运行方式",checkpoint?"batch":"plain",[["plain","普通脚本"],["batch","分批计算与续算"]],inspect,!!busy),
-      copy.script && !checkpoint?.running && !checkpoint?.finished && checkpoint?.mode!=="slurm" &&
+      copy.script && canStart(checkpoint) && checkpoint?.mode!=="slurm" &&
         button(checkpoint?.available?"从断点继续":"提交计算",run,"default"),
-      copy.script && props.chat && checkpoint?.mode!=="workstation" && button("用 Slurm 运行",schedule),
+      copy.script && props.chat && (!checkpoint || checkpoint.mode==="slurm" || (!checkpoint.mode && canStart(checkpoint))) && button("用 Slurm 运行",schedule),
       copy.script && !checkpoint && h("span",{className:"text-muted-foreground"},"限 2 分钟，集群任务请使用 Slurm"),
       button("刷新文件",()=>open(copy)),!copy.storage && button("管理空间",()=>manage(),"ghost")),
     checkpoint && h("div",{className:row},

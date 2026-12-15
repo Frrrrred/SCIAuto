@@ -163,6 +163,19 @@ test("a rule opens its latest matching report beyond the first six rows without 
   assert.equal(v.calls.length,4);
 });
 
+test("citation patrol labels only checked fields and distinguishes old receipts",async t=>{
+  const metrics={citationTiers:{external_verified:["demo"]}};
+  const v=await dashboard(t,[{...receipt("latest"),metrics}]);
+  const drawer=()=>v.find("data-automation-receipt-drawer","true").textContent;
+  await click(v.find("data-automation-latest","a"));
+  assert.match(drawer(),/旧版.*重新巡检/);
+  await click(v.button("收起报告"));
+  metrics.citationAuditVersion=3;
+  await click(v.find("data-automation-latest","a"));
+  assert.match(drawer(),/已核对题名与年份：1/);
+  assert.doesNotMatch(drawer(),/外部权威已核实|旧版/);
+});
+
 test("a missing or unrelated report cannot open from the current rule",async t=>{
   const v=await dashboard(t,[receipt("foreign","a","q"),receipt("other","b")]);
   assert.ok(!v.find("data-automation-latest","a"));

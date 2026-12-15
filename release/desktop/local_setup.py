@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -157,19 +157,35 @@ def _renderer_volume(dist: Path) -> str:
     return f"{dist.resolve().as_posix()}:{_RENDERER_MOUNT}:ro"
 
 
-def _compose_renderer_matches(path: Path, dist: Path | None) -> bool:
-    """Detect interrupted migrations where the profile and web container disagree."""
+def _generated_compose(actual):
+    """Recognize a prior generated template without following paths from the file."""
+    services = actual["services"]
+    web = services["sciauto-web"]
+    roles = ["workbench", *(role for role in _ROLE_ENDPOINTS if "sciauto-" + ROLE_IMAGE_SUFFIX[role] in services)]
+    version = web["image"].split(":", 1)[1]
+    port = int(web["command"][3].split(":-", 1)[1].rstrip("}"))
+    reference = generate_local_compose(roles, version=version, port=port)
+    # Optional mounts may already be gone on disk. Only ignore SCIAuto's own bind targets.
+    for key, target in (("SCIAUTO_DIST_DIR", _RENDERER_MOUNT), ("SCIAUTO_HOST_PAIR", "/run/sciauto-host-pair")):
+        if web["environment"].get(key) == target:
+            del web["environment"][key]
+        web["volumes"] = [v for v in web["volumes"] if not v.endswith(f":{target}:ro")]
+    return actual == reference
+
+
+def _compose_matches(path, expected, profile):
+    if not path.is_file():
+        return False
+    content = path.read_bytes()
     try:
-        web = json.loads(path.read_bytes())["services"]["sciauto-web"]
-        env, volumes = web["environment"], web["volumes"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-    if not isinstance(env, dict) or not isinstance(volumes, list):
-        return False
-    mounts = [v for v in volumes if isinstance(v, str) and f":{_RENDERER_MOUNT}" in v]
-    if dist is None:
-        return "SCIAUTO_DIST_DIR" not in env and not mounts
-    return env.get("SCIAUTO_DIST_DIR") == _RENDERER_MOUNT and mounts == [_renderer_volume(dist)]
+        actual = json.loads(content)
+        if actual == expected:
+            return True
+        if profile.get("composeSHA256") == hashlib.sha256(content).hexdigest() or _generated_compose(actual):
+            return False
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        pass
+    raise RuntimeError(f"Compose 文件包含自定义内容或已损坏，已保留原件。请先检查并备份 {path}")
 
 
 def generate_local_compose(
@@ -304,7 +320,9 @@ def default_state_dir() -> Path:
     return xdg / "sciauto-desktop"
 
 
-def _desktop_data_dir(*, xdg_name: str) -> Path:
+def _desktop_data_dir(*, xdg_name: str, state_dir: Path | None = None) -> Path:
+    if sys.platform == "darwin" and state_dir is not None:
+        return state_dir
     if os.name == "nt":
         return Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "SCIAuto"
     if sys.platform == "darwin":
@@ -314,16 +332,13 @@ def _desktop_data_dir(*, xdg_name: str) -> Path:
 
 
 def default_venv_dir(state_dir: Path | None = None) -> Path:
-    if sys.platform == "darwin" and state_dir is not None:
-        return state_dir / "venv"
-    root = state_dir.parent if state_dir is not None else _desktop_data_dir(xdg_name="sciauto")
-    return root / "venv"
+    if state_dir is not None and sys.platform != "darwin":
+        return state_dir.parent / "venv"
+    return _desktop_data_dir(xdg_name="sciauto", state_dir=state_dir) / "venv"
 
 
 def default_projects_dir(state_dir: Path | None = None) -> Path:
-    if sys.platform == "darwin" and state_dir is not None:
-        return state_dir / "projects"
-    return _desktop_data_dir(xdg_name="SCIAuto") / "projects"
+    return _desktop_data_dir(xdg_name="SCIAuto", state_dir=state_dir) / "projects"
 
 
 def discover_python_interpreters() -> list[dict[str, str]]:
@@ -502,7 +517,29 @@ def _local_entry(path: Path):
     return info
 
 
-def _sync_package_files(purelib: Path, files: dict[Path, bytes]) -> None:
+def _restore_file(path, data, mode, *, written=None, identity=None):
+    current = _local_entry(path)
+    if identity is None:
+        # A retired module may have been reinstated by a subsequent installer.
+        if current is not None:
+            return
+    elif (current is None or not os.path.samestat(current, identity)
+          or not stat.S_ISREG(current.st_mode) or path.read_bytes() != written):
+        return
+    if data is None:
+        path.unlink()
+    else:
+        _write_if_changed(path, data)
+        path.chmod(mode)
+
+
+def _remove_new_directory(folder, identity):
+    current = _local_entry(folder)
+    if current and os.path.samestat(current, identity) and not any(folder.iterdir()):
+        folder.rmdir()
+
+
+def _sync_package_files(purelib: Path, files: dict[Path, bytes], undo: ExitStack) -> None:
     # Previous releases replaced these packages wholesale. Retire stale modules
     # and bytecode, but leave unrelated packages and unchanged files in place.
     roots = [purelib / name for name in ("sciauto", "workbench", "frontend", "docker", "release")]
@@ -518,48 +555,80 @@ def _sync_package_files(purelib: Path, files: dict[Path, bytes]) -> None:
                 _local_entry(folder / name)
             folders.append(folder)
             existing.update((folder / name).relative_to(purelib) for name in names)
-    _update_package_files(purelib, files)
+    _update_package_files(purelib, files, undo)
     for rel in existing.difference(files):
-        (purelib / rel).unlink(missing_ok=True)
+        path = purelib / rel
+        info = _local_entry(path)
+        if info:
+            backup = path.read_bytes()
+            path.unlink()
+            undo.callback(_restore_file, path, backup, stat.S_IMODE(info.st_mode))
     for folder in reversed(folders):
         if not any(folder.iterdir()):
             folder.rmdir()
+            undo.callback(folder.mkdir, exist_ok=True)
 
 
-def _write_if_changed(target: Path, content: bytes) -> None:
+def _write_if_changed(target: Path, content: bytes, *, undo=None) -> None:
     info = _local_entry(target)
     if info is None:
-        with target.open("xb") as output:
-            output.write(content)
+        with ExitStack() as partial:
+            with target.open("xb") as output:
+                partial.callback(target.unlink, missing_ok=True)
+                output.write(content)
+                identity = os.fstat(output.fileno())
+            partial.pop_all()
+        if undo is not None:
+            undo.callback(_restore_file, target, None, None, written=content, identity=identity)
         return
-    if info.st_size == len(content) and target.read_bytes() == content:
+    before = target.read_bytes()
+    if before == content:
         return
+    identity = _replace_content(target, content)
+    if undo is not None:
+        undo.callback(_restore_file, target, before, stat.S_IMODE(info.st_mode),
+                      written=content, identity=identity)
+
+
+def _replace_content(target, content):
     stream = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
     try:
         with stream:
             stream.write(content)
+            identity = os.fstat(stream.fileno())
         os.replace(stream.name, target)
+        return identity
     finally:
         Path(stream.name).unlink(missing_ok=True)
 
 
-def _update_package_files(purelib, files):
+def _update_package_files(purelib, files, undo):
     directories = {parent for rel in files for parent in rel.parents if parent.parts}
     for parent in sorted(directories, key=lambda p: len(p.parts)):
         folder = purelib / parent
         if not _local_entry(folder):
             folder.mkdir()
+            undo.callback(_remove_new_directory, folder, folder.stat())
     for rel, content in files.items():
-        _write_if_changed(purelib / rel, content)
+        _write_if_changed(purelib / rel, content, undo=undo)
 
 
-def _install_verified_pure_wheel_into_venv(venv_py: Path, wheel_path: Path, purelib: Path, scripts_dir: Path) -> None:
+def _install_verified_pure_wheel_into_venv(venv_py: Path, wheel_path: Path, purelib: Path, scripts_dir: Path,
+                                          *, rollback=None) -> None:
     """Offline install a SHA-256-verified pure-Python wheel into a verified, isolated venv."""
     purelib.mkdir(parents=True, exist_ok=True)
     scripts_dir.mkdir(parents=True, exist_ok=True)
 
-    _sync_package_files(purelib, _wheel_files(wheel_path))
+    # Hold only changed bytes until wrappers and the selected profile are published.
+    with ExitStack() as undo:
+        _sync_package_files(purelib, _wheel_files(wheel_path), undo)
+        _write_entry_points(venv_py, scripts_dir, undo)
+        pending = undo.pop_all()
+        if rollback is not None:
+            rollback.callback(pending.close)
 
+
+def _write_entry_points(venv_py, scripts_dir, undo):
     entry_points = {
         "sciauto-workbench": ("frontend.local_server", "main"),
         "sciauto-cli": ("workbench.bound_cli", "main"),
@@ -568,17 +637,78 @@ def _install_verified_pure_wheel_into_venv(venv_py: Path, wheel_path: Path, pure
     for cmd_name, (mod_name, fn_name) in entry_points.items():
         if os.name == "nt":
             wrapper = scripts_dir / f"{cmd_name}.cmd"
-            wrapper.write_text(
-                f'@echo off\r\n"{venv_py}" -B -c "from {mod_name} import {fn_name}; raise SystemExit({fn_name}())" %*\r\n',
-                encoding="utf-8",
-            )
+            script = f'@echo off\r\n"{venv_py}" -B -c "from {mod_name} import {fn_name}; raise SystemExit({fn_name}())" %*\r\n'
         else:
             wrapper = scripts_dir / cmd_name
-            wrapper.write_text(
-                f'#!/bin/sh\nexec "{venv_py}" -B -c "from {mod_name} import {fn_name}; raise SystemExit({fn_name}())" "$@"\n',
-                encoding="utf-8",
-            )
+            script = f'#!/bin/sh\nexec "{venv_py}" -B -c "from {mod_name} import {fn_name}; raise SystemExit({fn_name}())" "$@"\n'
+        _write_if_changed(wrapper, script.encode(), undo=undo)
+        if os.name != "nt":
             wrapper.chmod(0o755)
+
+
+def _saved_mode(profile: dict):
+    """Older profiles omitted mode. Only infer it from unambiguous runtime fields."""
+    if "mode" in profile:
+        return profile["mode"]
+    python = "venvPython" in profile or "basePython" in profile
+    docker = "roles" in profile or "imagesBuilt" in profile or "composeFile" in profile
+    if python != docker:
+        return "local-python" if python else "local-docker"
+    return None
+
+
+def _runtime_profile(path: Path, expected: str) -> dict:
+    profile = _profile_snapshot(path)
+    if not profile or _saved_mode(profile) != expected:
+        raise RuntimeError("本地运行模式已更改或尚未配置，请重新打开工作台。")
+    return profile
+
+
+def _profile_snapshot(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    profile = json.loads(path.read_bytes())
+    if not isinstance(profile, dict):
+        raise RuntimeError("本地配置格式无效，请检查并备份原配置。")
+    return profile
+
+
+def _configured_profile(prior, mode, manifest, port, projects, **runtime):
+    # Keep per-mode preferences without importing fields from a different runtime.
+    settings = prior.copy() if prior and _saved_mode(prior) == mode else {}
+    settings.update(schemaVersion=1, mode=mode, version=manifest["version"],
+                    applicationCommit=manifest["applicationCommit"], wheelSHA256=manifest["wheelSHA256"],
+                    port=int(port), projectsDir=str(projects), configuredAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    **runtime)
+    return settings
+
+
+def _check_python_owner(path, prior, rollback):
+    current = _profile_snapshot(path)
+    # A competing Python release may already own files shared by both wheels.
+    if current and _saved_mode(current) == "local-python" and current.get("wheelSHA256") != (prior or {}).get("wheelSHA256"):
+        rollback.pop_all()
+    _require_same_profile(current, prior)
+
+
+def _require_same_profile(current, previous):
+    if current != previous:
+        raise RuntimeError("启动期间配置已更改，请重新打开工作台。")
+
+
+def _guard_reconfiguration(state_dir: Path, mode: str, port: int) -> dict | None:
+    # Recheck after waiting for a concurrent launcher. Keep its stop target intact.
+    if _live_record(state_dir / "local-server.json"):
+        raise RuntimeError(_STOP_BEFORE_CHANGE)
+    previous = _profile_snapshot(state_dir / "setup-profile.json")
+    if previous is None or _saved_mode(previous) != "local-docker":
+        return previous
+    saved_port = int(previous.get("port") or 56543)
+    if mode != "local-docker" or saved_port != port:
+        ports = {saved_port, int(os.environ.get("SCIAUTO_WEB_PORT") or saved_port)}
+        if any(_is_port_reachable(value) for value in ports):
+            raise RuntimeError(_STOP_BEFORE_CHANGE)
+    return previous
 
 
 def provision_local_python_env(
@@ -589,10 +719,12 @@ def provision_local_python_env(
     base_python: Path | None = None,
     port: int = 56543,
     projects_dir: Path | None = None,
+    previous_profile: dict | None = None,
 ) -> dict:
     """Create/update an offline local Python venv from the bundled runtime wheel and save setup-profile.json."""
-    if _live_record(state_dir / "local-server.json"):
-        raise RuntimeError(_STOP_BEFORE_CHANGE)
+    prior = _guard_reconfiguration(state_dir, "local-python", port)
+    if previous_profile is not None:
+        _require_same_profile(prior, previous_profile)
     manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
     wheel_name = manifest["wheel"]
     wheel_path = runtime_dir / wheel_name
@@ -617,23 +749,17 @@ def provision_local_python_env(
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     venv_py = _venv_python_path(target_venv)
-    _install_verified_pure_wheel_into_venv(venv_py, wheel_path, purelib, scripts_dir)
-
-    profile = {
-        "schemaVersion": 1,
-        "mode": "local-python",
-        "version": manifest["version"],
-        "applicationCommit": manifest["applicationCommit"],
-        "basePython": str(chosen_py),
-        "managedVenv": venv_dir is None,
-        "venvDir": str(target_venv),
-        "venvPython": str(venv_py),
-        "wheelSHA256": actual_sha,
-        "port": int(port),
-        "projectsDir": str(target_projects),
-        "configuredAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
-    (state_dir / "setup-profile.json").write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    profile = _configured_profile(
+        prior, "local-python", manifest, port, target_projects, basePython=str(chosen_py),
+        managedVenv=venv_dir is None, venvDir=str(target_venv), venvPython=str(venv_py),
+    )
+    path = state_dir / "setup-profile.json"
+    data = (json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode()
+    with ExitStack() as rollback:
+        _install_verified_pure_wheel_into_venv(venv_py, wheel_path, purelib, scripts_dir, rollback=rollback)
+        _check_python_owner(path, prior, rollback)
+        _write_if_changed(path, data)
+        rollback.pop_all()
     return profile
 
 
@@ -649,6 +775,10 @@ def _role_input(manifest, role):
     if digest and (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
         raise ValueError(f"Invalid Docker input digest for {role}")
     return digest
+
+
+def _docker_client(docker_bin, docker_host):
+    return [docker_bin, "--host", docker_host] if docker_host else [docker_bin]
 
 
 def _docker_build_plan(base_cmd, roles, profile, manifest):
@@ -675,7 +805,7 @@ def _backup_tag(base_cmd, tag, candidate):
             return None
         result.check_returncode()
     backup = candidate + "-previous"
-    subprocess.run([*base_cmd, "image", "tag", result.stdout.strip(), backup], check=True)
+    subprocess.run([*base_cmd, "image", "tag", result.stdout.strip(), backup], stdout=sys.stderr, check=True)
     return backup
 
 
@@ -685,7 +815,7 @@ def _commit_docker_tags(base_cmd, staged, save):
     try:
         for tag, candidate in staged.items():
             backups[tag] = _backup_tag(base_cmd, tag, candidate)
-            subprocess.run([*base_cmd, "image", "tag", candidate, tag], check=True)
+            subprocess.run([*base_cmd, "image", "tag", candidate, tag], stdout=sys.stderr, check=True)
             changed.append(tag)
         save()
     except BaseException:
@@ -694,7 +824,7 @@ def _commit_docker_tags(base_cmd, staged, save):
             backup = backups[tag]
             action = ["tag", backup, tag] if backup else ["rm", tag]
             try:
-                subprocess.run([*base_cmd, "image", *action], check=True)
+                subprocess.run([*base_cmd, "image", *action], stdout=sys.stderr, check=True)
             except (OSError, subprocess.SubprocessError):
                 errors.append(backups.pop(tag) or tag)
         if errors:
@@ -728,7 +858,7 @@ def _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, pending, s
                 "--build-arg", f"SOURCE_COMMIT={manifest['applicationCommit']}",
                 "--build-arg", f"VERSION={manifest['version']}",
                 "-f", str(recipe), "-t", candidate, str(runtime_dir),
-            ], cwd=str(runtime_dir), check=True)
+            ], cwd=str(runtime_dir), stdout=sys.stderr, check=True)
             staged[tag] = candidate
             if _image_labels(base_cmd, candidate).partition("|")[2] != digest:
                 raise ValueError(f"Built Docker image verification failed for {role}")
@@ -738,17 +868,30 @@ def _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, pending, s
             subprocess.run([*base_cmd, "image", "rm", *staged.values()], capture_output=True)
 
 
-def _save_docker_config(compose_path, compose, profile_path, profile):
-    before = compose_path.read_bytes() if compose_path.is_file() else None
-    _write_if_changed(compose_path, (json.dumps(compose, ensure_ascii=False, indent=2) + "\n").encode())
-    try:
+def _save_docker_config(compose_path, compose, profile_path, profile, *, prior=None):
+    _require_same_profile(_profile_snapshot(profile_path), prior)
+    content = (json.dumps(compose, ensure_ascii=False, indent=2) + "\n").encode()
+    profile["composeSHA256"] = hashlib.sha256(content).hexdigest()
+    # Generating the file does not apply mounts to a running container.
+    profile["pendingCompose"] = True
+    with ExitStack() as undo:
+        _write_if_changed(compose_path, content, undo=undo)
+        _require_same_profile(_profile_snapshot(profile_path), prior)
         _write_if_changed(profile_path, (json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode())
-    except BaseException:
-        if before is None:
-            compose_path.unlink(missing_ok=True)
-        else:
-            _write_if_changed(compose_path, before)
-        raise
+        undo.pop_all()
+
+
+def _verified_docker_manifest(runtime_dir):
+    manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
+    wheel_path = runtime_dir / manifest["wheel"]
+    if not wheel_path.is_file() or sha256_file(wheel_path) != manifest["wheelSHA256"]:
+        raise ValueError("Bundled wheel verification failed before local Docker build")
+    return manifest
+
+
+def _docker_mounts(runtime_dir, state_dir, dist_dir=None):
+    dist = dist_dir if dist_dir is not None else ensure_local_renderer_dist()
+    return dist, ensure_host_pair_daemon(runtime_dir=runtime_dir, state_dir=state_dir)
 
 
 def provision_local_docker_env(
@@ -763,26 +906,17 @@ def provision_local_docker_env(
     docker_bin: str = "docker",
     docker_host: str | None = None,
     dist_dir: Path | None = None,
-    _pending: list[str] | None = None,
+    _upgrade: tuple[dict, list[str]] | None = None,
 ) -> dict:
     """Generate active local Compose config and optionally build selected local Docker role images on the user's host."""
-    manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
-    wheel_path = runtime_dir / manifest["wheel"]
-    if not wheel_path.is_file() or sha256_file(wheel_path) != manifest["wheelSHA256"]:
-        raise ValueError("Bundled wheel verification failed before local Docker build")
-
+    prior = _guard_reconfiguration(state_dir, "local-docker", port)
+    if _upgrade is not None:
+        _require_same_profile(prior, _upgrade[0])
+    manifest = _verified_docker_manifest(runtime_dir)
     norm_roles = normalize_roles(roles)
     mirror_args = resolve_mirror_args(mirror)
     version = manifest["version"]
-    commit = manifest["applicationCommit"]
-
-    resolved_dist = dist_dir
-    if resolved_dist is None and build_now:
-        resolved_dist = ensure_local_renderer_dist()
-
-    host_pair_dir: Path | None = None
-    if build_now:
-        host_pair_dir = ensure_host_pair_daemon(runtime_dir=runtime_dir, state_dir=state_dir)
+    resolved_dist, host_pair_dir = _docker_mounts(runtime_dir, state_dir, dist_dir) if build_now else (dist_dir, None)
 
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     compose_obj = generate_local_compose(
@@ -794,32 +928,21 @@ def provision_local_docker_env(
     )
     compose_path = state_dir / "compose.active.json"
     profile_path = state_dir / "setup-profile.json"
-    profile = {
-        "schemaVersion": 1,
-        "mode": "local-docker",
-        "version": version,
-        "applicationCommit": commit,
-        "wheelSHA256": manifest["wheelSHA256"],
-        "roles": norm_roles,
-        "mirror": (mirror or "official").strip().lower(),
-        "port": int(port),
-        "composeFile": str(compose_path),
-        "projectsDir": str((projects_dir or default_projects_dir(state_dir)).resolve()),
-        "imagesBuilt": bool(build_now),
-        "imageTags": {role: local_image_tag(role, version) for role in norm_roles},
-        "localDistDir": str(resolved_dist) if resolved_dist is not None else "",
-        "hostPairDir": str(host_pair_dir) if host_pair_dir is not None else "",
-        "configuredAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
+    profile = _configured_profile(
+        prior, "local-docker", manifest, port, (projects_dir or default_projects_dir(state_dir)).resolve(),
+        roles=norm_roles, mirror=(mirror or "official").strip().lower(), composeFile=str(compose_path),
+        imagesBuilt=bool(build_now), imageTags={role: local_image_tag(role, version) for role in norm_roles},
+        localDistDir=str(resolved_dist or ""), hostPairDir=str(host_pair_dir or ""),
+    )
+
     def save():
-        _save_docker_config(compose_path, compose_obj, profile_path, profile)
+        _compose_matches(compose_path, compose_obj, prior or {})
+        _save_docker_config(compose_path, compose_obj, profile_path, profile, prior=prior)
 
     if build_now:
-        base_cmd = [docker_bin, "--host", docker_host] if docker_host else [docker_bin]
-        if _pending is None:
-            prior = json.loads(profile_path.read_bytes()) if profile_path.is_file() else {}
-            _pending = _docker_build_plan(base_cmd, norm_roles, prior, manifest)
-        _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, _pending, save)
+        base_cmd = _docker_client(docker_bin, docker_host)
+        pending = _upgrade[1] if _upgrade is not None else _docker_build_plan(base_cmd, norm_roles, prior, manifest)
+        _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, pending, save)
     else:
         save()
     return profile
@@ -857,52 +980,46 @@ def ensure_local_docker_ready(
     """Rebuild changed or missing Docker roles and refresh the saved configuration."""
     manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
     profile_path = state_dir / "setup-profile.json"
-    profile = json.loads(profile_path.read_text("utf-8")) if profile_path.is_file() else {}
+    profile = _runtime_profile(profile_path, "local-docker")
+    if _live_record(state_dir / "local-server.json"):
+        raise RuntimeError(_STOP_BEFORE_CHANGE)
     roles = normalize_roles(profile.get("roles"))
-    version = str(manifest.get("version") or "1.0.0")
-
-    base_cmd = [docker_bin]
-    if docker_host:
-        base_cmd.extend(["--host", docker_host])
-
+    base_cmd = _docker_client(docker_bin, docker_host)
     pending = _docker_build_plan(base_cmd, roles, profile, manifest)
     report = {"rebuilt": bool(pending), "rebuiltRoles": pending,
               "reusedRoles": [role for role in roles if role not in pending]}
     compose_path = state_dir / "compose.active.json"
-    latest_dist = ensure_local_renderer_dist()
     if pending or not compose_path.is_file() or docker_profile_needs_rebuild(profile, manifest):
         updated = provision_local_docker_env(
-            runtime_dir=runtime_dir,
-            state_dir=state_dir,
-            roles=roles,
-            mirror=str(profile.get("mirror") or "official"),
-            port=int(profile.get("port") or 56543),
-            projects_dir=Path(profile["projectsDir"]) if profile.get("projectsDir") else None,
-            build_now=True,
-            docker_bin=docker_bin,
-            docker_host=docker_host,
-            dist_dir=latest_dist,
-            _pending=pending,
+            runtime_dir=runtime_dir, state_dir=state_dir, roles=roles,
+            docker_bin=docker_bin, docker_host=docker_host, _upgrade=(profile, pending),
+            **_docker_preferences(profile),
         )
         return {**report, "profile": updated}
-    latest_pair = ensure_host_pair_daemon(runtime_dir=runtime_dir, state_dir=state_dir)
-    desired_dist_str = str(latest_dist) if latest_dist is not None else ""
-    desired_pair_str = str(latest_pair) if latest_pair is not None else ""
-    if (str(profile.get("localDistDir") or "") != desired_dist_str
-            or str(profile.get("hostPairDir") or "") != desired_pair_str
-            or not _compose_renderer_matches(compose_path, latest_dist)):
-        compose_obj = generate_local_compose(
-            roles,
-            version=version,
-            port=int(profile.get("port") or 56543),
-            dist_dir=latest_dist,
-            host_pair_dir=latest_pair,
-        )
-        compose_path.write_text(json.dumps(compose_obj, ensure_ascii=False, indent=2) + "\n", "utf-8")
-        profile = {**profile, "localDistDir": desired_dist_str, "hostPairDir": desired_pair_str}
-        profile_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", "utf-8")
-        return {**report, "composeUpdated": True, "profile": profile}
-    return {**report, "profile": profile}
+    mounts = _refresh_docker_mounts(runtime_dir, state_dir, profile, manifest)
+    return {**report, **mounts}
+
+
+def _docker_preferences(profile):
+    return dict(mirror=str(profile.get("mirror") or "official"), port=int(profile.get("port") or 56543),
+                projects_dir=Path(profile["projectsDir"]) if profile.get("projectsDir") else None)
+
+
+def _refresh_docker_mounts(runtime_dir, state_dir, profile, manifest):
+    compose_path = state_dir / "compose.active.json"
+    latest_dist, latest_pair = _docker_mounts(runtime_dir, state_dir)
+    mounts = dict(localDistDir=str(latest_dist or ""), hostPairDir=str(latest_pair or ""))
+    unchanged = all(str(profile.get(name) or "") == target for name, target in mounts.items())
+    compose = generate_local_compose(
+        normalize_roles(profile.get("roles")), version=str(manifest.get("version") or "1.0.0"),
+        port=int(profile.get("port") or 56543), dist_dir=latest_dist, host_pair_dir=latest_pair,
+    )
+    _require_same_profile(_profile_snapshot(state_dir / "setup-profile.json"), profile)
+    if _compose_matches(compose_path, compose, profile) and unchanged:
+        return {"profile": profile}
+    updated = {**profile, **mounts}
+    _save_docker_config(compose_path, compose, state_dir / "setup-profile.json", updated, prior=profile)
+    return {"composeUpdated": True, "profile": updated}
 
 
 _STOP_BEFORE_CHANGE = "本机工作台仍在运行。请等待任务完成，在托盘选择「停止服务并退出」，再打开新版本或更改配置。"
@@ -1014,9 +1131,7 @@ def _refresh_desktop_revision(runtime_dir, profile_path, profile, manifest):
         return
     if sha256_file(runtime_dir / manifest["wheel"]) != profile["wheelSHA256"]:
         raise ValueError("内置组件校验失败，已保留原配置。请重新运行安装包。")
-    current = json.loads(profile_path.read_text("utf-8"))
-    if current != profile:
-        raise RuntimeError("启动期间配置已更改，请重新打开工作台。")
+    _require_same_profile(_profile_snapshot(profile_path), profile)
     updated = dict(profile, **update)
     _write_if_changed(profile_path, (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode())
     profile.update(update)
@@ -1038,6 +1153,11 @@ def _profile_matches(profile: dict, manifest: dict, python: Path) -> bool:
             and Path(profile.get("venvPython", "")).is_file())
 
 
+def _profile_base_python(runtime_dir, profile, custom):
+    bundled = None if custom else _bundled_mac_python(runtime_dir)
+    return bundled or Path(profile.get("basePython") or "")
+
+
 def _python_profile(runtime_dir: Path, state_dir: Path, running: dict | None) -> dict:
     path = state_dir / "setup-profile.json"
     if not path.is_file():
@@ -1045,18 +1165,17 @@ def _python_profile(runtime_dir: Path, state_dir: Path, running: dict | None) ->
             raise RuntimeError(_STOP_BEFORE_CHANGE)
         return provision_local_python_env(runtime_dir=runtime_dir, state_dir=state_dir)
 
-    profile = json.loads(path.read_bytes())
+    profile = _runtime_profile(path, "local-python")
     manifest = json.loads((runtime_dir / "components.json").read_bytes())
     custom = _custom_venv(profile, state_dir)
-    bundled = None if custom else _bundled_mac_python(runtime_dir)
-    python = bundled or Path(profile.get("basePython") or "")
+    python = _profile_base_python(runtime_dir, profile, custom)
     if _profile_matches(profile, manifest, python):
         _refresh_desktop_revision(runtime_dir, path, profile, manifest)
         return profile
     if running:
         raise RuntimeError(_STOP_BEFORE_CHANGE)
     return provision_local_python_env(
-        runtime_dir=runtime_dir, state_dir=state_dir, venv_dir=custom,
+        runtime_dir=runtime_dir, state_dir=state_dir, venv_dir=custom, previous_profile=profile,
         base_python=python if python.is_file() else None,
         port=int(profile.get("port", 56543)),
         projects_dir=Path(profile["projectsDir"]) if profile.get("projectsDir") else None,
@@ -1065,18 +1184,21 @@ def _python_profile(runtime_dir: Path, state_dir: Path, running: dict | None) ->
 
 @contextmanager
 def _local_service_lock(state_dir: Path):
-    """Serialize Windows launcher operations, including stops from a second process."""
-    if os.name != "nt":
-        yield
-        return
-    import msvcrt
-    state_dir.mkdir(parents=True, exist_ok=True)
+    """Serialize launcher and configuration operations for one desktop state directory."""
+    if os.name == "nt":
+        import msvcrt
+    else:
+        import fcntl
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state_dir / "local-server.lock").open("a+b") as handle:
         handle.seek(0)
         deadline = time.monotonic() + 45
         while True:
             try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                if os.name == "nt":
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError:
                 if time.monotonic() >= deadline:
@@ -1414,11 +1536,70 @@ def stop_host_pair_daemon(state_dir: Path | None = None) -> None:
 
 
 def stop_local_python_workbench(state_dir: Path, *, only_if_inactive=False) -> None:
-    if not only_if_inactive and (state_dir / "local-server.json").is_file():
-        # Invalidate interrupted-batch permissions before stopping the process tree.
-        (state_dir / "program-stop").write_bytes(os.urandom(32))
+    if not only_if_inactive and state_dir.is_dir():
+        # A crash may have removed the PID file but left unconsumed recovery grants.
+        marker = state_dir / "program-stop"
+        _local_entry(marker)
+        _replace_content(marker, os.urandom(32))
     _stop_recorded_process(state_dir / "local-server.json", only_if_inactive=only_if_inactive)
     (state_dir / "browser-url").unlink(missing_ok=True)
+
+
+def _validate_apply_target(args):
+    if not (args.docker_host or "").startswith("unix:///"):
+        raise ValueError("SCIAuto 需要本机 Docker 引擎。")
+    if not hasattr(os,"getuid") or args.apply_project != f"sciauto-desktop-{os.getuid()}":
+        raise ValueError("Docker 工程与当前用户不匹配。")
+
+
+def _apply_docker(args, state_dir, profile):
+    """Caller holds the service lock through ensure, Compose and acknowledgement."""
+    port = str(os.environ.get("SCIAUTO_WEB_PORT") or profile.get("port",56543))
+    if not (port.isascii() and port.isdecimal() and not port.startswith("0") and 1024 <= int(port) <= 65535):
+        raise ValueError("工作台端口无效。")
+    path = state_dir / "setup-profile.json"
+    compose = state_dir / "compose.active.json"
+    _require_same_profile(_profile_snapshot(path), profile)
+    digest = sha256_file(compose)
+    command = [*_docker_client(args.docker_bin,args.docker_host), "compose", "--env-file", "/dev/null",
+               "-f", str(compose), "-p", args.apply_project, "up", "-d", "--no-build", "--pull", "never"]
+    subprocess.run(command, env=dict(os.environ,SCIAUTO_WEB_PORT=port), stdout=sys.stderr, check=True)
+    if _runtime_profile(path,"local-docker") != profile or sha256_file(compose) != digest:
+        raise RuntimeError("启动期间配置发生变化，请重新打开工作台。")
+    if "pendingCompose" in profile:
+        saved = dict(profile)
+        saved.pop("pendingCompose")
+        _write_if_changed(path, (json.dumps(saved, ensure_ascii=False, indent=2) + "\n").encode())
+    return int(port)
+
+
+def _configure_runtime(args, state_dir: Path):
+    """Caller owns the service lock throughout selection, build and publication."""
+    common = dict(runtime_dir=args.runtime.resolve(), state_dir=state_dir)
+    docker = dict(docker_bin=args.docker_bin, docker_host=args.docker_host)
+    if args.cmd == "ensure-docker":
+        if args.apply_project is not None:
+            _validate_apply_target(args)
+        result = ensure_local_docker_ready(**common, **docker)
+        if args.apply_project is not None:
+            return _apply_docker(args, state_dir, result["profile"])
+        return result
+    common.update(port=args.port, projects_dir=args.projects_dir)
+    if args.mode == "local-python":
+        return provision_local_python_env(**common, venv_dir=args.venv_dir, base_python=args.python)
+    return provision_local_docker_env(**common, **docker, roles=args.roles, mirror=args.mirror,
+                                      build_now=not args.defer_build)
+
+
+def _launch_profile(state_dir: Path) -> str:
+    """Return just the routing fields. Use the same legacy inference as the runtime."""
+    profile = json.loads((state_dir / "setup-profile.json").read_bytes())
+    mode = _saved_mode(profile) if isinstance(profile, dict) else None
+    if mode not in ("local-python", "local-docker"):
+        raise ValueError("无法识别本地运行模式。")
+    port = str(profile.get("port", 56543))
+    # Keep stop available even if the user needs to repair a bad port.
+    return f"{mode}:{port if port.isascii() and port.isdecimal() else 'invalid'}"
 
 
 def _cli() -> int:
@@ -1427,6 +1608,9 @@ def _cli() -> int:
 
     p_disc = sub.add_parser("discover-python")
     p_disc.set_defaults(func=lambda _a: print(json.dumps(discover_python_interpreters(), ensure_ascii=False)))
+
+    p_launch = sub.add_parser("launch-profile")
+    p_launch.add_argument("--state", type=Path, required=True)
 
     p_cfg = sub.add_parser("configure")
     p_cfg.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, required=True)
@@ -1460,6 +1644,7 @@ def _cli() -> int:
     p_ens_dk.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
     p_ens_dk.add_argument("--docker-bin", default="docker")
     p_ens_dk.add_argument("--docker-host", default=None)
+    p_ens_dk.add_argument("--apply-project", help="Apply the local POSIX deployment and report its port")
 
     p_ens_rd = sub.add_parser("ensure-renderer")
     p_ens_rd.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, default=None)
@@ -1482,6 +1667,9 @@ def _cli() -> int:
     if args.cmd == "run-host-pair-daemon":
         return run_host_pair_daemon_loop(args.pair_dir.resolve())
     state_dir = (args.state or default_state_dir()).resolve()
+    if args.cmd == "launch-profile":
+        print(_launch_profile(state_dir))
+        return 0
     if args.cmd == "ensure-host-pair":
         pair_p = ensure_host_pair_daemon(
             runtime_dir=args.runtime.resolve() if args.runtime else None,
@@ -1514,37 +1702,9 @@ def _cli() -> int:
             )
         )
         return 0
-    if args.cmd == "ensure-docker":
-        res = ensure_local_docker_ready(
-            runtime_dir=args.runtime.resolve(),
-            state_dir=state_dir,
-            docker_bin=args.docker_bin,
-            docker_host=args.docker_host,
-        )
-        print(json.dumps(res, ensure_ascii=False))
-        return 0
-    if args.cmd == "configure":
-        if args.mode == "local-python":
-            res = provision_local_python_env(
-                runtime_dir=args.runtime.resolve(),
-                state_dir=state_dir,
-                venv_dir=args.venv_dir,
-                base_python=args.python,
-                port=args.port,
-                projects_dir=args.projects_dir,
-            )
-        else:
-            res = provision_local_docker_env(
-                runtime_dir=args.runtime.resolve(),
-                state_dir=state_dir,
-                roles=args.roles,
-                mirror=args.mirror,
-                port=args.port,
-                projects_dir=args.projects_dir,
-                build_now=not args.defer_build,
-                docker_bin=args.docker_bin,
-                docker_host=args.docker_host,
-            )
+    if args.cmd in ("configure", "ensure-docker"):
+        with _local_service_lock(state_dir):
+            res = _configure_runtime(args, state_dir)
         print(json.dumps(res, ensure_ascii=False))
         return 0
     if args.cmd in ("start-python", "recover-python", "stop-python"):

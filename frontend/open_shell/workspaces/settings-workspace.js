@@ -571,6 +571,8 @@ export function CapabilitiesAndSettingsWorkspace({
                         "li",
                         { key: `r-${r.round}`, className: "flex flex-wrap items-center justify-between gap-2 rounded border bg-background/60 px-2 py-1 font-mono text-[10px]" },
                         h("span", null, `R${r.round}`),
+                        r.model && h("span", { className: "break-all", title: "会话选择与本轮执行型号" },
+                          r.requestedModel && r.requestedModel !== r.model ? r.requestedModel + " → " + r.model : r.model),
                         h(
                           "span",
                           { className: "tabular-nums text-muted-foreground" },

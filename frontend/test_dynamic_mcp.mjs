@@ -33,6 +33,23 @@ function fixture(t) {
     load:()=>click("加载工具 Schema"),call:()=>click("调用所选 MCP 工具")};
 }
 
+test("tool errors keep their details in both receipt formats and empty successes stay unverified", async t=>{
+  const v=fixture(t);
+  await v.load();
+  for(const ok of [true,false]){
+    v.api.call=()=>({ok,tool:"summary",result:{tool:"summary",isError:true,content:[{type:"text",text:"missing column"}]}});
+    await v.call();
+    assert.match(v.output(),/工具执行失败/);
+    assert.match(v.output(),/missing column/);
+  }
+  v.api.call=()=>({ok:true,tool:"summary",result:{tool:"summary",isError:false,content:[]}});
+  await v.call();
+  assert.match(v.output(),/回执/);
+  v.api.call=()=>({ok:true,tool:"summary",result:{tool:"summary",isError:false,content:[],structuredContent:{rows:0}}});
+  await v.call();
+  assert.match(v.output(),/"rows": 0/);
+});
+
 test("a pending discovery or invocation cannot be submitted twice, including callbacks from the same tick",async t=>{
   const v=fixture(t);
   assert.equal(v.calls.length,0);

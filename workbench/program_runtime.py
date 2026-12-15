@@ -5,6 +5,45 @@ import inspect
 from .program_records import _sci_counts, _sci_header, _sci_unpack
 
 
+def _sci_protect_copy(origin):
+    """Catch ordinary accidental I/O in trusted local scripts. Not a security sandbox."""
+    import os
+    import sys
+    from pathlib import Path
+
+    work = Path.cwd().resolve()
+    original = Path(origin).resolve()
+    writes = os.O_CREAT | os.O_RDWR | os.O_WRONLY | os.O_TRUNC | os.O_APPEND
+
+    def check(path, writing):
+        if isinstance(path, int):
+            return
+        resolved = Path(os.fsdecode(path)).resolve()
+        if resolved.is_relative_to(original) or (writing and not resolved.is_relative_to(work)):
+            raise PermissionError("重算只允许在本次临时目录内写入，不能访问原工程。")
+
+    def audit(event, args):
+        if event == "open":
+            check(args[0], args[2] & writes)
+        elif event in ("os.remove", "os.rmdir", "os.mkdir", "os.truncate", "os.chmod",
+                       "os.utime", "os.chown", "os.chdir"):
+            check(args[0], True)
+        elif event == "os.rename":
+            check(args[0], True)
+            check(args[1], True)
+        elif event in ("os.link", "os.symlink", "os.exec", "os.spawn", "os.posix_spawn", "os.system",
+                       "subprocess.Popen", "socket.connect", "socket.bind", "socket.getaddrinfo"):
+            raise PermissionError("本机副本重算不可创建链接、启动外部程序或请求网络。")
+
+    sys.addaudithook(audit)
+
+
+def guarded_copy(code, origin):
+    # Execute separately to preserve __future__ imports in instrumented user scripts.
+    return (inspect.getsource(_sci_protect_copy) + "\n_sci_protect_copy(" + repr(str(origin)) +
+            ")\nexec(compile(" + repr(code) + ", '<recompute>', 'exec'))\n")
+
+
 def _sci_io(filename, limit):
     import os
     from pathlib import Path

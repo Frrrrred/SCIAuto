@@ -94,7 +94,7 @@ def select_admitted_failover_models(primary_model_id: str, catalogue: Any) -> li
     """Return ordered fallback model IDs strictly from the admitted non-paid CCSwitch catalogue."""
     if catalogue is None or not getattr(catalogue, "items", None):
         return []
-    from workbench import models as _models
+    from sciauto import route_policy
 
     candidates: list[str] = []
     for item in catalogue.items:
@@ -104,7 +104,7 @@ def select_admitted_failover_models(primary_model_id: str, catalogue: Any) -> li
             continue
         if not mid.startswith(("agy-claude--", "agy-gemini--", "codex-oauth--")):
             continue
-        if _models.is_paid_relay_model(mid, label):
+        if route_policy.paid(mid, label, allow_ccswitch_managed=False):
             continue
         candidates.append(mid)
     return candidates

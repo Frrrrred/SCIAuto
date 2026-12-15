@@ -147,6 +147,25 @@ class InterpreterSelection(TestCase):
                 self.configure(self.first, target)
         self.install.assert_not_called()
 
+    def test_wheel_upgrade_preserves_local_python_preferences(self):
+        existing = self.configure(self.first)
+        existing.update(wheelSHA256="previous", custom={"theme":"dark"})
+        self.profile.write_text(json.dumps(existing), "utf8")
+        updated = setup._python_profile(self.root, self.state, None)
+        self.assertEqual(updated["custom"],existing["custom"])
+        self.assertEqual(json.loads(self.profile.read_bytes()),updated)
+        self.assertNotEqual(updated["wheelSHA256"],"previous")
+
+    def test_concurrent_configuration_change_is_not_overwritten(self):
+        existing = self.configure(self.first)
+        existing.update(wheelSHA256="previous")
+        self.profile.write_text(json.dumps(existing),"utf8")
+        edited = dict(existing,port=57400)
+        self.install.side_effect = lambda *args,**kwargs: self.profile.write_text(json.dumps(edited),"utf8")
+        with self.assertRaisesRegex(RuntimeError,"配置已更改"):
+            setup._python_profile(self.root,self.state,None)
+        self.assertEqual(json.loads(self.profile.read_bytes()),edited)
+
     def test_old_default_profile_with_missing_executable_can_repair_beside_it(self):
         legacy = self.configure(self.first)
         legacy.pop("managedVenv", None)

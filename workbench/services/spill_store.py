@@ -55,6 +55,36 @@ def read_spill_bytes(workspace_path: str | Path, rel_posix: str) -> bytes:
     return target.read_bytes()
 
 
+def _runtime_metadata(runtime, transport):
+    from workbench.tools_pkg.execution_receipt import environment_summary
+    facts = environment_summary(runtime, transport)
+    text_fields = ("language", "callId", "image") if transport == "staged_docker" else ("language", "callId")
+    for key in text_fields:
+        value = runtime.get(key)
+        if isinstance(value, str) and 0 < len(value) <= 320 and value.isprintable():
+            facts[key] = value
+    hashes = ("inputSha256", "launcherPathSha256") if transport == "host" else ("inputSha256",)
+    for key in hashes:
+        value = runtime.get(key)
+        if isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value):
+            facts[key] = value
+    elapsed = runtime.get("elapsedMs")
+    if type(elapsed) is int and 0 <= elapsed < 2**53:
+        facts["elapsedMs"] = elapsed
+    return facts
+
+
+def _compute_metadata(data):
+    """Keep the fixed-size receipt in conversation history, including stderr-only failures."""
+    runtime = data.get("runtime")
+    if not isinstance(runtime, dict) or data.get("transport") not in ("host", "staged_docker", "project_rpc"):
+        return {}
+    meta = {key: data[key] for key in ("transport", "executor", "exitCode", "effectUnknown", "effectState")
+            if isinstance(data.get(key), (bool, int, str)) and len(str(data[key])) <= 40}
+    meta["runtime"] = _runtime_metadata(runtime, data["transport"])
+    return meta
+
+
 def maybe_spill_tool_output(
     workspace_path: str | Path | None,
     *,
@@ -85,6 +115,7 @@ def maybe_spill_tool_output(
                         primary_body = parsed[body_key]
                         extra_meta = {k: v for k, v in parsed.items() if k != body_key and isinstance(v, (bool, int, float, str))}
                         break
+                extra_meta.update(_compute_metadata(parsed))
         except ValueError:
             pass
 

@@ -542,6 +542,10 @@ def _infer_called_tool_name(args):
 
 def execute_mcp_tool(ctx, second_arg, third_arg=None):
     from workbench.tool_permissions import ToolDenied
+    try:
+        from local_mcp import checked_tool_result
+    except ImportError:
+        from frontend.local_mcp import checked_tool_result
 
     if third_arg is None:
         args = second_arg if isinstance(second_arg, dict) else {}
@@ -609,6 +613,7 @@ def execute_mcp_tool(ctx, second_arg, third_arg=None):
             reply = session.exchange("tools/call", {"name": matched_raw_name, "arguments": call_args})
             base_guard()
             if bound: bound.resolve()
+            reply = checked_tool_result(matched_raw_name, reply)
             settled=True
         finally:
             if from_runtime:
@@ -616,20 +621,16 @@ def execute_mcp_tool(ctx, second_arg, third_arg=None):
                     _GENERATIONS[from_runtime]["calls"].append(dict(callId=call_id,tool=matched_raw_name,elapsedNs=time_ns()-started,
                         status=("failed" if reply.get("isError") else "complete") if settled else "unknown"))
 
-    is_err = bool(reply.get("isError")) if isinstance(reply, dict) else False
-    content = reply.get("content") if isinstance(reply, dict) else []
-    texts = []
-    if isinstance(content, list):
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                texts.append(str(block.get("text") or ""))
+    is_err = reply["isError"]
+    content = reply["content"]
+    texts = [block["text"] for block in content if block["type"] == "text"]
     return {
         "ok": not is_err,
         "server": server_name,
         "tool": matched_raw_name,"generation":from_runtime or getattr(bound,"version",None),"callId":call_id,
         "content": content,
         "text": "\n".join(texts).strip(),
-        "structuredContent": reply.get("structuredContent") if isinstance(reply, dict) else None,
+        "structuredContent": reply["structuredContent"],
     }
 
 

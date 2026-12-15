@@ -1,5 +1,6 @@
 """A crash permit is single-use and bound to a reviewed, live calculation."""
 from pathlib import Path
+import json
 import os
 import signal
 import shutil
@@ -11,7 +12,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from local_backend import Library
-from workbench import dag_executor as dag, execution_policy
+from workbench import dag_executor as dag, execution_policy, program_checkpoint
 
 CODE = """import random, time
 random.seed(19)
@@ -76,6 +77,10 @@ class InterruptedProgram(TestCase):
                     args=dict(code=R_CODE if self.is_r else CODE,checkpoint_id="study"))
         if not self.is_r:
             node["args"]["use_docker"] = False
+            if self._testMethodName == "test_interrupted_desktop_reopens_only_the_approved_node_once":
+                # Deliberately allow a first permit to appear before the batch we want to interrupt.
+                node["args"]["code"] = CODE.replace("if index == 3:", "if index == 2: time.sleep(.75)\n    if index == 3:")
+        self.args = dict(node["args"],checkpoint_inputs=["seed.txt"])
         follow = dict(id="next",after=["mc"],tool="sciauto_read_file",args={"path":"seed.txt"})
         self.rpc("workflow-create", nodes=[node,follow])
 
@@ -93,6 +98,65 @@ class InterruptedProgram(TestCase):
         self.assertEqual(node["retries"],0)
         self.assertIs(node["canRecoverInterrupted"],True)
 
+    def test_explicit_stop_invalidates_open_confirmation_and_fresh_review_is_usable(self):
+        from sciauto.contracts import DomainError
+        from workbench import agent_tools
+        self.enterContext(patch.dict(os.environ,SCIAUTO_BROWSER_URL_FILE=str(self.home/"browser-url")))
+        rev = self.rpc("workflow-topology")["workflowRevision"]
+        review = self.rpc(workflowRevision=rev)["programReview"]
+        approval = dict(reviewId=review["reviewId"],workflowRevision=rev,nodes=["mc"])
+        (self.home/"program-stop").write_bytes(os.urandom(32))
+        with patch.object(agent_tools,"execute_tool",side_effect=AssertionError("unexpected dispatch")) as run:
+            with self.assertRaises(DomainError):
+                self.rpc(workflowRevision=rev,programApproval=approval)
+            run.assert_not_called()
+        self.assertFalse((self.root/".sciauto-progress").exists())
+        self.assertEqual(self.rpc("workflow-topology")["workflowRevision"],rev)
+        approval["reviewId"] = self.rpc(workflowRevision=rev)["programReview"]["reviewId"]
+        self.rpc(workflowRevision=rev,programApproval=approval)
+        self.assertEqual(dag.load_workflow_state(self.root,"series")["done"],["mc"])
+
+    def test_stop_before_dispatch_creates_no_new_attempt(self):
+        self.enterContext(patch.dict(os.environ,SCIAUTO_BROWSER_URL_FILE=str(self.home/"browser-url")))
+        proceed = dag._dispatch_wave
+        def stop(*args, **kwargs):
+            (self.home/"program-stop").write_bytes(os.urandom(32))
+            return proceed(*args, **kwargs)
+
+        with patch.object(dag,"_dispatch_wave",stop), patch.object(
+                dag.dag_receipts,"claim",wraps=dag.dag_receipts.claim) as claim:
+            dispatch(self.base,self.pid,self.chat,False)
+            claim.assert_not_called()
+        self.assertNotIn("mc",dag.load_workflow_state(self.root,"series")["done"])
+
+    def test_stop_after_claim_revokes_even_a_single_reviewed_attempt(self):
+        from workbench import agent_tools
+        self.enterContext(patch.dict(os.environ,SCIAUTO_BROWSER_URL_FILE=str(self.home/"browser-url")))
+        invoke = dag._execute_claim
+        def stop(*args, **kwargs):
+            (self.home/"program-stop").write_bytes(os.urandom(32))
+            return invoke(*args, **kwargs)
+
+        with patch.object(dag,"_execute_claim",stop), patch.object(
+                agent_tools,"_run_guarded_process",return_value=(0,"unexpected","")) as run:
+            dispatch(self.base,self.pid,self.chat,False)
+            self.assertEqual(run.call_count,0)
+        self.assertNotIn("mc",dag.load_workflow_state(self.root,"series")["done"])
+        self.assertFalse((self.root/".sciauto-progress").exists())
+
+    def witnessed_second_batch(self):
+        # A ticket for the previous slot can still exist while the next batch is being written.
+        for ticket in execution_policy.control_directory(self.root).glob("resume-*.json"):
+            try:
+                record = json.loads(ticket.read_bytes())
+                language = "r" if self.is_r else "python"
+                program = program_checkpoint._program(self.root, language, self.args, polling=True)
+                slot = program.snapshot(bind_state=True)
+                return slot and slot["completed"] == 2 and slot["_state_hash"].hex() == record["digest"]
+            except (FileNotFoundError, PermissionError):
+                continue
+        return False
+
     def interrupt(self, *, stop=False):
         if os.name != "nt" and not self.is_r:
             self.skipTest("Windows Job stops the interpreter together with the desktop")
@@ -102,11 +166,12 @@ class InterruptedProgram(TestCase):
         try:
             end = time.monotonic()+22
             while time.monotonic()<end and child.poll() is None:
-                if list(execution_policy.control_directory(self.root).glob("resume-*.json")):
+                if self.witnessed_second_batch():
                     break
                 time.sleep(.05)
+            else:
+                self.fail("No matching live permit for batch 2")
             self.assertIsNone(child.poll())
-            self.assertTrue(list(execution_policy.control_directory(self.root).glob("resume-*.json")))
             if self.is_r:
                 if stop:
                     child.terminate()
@@ -157,6 +222,92 @@ class InterruptedProgram(TestCase):
         self.assertEqual(self.reopen()["restored"],[])
         self.assertFalse(list(execution_policy.control_directory(self.root).glob("resume-*.json")))
 
+    def test_desktop_job_exit_race_leaves_the_grant_intact_until_worker_has_stopped(self):
+        from workbench import identity
+        self.interrupt()
+        ticket, = execution_policy.control_directory(self.root).glob("resume-*.json")
+        worker = json.loads(ticket.read_bytes())["worker"]
+        # Simulate Windows still tearing down the previous interpreter when its
+        # coordinator has already exited. All other identities use real checks.
+        token = object()
+        opening, birth = identity._open_process, identity.process_birth
+        waiting, closing = identity._wait_single, identity.close_handle
+        delay = 1000
+
+        def wait(handle, ms):
+            if handle is token:
+                return 0 if ms >= delay else 258  # WAIT_OBJECT_0 or WAIT_TIMEOUT
+            return waiting(handle,ms)
+
+        with (
+            patch.object(identity,"_open_process",side_effect=lambda flags,inherit,pid:
+                         token if pid==worker["pid"] else opening(flags,inherit,pid)),
+            patch.object(identity,"process_birth",side_effect=lambda h:worker["birth"] if h is token else birth(h)),
+            patch.object(identity,"close_handle",side_effect=lambda h:True if h is token else closing(h)),
+            patch.object(identity,"_wait_single",side_effect=wait),
+        ):
+            self.assertEqual(self.reopen(),dict(state="active",restored=[]))
+            self.assertTrue(ticket.is_file())
+            delay = 40
+            self.assertEqual(self.reopen()["restored"],["mc"])
+        self.assertFalse(ticket.exists())
+        self.assertEqual(self.reopen()["restored"],[])
+        self.assertEqual(dag.load_workflow_state(self.root,"series")["done"],["mc"])
+
+    def test_launcher_changed_at_dispatch_never_runs_the_redeemed_checkpoint(self):
+        from workbench import agent_tools, runtime_paths
+        self.interrupt()
+        alternate = self.home/"alternate-python.exe"
+        alternate.touch()
+        original = runtime_paths.execution_python
+        changed = False
+
+        def switch(root):
+            nonlocal changed
+            changed = True
+            return {}
+
+        with (
+            patch.object(agent_tools,"_snapshot_svgs",side_effect=switch),
+            patch.object(runtime_paths,"execution_python",side_effect=lambda: str(alternate) if changed else original()),
+            patch.object(agent_tools,"_run_guarded_process",return_value=(0,"unexpected","")) as runner,
+        ):
+            result = self.reopen()
+            self.assertTrue(changed)
+            runner.assert_not_called()
+            self.assertEqual(result["restored"],[])
+        self.assertEqual(self.reopen()["restored"],[])
+        self.assertNotIn("mc",dag.load_workflow_state(self.root,"series")["done"])
+
+    def test_stop_after_redemption_cannot_start_a_new_interpreter(self):
+        from workbench import agent_tools
+        self.enterContext(patch.dict(os.environ,SCIAUTO_BROWSER_URL_FILE=str(self.home/"browser-url")))
+        self.interrupt()
+        slot, = (self.root/".sciauto-progress").glob("*.bin")
+        before = slot.read_bytes()
+        stop = self.home/"program-stop"
+
+        def revoke(root):
+            stop.write_bytes(os.urandom(32))
+            return {}
+
+        with patch.object(agent_tools,"_snapshot_svgs",side_effect=revoke):
+            result = self.reopen()
+            self.assertTrue(stop.exists())
+            self.assertEqual(result["restored"],[])
+        self.assertEqual(slot.read_bytes(),before)
+        self.assertEqual(self.reopen()["restored"],[])
+        self.assertNotIn("mc",dag.load_workflow_state(self.root,"series")["done"])
+
+    def test_changed_science_python_blocks_automatic_restart(self):
+        self.interrupt()
+        alternative = self.home / "other-python.exe"
+        alternative.touch()
+        with patch("workbench.runtime_paths.locate_science_python",return_value=str(alternative)), \
+                patch("workbench.agent_tools._run_guarded_process",return_value=(0,"unexpected","")) as run:
+            self.assertEqual(self.reopen()["restored"],[])
+            run.assert_not_called()
+
     def test_changed_input_never_restarts(self):
         self.interrupt()
         (self.root/"seed.txt").write_text("81")
@@ -167,6 +318,27 @@ class InterruptedProgram(TestCase):
         (self.root/".sciauto"/"unknown").write_bytes(b"other")
         self.assertEqual(self.reopen()["restored"],[])
         self.assertEqual((self.root/".sciauto"/"unknown").read_bytes(), b"other")
+
+    def test_explicit_stop_while_live_removes_permit_and_preserves_the_partial_slot(self):
+        from workbench import program_recovery
+        from threading import Event
+        self.enterContext(patch.dict(os.environ,SCIAUTO_BROWSER_URL_FILE=str(self.home/"browser-url")))
+        stopped = Event()
+        original = program_recovery._Watcher.sample
+        def request_stop(watcher):
+            original(watcher)
+            if not stopped.is_set() and self.witnessed_second_batch():
+                (self.home/"program-stop").write_bytes(os.urandom(32))
+                stopped.set()
+
+        with patch.object(program_recovery._Watcher,"sample",request_stop):
+            dispatch(self.base,self.pid,self.chat,True)
+        self.assertTrue(stopped.is_set())
+        self.assertFalse(list(execution_policy.control_directory(self.root).glob("resume-*.json")))
+        self.assertNotIn("mc",dag.load_workflow_state(self.root,"series")["done"])
+        self.assertEqual(self.reopen()["restored"],[])
+        progress = program_checkpoint.read_progress(self.root,"python",self.args)
+        self.assertEqual((progress["completed"],progress["total"]),(2,5))
 
     def test_intentional_stop_revokes_the_automatic_grant(self):
         from release.desktop import local_setup

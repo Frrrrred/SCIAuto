@@ -140,7 +140,7 @@ def _connector_action(lib, key, op, args):
         result = local_mcp.invoke_tool(project, lease, {"name":name,"version":version}, tool,
                                        payload, lambda: project.check(lease, "manage"), trust)
         lib._publish_event("laboratory", project=str(scope or ""))
-        return {"ok":True,"tool":tool,"result":result}
+        return {"ok":not result.get("isError",False),"tool":tool,"result":result}
 
 
 def _slurm_action(lib, key, args):

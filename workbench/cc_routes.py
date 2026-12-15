@@ -1,5 +1,6 @@
 """One live, app-scoped CC Switch catalogue for settings, selection and dispatch."""
 from dataclasses import dataclass, field
+from hashlib import sha256
 from http.client import HTTPException
 import json
 import re
@@ -45,7 +46,9 @@ def _codex_protocol(item):
     if item.get("supported_in_api") is False or item.get("visibility") in ("hide", "hidden"):
         return None
     wire = item.get("wire_api", "responses" if item.get("slug") else "chat")
-    return "responses" if wire == "responses" else "chat"
+    if wire in ("chat", "chat_completions", "chat.completions"):
+        return "chat"
+    return "responses" if wire == "responses" else None
 
 
 def _codex_row(item, protocols):
@@ -75,6 +78,9 @@ def _normalize_page(raw, profile, protocols):
     rows = doc.get("data", doc.get("models"))
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
         raise CatalogError("invalid model list")
+    # Only our gateway can publish the identity of the local connection.
+    for row in rows:
+        row.pop("sciautoRouteSha256", None)
     # Filter non-generative entries only after pagination. A full page may be embeddings.
     if profile == "gemini":
         return {"data": [_gemini_row(r, protocols) for r in rows],
@@ -100,6 +106,9 @@ def _route(conn, model, protocol, description):
         row["description"] = f"{label} · {row['description']}"
         if len(row["id"]) > 512:
             raise CatalogError("oversize routed identifier")
+    # Bind the effective destination, not the key, label or discovery method.
+    identity = ["cc-switch-v1", conn.host, conn.port, profile, protocol, model.id]
+    row["sciautoRouteSha256"] = sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
     return Route(conn, protocol, model.id, row)
 
 

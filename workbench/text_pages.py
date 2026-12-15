@@ -62,7 +62,8 @@ class Scan:
 
 def page(stream,size,path,args):
     start = max(1,int(args.get("start_line") or 1))
-    end = max(start,min(int(args.get("end_line") or start+199),start+1999))
+    requested = int(args.get("end_line") or start+199)
+    end = max(start,min(requested,start+1999))
     scan = Scan(stream,size)
     pieces = []
     remaining = DISPLAY
@@ -76,6 +77,7 @@ def page(stream,size,path,args):
             remaining -= min(len(item),remaining)
     complete = scan.status == "complete"
     return {"ok":True,"path":path,"content":"".join(pieces),"startLine":start,"endLine":min(end,scan.lines),
+            "contentTruncated":clipped or not complete or end < min(requested,scan.lines),
             "truncated":clipped or not complete or end<scan.lines,"totalLines":scan.lines if complete else None,
             "sourceSha256":scan.digest.hexdigest() if complete else None,"scanStatus":scan.status,"scannedBytes":scan.bytes}
 

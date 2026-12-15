@@ -1,110 +1,12 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
+import { createFakeDom } from "./tests/editor_dom.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { registerHooks } from "node:module";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const OPEN_SHELL = path.join(HERE, "open_shell");
-
-function createFakeDom() {
-  const storage = new Map();
-  const doc = {
-    activeElement: null,
-    documentElement: { dataset: {}, classList: { toggle() {}, contains: () => true } },
-    createElement: (t) => new El(t, doc),
-    createElementNS: (_ns, t) => new El(t, doc),
-    createTextNode: (v) => new Txt(v, doc),
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  class El {
-    constructor(tag, ownerDoc) {
-      this.nodeType = 1;
-      this.ownerDocument = ownerDoc;
-      this.tagName = String(tag).toUpperCase();
-      this.attributes = new Map();
-      this.childNodes = [];
-      this.listeners = new Map();
-      this.parentNode = null;
-      this.style = {};
-      this.className = "";
-      this.value = "";
-      this.selectionStart = 0;
-      this.selectionEnd = 0;
-      this.disabled = false;
-      this.hidden = false;
-    }
-    get firstChild() { return this.childNodes[0] || null; }
-    get nextSibling() {
-      if (!this.parentNode) return null;
-      const i = this.parentNode.childNodes.indexOf(this);
-      return i >= 0 && i + 1 < this.parentNode.childNodes.length ? this.parentNode.childNodes[i + 1] : null;
-    }
-    appendChild(c) {
-      if (c.parentNode) c.parentNode.removeChild(c);
-      c.parentNode = this;
-      this.childNodes.push(c);
-      return c;
-    }
-    insertBefore(n, ref) {
-      if (!ref) return this.appendChild(n);
-      if (n === ref) return n;
-      if (n.parentNode) n.parentNode.removeChild(n);
-      const i = this.childNodes.indexOf(ref);
-      n.parentNode = this;
-      this.childNodes.splice(i >= 0 ? i : this.childNodes.length, 0, n);
-      return n;
-    }
-    replaceChild(n, old) {
-      const i = this.childNodes.indexOf(old);
-      if (n.parentNode) n.parentNode.removeChild(n);
-      old.parentNode = null;
-      n.parentNode = this;
-      if (i >= 0) this.childNodes[i] = n;
-      return old;
-    }
-    removeChild(c) {
-      const i = this.childNodes.indexOf(c);
-      c.parentNode = null;
-      if (i >= 0) this.childNodes.splice(i, 1);
-      return c;
-    }
-    setAttribute(k, v) { this.attributes.set(String(k), String(v)); }
-    getAttribute(k) { return this.attributes.has(String(k)) ? this.attributes.get(String(k)) : null; }
-    removeAttribute(k) { this.attributes.delete(String(k)); }
-    addEventListener(t, fn) {
-      if (!this.listeners.has(t)) this.listeners.set(t, new Set());
-      this.listeners.get(t).add(fn);
-    }
-    removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
-    dispatchEvent(ev) { for (const fn of [...(this.listeners.get(ev.type) || [])]) fn(ev); }
-    focus() { this.ownerDocument.activeElement = this; }
-    setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; }
-    get textContent() { return this.childNodes.map((c) => c.textContent).join(""); }
-    set textContent(v) { this.childNodes = v ? [new Txt(v, this.ownerDocument)] : []; }
-    findAll(pred, acc = []) {
-      if (pred(this)) acc.push(this);
-      for (const c of this.childNodes) if (c.findAll) c.findAll(pred, acc);
-      return acc;
-    }
-  }
-  class Txt {
-    constructor(v, ownerDoc) {
-      this.nodeType = 3;
-      this.ownerDocument = ownerDoc;
-      this.nodeValue = String(v);
-    }
-    get textContent() { return this.nodeValue; }
-  }
-  const storageApi = {
-    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
-    setItem: (k, v) => storage.set(k, String(v)),
-    removeItem: (k) => storage.delete(k),
-    clear: () => storage.clear(),
-  };
-  return { doc, storageApi };
-}
 
 const OPEN_MAP = {
   "./sciauto-jsx-runtime.js": path.join(OPEN_SHELL, "jsx-runtime.js"),
@@ -238,12 +140,14 @@ test("V10 Stage 1.1: Monaco Ctrl+I keybinding bridge extracts context window, re
   assert.ok(bar, "Pressing Ctrl+I in Monaco must open InlineSelectionEditBar");
 
   const input = bar.findAll((el) => el.getAttribute("data-ctrl-i-input") === "true")[0];
-  input.dispatchEvent({ type: "change", target: { value: "改写为 NumPy 向量内积" } });
+  input.dispatchEvent({ type: "input", target: { value: "改写为 NumPy 向量内积" } });
+  await new Promise((r) => setTimeout(r, 10));
   const runBtn = bar.findAll((el) => el.getAttribute("data-ctrl-i-run") === "true")[0];
   runBtn.dispatchEvent({ type: "click" });
   await new Promise((r) => setTimeout(r, 10));
 
   assert.equal(lastRpcArgs.selectedText, targetLine);
+  assert.equal(lastRpcArgs.instruction, "改写为 NumPy 向量内积");
   assert.match(lastRpcArgs.prefixContext, /import numpy as np/);
   assert.match(lastRpcArgs.suffixContext, /print\('done'\)/);
 
@@ -253,6 +157,14 @@ test("V10 Stage 1.1: Monaco Ctrl+I keybinding bridge extracts context window, re
 
   const applyBtn = box.findAll((el) => el.getAttribute("data-ctrl-i-apply") === "true")[0];
   applyBtn.dispatchEvent({ type: "click" });
+  box.findAll((el) => el.getAttribute("data-ctrl-i-bar") === "true")[0].dispatchEvent({ type: "keydown", key: "Enter" });
+  assert.equal(executedEdits.length, 0, "Click and Enter must wait for explicit review");
+  assert.doesNotMatch(docText, /np\.dot/);
+  const review = box.findAll((el) => el.getAttribute("data-ctrl-i-review") === "true")[0];
+  assert.ok(review, "Acknowledge changes before applying this specific preview");
+  review.dispatchEvent({ type: "change", target: { checked: true } });
+  await new Promise((r) => setTimeout(r, 10));
+  box.findAll((el) => el.getAttribute("data-ctrl-i-apply") === "true")[0].dispatchEvent({ type: "click" });
   assert.equal(executedEdits.length, 1, "Applying preview must call Monaco executeEdits");
   assert.ok(undoStops >= 1, "Must push undo stop in Monaco");
   assert.match(docText, /np\.dot\(x, w\)/);

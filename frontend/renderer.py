@@ -42,12 +42,22 @@ def _has_linked_ancestor(path: Path) -> bool:
     return False
 
 
+def _file_sha(path, buffer):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        while size := stream.readinto(buffer):
+            digest.update(buffer[:size])
+    return digest.hexdigest()
+
+
 def inventory(root):
     root = Path(root)
     if not root.is_dir():
         raise ValueError(f"missing source directory: {root}")
     root_linked = _has_linked_ancestor(root)
     entries = {}
+    # Reuse the read buffer, never the digest. An upgrade may preserve size and mtime.
+    buffer = memoryview(bytearray(64 * 1024))
     stack = [(str(root), "")]
     while stack:
         cur_dir, rel_prefix = stack.pop()
@@ -60,8 +70,7 @@ def inventory(root):
                 if stat.S_ISDIR(st.st_mode):
                     stack.append((entry.path, rel))
                 elif stat.S_ISREG(st.st_mode):
-                    with open(entry.path, "rb") as fh:
-                        entries[rel] = hashlib.file_digest(fh, "sha256").hexdigest()
+                    entries[rel] = _file_sha(entry.path, buffer)
     return entries
 
 

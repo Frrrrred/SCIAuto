@@ -2,7 +2,7 @@
 import json
 import platform
 from pathlib import Path
-from workbench import figure_archive as archive, figure_tables, panel_code, plot_data, sav_capacity, turns
+from workbench import figure_archive as archive, figure_tables, plot_data, sav_capacity, turns
 import local_vectors
 
 
@@ -57,9 +57,10 @@ def save_edit(db, image, child, parent, baseline, svg):
                (image, child, parent, packed(archive.edit_source(baseline, svg))))
 
 
-def version_list(db, image, head):
+def version_list(db, image, head, *, metadata_only=False):
     edits = [r[0] for r in db.execute("SELECT version FROM plot_edits WHERE image=? ORDER BY rowid", (image,))]
-    program = db.execute("SELECT * FROM plot_version_programs WHERE image=?", (image,)).fetchone() if turns.exists(db,"plot_version_programs") else None
+    fields = "initial" if metadata_only else "*"
+    program = db.execute(f"SELECT {fields} FROM plot_version_programs WHERE image=?", (image,)).fetchone() if turns.exists(db,"plot_version_programs") else None
     initial = program["initial"] if program else archive.initial_version(image, head, edits)
     if not program and edits and turns.exists(db,"plot_edit_sources"):
         first=db.execute("SELECT parent FROM plot_edit_sources WHERE image=? AND version=?",(image,edits[0])).fetchone()
@@ -109,25 +110,62 @@ def science_payload(row, recipe, program):
     return archive.driver(recipe),legacy_inputs(row,recipe),dict(origin="recovered-from-matching-program")
 
 
+def source_data(project, row, recipe, lease, *, full=False):
+    """Check a live member without loading the archived source or running its renderer."""
+    from workbench import agent_tools, file_evidence
+    from local_research_impact import upstream
+    relative, expected = recipe["path"], recipe["sha256"]
+    origin = None
+    if row["source"] != expected:
+        raise ValueError("图件原始数据版本与绘图设置不符")
+    try:
+        check = file_evidence.FileCheck(project, full=full)
+        path, _ = agent_tools.resolve_workspace_path(project.path, relative)
+        actual = check.digest(path)
+        status = "current" if actual == expected else "changed"
+        if status == "current":
+            origin = upstream(project, lease, row["chat"], relative, expected, check)
+        check.finish()
+    except file_evidence.Deferred:
+        status = "deferred"
+    except (OSError, ValueError):
+        status = "unavailable"
+    data = dict(path=relative, sha256=expected, status=status, stats=json.loads(row["stats"]))
+    if origin and status == "current":
+        data["upstream"] = origin
+    return data
+
+
 class FigureArchive:
     def __init__(self, scope, chat, image):
         self.project, self.lease, self.jobs = scope
         self.chat, self.image = chat, image
         local_vectors.identifier(image)
 
-    def figure(self, db):
+    def figure(self, db, bundle):
         self.project.authorize(db,self.lease)
         self.jobs._chat(db,self.lease,self.chat)
         if turns.exists(db,"data_figures"):
-            row=db.execute("""SELECT f.*,s.content,v.version AS head,v.prompt FROM data_figures f
+            from local_data_figures import visible_condition
+            content = "s.content," if bundle else ""
+            row=db.execute(f"""SELECT f.*,{content}v.version AS head,v.prompt FROM data_figures f
                 JOIN plot_sources s ON s.sha=f.source JOIN vector_images v ON v.id=f.id
-                WHERE f.id=? AND f.chat=?""",(self.image,self.chat)).fetchone()
+                WHERE f.id=? AND f.chat=? {visible_condition(db)}""",(self.image,self.chat)).fetchone()
             if row is not None:return row
         raise KeyError("当前会话中没有此图件")
 
-    def record(self, version, *, bundle=False):
+    def attachment(self, version):
+        """Explicit user request to recheck a current plot, even for large inputs."""
+        record = self.record(version, full=True)
         with self.project.transaction() as db:
-            row=self.figure(db)
+            head = self.figure(db, False)["head"]
+            if head != version or head != record["head"] or local_vectors.row(db, self.image)["svg"] != record["svg"]:
+                raise ValueError("核对期间图件版本已改变，请刷新图件。")
+        return {k: record[k] for k in ("id", "head", "version", "svg", "sourceData")}
+
+    def record(self, version, *, bundle=False, full=False):
+        with self.project.transaction() as db:
+            row=self.figure(db,bundle)
             version=version or row["head"]
             recipe=json.loads(row["recipe"])
             if bundle and archive.digest(row["content"]) != recipe["sha256"]:
@@ -142,7 +180,10 @@ class FigureArchive:
                     record["algorithm"]=program["driver"]
                 elif archive.digest(Path(archive.science_plot.__file__).read_bytes())==recipe["codeSha256"]:
                     record["algorithm"]=archive.driver(recipe)
-                return record
+        if not bundle:
+            record["sourceData"] = source_data(self.project, row, recipe, self.lease, full=full)
+            self.project.check(self.lease)
+            return record
         driver,data,env=science_payload(row,recipe,program)
         return self.payload(row,recipe,record,driver,data,env)
 
@@ -160,9 +201,14 @@ class FigureArchive:
 
     def payload(self, row, recipe, record, driver, data, env):
         default=archive.digest(driver.encode())
-        if env.get("driverSha256",default)!=default or env.get("image",panel_code.IMAGE)!=panel_code.IMAGE:
-            raise ValueError("绘图驱动或运行环境不符")
-        return dict(record=record,driver=driver,data=data,raw=row["content"],recipe=recipe,env=env)
+        if env.get("driverSha256",default)!=default:
+            raise ValueError("绘图驱动摘要不符")
+        if "image" in env:
+            from workbench import panel_code
+            if env["image"] != panel_code.IMAGE:
+                raise ValueError("绘图运行环境不符")
+        return dict(record=record,driver=driver,data=data,raw=row["content"],recipe=recipe,env=env,
+                    storedStats=row["stats"],initialSvg=row["initial_svg"])
 
     def reproduced(self, version):
         contents=self.record(version,bundle=True)
@@ -173,10 +219,17 @@ class FigureArchive:
                 and contents["driver"] == archive.driver(recipe)):
             data = contents["data"]
             settings = archive.science_plot.options(data["settings"])
-            _, base = archive.science_plot.calculate(data["pairs"], settings)
+            stats, base = archive.science_plot.calculate(data["pairs"], settings)
+            if settings != recipe["settings"] or stats != json.loads(contents["storedStats"]):
+                raise ValueError("复算结果中的统计量或字段设置与图件记录不符")
+            if base != contents["initialSvg"]:
+                raise ValueError("复算结果与归档底图不符")
+            contents["analysis"] = dict(statistics=stats,baseSha256=archive.digest(base.encode()),
+                                        edited=rec["svg"] != base)
             svg = apply_builtin_edits(base, rec["source"])
             runtime = dict(backend="builtin-science", replayPython=platform.python_version())
         else:
+            from workbench import panel_code
             result = panel_code.render(contents["driver"], rec["source"], contents["data"])
             svg = result["svg"]
             runtime = dict(backend="isolated-container", image=panel_code.IMAGE,
@@ -198,6 +251,8 @@ class FigureArchive:
                       parent=rec["parent"],recipe=contents["recipe"],environment={**contents["env"], **runtime},
                       recovered=rec.get("recovered",False),
                       editRecovered=rec.get("editRecovered",False))
+        if "analysis" in contents:
+            manifest["analysis"] = contents["analysis"]
         raw="original"+Path(contents["recipe"]["path"]).suffix.lower()
         files={"render.py":contents["driver"].encode(), "input.json":packed(dict(data=contents["data"],source=rec["source"])).encode(),
                "figure.svg":rec["svg"].encode(),raw:contents["raw"]}

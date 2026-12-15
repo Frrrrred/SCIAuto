@@ -19,6 +19,7 @@ import { makeIntent } from "../api/rpc-client.js";
 import { usePreviewJob } from "../components/pdf-preview.js";
 import { DownloadPanel } from "../components/project-downloads.js";
 import { figureContent, FigureExport, PlotOutput, useFigureDetail, usePlot } from "./figure-io.js";
+import { DataPlot, ChartSource } from "./data-plot.js";
 import { ModalDialog } from "../components/modal-dialog.js";
 import { EmptyStateGraphic } from "../components/visual-graphics.js";
 import * as _studioPrim from "../../ui/studio-primitives.js";
@@ -897,6 +898,7 @@ function GalleryPreview({downloads,editor,gallery,project,session,writable,reque
     h("div",{className:"flex flex-wrap items-center justify-between gap-2"},
       h("strong",{className:"text-foreground min-w-0 truncate",title},"当前检视图件："+title),
       detail && h(FigureTools,{downloads,editor,zoom,setZoom,item,detail,project:project.id,request})),
+    detail?.sourceData && h(ChartSource,{data:detail.sourceData}),
     error ? h("p",{role:"alert",className:"sciauto-banner-error"},error,
       h(Button,{size:"sm",variant:"ghost",onClick:gallery.reload},"重试")) :
     !detail ? h("p",{role:"status"},"正在读取图件…") :
@@ -1025,7 +1027,7 @@ function ImageGallery({ downloads, project, session, activeArtifact = null, writ
         title:"搜索工程图库",onClick:()=>filter.current?.focus?.()}, `${allItems.length} 项图件`),
     }, h(AccessibleTabs, {
       label: "绘图方式", activeId: genKind, onSelect: id => { setGenKind(id); setGenOptsOpen(false); },
-      items: [["vector", "矢量 SVG"], ["raster", "概念图 PNG"], ["script", "Python 绘图脚本"]],
+      items: [["vector", "矢量 SVG"], ["raster", "概念图 PNG"], ["script", "Python 绘图脚本"], ["data", "数据绘图"]],
     })),
     downloads && h(DownloadPanel,{queue:downloads}),
     banner &&
@@ -1037,7 +1039,7 @@ function ImageGallery({ downloads, project, session, activeArtifact = null, writ
         },
         banner.text,
       ),
-    genKind !== "script"
+    genKind === "data" ? h(DataPlot,{project,chat:cid,request,writable,gallery}) : genKind !== "script"
       ? h(
           "form",
           { onSubmit: handleGenerate, className: "sciauto-rail-card space-y-2" },
@@ -1202,7 +1204,7 @@ function ImageGallery({ downloads, project, session, activeArtifact = null, writ
         )
       : h(ScriptPanel,{key:scriptKey,editor,plot,source:activeDetail?.source,canRun:!!cid,
           busy:busy || plot.busy || !writable || gallery.loading || !!(activeItem && !activeDetail)}),
-    h(PlotOutput,{plot,downloads}),
+    genKind==="script" && h(PlotOutput,{plot,downloads}),
     !activeItem ? h(GalleryStart,{gallery,enabled:!!(pid && request),writable,onOpenProjectFiles}) : h(
       "div",
       { className: "sciauto-bento-asym items-start" },

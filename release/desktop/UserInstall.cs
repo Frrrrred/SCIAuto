@@ -117,8 +117,29 @@ internal static class UserInstall {
             return staged.Length==existing.Length && hash.ComputeHash(staged).SequenceEqual(hash.ComputeHash(existing));
     }
 
+    // A previous uninstall can leave edited Compose settings, with no registration.
+    // Confirm the existing file before stopping any tray and keep it stable through registration.
+    internal static FileStream HoldEnvironment(string root, string expected, Func<string,bool> confirm) {
+        RejectLink(Path.GetDirectoryName(root));
+        string path=SafePath(root,"desktop.env");
+        if (!File.Exists(path)) {
+            if (expected!=null) throw new IOException("已核对的 desktop.env 不存在，请重新检查。");
+            return null;
+        }
+        var stream=File.OpenRead(path);
+        try {
+            if (CanRemove(path))
+                throw new IOException("安装目录中已有默认 desktop.env，请先核对文件来源。");
+            bool approved=expected!=null ? Setup.MatchesInstalledBinary(stream,expected) :
+                confirm!=null && confirm(path);
+            if (!approved) throw new IOException("未确认沿用 desktop.env。原配置未更改。");
+            return stream;
+        } catch { stream.Dispose(); throw; }
+    }
+
     internal static void Publish(string stage, string root, IEnumerable<string> names, Action register,
-                                 bool upgrade=true, string[] previous=null, bool retryMigration=false) {
+                                 bool upgrade=true, string[] previous=null, bool retryMigration=false,
+                                 FileStream retained=null) {
         var undo = new Stack<Action>();
         bool created = !Directory.Exists(root);
         var owned = new HashSet<string>(StringComparer.OrdinalIgnoreCase){Maintenance};
@@ -137,7 +158,12 @@ internal static class UserInstall {
                 // keep an owned, byte-identical archive in place, even if open for reading.
                 bool reuse = retryMigration || (upgrade && Archive(name) && owned.Contains(name));
                 if (reuse && Identical(SafePath(stage,name),SafePath(root,name))) continue;
-                if (upgrade && name=="desktop.env" && File.Exists(SafePath(root,name))) continue;
+                if (name=="desktop.env" && (upgrade || retained!=null)) {
+                    string path=SafePath(root,name);
+                    if (retained!=null && !String.Equals(retained.Name,path,StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("配置路径已变化，请重新核对。");
+                    if (File.Exists(path)) continue;
+                }
                 bool replace = upgrade && (previous==null || previous.Length==0 || owned.Contains(name));
                 ReplaceOne(stage,root,name,undo,replace);
             }
@@ -160,7 +186,7 @@ internal static class UserInstall {
         return true;
     }
 
-    internal static void Install(string package, Action<string> report, string migrateCode=null) {
+    internal static void Install(string package, Action<string> report, string migrateCode=null, FileStream retained=null) {
         string parent = Path.GetDirectoryName(Root);
         RejectLink(parent);
         RejectLink(Root);
@@ -171,7 +197,7 @@ internal static class UserInstall {
         bool committed = false;
         try {
             WriteMaintenance(stage);
-            bool preserve = upgrade || (migrateCode!=null && StageEnvironment(stage));
+            bool preserve = upgrade || retained!=null || (migrateCode!=null && StageEnvironment(stage));
             var prior=UserRegistration.PreviousFiles();
             Action<Action,bool> publish = (commit,retry) => {
                 report(upgrade ? "正在更新工作台文件…" : "正在安装工作台文件…");
@@ -180,7 +206,7 @@ internal static class UserInstall {
                         throw new InvalidDataException("安装后的文件校验失败。");
                     report("正在登记应用并创建快捷方式…");
                     UserRegistration.Apply(commit,migrateCode);
-                },upgrade,prior,retry);
+                },upgrade,prior,retry,retained);
             };
             if (migrateCode==null) publish(null,false);
             else LegacyMigration.Transfer(migrateCode,report,commit =>

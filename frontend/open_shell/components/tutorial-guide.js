@@ -31,14 +31,30 @@ export function useTourSpotlight(store, tourSpotlight, surface) {
   }, [store]);
 }
 
+function sameGuide(source, current) {
+  return source.tourOpen === current.tourOpen && source.tourStep === current.tourStep &&
+    source.activeProject?.id === current.activeProject?.id && source.session?.id === current.session?.id;
+}
+
+function guideVisitAllowed(source,store,target,ownsSelection) {
+  // Reading a pending draft is safe. Inserting text requires ownership.
+  return sameGuide(source,store.getSnapshot()) && (!target.prompt || ownsSelection());
+}
+
+function visitPatch({resumeAt,openProjects,openRightTab},tourStep) {
+  return {tourOpen:false, tourStep:resumeAt ?? tourStep,
+    ...(openProjects && {leftCollapsed:false}),
+    ...(openRightTab && {rightCollapsed:false, rightTab:openRightTab})};
+}
+
 export function guideActions({store, tourStep, jumpSurface, setDraft, triggerSpotlight, ownsSelection}) {
-  function visit(target) {
-    store.patch({tourOpen:false, tourStep:target?.resumeAt ?? tourStep,
-      ...(target?.openProjects && {leftCollapsed:false}),
-      ...(target?.openRightTab && {rightCollapsed:false, rightTab:target.openRightTab})});
-    if (target?.surface) jumpSurface(target.surface);
-    if (target?.prompt && ownsSelection()) setDraft(current => current || target.prompt);
-    if (target?.anchor) triggerSpotlight(target.anchor);
+  const source = store.getSnapshot();
+  function visit(target = {}) {
+    if (!guideVisitAllowed(source,store,target,ownsSelection)) return;
+    store.patch(visitPatch(target,tourStep));
+    if (target.surface) jumpSurface(target.surface);
+    if (target.prompt && ownsSelection()) setDraft(current => current || target.prompt);
+    if (target.anchor) triggerSpotlight(target.anchor);
   }
   return {
     visit,

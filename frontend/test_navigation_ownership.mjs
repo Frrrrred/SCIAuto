@@ -1,17 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createWorkbenchLoader } from "./open_shell/api/workbench-loader.js";
+import { createWorkbenchLoader, projectActions } from "./open_shell/api/workbench-loader.js";
 import { createScopedRpcClient } from "./open_shell/api/rpc-client.js";
 import { createWorkbenchStore } from "./open_shell/store/workbench-store.js";
 import { createDraftStore } from "./open_shell/store/draft-store.js";
-import { createCoalescedSseSync } from "./open_shell/api/sse-sync.js";
-import { dispatchWorkbenchPrompt } from "./open_shell/api/turn-submit.js";
+import { createCoalescedSseSync, subscribeSession } from "./open_shell/api/sse-sync.js";
+import { createConversation, dispatchWorkbenchPrompt } from "./open_shell/api/turn-submit.js";
 
 function deferred() {
   let resolve;
   const promise = new Promise(done => { resolve = done; });
   return { promise, resolve };
 }
+
+test("a clone missing from the returned list cannot redirect or report success for a different project",async()=>{
+  const store=createWorkbenchStore(),opened=[];
+  const actions=projectActions({store,curPid:"a",curCid:"one",ownsSelection:()=>true,
+    request:async op=>op==="clone-project"?{id:"copy"}:[{id:"a"}],
+    loader:{open:id=>opened.push(id)},navigateProject:id=>opened.push(id)});
+  await assert.rejects(actions.onCloneProject("copy"),/工程清单/);
+  assert.deepEqual(opened,[]);
+  assert.ok(!store.getSnapshot().noticeBanner);
+});
 
 test("post-rewind refresh preserves the selected session on failure and retries only reads", async () => {
   const store = createWorkbenchStore(), drafts = createDraftStore();
@@ -36,6 +46,33 @@ test("post-rewind refresh preserves the selected session on failure and retries 
   assert.equal(store.getSnapshot().session.generation,1);
   assert.equal(store.getSnapshot().activeProject.generation,1);
   assert.equal(store.getSnapshot().catalog.version,"v");
+});
+
+test("new chat navigation requires the requested project and an unambiguous successful id", async () => {
+  const store=createWorkbenchStore(),visits=[];
+  for(const reply of [{id:"next"},{id:"next",project:"other"},{id:"next",project:"p",ok:false},{project:"p",id:"  "}]){
+    await createConversation(store,async()=>reply,"p",(...target)=>visits.push(target),()=>true);
+    assert.deepEqual(visits,[]);
+    assert.match(store.getSnapshot().errorBanner,/新会话|新建对话/);
+  }
+  await createConversation(store,async()=>({project:"p",id:"next"}),"p",(...target)=>visits.push(target),()=>true);
+  assert.deepEqual(visits,[["p","next"]]);
+});
+
+test("invalid handoff echoes cannot consume an intent or redirect a window", async () => {
+  const reply={ok:true,sourceChat:"c",project:"p",targetChatId:"next",id:"next"};
+  let echo;
+  const intents=new Set();
+  const client=createScopedRpcClient(async(_,payload)=>{
+    intents.add(payload.args.intent);
+    return {...reply,...echo};
+  });
+  for(echo of [{project:undefined},{sourceChat:undefined},{id:"other"},{sourceChat:"wrong"},{id:" ",targetChatId:" "}]){
+    await assert.rejects(client.handoff("p","c"),/交接/);
+  }
+  echo={};
+  assert.equal(await client.handoff("p","c"),"next");
+  assert.equal(intents.size,1);
 });
 
 test("both handoff buttons share a flight and retry unconfirmed work with the same id", async () => {
@@ -206,6 +243,50 @@ test("a manual model refresh replaces a healthy but outdated catalog without reo
   assert.equal(store.getSnapshot().catalog.version,"new");
 });
 
+test("overview requests the global inbox count and accepts an older full snapshot", async () => {
+  const store = createWorkbenchStore(), calls = [];
+  const loader = createWorkbenchLoader(createScopedRpcClient(async (op,request) => {
+    if (op === "open") return {id:"a",chats:[]};
+    if (op === "mission-control") {
+      calls.push(request);
+      return {ok:true, summary:{inboxCount:4}, inbox:[], missions:[]};
+    }
+    return {version:"v",items:[]};
+  }), store, createDraftStore());
+  await loader.open("a");
+  await loader.loadOverview("a");
+  assert.deepEqual(calls,[{project:"a",op:"snapshot",args:{inboxCountOnly:true}}]);
+  assert.equal(store.getSnapshot().inboxCount,4);
+});
+
+test("switching a known chat keeps the project overview in flight but cancels chat reads", async () => {
+  const store = createWorkbenchStore(), gate = deferred(), reads = [];
+  const client = createScopedRpcClient(async (op, args, signal) => {
+    if (op === "open") return {id:"p",chats:[{id:"one"},{id:"two"}]};
+    if (op === "conversation") return {id:args.chat, project:"p"};
+    if (["process-monitor","mission-control","mentions"].includes(op)) {
+      reads.push({op,signal});
+      await gate.promise;
+      return {ok:true,totalActive:3,safeMode:true,summary:{inboxCount:5}};
+    }
+    return {version:"v",items:[]};
+  });
+  const loader = createWorkbenchLoader(client,store,createDraftStore());
+  await loader.open("p","one");
+  const overview = loader.loadOverview("p");
+  const mentions = client.scopedRequest("mentions","mentions");
+  await loader.open("p","two",true);
+  gate.resolve();
+  await overview;
+  assert.equal((await mentions).stale,true);
+  assert.deepEqual(reads.map(r => [r.op,r.signal.aborted]), [
+    ["process-monitor",false],["mission-control",false],["mentions",true],
+  ]);
+  assert.deepEqual(store.getSnapshot().procSummary,{totalActive:3,safeMode:true});
+  assert.equal(store.getSnapshot().inboxCount,5);
+  assert.equal(store.getSnapshot().session.id,"two");
+});
+
 test("a project switch ignores obsolete process and inbox updates without probing dependencies", async () => {
   const store = createWorkbenchStore(), gate = deferred(), diagnostics = [];
   const loader = createWorkbenchLoader(createScopedRpcClient(async (op,{project}) => {
@@ -260,6 +341,35 @@ test("same-project overview preserves missing fields and accepts zero and false 
   await stale;
   assert.equal(store.getSnapshot().inboxCount,0);
   assert.deepEqual(store.getSnapshot().procSummary,{totalActive:0,safeMode:false});
+});
+
+test("manual handoffs never redirect other windows, automatic handoffs match the job and leave drafts alone",async t=>{
+  const visits=[],reads=[];
+  const project="a",chat="same";
+  const session={project,id:chat,stopId:"current",messages:[{turn:"prior"}]};
+  const event={topic:"handoff",project,chat};
+  const auto={sourceChat:chat,job:"current",targetChat:"next",nextChatId:"next"};
+  let editing=false,deliver;
+  const close=subscribeSession({project,chat,loader:{matches:()=>true,loadOverview(){},loadSession(){reads.push("read");}},
+    subscribe:(_,fn)=>{deliver=fn;},followSource:()=>editing?null:session,
+    navigateProject:(...args)=>visits.push(args)});
+  t.after(close);
+  await deliver({...event,payload:{...auto,job:""}});
+  assert.deepEqual(visits,[]);
+  for(const override of [{project:"b"},{project:""},{chat:""},{payload:{...auto,sourceChat:"other"}},
+    {payload:{...auto,job:"prior"}},{payload:{...auto,nextChatId:"different"}}]){
+    await deliver({...event,payload:auto,...override});
+  }
+  editing=true;
+  await deliver({...event,payload:auto});
+  assert.deepEqual(visits,[]);
+  assert.ok(reads.length);
+  editing=false;
+  await deliver({...event,payload:auto});
+  session.stopId=null;
+  session.messages.push({turn:"finished"});
+  await deliver({...event,payload:{...auto,job:"finished",targetChat:"last",nextChatId:"last"}});
+  assert.deepEqual(visits,[[project,"next"],[project,"last"]]);
 });
 
 test("a handoff survives overflow while an earlier event refresh is in progress", async ()=>{
@@ -319,7 +429,7 @@ for (const delayed of ["draft-models", "models", "attention-queue"]) {
         await release.promise; // Transport can complete after cancellation.
       }
       if (op === "open") return {id:project, chats: project === "old" && delayed === "draft-models" ? [] : [{id:project+"-chat"}]};
-      if (op === "conversation") return {id:chat};
+      if (op === "conversation") return {id:chat,project};
       if (op === "blind-vault") return {lockedPaths:[project]};
       return {ok:true, project, items:[project]};
     });
@@ -350,7 +460,7 @@ test("a second chat cannot inherit the previous chat's rail on a failed refresh"
   let fail = false;
   const client = createScopedRpcClient(async (op, {chat, args}) => {
     if (op === "open") return {id:"p", chats:[{id:"a"},{id:"b"}]};
-    if (op === "conversation") return {id:chat};
+    if (op === "conversation") return {id:chat,project:"p"};
     if (args?.action === "snapshot" && fail) throw new Error("offline");
     return {ok:true, chat:args?.chat};
   });
@@ -426,6 +536,34 @@ test("an empty project uses its draft catalog and a mismatched session cannot pu
   assert.equal(store.getSnapshot().catalog.retry,"session");
   assert.equal(store.getSnapshot().session,null);
   assert.equal(ops.includes("models"),false);
+});
+
+test("a projectless conversation cannot authorize reads for a duplicated chat id",async()=>{
+  const store=createWorkbenchStore(),calls=[];
+  const loader=createWorkbenchLoader(createScopedRpcClient(async op=>{
+    calls.push(op);
+    if(op==="open")return {id:"p",chats:[{id:"same"}]};
+    if(op==="conversation")return {id:"same",messages:["another project"]};
+    return {};
+  }),store,createDraftStore());
+  await loader.open("p","same");
+  assert.equal(store.getSnapshot().session,null);
+  assert.deepEqual(calls,["open","conversation"]);
+});
+
+test("the sidebar follows the backend's string and null job statuses",async()=>{
+  const store=createWorkbenchStore();
+  let active="queued";
+  const loader=createWorkbenchLoader(createScopedRpcClient(async op=>{
+    if(op==="open")return {id:"p",chats:[{id:"c",active:0}]};
+    if(op==="conversation")return {id:"c",project:"p",active};
+    return {version:"v",items:[]};
+  }),store,createDraftStore());
+  await loader.open("p","c");
+  for(active of ["queued","sent","unknown",null]){
+    await loader.loadSession("p","c");
+    assert.equal(store.getSnapshot().activeProject.chats[0].active,active);
+  }
 });
 
 test("a failed session refresh must reauthorize the conversation before restoring model actions", async () => {

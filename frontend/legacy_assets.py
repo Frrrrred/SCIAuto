@@ -179,6 +179,7 @@ def product_files(home):
         "export const createPortal = (vnode, container, key) => _sciautoReactDom().createPortal(vnode, container, key);\n"
     )
     generated["sciauto-button-primitive.js"] = 'export * from "./button-4oBJJClv.js";\n'
+    generated["figure-package.js"] = (HERE/"ui/figure-package.js").read_text(encoding="utf8")
     generated["sciauto-panel-redraw.js"] = (HERE/"ui/panel-redraw.js").read_text(encoding="utf8")
     generated["sciauto-icons.js"] = (HERE/"ui/icons.js").read_text(encoding="utf8")
     generated["sciauto-mrc-volume.js"] = (HERE/"ui/mrc-volume.mjs").read_text(encoding="utf8")
@@ -220,6 +221,9 @@ def product_files(home):
     generated["sciauto-dag-workflow.js"] = (HERE / "ui/dag-workflow.js").read_text(encoding="utf8")
     generated["program-progress.js"] = (HERE / "ui/program-progress.js").read_text(encoding="utf8")
     generated["program-review.js"] = (HERE / "ui/program-review.js").read_text(encoding="utf8")
+    generated["workflow-recompute.js"] = (HERE / "ui/workflow-recompute.js").read_text(encoding="utf8")
+    for module in ("workflow-versions.js", "workflow-publication.js", "semantic-comparison.js"):
+        generated[module] = (HERE / "ui" / module).read_text(encoding="utf8")
     generated["sciauto-process-monitor.js"] = (HERE / "ui/process-monitor.js").read_text(encoding="utf8")
     generated["environment-checks.js"] = (HERE / "ui/environment-checks.js").read_text(encoding="utf8")
     generated["mac-typst.js"] = (HERE / "ui/mac-typst.js").read_text(encoding="utf8")

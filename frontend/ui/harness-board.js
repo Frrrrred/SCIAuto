@@ -85,6 +85,20 @@ function PlanDetails({pkg,run,busy,writable}){
       h(Button,{disabled:busy||!reason.trim()||!lesson.trim(),onClick:revise},"提交新修订"),error&&h("p",{role:"alert"},error)));
 }
 
+function CitationDetails({row}) {
+  const labels = {doi:"DOI", title:"题名", year:"年份"};
+  const receipts = row.receipts || [];
+  const discrepancies = receipts.flatMap(t => Object.entries(t.conflicts || {}).map(([name, values]) =>
+    h("p", {key:t.provider + name, className:"break-words text-amber-600 dark:text-amber-300"},
+      `${t.provider} · ${labels[name] || name} · ${row.authoritySource} 记录为 ${values.reference}，该来源记录为 ${values.reported}`)));
+  return h("details", {className:"sciauto-disclosure"},
+    h("summary", null, row.key + " · " + (discrepancies.length ? "来源冲突，需复核" : row.verificationStatus)),
+    discrepancies,
+    h("p", null, row.authoritySource),
+    Object.entries(row.fields).map(([name,v]) => h("p",{key:name},name+" · "+v.status+" · "+JSON.stringify(v.submitted)+" → "+JSON.stringify(v.authority))),
+    receipts.map((t,i) => h("p",{key:i},t.url+" · "+(t.error||t.responseJsonSha256||"未核验"))));
+}
+
 function SelectedPaperActions({project,request,writable}) {
   const [item,select]=React.useState(null),[picking,pick]=React.useState(false);
   const [result,show]=React.useState(null),[error,fail]=React.useState(""),[busy,lock]=React.useState(false);
@@ -121,9 +135,7 @@ function SelectedPaperActions({project,request,writable}) {
     result&&h("div",{"aria-label":"本轮学术交付结果",role:"status"},
       result.source&&h("p",null,(result.pptxPath||result.docxPath)+" · "+result.source.path+" · SHA-256 "+result.source.sha256),
       result.revisedText&&h("div",null,h("p",null,"原文 SHA-256 "+result.sourceSha+" · 已核对数值、引文与限定词"),h("pre",{className:"whitespace-pre-wrap"},result.revisedText)),
-      result.results?.map(r=>h("details",{key:r.key,className:"sciauto-disclosure"},h("summary",null,r.key+" · "+r.verificationStatus),
-        h("p",null,r.authoritySource),Object.entries(r.fields).map(([name,v])=>h("p",{key:name},name+" · "+v.status+" · "+JSON.stringify(v.submitted)+" → "+JSON.stringify(v.authority))),
-        r.receipts.map((t,i)=>h("p",{key:i},t.url+" · "+(t.responseJsonSha256||t.error||"未核验")))))));
+      result.results?.map(row=>h(CitationDetails,{key:row.key,row}))));
 }
 
 export function HarnessBoard({ project, session, reviewerMode, request, writable = true, onInsertPrompt, onRefresh }) {

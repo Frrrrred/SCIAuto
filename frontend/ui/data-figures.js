@@ -6,7 +6,8 @@ import {AnalysisTool} from "./sciauto-python-analysis.js";
 import {CleanStart,CleanHistory} from "./sciauto-data-clean.js";
 import {SavDictionary} from "./sciauto-sav-dictionary.js";
 import {useRead} from "./sciauto-use-read.js";
-import {downloadFile,decodeBase64Bytes} from "./sciauto-downloads.js";
+import {downloadFile} from "./sciauto-downloads.js";
+import {archiveNotice,downloadPackage,replayVersion} from "./figure-package.js";
 import {PlusSvg,ColumnsSvg,PackageZipSvg,CropBoxSvg,RestartSvg,EditPenSvg} from "./sciauto-icons.js";
 import * as _studioPrim from "./studio-primitives.js";
 const StudioSelect = _studioPrim.StudioSelect || _studioPrim.t;
@@ -125,6 +126,7 @@ function statistics(figure){
   const s=figure.stats;
   if(!s)return "";
   if(s.groups)return (figure.recipe?.methodVersion==="sciauto-paired-v1"?"历史统计按 13 位有效数字存档，组键可能已舍入。 ":"")+s.groups.map(g=>g.x+"：均值 "+g.mean+"，样本标准差 "+g.sd+"，n="+g.n).join("；");
+  if(s.slope==null||s.intercept==null)return s.n==null?"缺少统计摘要":"n="+s.n+"，未记录回归参数";
   return "n="+s.n+"，斜率 "+s.slope+"，截距 "+s.intercept+"，R² "+(s.r2??"未定义");
 }
 
@@ -186,19 +188,20 @@ function FigureList({figures,projectVectors,scope,request,open,fail,replay,expor
   return h("div",{className:"space-y-3"},
     figures.length>0&&h("section",{"aria-label":"会话图件",className:"space-y-2 text-sm"},
       h("h3",{className:"text-xs font-medium text-muted-foreground"},"本会话统计与双面板图件"),
+      h("small",{className:"text-xs text-muted-foreground"},archiveNotice),
       figures.map(f=>h("div",{key:f.id,className:"rounded-2xl border bg-card/40 p-2.5 space-y-1.5"},
         h("div",{className:"flex flex-wrap items-center justify-between gap-2"},
           h("span",{className:"font-medium text-xs"},f.prompt),
           h("div",{className:"flex items-center gap-1"},
             h(Button,{variant:"ghost",size:"sm","aria-label":expandedCompare[f.id]?"收起对比":"版本对比",title:"对比历史版本",className:"h-7 gap-1 rounded-full px-2 text-xs",onClick:()=>setExpandedCompare(m=>({...m,[f.id]:!m[f.id]}))},h(ColumnsSvg,{className:"size-3.5"}),h("span",null,expandedCompare[f.id]?"收起":"对比")),
-            h(Button,{variant:"ghost",size:"sm","aria-label":"导出 .figure 复现包",title:"导出 .figure 归档包",className:"h-7 gap-1 rounded-full px-2 text-xs",onClick:()=>exportBundle(f.id)},h(PackageZipSvg,{className:"size-3.5"}),h("span",null,".figure")),
+            h(Button,{variant:"ghost",size:"sm","aria-label":"导出 .figure 复现包",title:"导出 .figure 归档包",className:"h-7 gap-1 rounded-full px-2 text-xs",onClick:()=>exportBundle(f)},h(PackageZipSvg,{className:"size-3.5"}),h("span",null,".figure")),
             h(Button,{variant:"outline",size:"sm","aria-label":"打开与框选重绘",title:"打开矢量画布并局部框选重绘",className:"h-7 gap-1 rounded-full px-2.5 text-xs",onClick:()=>open(f.id).catch(e=>fail(e.message))},h(CropBoxSvg,{className:"size-3.5"}),h("span",null,"重绘")))),
         expandedCompare[f.id]&&h(InlineCompareDrawer,{figure:f,scope,request,fail}),
         f.stats&&h("details",{className:"text-xs text-muted-foreground"},h("summary",null,"统计与可复现校验"),
           h("p",{className:"mt-1 tabular-nums"},statistics(f)),
           h("div",{className:"mt-1.5 flex items-center gap-2"},
-            h(Button,{variant:"ghost",size:"icon-sm","aria-label":"按原数据复算",title:"按原始数据重新复算验证",className:"size-7 rounded-full p-0",disabled:!!checking,onClick:()=>replay(f.id)},h(RestartSvg,{className:"size-3.5"})),
-            verified[f.id]&&h("span",{role:"status",className:"font-mono text-[11px] tabular-nums"},"复算一致 · "+verified[f.id].svgSha256.slice(0,8))))))),
+            h(Button,{variant:"ghost",size:"icon-sm","aria-label":"按原数据复算",title:"按原始数据重新复算验证",className:"size-7 rounded-full p-0",disabled:!!checking,onClick:()=>replay(f)},h(RestartSvg,{className:"size-3.5"})),
+            verified[f.id]&&verified[f.id].version===f.version&&h("span",{role:"status",className:"font-mono text-[11px] tabular-nums"},"复算一致 · "+verified[f.id].svgSha256.slice(0,8))))))),
     extraVectors.length>0&&h("section",{"aria-label":"工程矢量图库",className:"space-y-2 text-sm"},
       h("h3",{className:"text-xs font-medium text-muted-foreground"},"工程矢量图库（含智能体产出 SVG 与 draw.io 流程图）"),
       visibleVectors.map(v=>h("div",{key:v.id,className:"flex items-center justify-between gap-2 rounded-2xl border bg-card/30 px-3 py-2"},
@@ -222,20 +225,18 @@ export function DataFigures({session,item,clear,onPickData,request,update,writab
     update(await request("conversation",scope));
   }
   async function created(id){update(await request("conversation",scope));await open(id);clear?.();}
-  async function replay(id){
+  async function replay({id,version,recipe}){
     check(id);fail("");
+    show(old=>({...old,[id]:null}));
     try{
-      const panel=figures.find(f=>f.id===id)?.recipe.layout;
-      const result=panel?await request("panel-replay",{...scope,image:id,version:null}):await request("replay-figure",{...scope,image:id});
+      const result=await replayVersion(recipe?.layout?"panel":"science",{...scope,image:id,version},request);
       show(old=>({...old,[id]:result}));
     }catch(e){fail(e.message);}finally{check("");}
   }
-  async function exportBundle(id){
+  async function exportBundle({id,version}){
     fail("");
     try{
-      const pkg=await request("figure-package",{...scope,image:id,version:null});
-      const bytes=decodeBase64Bytes(pkg.base64);
-      downloadFile(pkg.name,new Blob([bytes],{type:"application/zip"}));
+      await downloadPackage({...scope,image:id,version},request,downloadFile);
     }catch(e){fail(e.message);}
   }
   const figures=session.dataFigures||[];

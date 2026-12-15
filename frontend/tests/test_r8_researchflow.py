@@ -273,7 +273,8 @@ class TestR8ResearchFlow(unittest.TestCase):
                 }
             raise RuntimeError("404 Not Found")
 
-        with patch("workbench.agent_tools._http_get_json", side_effect=fake_http_json):
+        with patch("workbench.agent_tools._http_get_json", side_effect=fake_http_json), \
+                patch("workbench.agent_tools._http_get_text", side_effect=OSError("offline Atom fixture")):
             vref = json.loads(agent_tools.execute_tool(self.ctx, "sciauto_verify_references", {"bib_path": "refs.bib"}))
         self.assertTrue(vref["ok"], vref)
         by_key = {r["key"]: r["status"] for r in vref["results"]}

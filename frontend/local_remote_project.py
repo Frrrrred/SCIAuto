@@ -344,17 +344,19 @@ def remote_action(library,alias,version,project,op,password,target=None,chat=Non
     if target is not None:
         allowed={
             "migrate":{"chunked"},"fetch-result":{"artifact"},"clear-cache":{"confirmation"},"batch-progress":{"batchScript"},
-            "run-command":{"command","timeoutSec","batchScript","batchAttempt"}, "download-artifact":{"artifact","path"}, "reader-download-artifact":{"artifact","path"},
+            "run-command":{"command","timeoutSec","batchScript","batchAttempt","priorAttempt"}, "download-artifact":{"artifact","path"}, "reader-download-artifact":{"artifact","path"},
             "gpu-preflight":{"node","partition","gpus","cpus","mem","walltime","script","allowMixed","allowMultiple"},
             "gpu-submit":{"node","partition",*_RESOURCES},
             "gpu-status":{"jobId"}, "gpu-cancel":{"jobId"}}
         if not isinstance(target,dict) or not target.keys()<=allowed.get(op,set()):
             raise ValueError("远端工程操作参数无效")
         target=dict(target)
-        if op in ("run-command","gpu-submit") and target.keys() & {"batchScript","batchAttempt","resumeJob"}:
+        if op in ("run-command","gpu-submit") and target.keys() & {"batchScript","batchAttempt","priorAttempt","resumeJob"}:
             if source_key==project or not target.get("batchScript") or not target.get("batchAttempt"):
                 raise ValueError("请从已同步的副本选择批次脚本")
             token(target["batchAttempt"])
+            if target.get("priorAttempt") is not None:
+                token(target["priorAttempt"])
             if op=="gpu-submit" and (not chat or {"script","allowMultiple"} & target.keys()):
                 raise ValueError("请使用原会话中的批次作业入口")
         if "path" in target:

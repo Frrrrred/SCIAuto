@@ -71,6 +71,21 @@ from local_laboratory import operate
 assert callable(operate)
 site = local_assets.build()
 assert 'sciauto-open-app.js' in (site / 'index.html').read_text('utf-8')
+scripts = {p.name:p for p in (site / 'assets').glob('*.js')}
+pending = ['sciauto-open-app.js']
+seen = set()
+while pending:
+    name = pending.pop()
+    if name in seen:
+        continue
+    seen.add(name)
+    source = scripts[name].read_text('utf8')
+    for ref in local_assets._RELATIVE_JS.finditer(source):
+        assert ref[3].startswith('./'), (name, ref[3])
+        pending.append(ref[3][2:])
+assert seen == set(scripts), set(scripts) - seen
+assert {'sciauto-open-workspaces-research-results.js', 'sciauto-open-workspaces-research-revision.js',
+        'sciauto-open-workspaces-research-pdf-compare.js', 'sciauto-workflow-versions.js'} <= seen
 stale = Path.cwd() / "previous-renderer"
 os.environ["SCIAUTO_RENDERER_DIR"] = str(stale)
 assert local_assets.build() == site

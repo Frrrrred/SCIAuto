@@ -132,6 +132,18 @@ test("环境管理 · one keyboard-accessible control per check, no changes on i
     assert.deepEqual(v.actions, ["/settings/models"]);
   });
 
+test("the sample is only shown for a checked Python runtime",async t=>{
+  const result=report(false);
+  const python=result.checks.find(check=>check.id==="python");
+  python.sample={mean:4,stdev:2};
+  const v=await screen(t,Settings,{read:()=>structuredClone(result)});
+  await v.click(v.card("python"));
+  assert.match(v.details().textContent,/均值 4.*样本标准差 2/);
+  delete python.sample;
+  await v.click(v.button("重新检测"));
+  assert.doesNotMatch(v.details().textContent,/均值 4/);
+});
+
 test("environment can be refreshed directly before expanding a card, preserving an open selection",async t=>{
   const v=await screen(t,Settings);
   assert.match(v.box.textContent,/工作台容器/);
@@ -556,6 +568,113 @@ test("Docker command detection after a failed installer does not offer a redunda
   assert.deepEqual(v.calls.map(p=>p.args),[{},{refresh:true}]);
   assert.doesNotMatch(v.details().textContent,/手动获取|引擎已就绪|安装成功/);
   assert.ok(!v.button("安装 Docker Desktop") && v.button("检查科学镜像"));
+});
+
+test("desktop sandbox uses its own setup, never host installers, with legacy service snapshots too",async t=>{
+  const {sample,invoked}=desktopInstallation(t,()=> "installed");
+  const runner={id:"science-runner",label:"science-runner",ok:false,state:"offline"};
+  sample.scienceScope="project";
+  sample.checks.push({id:"container_sidecars",label:"容器沙箱服务",status:"warn",components:[runner]});
+  Object.assign(sample.checks[1],{status:"error",detail:"计算沙箱 · Python 未通过检测"});
+  const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
+  await v.click(v.card("python"));
+  assert.match(v.details().textContent,/计算沙箱.*重新检测/);
+  assert.ok(v.button("配置计算沙箱"));
+  assert.equal(v.button("配置本机 Python"),undefined);
+  assert.equal(v.details().all().find(n=>n.tagName==="A"),undefined);
+  await v.click(v.card("r"));
+  assert.match(v.card("r").textContent,/计算沙箱离线/);
+  assert.equal(v.button("安装 R"),undefined);
+  assert.equal(v.details().all().find(n=>n.tagName==="A"),undefined);
+  delete sample.scienceScope;
+  await v.click(v.button("重新检测"));
+  assert.equal(v.button("安装 R"),undefined);
+  await v.render({writable:false});
+  assert.equal(v.button("配置计算沙箱"),undefined);
+  assert.deepEqual(invoked,[]);
+});
+
+test("old host results cannot certify a disconnected or incapable science service",async t=>{
+  const sample=report(false);
+  Object.assign(sample.checks[1],{sample:{mean:4,stdev:2}});
+  const runner={id:"science-runner",label:"science-runner",ok:false,state:"offline"};
+  sample.checks.push({id:"container_sidecars",label:"容器沙箱服务",status:"warn",components:[runner]});
+  const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
+  await v.click(v.card("python"));
+  assert.doesNotMatch(v.details().textContent,/3\.12\.16|示例数据.*通过/);
+  Object.assign(runner,{state:"ready",ok:true,capabilities:{python:false}});
+  await v.click(v.button("重新检测"));
+  assert.match(v.details().textContent,/Python.*未通过检测/);
+  assert.doesNotMatch(v.details().textContent,/3\.12\.16|示例数据.*通过/);
+});
+
+test("desktop sandbox observation cannot confirm the installation of a local R",async t=>{
+  const {sample}=desktopInstallation(t,()=> "installed");
+  const v=await screen(t,Settings,{read:p=>{
+    if(!p.args.refresh)return structuredClone(sample);
+    const runner={id:"science-runner",label:"science-runner",ok:true,state:"ready",capabilities:{Rscript:true}};
+    const switched=structuredClone(sample);
+    switched.scienceScope="project";
+    switched.checks.push({id:"container_sidecars",label:"容器沙箱服务",status:"ok",components:[runner]});
+    Object.assign(switched.checks[2],{status:"ok",detail:"沙箱 Rscript"});
+    return switched;
+  }});
+  await v.click(v.card("r"));
+  await v.click(v.button("安装 R"));
+  assert.match(v.details().textContent,/无法确认本机/);
+  assert.doesNotMatch(v.details().textContent,/R 已就绪|安装成功/);
+});
+
+test("scientific capabilities distinguish discovered, missing and unchecked modules without more requests",async t=>{
+  const sample={...report(false),scienceCapabilities:{sample:"verified",projectR:null,
+    modules:{numpy:true,scipy:false,pandas:true,private:true}}};
+  sample.checks[1].sample={mean:4,stdev:2};
+  const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
+  const summary=()=>v.find("aria-label","科研能力");
+  assert.match(summary().textContent,/工作台.*基础样例通过/);
+  assert.match(summary().textContent,/已检测到.*NumPy.*pandas/);
+  assert.match(summary().textContent,/未安装.*SciPy/);
+  assert.match(summary().textContent,/未核验.*Matplotlib.*pyreadstat/);
+  assert.doesNotMatch(summary().textContent,/private/);
+  assert.equal(v.calls.length,1);
+  sample.scienceScope="service";
+  sample.scienceCapabilities.projectR=true;
+  await v.click(v.button("重新检测"));
+  assert.match(summary().textContent,/仅服务/);
+  assert.doesNotMatch(summary().textContent,/项目 Rscript 已检测到/);
+  sample.scienceScope="unmapped";
+  await v.click(v.button("重新检测"));
+  assert.match(summary().textContent,/仅工作台/);
+  assert.doesNotMatch(summary().textContent,/项目 Rscript 已检测到/);
+  assert.equal(v.calls.length,3);
+  assert.deepEqual(v.actions,[]);
+});
+
+test("project sandbox evidence never certifies an unverified or disconnected interpreter",async t=>{
+  const sample={...report(false),scienceScope:"project",
+    scienceCapabilities:{sample:"unverified",projectR:true,modules:{numpy:true,scipy:true}}};
+  const runner={id:"science-runner",label:"science-runner",state:"ready",ok:true,capabilities:{python:true,Rscript:true}};
+  sample.checks.push({id:"container_sidecars",label:"容器沙箱服务",status:"ok",components:[runner]});
+  sample.checks[2].status="ok";
+  const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
+  const summary=()=>v.find("aria-label","科研能力").textContent;
+  assert.match(summary(),/项目计算沙箱.*基础样例未核验.*项目 Rscript 已检测到/);
+  assert.doesNotMatch(summary(),/样例通过/);
+  runner.ok=false;
+  sample.scienceCapabilities.sample="verified";
+  await v.click(v.button("重新检测"));
+  assert.match(summary(),/Python 未通过检测/);
+  assert.doesNotMatch(summary(),/基础样例通过|项目 Rscript 已检测到|已检测到.*NumPy/);
+  assert.equal(v.calls.length,2);
+});
+
+test("unmapped project shows host checks and an explicit sandbox recovery path",async t=>{
+  const sample={...report(false),scienceScope:"unmapped"};
+  const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
+  await v.click(v.card("python"));
+  assert.match(v.box.textContent,/当前项目未接入计算沙箱.*项目目录/);
+  assert.match(v.details().textContent,/3\.12\.16/);
+  assert.equal(v.find("aria-label","项目包管理"),undefined);
 });
 
 test("a container observation cannot confirm a Windows installation",async t=>{

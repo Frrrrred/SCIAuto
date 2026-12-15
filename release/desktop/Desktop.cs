@@ -321,6 +321,10 @@ internal static partial class Desktop {
                 throw new IOException("无效的本机端口。");
             return n;
         }
+        return AccountPort();
+    }
+
+    static uint AccountPort() {
         string sid = WindowsIdentity.GetCurrent().User.Value;
         string rid = sid.Substring(sid.LastIndexOf('-') + 1);
         return 56543 + (UInt32.Parse(rid) % 1000);
@@ -701,17 +705,67 @@ internal static partial class Desktop {
         string path = Path.Combine(stateDir, "setup-profile.json");
         if (!File.Exists(path)) return;
         var profile = ReadJson(path);
-        int previous = profile.ContainsKey("port") ? Convert.ToInt32(profile["port"]) : (int)DefaultUserPort();
+        int previous = SavedPort(profile);
         // Python configuration writes to the active virtual environment even if the port is unchanged.
-        if (mode == "local-docker" && profile.ContainsKey("mode") && Equals(profile["mode"], mode) && previous == port) return;
+        if (mode == "local-docker" && SavedMode(profile) == mode && previous == port) return;
         int supplied;
         if (listening(previous) || (Int32.TryParse(Environment.GetEnvironmentVariable("SCIAUTO_WEB_PORT"), out supplied) &&
             supplied != previous && listening(supplied))) throw new ActiveServiceException();
     }
 
+    // msvcrt.locking in local_setup.py owns the same byte. Never hold this
+    // handle while asking the Python launcher to acquire its own service lock.
+    static FileStream AcquireLocalServiceLock() {
+        Directory.CreateDirectory(stateDir);
+        var handle = new FileStream(Path.Combine(stateDir, "local-server.lock"),
+            FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+        try {
+            var timer = Stopwatch.StartNew();
+            while (true) {
+                try {
+                    handle.Lock(0, 1);
+                    return handle;
+                } catch (IOException ex) {
+                    if ((ex.HResult & 0xffff) != 33) throw; // ERROR_LOCK_VIOLATION
+                    if (timer.Elapsed.TotalSeconds >= 45)
+                        throw new IOException("本机工作台正在启动或更改配置，请稍后再试。", ex);
+                    Thread.Sleep(100);
+                }
+            }
+        } catch {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    static string SavedMode(Dictionary<string, object> profile) {
+        if (profile.ContainsKey("mode")) return Convert.ToString(profile["mode"]);
+        bool python = profile.ContainsKey("venvPython") || profile.ContainsKey("basePython");
+        bool docker = profile.ContainsKey("roles") || profile.ContainsKey("imagesBuilt") || profile.ContainsKey("composeFile");
+        if (python == docker) return "";
+        return python ? "local-python" : "local-docker";
+    }
+
+    static Dictionary<string, object> ReadDockerProfile(string path) {
+        var profile = ReadJson(path);
+        if (SavedMode(profile) != "local-docker")
+            throw new IOException("本地运行模式已更改或尚未配置，请重新打开工作台。");
+        return profile;
+    }
+
     static void ReplaceSettingsFile(string staged, string path, string backup) {
         if (File.Exists(path)) File.Replace(staged, path, backup);
         else File.Move(staged, path);
+    }
+
+    static void PublishProfile(string path, object settings) {
+        string staged = path + "." + Guid.NewGuid().ToString("N");
+        try {
+            WriteJson(staged, settings);
+            ReplaceSettingsFile(staged, path, null);
+        } finally {
+            File.Delete(staged);
+        }
     }
 
     static void CommitDockerConfiguration(string compose, object services, object settings) {
@@ -723,6 +777,12 @@ internal static partial class Desktop {
                 FileShare.None, 1, FileOptions.DeleteOnClose)) {
             try {
                 WriteJson(compose + suffix, services);
+                var saved = settings as Dictionary<string, object>;
+                if (saved != null) {
+                    saved["composeSHA256"] = Digest(compose + suffix);
+                    // Persist before publishing the pair. A healthy container may still use old mounts.
+                    saved["pendingCompose"] = true;
+                }
                 WriteJson(profile + suffix, settings);
                 ReplaceSettingsFile(compose + suffix, compose, backup);
                 try {
@@ -827,8 +887,15 @@ internal static partial class Desktop {
         }
     }
 
-    static void ConfigureLocalDocker(List<string> roles, string mirror, int port, string projectsDir, bool buildNow, Action<string> log,
-                                     List<string> pending = null) {
+    static void ConfigureLocalDocker(List<string> roles, string mirror, int port, string projectsDir, bool buildNow, Action<string> log) {
+        using (AcquireLocalServiceLock())
+            ConfigureDockerLocked(roles, mirror, port, projectsDir, buildNow, log);
+    }
+
+    static void ConfigureDockerLocked(List<string> roles, string mirror, int port, string projectsDir, bool buildNow,
+                                      Action<string> log, List<string> pending = null, Dictionary<string, object> prior = null) {
+        // Automatic rebuilds must keep the saved preference even during a one-launch override.
+        if (prior != null) port = SavedPort(prior);
         GuardRunningConfiguration("local-docker", port, IsLoopbackPortListening);
         var manifest = ReadJson(Path.Combine(root, "components.json"));
         string version = Convert.ToString(manifest["version"]);
@@ -867,12 +934,17 @@ internal static partial class Desktop {
                 { "composeFile", composePath },
                 { "projectsDir", projectRoot },
                 { "imagesBuilt", buildNow },
-                { "pendingCompose", buildNow },
                 { "imageTags", imageTags },
                 { "localDistDir", localDistDir ?? "" },
                 { "hostPairDir", hostPairDir ?? "" },
                 { "configuredAt", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") }
             };
+            if (prior != null)
+                foreach (var entry in prior)
+                    if (!profile.ContainsKey(entry.Key)) profile.Add(entry.Key, entry.Value);
+            string savedPath = Path.Combine(stateDir, "setup-profile.json");
+            var previous = prior ?? (File.Exists(savedPath) ? ReadJson(savedPath) : new Dictionary<string, object>());
+            ComposeMatches(composePath, composeObj, previous);
             CommitDockerConfiguration(composePath, composeObj, profile);
         };
         if (buildNow) {
@@ -3204,33 +3276,73 @@ internal static partial class Desktop {
         return parent != null && parent.TryGetValue(key, out entry) ? entry as Dictionary<string, object> : null;
     }
 
-    static bool ComposeRendererMatches(string composeFile, string dist) {
-        if (!File.Exists(composeFile)) return false;
-        Dictionary<string, object> compose;
-        try { compose = ReadJson(composeFile); }
-        catch (ArgumentException) { return false; }
-        catch (InvalidOperationException) { return false; }
-        var web = JsonSection(JsonSection(compose, "services"), "sciauto-web");
+    static bool SameJson(object left, object right) {
+        var map = left as Dictionary<string, object>;
+        var other = right as Dictionary<string, object>;
+        if (map != null && other != null)
+            return map.Count == other.Count && map.All(p => other.ContainsKey(p.Key) && SameJson(p.Value, other[p.Key]));
+        var list = left as System.Collections.IList;
+        var items = right as System.Collections.IList;
+        if (list != null && items != null)
+            return list.Count == items.Count && Enumerable.Range(0, list.Count).All(i => SameJson(list[i], items[i]));
+        return Equals(left, right);
+    }
+
+    static bool SameCompose(Dictionary<string, object> actual, object expected) {
+        var ser = new JavaScriptSerializer();
+        return SameJson(actual, ser.DeserializeObject(ser.Serialize(expected)));
+    }
+
+    static bool GeneratedCompose(Dictionary<string, object> actual) {
+        // Infer the previous template without touching any path supplied by the file.
+        var services = JsonSection(actual, "services");
+        var web = JsonSection(services, "sciauto-web");
         var env = JsonSection(web, "environment");
         object entry;
-        if (env == null || !web.TryGetValue("volumes", out entry)) return false;
-        var volumes = entry as System.Collections.IEnumerable;
+        if (env == null || !web.TryGetValue("command", out entry)) return false;
+        var command = entry as System.Collections.IList;
+        if (command == null || command.Count < 4 || !web.TryGetValue("image", out entry)) return false;
+        string version = Convert.ToString(entry).Split(':').Last();
+        var match = Regex.Match(Convert.ToString(command[3]), @":-(\d+)}$");
+        int port;
+        if (!Int32.TryParse(match.Groups[1].Value, out port) || !web.TryGetValue("volumes", out entry)) return false;
+        var volumes = entry as System.Collections.IList;
         if (volumes == null) return false;
-        var mounts = volumes.OfType<string>().Where(v => v.Contains(":" + RendererMount)).ToArray();
-        if (String.IsNullOrWhiteSpace(dist))
-            return !env.ContainsKey("SCIAUTO_DIST_DIR") && mounts.Length == 0;
-        return env.TryGetValue("SCIAUTO_DIST_DIR", out entry) && Equals(entry, RendererMount)
-            && mounts.Length == 1 && String.Equals(mounts[0], RendererVolume(dist), StringComparison.OrdinalIgnoreCase);
+        if (env.TryGetValue("SCIAUTO_DIST_DIR", out entry) && Equals(entry, RendererMount)) env.Remove("SCIAUTO_DIST_DIR");
+        if (env.TryGetValue("SCIAUTO_HOST_PAIR", out entry) && Equals(entry, "/run/sciauto-host-pair")) env.Remove("SCIAUTO_HOST_PAIR");
+        web["volumes"] = volumes.Cast<object>().Where(v =>
+            !Convert.ToString(v).EndsWith(":" + RendererMount + ":ro", StringComparison.Ordinal) &&
+            !Convert.ToString(v).EndsWith(":/run/sciauto-host-pair:ro", StringComparison.Ordinal)).ToArray();
+        var roles = CanonicalRoles.Where(r => r == "workbench" || services.ContainsKey("sciauto-" + RoleSuffix[r])).ToList();
+        return SameCompose(actual, BuildLocalComposeObject(roles, version, port));
+    }
+
+    static bool ComposeMatches(string path, object expected, Dictionary<string, object> profile) {
+        if (!File.Exists(path)) return false;
+        try {
+            var actual = ReadJson(path);
+            if (SameCompose(actual, expected)) return true;
+            object hash;
+            if ((profile.TryGetValue("composeSHA256", out hash) && Equals(hash, Digest(path))) ||
+                GeneratedCompose(actual)) return false;
+        } catch (ArgumentException) {
+        } catch (InvalidOperationException) { }
+        throw new IOException("Compose 文件包含自定义内容或已损坏，已保留原件。请先检查并备份 " + path);
+    }
+
+    static bool RefreshDockerCompose(string path, Dictionary<string, object> profile, List<string> roles,
+                                     string version, string dist, string pair, bool mountsChanged) {
+        var expected = BuildLocalComposeObject(roles, version, SavedPort(profile), dist, pair);
+        if (ComposeMatches(path, expected, profile) && !mountsChanged) return false;
+        CommitDockerConfiguration(path, expected, profile);
+        return true;
     }
 
     static Dictionary<string, object> ReconcileProfileAfterDockerEnsure(string profilePath, Dictionary<string, object> initialProfile, bool didBuild, string latestDist, out bool distChanged) {
-        var current = (didBuild && File.Exists(profilePath)) ? ReadJson(profilePath) : initialProfile;
+        var current = didBuild ? ReadDockerProfile(profilePath) : initialProfile;
         string recordedDist = current.ContainsKey("localDistDir") ? Convert.ToString(current["localDistDir"]) : "";
         distChanged = !String.Equals(recordedDist ?? "", latestDist ?? "", StringComparison.OrdinalIgnoreCase);
-        if (distChanged) {
-            current["localDistDir"] = latestDist ?? "";
-            WriteJson(profilePath, current);
-        }
+        if (distChanged) current["localDistDir"] = latestDist ?? "";
         return current;
     }
 
@@ -3259,7 +3371,8 @@ internal static partial class Desktop {
             };
             WriteJson(tempProfile, freshlyBuiltOnDisk);
             bool distChanged;
-            ReconcileProfileAfterDockerEnsure(tempProfile, staleInMemory, true, "C:\\new-renderer-dist-b", out distChanged);
+            var refreshed = ReconcileProfileAfterDockerEnsure(tempProfile, staleInMemory, true, "C:\\new-renderer-dist-b", out distChanged);
+            PublishProfile(tempProfile, refreshed);
             var persisted = ReadJson(tempProfile);
             var targetManifest = new Dictionary<string, object> {
                 { "version", "1.0.0" },
@@ -3401,19 +3514,26 @@ internal static partial class Desktop {
             url.Fragment.Length > 1 ? url : null;
     }
 
+    static int SavedPort(Dictionary<string, object> profile) {
+        return profile.ContainsKey("port") ? Convert.ToInt32(profile["port"]) : (int)AccountPort();
+    }
+
+    static int LaunchPort(Dictionary<string, object> profile) {
+        string supplied = Environment.GetEnvironmentVariable("SCIAUTO_WEB_PORT");
+        return !String.IsNullOrEmpty(supplied) ? (int)DefaultUserPort() : SavedPort(profile);
+    }
+
     static Uri EnsureBackendReady() {
         string profilePath = Path.Combine(stateDir, "setup-profile.json");
         if (!File.Exists(profilePath))
             throw new IOException("尚未完成 SCIAuto 本地环境配置，请先运行 SCIAuto.exe --configure。");
         var profile = ReadJson(profilePath);
-        string mode = Convert.ToString(profile["mode"]);
-        int port = profile.ContainsKey("port") ? Convert.ToInt32(profile["port"]) : (int)DefaultUserPort();
-        string envPort = Environment.GetEnvironmentVariable("SCIAUTO_WEB_PORT");
-        if (!String.IsNullOrEmpty(envPort)) port = Int32.Parse(envPort);
-
+        string mode = SavedMode(profile);
         if (mode == "local-python") {
             string runnerPy = ConfiguredPython(profile, "无法启动本机工作台");
-            string stdout = RunPythonSetup(runnerPy, "start-python", "启动本机工作台失败", new[] { "--runtime", root }, port);
+            // Python reads the current port under the lock. Explicit environment overrides are inherited.
+            int? legacyPort = profile.ContainsKey("port") ? (int?)null : LaunchPort(profile);
+            string stdout = RunPythonSetup(runnerPy, "start-python", "启动本机工作台失败", new[] { "--runtime", root }, legacyPort);
             string lastLine = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "";
             Uri url;
             if (!Uri.TryCreate(lastLine, UriKind.Absolute, out url) || url.Scheme != "http" || url.Host != "127.0.0.1" || url.Fragment.Length <= 1)
@@ -3421,6 +3541,28 @@ internal static partial class Desktop {
             return url;
         }
 
+        using (AcquireLocalServiceLock())
+            return EnsureDockerLocked(profilePath, ReadDockerProfile(profilePath));
+    }
+
+    static Uri ApplyPendingCompose(string profilePath, Dictionary<string, object> profile,
+                                    Func<Uri> ready, Action up) {
+        bool pendingCompose = profile.ContainsKey("pendingCompose") && Convert.ToBoolean(profile["pendingCompose"]);
+        if (!pendingCompose) {
+            Uri existing = ready();
+            if (existing != null) return existing;
+        }
+        up();
+        if (pendingCompose) {
+            var applied = new Dictionary<string, object>(profile);
+            applied.Remove("pendingCompose");
+            PublishProfile(profilePath, applied);
+        }
+        return null;
+    }
+
+    static Uri EnsureDockerLocked(string profilePath, Dictionary<string, object> profile) {
+        int port = LaunchPort(profile);
         // Mode B: local-docker (100% locally built images, zero ghcr.io cloud pulls)
         string dockerBin = FindDocker(true);
         string endpoint = VerifyLocalDockerEngine(dockerBin);
@@ -3438,8 +3580,8 @@ internal static partial class Desktop {
         var pending = DockerBuildPlan(profile, manifest, roles, tag => DockerLabels(dockerBin, endpoint, tag));
         bool needBuild = pending.Count > 0 || ProfileNeedsDockerRebuild(profile, manifest);
         if (needBuild) {
-            ConfigureLocalDocker(roles, mirror, port, profile.ContainsKey("projectsDir") ? Convert.ToString(profile["projectsDir"]) : null,
-                true, null, pending);
+            ConfigureDockerLocked(roles, mirror, port, profile.ContainsKey("projectsDir") ? Convert.ToString(profile["projectsDir"]) : null,
+                true, null, pending, profile);
         }
 
         string composeFile = Path.Combine(stateDir, "compose.active.json");
@@ -3449,27 +3591,15 @@ internal static partial class Desktop {
         profile = ReconcileProfileAfterDockerEnsure(profilePath, profile, needBuild, latestDist, out distChanged);
         string recordedPair = profile.ContainsKey("hostPairDir") ? Convert.ToString(profile["hostPairDir"]) : "";
         bool pairChanged = !String.Equals(recordedPair ?? "", latestPair ?? "", StringComparison.OrdinalIgnoreCase);
-        if (pairChanged) {
-            profile["hostPairDir"] = latestPair ?? "";
-            WriteJson(profilePath, profile);
-        }
-        // A shutdown between the profile and Compose writes can leave an old renderer mounted.
-        bool composeChanged = needBuild || distChanged || pairChanged || !ComposeRendererMatches(composeFile, latestDist);
-        if (composeChanged) {
-            WriteJson(composeFile, BuildLocalComposeObject(roles, version, port, latestDist, latestPair));
-        }
+        if (pairChanged) profile["hostPairDir"] = latestPair ?? "";
+        // An interrupted write can leave any generated service or mount from a different profile.
+        RefreshDockerCompose(composeFile, profile, roles, version, latestDist, latestPair, distChanged || pairChanged);
         var compose = new[] { "compose", "--env-file", Path.Combine(root,"desktop.env"), "-f", composeFile, "-p", project };
-        bool pendingCompose = profile.ContainsKey("pendingCompose") && Convert.ToBoolean(profile["pendingCompose"]);
-        if (!composeChanged && !pendingCompose) {
-            Uri existing = DockerEntry(dockerBin,endpoint,volumes,port,roles,compose, String.IsNullOrWhiteSpace(latestDist));
-            if (existing != null) return existing;
-        }
         var up = new List<string>(compose) { "up", "-d", "--no-build", "--pull", "never" };
-        RunDocker(dockerBin, endpoint, volumes, port.ToString(), false, null, up.ToArray());
-        if (pendingCompose) {
-            profile.Remove("pendingCompose");
-            WriteJson(profilePath, profile);
-        }
+        Uri existing = ApplyPendingCompose(profilePath, profile,
+            () => DockerEntry(dockerBin,endpoint,volumes,port,roles,compose, String.IsNullOrWhiteSpace(latestDist)),
+            () => RunDocker(dockerBin, endpoint, volumes, port.ToString(), false, null, up.ToArray()));
+        if (existing != null) return existing;
         var wait = Stopwatch.StartNew();
         while (wait.Elapsed.TotalSeconds < 90) {
             Uri url = DockerEntry(dockerBin,endpoint,volumes,port,roles,compose);
@@ -3483,12 +3613,19 @@ internal static partial class Desktop {
         string profilePath = Path.Combine(stateDir, "setup-profile.json");
         if (File.Exists(profilePath)) {
             var profile = ReadJson(profilePath);
-            if (Convert.ToString(profile["mode"]) == "local-python") {
+            if (SavedMode(profile) == "local-python") {
                 string python = ConfiguredPython(profile, "无法停止本机工作台");
                 RunPythonSetup(python, "stop-python", "未能停止本机工作台，请检查服务状态");
                 return;
             }
         }
+        using (AcquireLocalServiceLock()) {
+            if (File.Exists(profilePath)) ReadDockerProfile(profilePath);
+            StopDockerLocked();
+        }
+    }
+
+    static void StopDockerLocked() {
         TryStopHostPairDaemon();
         string composeFile = Path.Combine(stateDir, "compose.active.json");
         if (File.Exists(composeFile)) {

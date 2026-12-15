@@ -259,9 +259,8 @@ def _checkpoint_status(workflow):
     return "attention", "需处理", "请检查未完成的步骤和失败原因。"
 
 
-def _workflow_card(scope, workflow, inbox):
+def _workflow_alert(scope, workflow, inbox):
     key = workflow["id"]
-    scope = dict(scope, workflowId=key, chatId=workflow.get("chatId") or "")
     done, total = workflow["doneCount"], workflow["totalCount"]
     gates, stale = workflow["gatedNodes"], workflow["staleNodes"]
     name = workflow.get("objective") or key
@@ -274,20 +273,27 @@ def _workflow_card(scope, workflow, inbox):
         title, focus = f"上游变更触发下游节点待重验：{name}", f"上游变更致 {len(stale)} 个下游节点待重验"
         detail = f"受波及失效节点（{len(stale)}）：{', '.join(stale[:5])}"
     else:
-        tag = None
-    if tag:
-        status, label = "awaiting_human", "待确认" if tag == "dag" else "待重验"
-        revision = workflow["workflowRevision"]
-        inbox.append(_action(scope, f"inbox:{tag}:{scope['projectId']}:{key}:{revision}", "dag_breakpoint",
-                             title, detail, subKind=subkind, gatedNodes=gates, staleNodes=stale, workflowRevision=revision))
-    else:
-        status, label, focus = _checkpoint_status(workflow)
+        return None
+    revision = workflow["workflowRevision"]
+    inbox.append(_action(scope, f"inbox:{tag}:{scope['projectId']}:{key}:{revision}", "dag_breakpoint",
+                         title, detail, subKind=subkind, gatedNodes=gates, staleNodes=stale, workflowRevision=revision))
+    return "awaiting_human", "待确认" if tag == "dag" else "待重验", focus
+
+
+def _collect_workflow(scope, workflow, inbox, missions):
+    key = workflow["id"]
+    scope = dict(scope, workflowId=key, chatId=workflow.get("chatId") or "")
+    alert = _workflow_alert(scope, workflow, inbox)
+    if missions is None:
+        return
+    done, total = workflow["doneCount"], workflow["totalCount"]
+    status, label, focus = alert or _checkpoint_status(workflow)
     if workflow.get("programProgress"):
         scope["programProgress"] = workflow["programProgress"]
-    return dict(scope, id=f"dag:{key}", kind="dag", title=workflow.get("objective") or f"并行工作流 {key}",
-                model="实验工作流", mode="workflow", status=status, workflowLabel=label,
-                stepProgress=_progress(done, total, f"已完成 {done}/{total}"),
-                focus=focus, diffStats=dict(filesChanged=0, additions=0, deletions=0), elapsedLabel="")
+    missions.append(dict(scope, id=f"dag:{key}", kind="dag", title=workflow.get("objective") or f"并行工作流 {key}",
+                         model="实验工作流", mode="workflow", status=status, workflowLabel=label,
+                         stepProgress=_progress(done, total, f"已完成 {done}/{total}"),
+                         focus=focus, diffStats=dict(filesChanged=0, additions=0, deletions=0), elapsedLabel=""))
 
 
 def _project_snapshot(project, conversations, inbox, missions):
@@ -304,8 +310,8 @@ def _project_snapshot(project, conversations, inbox, missions):
         for (owner, cid), conv in conversations.items():
             if owner == pid:
                 _session_details(db, lease, cid, conv)
-        for workflow in dag_executor.list_active_workflows(ws, lease=lease, with_progress=True):
-            missions.append(_workflow_card(scope, workflow, inbox))
+        for workflow in dag_executor.list_active_workflows(ws, lease=lease, with_progress=missions is not None):
+            _collect_workflow(scope, workflow, inbox, missions)
 
 
 def _handoff_percent(conv):
@@ -357,10 +363,16 @@ def _session_actions(scope, title, conv):
                       "建议携带 Process.md 开启净窗接力续跑", severity="warn")
 
 
-def _session_card(project, task, conv, inbox, pending):
+def _session_identity(project, task, conv):
     pid, cid = task["project"], task["id"]
     scope = dict(projectId=pid, projectTitle=task.get("projectTitle") or project.get("title") or pid, chatId=cid)
     title = conv.get("title") or task.get("title") or "未命名研究会话"
+    return scope, title
+
+
+def _session_card(project, task, conv, inbox, pending):
+    pid, cid = task["project"], task["id"]
+    scope, title = _session_identity(project, task, conv)
     for action in _session_actions(scope, title, conv):
         inbox.append(action)
         if not pending and action["severity"] == "action_required":
@@ -394,27 +406,48 @@ def _alert_card(alert):
                 createdAt=alert["createdAt"])
 
 
-def snapshot_mission_control(library, project_filter: str = "") -> dict:
-    projects, tasks = _visible_tasks(library.navigation(""), project_filter)
-    auto = automations.handle_automations(library, project_filter, "list", {})
-    inbox = [_alert_card(a) for a in auto.get("alerts") or []]
-    missions, conversations = [], {}
-    for task in tasks[:20]:
+def _session_snapshot(library, projects, tasks, inbox, count_only):
+    conversations = {}
+    read = library.conversation
+    if count_only and callable(getattr(type(library), "_inbox_summary", None)):
+        read = library._inbox_summary
+    for task in tasks:
         key = task["project"], task["id"]
         with suppress(*_READ_ERRORS):
-            conv = library.conversation(*key)
-            conversations[key] = dict(conv, diffStats=_diff_stats(conv))
-    for project in projects.values():
-        with suppress(*_READ_ERRORS):
-            _project_snapshot(project, conversations, inbox, missions)
+            conv = read(*key)
+            if count_only:
+                # Count the same decisions and permissions without retaining chat histories.
+                scope, title = _session_identity(projects[key[0]], task, conv)
+                inbox.extend(_session_actions(scope, title, conv))
+            else:
+                conversations[key] = dict(conv, diffStats=_diff_stats(conv))
+    return conversations
+
+
+def _session_missions(projects, tasks, conversations, inbox):
     pending = {}
     for item in inbox:
         if item.get("chatId") and item["severity"] == "action_required":
             pending.setdefault((item["projectId"], item["chatId"]), item["id"])
-    for task in tasks[:20]:
+    for task in tasks:
         key = task["project"], task["id"]
         if key in conversations:
-            missions.append(_session_card(projects[key[0]], task, conversations[key], inbox, pending.get(key, "")))
+            yield _session_card(projects[key[0]], task, conversations[key], inbox, pending.get(key, ""))
+
+
+def snapshot_mission_control(library, project_filter: str = "", *, inbox_count_only=False) -> dict:
+    projects, tasks = _visible_tasks(library.navigation(""), project_filter)
+    auto = automations.handle_automations(library, project_filter, "list", {})
+    inbox = [_alert_card(a) for a in auto.get("alerts") or []]
+    missions = None if inbox_count_only else []
+    recent = tasks[:20]
+    conversations = _session_snapshot(library, projects, recent, inbox, inbox_count_only)
+    for project in projects.values():
+        with suppress(*_READ_ERRORS):
+            _project_snapshot(project, conversations, inbox, missions)
+    if inbox_count_only:
+        return dict(ok=True, summary=dict(inboxCount=len(inbox)), generatedAt=time.time())
+    missions.extend(_session_missions(projects, recent, conversations, inbox))
     missions.extend(_parallel_missions(projects, tasks))
     summary = dict(activeCount=sum(m["status"] == "running" for m in missions),
                    gatedCount=sum(m["status"] == "awaiting_human" for m in missions),
@@ -650,7 +683,7 @@ def handle_mission_control(library, project_id: str = "", op: str = "snapshot", 
     payload = args if isinstance(args, dict) else {}
     if safe_op == "snapshot":
         scope_proj = str(payload.get("projectFilter") or "").strip()
-        return snapshot_mission_control(library, scope_proj)
+        return snapshot_mission_control(library, scope_proj, inbox_count_only=payload.get("inboxCountOnly") is True)
     if safe_op == "resolve-inbox":
         return resolve_inbox_item(library, project_id, payload)
     raise ValueError(f"未知的总控台操作: {safe_op}")

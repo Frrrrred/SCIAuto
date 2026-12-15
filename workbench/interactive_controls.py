@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -329,7 +330,22 @@ def _safe_read_workspace_file(root: Path, rel_path: str, max_chars: int = 12000)
         return None
 
 
-def expand_mention_tokens(workspace_path: str | Path | None, text: str, *, chat_id: str = "",lease=None,skill_resolver=None,strict=False,memory_sources=None) -> dict:
+def _resolve_mention_skill(root, slug, resolver, strict):
+    if resolver is not None:
+        if strict:
+            # An authorized lookup is definitive, even when it returns no match.
+            return resolver(slug)
+        try:
+            pair = resolver(slug)
+            if pair is not None:
+                return pair
+        except Exception:
+            logging.getLogger(__name__).debug("Optional skill lookup failed, falling back to local skill lookup")
+    from . import skill_router
+    return skill_router.resolve_skill_markdown(root, slug)
+
+
+def expand_mention_tokens(workspace_path: str | Path | None, text: str, *, chat_id: str = "",lease=None,skill_resolver=None,strict=False,memory_sources=None,skill_sources=None) -> dict:
     """Expand `@file:...`, `@folder:...`, `@agent:...`, `@memory:...`, `@turn:...` tokens into read-only blocks."""
     raw = str(text or "")
     if workspace_path is None or "@" not in raw:
@@ -339,6 +355,8 @@ def expand_mention_tokens(workspace_path: str | Path | None, text: str, *, chat_
     blocks: list[str] = []
     agents: list[str] = []
     files: list[str] = []
+    seen_skills = set()
+    skill_sources = [] if skill_sources is None else skill_sources
     memories_cache: list[dict[str, str]] | None = None
     turns_cache: list[dict[str, str]] | None = None
 
@@ -359,8 +377,10 @@ def expand_mention_tokens(workspace_path: str | Path | None, text: str, *, chat_
                 children = sorted(p.name + ("/" if p.is_dir() else "") for p in dp.iterdir() if not p.name.startswith("."))[:80]
                 blocks.append(f"【引用目录 {clean_d}】\n" + ", ".join(children))
         elif mkind == "agent":
+            if mval in agents:
+                continue
             profs = subagent_profiles.load_profiles(root)
-            if mval in profs and mval not in agents:
+            if mval in profs:
                 agents.append(mval)
                 blocks.append(f"【点名专职智能体 {mval}】\n职责指令：{profs[mval].system_prompt}")
         elif mkind == "memory":
@@ -384,18 +404,16 @@ def expand_mention_tokens(workspace_path: str | Path | None, text: str, *, chat_
             if hit_t:
                 blocks.append(f"【引用历史轮次 {hit_t['value'][:12]}】\n{hit_t['body'][:4000]}")
         elif mkind == "skill":
-            resolved_pair = None
-            if skill_resolver:
-                try:
-                    resolved_pair = skill_resolver(mval)
-                except Exception:
-                    resolved_pair = None
-            if resolved_pair is None:
-                from . import skill_router
-                resolved_pair = skill_router.resolve_skill_markdown(root, mval)
+            if mval in seen_skills:
+                continue
+            seen_skills.add(mval)
+            resolved_pair = _resolve_mention_skill(root, mval, skill_resolver, strict)
             if resolved_pair is not None:
+                from .skill_sources import append_once
                 info, body = resolved_pair
-                blocks.append(f"【引用技能 {mval} / {info.get('source','builtin')}】\n{body}")
+                if not append_once(skill_sources, {"slug":mval, **info}):
+                    continue
+                blocks.append(f"【引用技能 {mval} / {info.get('scope') or info.get('source','builtin')}】\n{body}")
             elif not strict:
                 blocks.append(f"【启用技能参考 {mval}】")
         if strict and len(blocks)==count:raise ValueError("工程引用不可用，请重新选择："+mkind+":"+mval)

@@ -1,6 +1,7 @@
 """Cross-platform runtime, interpreter, skill-root, memory-DB, Office, and container discovery with zero developer-machine path hardcoding."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -93,17 +94,18 @@ def _python_in_prefix(prefix: Path) -> Path | None:
 
 def locate_science_python() -> str:
     override = os.environ.get("SCIAUTO_PYTHON", "").strip()
-    if override and Path(override).is_file():
-        return str(Path(override).resolve())
+    if override:
+        # A venv launcher may be a symlink. Resolving it selects the base environment.
+        return str(Path(override).absolute())
 
     if "research-sci" in sys.executable.replace("\\", "/").lower() and Path(sys.executable).is_file():
-        return str(Path(sys.executable).resolve())
+        return str(Path(sys.executable).absolute())
 
     conda_pref = os.environ.get("CONDA_PREFIX", "").strip()
     if conda_pref and "/envs/" in (conda_pref.replace("\\", "/").lower() + "/"):
         hit = _python_in_prefix(Path(conda_pref))
         if hit:
-            return str(hit.resolve())
+            return str(hit.absolute())
 
     home = user_home()
     roots = [
@@ -122,24 +124,34 @@ def locate_science_python() -> str:
     for r in roots:
         hit = _python_in_prefix(r)
         if hit:
-            return str(hit.resolve())
+            return str(hit.absolute())
     if conda_pref:
         hit = _python_in_prefix(Path(conda_pref))
         if hit:
-            return str(hit.resolve())
+            return str(hit.absolute())
     return sys.executable
 
 
+def execution_python() -> str:
+    selected = locate_science_python()
+    if not selected or not Path(selected).is_file():
+        raise FileNotFoundError("未找到所选科研 Python，请检查 SCIAUTO_PYTHON 或重新配置环境。")
+    return selected
+
+
+def python_launcher_stamp(executable=None) -> str:
+    """Bind a local review to the selected venv path and the file behind it."""
+    path = os.path.normcase(os.path.abspath(executable or execution_python()))
+    stat = os.stat(path)
+    identity = (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 def is_science_conda_ready() -> bool:
-    chosen = locate_science_python()
-    if "research-sci" in chosen.replace("\\", "/").lower():
-        return True
-    try:
-        import numpy  # noqa: F401
-        import scipy  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    from .capability_matrix import python_report
+
+    report = python_report()
+    return report["ok"] and all(report["modules"][name] for name in ("numpy", "scipy"))
 
 
 def locate_ruflo_db() -> Path:
@@ -461,6 +473,12 @@ def resolve_role_image(role: str, *, env: dict[str, str] | None = None) -> dict:
         "image": ROLE_DEFAULT_IMAGES[key],
         "source": "default:builtin",
     }
+
+
+def role_fallback_tags(role: str, cli_source: str, image_source: str) -> tuple[str, ...]:
+    if cli_source.startswith("default:") and image_source.startswith(("manifest:release/", "default:")):
+        return _LOCAL_ROLE_FALLBACK_TAGS.get(role, ())
+    return ()
 
 
 def resolve_local_fallback_image(

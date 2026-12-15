@@ -81,26 +81,56 @@ def headers(names):
     return [dict(ref=column_name(j)+"1",type="string",value=n,rawValue=n,displayedAs=n,numberFormat="字段名") for j,n in enumerate(names,1)]
 
 
+def streamed(stream, size, ext, limit, digits=None):
+    from .delimited_records import HashedReader, records
+    reader = HashedReader(stream, size)
+    with io.TextIOWrapper(io.BufferedReader(reader), encoding="utf-8-sig", newline="") as text:
+        rows = records(text, "\t" if ext==".tsv" else ",")
+        table = _preview(rows, ext, limit, digits)
+    return dict(table, sourceSha256=reader.digest.hexdigest())
+
+
 def delimited(data,ext,limit,digits=None):
+    rows=csv.reader(io.StringIO(data.decode("utf-8-sig"),newline=""),delimiter="\t" if ext==".tsv" else ",",strict=True)
+    return _preview(rows,ext,limit,digits)
+
+
+def _preview_cell(column, row, value, pattern):
+    try:
+        numeric = Decimal(value).is_finite()
+    except InvalidOperation:
+        numeric = False
+    if numeric and pattern:
+        info = display(value,pattern)
+        fmt = pattern+"（预览）"
+    else:
+        info = dict(displayedAs=value,displayStatus="source")
+        fmt = "源文本"
+    return dict(ref=column_name(column)+str(row),rawValue=value,
+                type="number" if numeric else "string",numberFormat=fmt,**info)
+
+
+def _preview(rows,ext,limit,digits):
     if digits is not None and (type(digits) is not int or not 0<=digits<=15):
         raise plot_data.DataError("预览小数位须为 0–15")
-    rows=csv.reader(io.StringIO(data.decode("utf-8-sig"),newline=""),delimiter="\t" if ext==".tsv" else ",",strict=True)
-    names=next(rows,[])
-    if not 0<len(names)<=512:raise plot_data.DataError("缺少有效的表格表头或字段超限")
-    pattern=None if digits is None else "0"+("."+"0"*digits if digits else "")
-    cells=headers(names);sample=[];count=0
+    names = next(rows,[])
+    if not 0<len(names)<=512:
+        raise plot_data.DataError("缺少有效的表格表头或字段超限")
+    pattern = None if digits is None else ("0."+"0"*digits if digits else "0")
+    cells, sample, count = headers(names), [], 0
+    remaining = limit
     for count,row in enumerate(rows,1):
-        if len(row)!=len(names):raise plot_data.DataError(f"第 {count+1} 行的列数与表头不符")
-        if len(sample)<24:sample.append(row)
-        for j,value in enumerate(row,1):
-            if (count-1)*len(names)+j>limit:break
-            try:numeric=Decimal(value).is_finite()
-            except InvalidOperation:numeric=False
-            fmt=(pattern+"（预览）") if pattern and numeric else "源文本"
-            info=display(value,pattern) if pattern and numeric else dict(displayedAs=value,displayStatus="source")
-            cells.append(dict(ref=column_name(j)+str(count+1),rawValue=value,type="number" if numeric else "string",numberFormat=fmt,**info))
-    return {"kind":"table","format":ext[1:],"rows":count,"headers":names,"columns":names,"preview":[names,*sample[:14]],"sample":sample,
-            "displayDecimals":digits,"sheets":[{"name":ext[1:].upper(),"cells":cells,"truncated":count*len(names)>limit}],"precisionWarnings":[]}
+        if len(row)!=len(names):
+            raise plot_data.DataError(f"第 {count+1} 行的列数与表头不符")
+        if len(sample)<24:
+            sample.append(row)
+        if remaining>0:
+            for column,value in enumerate(row[:remaining],1):
+                cells.append(_preview_cell(column,count+1,value,pattern))
+            remaining -= len(row)
+    sheet = dict(name=ext[1:].upper(),cells=cells,truncated=count*len(names)>limit)
+    return dict(kind="table",format=ext[1:],rows=count,headers=names,columns=names,preview=[names,*sample[:14]],
+                sample=sample,displayDecimals=digits,sheets=[sheet],precisionWarnings=[])
 
 
 def inspect(data,ext,limit=250,digits=None):

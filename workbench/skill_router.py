@@ -92,10 +92,11 @@ def _parse_frontmatter(raw_md: str) -> tuple[dict[str, str], str]:
 
 
 def _read_skill_dir(skill_dir: Path, source_kind: str) -> dict | None:
+    from .identity import is_reparse_or_link
     md_path = skill_dir / "SKILL.md"
-    if not md_path.is_file() or md_path.is_symlink():
+    if is_reparse_or_link(skill_dir) or is_reparse_or_link(md_path) or not md_path.is_file():
         return None
-    raw = md_path.read_text(encoding="utf-8", errors="replace")
+    raw = md_path.read_text(encoding="utf-8-sig", errors="replace")
     meta, body = _parse_frontmatter(raw)
     slug = re.sub(r"[^a-z0-9\-]+", "-", (meta.get("name") or skill_dir.name).lower()).strip("-")
     if not slug:
@@ -108,6 +109,9 @@ def _read_skill_dir(skill_dir: Path, source_kind: str) -> dict | None:
         "domain": meta.get("domain") or "research",
         "version": meta.get("version") or "2.0.0",
         "source": source_kind,
+        "allowAutomatic": (meta.get("user-invocable","true").lower() != "false"
+                           and meta.get("disable-model-invocation","false").lower() != "true"
+                           and meta.get("scope","").lower() != "team"),
         "aliases": [s.strip() for s in str(meta.get("aliases") or "").split(",") if re.fullmatch(r"[a-z0-9][a-z0-9-]*",s.strip())],
         "dir": str(skill_dir),
         "body": body,
@@ -131,9 +135,13 @@ def discover_all_available_skills(project_path: str | Path | None = None, *, inc
     seen: set[str] = set()
     items: list[dict] = []
     if project_path:
+        from .identity import is_reparse_or_link
         proj_skills = Path(project_path) / ".agents" / "skills"
-        if proj_skills.is_dir():
+        if not any(is_reparse_or_link(p) for p in (proj_skills.parent,proj_skills)) and proj_skills.is_dir():
             for child in sorted(proj_skills.iterdir()):
+                if is_reparse_or_link(child) or is_reparse_or_link(child / "SKILL.md"):
+                    seen.add(child.name.lower())
+                    continue
                 if child.is_dir() and not child.name.startswith("."):
                     item = _read_skill_dir(child, "project")
                     if item and item["slug"] not in seen:
@@ -152,14 +160,20 @@ def discover_all_available_skills(project_path: str | Path | None = None, *, inc
                     if item and item["slug"] not in seen:
                         seen.add(item["slug"])
                         items.append(item)
-    return items
+    # Apply model eligibility after shadowing so a disabled override cannot unveil a builtin.
+    return items if include_host else [item for item in items if item.get("allowAutomatic", True)]
 
 
 def resolve_skill_markdown(project_path: str | Path | None, slug: str) -> tuple[dict, str] | None:
+    if not str(slug or "").strip():
+        return None
+    return _match_skill(discover_all_available_skills(project_path, include_host=True), slug)
+
+
+def _match_skill(items, slug):
     target = str(slug or "").strip().lower()
     if not target:
         return None
-    items=discover_all_available_skills(project_path, include_host=True)
     for item in items:
         if item["slug"]==target or item["name"].lower()==target:return item,item["body"]
     matches=[item for item in items if target in item.get("aliases",[])]
@@ -201,20 +215,39 @@ def build_compact_skill_index(
     return catalog + header + "".join(lines)
 
 
+def _managed_skills(ctx):
+    from contextlib import nullcontext
+    from sciauto.sqlite_utils import table_exists
+
+    db = getattr(ctx, "bound_db", None)
+    project = getattr(ctx, "host_project", None)
+    if db is None and project is None:
+        return set()
+    with (nullcontext(db) if db is not None else project.transaction()) as conn:
+        if not table_exists(conn, "team_skill_policy"):
+            return set()
+        return {row[0] for row in conn.execute("SELECT slug FROM team_skill_policy")}
+
+
 def activate_skill(ctx, args: dict | None) -> dict:
     payload = args if isinstance(args, dict) else {}
     slug = str(payload.get("slug") or "").strip()
     section = str(payload.get("section") or "").strip().lower()
     proj = getattr(ctx, "project_path", None)
-    found = resolve_skill_markdown(proj, slug)
+    # Model tool arguments never confer access to host roots. Explicit choices use the turn resolver.
+    items = discover_all_available_skills(proj, include_host=False)
+    if any(item["source"] == "project" for item in items):
+        managed = _managed_skills(ctx)
+        items = [item for item in items if item["source"] != "project" or item["slug"] not in managed]
+    found = _match_skill(items, slug)
     if found is None:
-        avail = [s["slug"] for s in discover_all_available_skills(proj, include_host=False)]
+        avail = [s["slug"] for s in items]
         return {"ok": False, "error": f"未找到技能 `{slug}`", "availableSlugs": avail}
     info, body = found
     selected_text = body
     if section:
         chunks = re.split(r"(?m)^(?=##+\s+)", body)
-        matched = [c for c in chunks if section in c.splitlines()[0].lower()]
+        matched = [c for c in chunks if section in c.partition("\n")[0].lower()]
         if matched:
             selected_text = "\n\n".join(matched)
     return {

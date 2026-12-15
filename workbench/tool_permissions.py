@@ -273,6 +273,7 @@ _ALLOWED_PS_ZERO_ARG_SWITCHES = frozenset({"-nop", "-noprofile", "-nol", "-nolog
 _SHELL_OR_INTERP_STEMS = _POSIX_SHELL_STEMS | _PS_STEMS | _CMD_STEMS | _PYTHON_STEMS
 _SHELL_SCRIPT_SUFFIXES = frozenset({".sh", ".bash", ".zsh", ".dash", ".ksh", ".ash", ".csh", ".tcsh", ".fish", ".ps1", ".cmd", ".bat"})
 _MAX_INSPECTED_SCRIPTS = 32
+MAX_INSPECTED_SCRIPT_BYTES = 4 * 1024 * 1024
 _FAIL_CLOSED_SENTINEL = "__SCIAUTO_INVALID_PS_ENC__ .sciauto_blind_vault .sciauto scancel"
 
 

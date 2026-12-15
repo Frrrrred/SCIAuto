@@ -56,8 +56,72 @@ def _extract_code_ref_tokens(src: str, *, cur_rel_dir: str = "") -> list[str]:
     return toks
 
 
+_NUMBER_FIELD = r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+# Only the fields after a numeric stem can be simple group/visit codes.
+# Preserve every decoded word and check comma-delimited names against the
+# directory index. Standalone tab-delimited labels still use normal resolution.
+_RECORD_FIELD = rf"(?:{_NUMBER_FIELD}|[A-Za-z][A-Za-z0-9_]*)"
+_NUMERIC_RECORD = re.compile(rf"{_NUMBER_FIELD}(?:[,\t]{_RECORD_FIELD})+")
+_NUMERIC_REF = re.compile(rf"{_NUMBER_FIELD}(?:,{_RECORD_FIELD})*")
+
+
+def _windows_entry_names(root):
+    # Include 8.3 aliases as well as long names. A normal listdir misses the former.
+    import ctypes
+    from ctypes import wintypes as win
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    data = win.WIN32_FIND_DATAW()
+    api.FindFirstFileW.argtypes = [win.LPCWSTR, ctypes.POINTER(type(data))]
+    api.FindFirstFileW.restype = win.HANDLE
+    api.FindNextFileW.argtypes = [win.HANDLE, ctypes.POINTER(type(data))]
+    api.FindClose.argtypes = [win.HANDLE]
+    handle = api.FindFirstFileW(str(root / "*"), ctypes.byref(data))
+    if handle == win.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        while True:
+            yield data.cFileName
+            if data.cAlternateFileName:
+                yield data.cAlternateFileName
+            if not api.FindNextFileW(handle, ctypes.byref(data)):
+                error = ctypes.get_last_error()
+                if error != 18:  # ERROR_NO_MORE_FILES
+                    raise ctypes.WinError(error)
+                break
+    finally:
+        api.FindClose(handle)
+
+
+def _numeric_ref_names(root):
+    names = _windows_entry_names(root) if os.name == "nt" else os.listdir(root)
+    return {name.casefold() for name in names if name.startswith(tuple("0123456789+-"))}
+
+
+def _decoded_refs(root, decoded):
+    """Elide only absent, simple numeric leaves. Keep possible dotted module roots."""
+    from workbench.rule_files import signature
+
+    names = None
+    try:
+        for item in decoded:
+            for token in item.split():
+                if len(decoded) >= 32 and len(token) <= 255 and _NUMERIC_REF.fullmatch(token):
+                    if names is None:
+                        stamp = signature(root.stat())
+                        names = _numeric_ref_names(root)
+                    key = token.casefold()
+                    if key not in names and key.partition(".")[0] not in names:
+                        continue
+                yield token
+        if names is not None and stamp != signature(root.stat()):
+            yield _FAIL_CLOSED_SENTINEL
+    except OSError:
+        yield _FAIL_CLOSED_SENTINEL
+
+
 def _collect_subprocess_source_text(
-    norm_args: dict, *, workspace_path=None, script_texts_out: list[str] | None = None, tool_name: str = ""
+    norm_args: dict, *, workspace_path=None, script_texts_out: list[str] | None = None, tool_name: str = "", reviewed_tables=None
 ) -> str:
     from pathlib import Path
     from workbench.event_log import is_reparse_or_link
@@ -229,7 +293,7 @@ def _collect_subprocess_source_text(
                         script_texts_out.append("scancel -u __overflow__")
                     break
                 sz = cand.stat().st_size
-                if sz <= 4 * 1024 * 1024:
+                if sz <= MAX_INSPECTED_SCRIPT_BYTES:
                     s_txt = cand.read_text(encoding="utf-8", errors="replace")
                     chunks.append(s_txt)
                     if script_texts_out is not None:
@@ -251,6 +315,11 @@ def _collect_subprocess_source_text(
                         if is_shell_file or re.search(r"\b(?:powershell|pwsh|scancel)(?:\.exe)?\b", s_folded, re.I):
                             chunks.append(_FAIL_CLOSED_SENTINEL)
                         for ln in s_folded.splitlines():
+                            # A numerical command stem cannot dispatch or redirect. The lexer
+                            # still emits its decoded text, including every candidate filename.
+                            if len(ln) <= 4096 and _NUMERIC_RECORD.fullmatch(ln):
+                                s_dec.append(ln.replace("\t", " "))
+                                continue
                             exp_ln = _expand_shell_segments(ln, 0, s_dec, s_redirs)
                             if exp_ln is not None:
                                 for seg_ln in exp_ln:
@@ -264,12 +333,23 @@ def _collect_subprocess_source_text(
                                 for rt_sub in ref_sub
                                 if rt_sub and rt_sub != _FAIL_CLOSED_SENTINEL and not rt_sub.startswith("-")
                             )
-                    for d_item in s_dec:
-                        chunks.append(d_item)
-                        if script_texts_out is not None:
-                            script_texts_out.append(d_item)
-                        tokens_for_scripts.extend(d_item.split())
+                    chunks.extend(s_dec)
+                    if script_texts_out is not None:
+                        script_texts_out.extend(s_dec)
+                    tokens_for_scripts.extend(_decoded_refs(root, s_dec))
                     tokens_for_scripts.extend(s_redirs)
+                elif reviewed_tables is not None and tool_name=="sciauto_run_python" and not has_active_blind:
+                    try:
+                        names = _windows_entry_names if os.name=="nt" else os.listdir
+                        table = reviewed_tables.inspect(root,cand,names,_NUMERIC_RECORD)
+                    except (OSError,ValueError):
+                        chunks.append(_FAIL_CLOSED_SENTINEL)
+                        continue
+                    chunks.append(table)
+                    if "\t" in table:
+                        chunks.append(table.replace("\t"," "))
+                    if script_texts_out is not None:
+                        script_texts_out.append(table)
                 else:
                     chunks.append(_FAIL_CLOSED_SENTINEL)
             except (OSError, ValueError):
@@ -331,6 +411,7 @@ def evaluate_permission_cascade(
     named_targets: set[str] | tuple[str, ...] = (),
     allowed_slurm_job_ids: set[str] | tuple[str, ...] = (),
     reconsideration_note: str = "",
+    reviewed_digests=None,
 ) -> dict:
     """C5 4-Tier Scientific Risk & Session-Created Ownership Permission Cascade:
     1) HARD_DENY (deterministic hooks, protected_raw/.sciauto write, blinded_holdout read/exec, wildcard scancel — NEVER overridable)
@@ -399,7 +480,13 @@ def evaluate_permission_cascade(
                 return _res("HARD_DENY", "deny", ["hook", "host_exec_persistence_immutable"],
                             f"确定性科研钩子拦截（host_exec_persistence_immutable）：禁止写入工程内 Git/commondir 仓库目录 `{w_cand}`。")
 
-    pre_hook = hooks.run_pre_tool_hooks(workspace_path, tool_name, norm_args)
+    # The context supplies approved hashes separately. Never read them from model/tool arguments.
+    review = {}
+    if (reviewed_digests and tool_name=="sciauto_run_python" and consent_source=="human_named"
+            and tool_name in named_targets and norm_args.get("checkpoint_id")):
+        from workbench.reviewed_tables import ReviewedTables
+        review["reviewed_tables"] = ReviewedTables(reviewed_digests)
+    pre_hook = hooks.run_pre_tool_hooks(workspace_path, tool_name, norm_args, **review)
     if not pre_hook["allowed"]:
         return _res("HARD_DENY", "deny", ["hook", pre_hook.get("guard") or "pre_hook"], pre_hook["reason"])
 
@@ -407,12 +494,12 @@ def evaluate_permission_cascade(
     if sub_mut_guard is not None:
         return _res("HARD_DENY", "deny", ["hook", sub_mut_guard], sub_mut_reason)
 
-    if _is_forbidden_batch_scancel(tool_name, norm_args, allowed_job_ids=allowed_slurm_job_ids, workspace_path=workspace_path):
+    if _is_forbidden_batch_scancel(tool_name, norm_args, allowed_job_ids=allowed_slurm_job_ids, workspace_path=workspace_path, **review):
         return _res("HARD_DENY", "deny", ["hard_rule", "wildcard_job_kill"],
                     "绝对安全底线拦截：禁止跨会话批量或越权取消集群作业（仅允许取消本会话已登记归属的单个数字 Job ID）。", rev=False)
 
     if tool_name in hooks.SUBPROCESS_TOOL_NAMES or tool_name == "sciauto_slurm_job":
-        pre_src_low = _collect_subprocess_source_text(norm_args, workspace_path=workspace_path, tool_name=tool_name).casefold()
+        pre_src_low = _collect_subprocess_source_text(norm_args, workspace_path=workspace_path, tool_name=tool_name, **review).casefold()
         if hooks._mentions_host_vault(pre_src_low):
             return _res("HARD_DENY", "deny", ["host_vault_immutable"],
                         "绝对安全底线拦截：严禁任何子进程或脚本访问或修改宿主安全保险库（`.sciauto_blind_vault`）。", rev=False)

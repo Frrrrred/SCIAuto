@@ -155,6 +155,7 @@ function PackageList({title,items}){
 
 function ImportReview({store,state,request,language}){
   const {plan,error}=state;
+  const ordered=language==="r" && state.inventory?.dependencyOrder==="description";
   function earlier(index){
     const files=plan.files.slice();
     [files[index-1],files[index]]=[files[index],files[index-1]];
@@ -162,10 +163,11 @@ function ImportReview({store,state,request,language}){
   }
   return h(React.Fragment,null,
     h("p",null,plan.rollback?"回退到上次添加前的项目包版本？":
-      "仅添加来自可信来源的包。安装和加载时可能运行包中的代码。请核对下方顺序，依赖包在前，目标包在后。"),
+      "仅添加来自可信来源的包。安装和加载时可能运行包中的代码。"+
+      (ordered?"沙箱将自动按依赖关系排序，不会下载缺失的包。":language==="r"?"请将依赖包放在目标包之前。":"请一并选择所需依赖包。")),
     plan.files && h("ol",{"aria-label":"待添加的包"},plan.files.map((file,i)=>h("li",{key:file.name},
       (i+1)+". "+file.name,
-      language==="r" && i>0 && h(Button,{type:"button",size:"sm",variant:"outline",
+      language==="r" && !ordered && i>0 && h(Button,{type:"button",size:"sm",variant:"outline",
         "data-package-action":"earlier-"+i,"aria-label":"提前安装 "+file.name,onClick:()=>earlier(i)},"上移")))),
     h("div",{className:"sciauto-env-actions"},
       packageAction("confirm",error?"重试":plan.rollback?"确认回退":"确认添加",()=>store.confirm(request),true),
@@ -185,7 +187,7 @@ function PackageActions({store,state,request,language}){
       "aria-label":"选择 "+label+" 包","data-package-action":"files"}),
     packageAction("choose","添加 "+label+" 包",()=>input.current?.click(),true),
     state.inventory.canRollback && packageAction("rollback","回退上次添加",store.rollback),
-    h("span",null,hint+"可多选，先选依赖包。"));
+    h("span",null,hint+"可同时选择依赖包。"));
 }
 
 function Inventory({state,modules}){
@@ -193,6 +195,7 @@ function Inventory({state,modules}){
   if(!inventory)return !busy && modules.length>0 ? h("p",null,"已检测到的模块 · "+modules.join("、")) : null;
   if(!inventory.packages.length && !inventory.basePackages?.length)return h("p",null,"当前项目尚未添加包。");
   return h(React.Fragment,null,
+    h("small",null,"项目包版本 "+inventory.revision.slice(0,12)+" · 新启动的沙箱任务使用此版本"),
     h(PackageList,{title:"项目已添加",items:inventory.packages}),
     h(PackageList,{title:"沙箱预装",items:inventory.basePackages}));
 }

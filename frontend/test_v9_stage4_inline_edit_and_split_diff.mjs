@@ -1,103 +1,13 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
+import { createFakeDom } from "./tests/editor_dom.mjs";
+import { h as create, loadShell, mount, tick } from "./tests/shell_dom.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { registerHooks } from "node:module";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const OPEN_SHELL = path.join(HERE, "open_shell");
-
-function createFakeDom() {
-  const doc = {
-    activeElement: null,
-    documentElement: { dataset: {}, classList: { toggle() {}, contains: () => true } },
-    createElement: (t) => new El(t, doc),
-    createElementNS: (_ns, t) => new El(t, doc),
-    createTextNode: (v) => new Txt(v, doc),
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  class El {
-    constructor(tag, ownerDoc) {
-      this.nodeType = 1;
-      this.ownerDocument = ownerDoc;
-      this.tagName = String(tag).toUpperCase();
-      this.attributes = new Map();
-      this.childNodes = [];
-      this.listeners = new Map();
-      this.parentNode = null;
-      this.style = {};
-      this.className = "";
-      this.value = "";
-      this.selectionStart = 0;
-      this.selectionEnd = 0;
-      this.disabled = false;
-      this.hidden = false;
-    }
-    get firstChild() { return this.childNodes[0] || null; }
-    get nextSibling() {
-      if (!this.parentNode) return null;
-      const i = this.parentNode.childNodes.indexOf(this);
-      return i >= 0 && i + 1 < this.parentNode.childNodes.length ? this.parentNode.childNodes[i + 1] : null;
-    }
-    appendChild(c) {
-      if (c.parentNode) c.parentNode.removeChild(c);
-      c.parentNode = this;
-      this.childNodes.push(c);
-      return c;
-    }
-    insertBefore(n, ref) {
-      if (!ref) return this.appendChild(n);
-      if (n === ref) return n;
-      if (n.parentNode) n.parentNode.removeChild(n);
-      const i = this.childNodes.indexOf(ref);
-      n.parentNode = this;
-      this.childNodes.splice(i >= 0 ? i : this.childNodes.length, 0, n);
-      return n;
-    }
-    replaceChild(n, old) {
-      const i = this.childNodes.indexOf(old);
-      if (n.parentNode) n.parentNode.removeChild(n);
-      old.parentNode = null;
-      n.parentNode = this;
-      if (i >= 0) this.childNodes[i] = n;
-      return old;
-    }
-    removeChild(c) {
-      const i = this.childNodes.indexOf(c);
-      c.parentNode = null;
-      if (i >= 0) this.childNodes.splice(i, 1);
-      return c;
-    }
-    setAttribute(k, v) { this.attributes.set(String(k), String(v)); }
-    getAttribute(k) { return this.attributes.has(String(k)) ? this.attributes.get(String(k)) : null; }
-    removeAttribute(k) { this.attributes.delete(String(k)); }
-    addEventListener(t, fn) {
-      if (!this.listeners.has(t)) this.listeners.set(t, new Set());
-      this.listeners.get(t).add(fn);
-    }
-    removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
-    dispatchEvent(ev) { for (const fn of [...(this.listeners.get(ev.type) || [])]) fn(ev); }
-    focus() { this.ownerDocument.activeElement = this; }
-    setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; }
-    get textContent() { return this.childNodes.map((c) => c.textContent).join(""); }
-    set textContent(v) { this.childNodes = v ? [new Txt(v, this.ownerDocument)] : []; }
-    findAll(pred, acc = []) {
-      if (pred(this)) acc.push(this);
-      for (const c of this.childNodes) if (c.findAll) c.findAll(pred, acc);
-      return acc;
-    }
-  }
-  class Txt {
-    constructor(v, ownerDoc) {
-      this.nodeType = 3;
-      this.ownerDocument = ownerDoc;
-      this.nodeValue = String(v);
-    }
-    get textContent() { return this.nodeValue; }
-  }
-  return doc;
-}
 
 const OPEN_MAP = {
   "./sciauto-jsx-runtime.js": path.join(OPEN_SHELL, "jsx-runtime.js"),
@@ -141,7 +51,7 @@ test("V9 Stage 4.1: inline-selection-edit.js performs Ctrl+I localized selection
   let currentText = originalDoc;
   const React = rtMod.n();
   const h = React.createElement;
-  const doc = createFakeDom();
+  const { doc } = createFakeDom();
   const box = doc.createElement("div");
   const root = rtMod.createRoot(box);
 
@@ -162,6 +72,7 @@ test("V9 Stage 4.1: inline-selection-edit.js performs Ctrl+I localized selection
         return {
           ok: true,
           changed: true,
+          invariantPassed: true,
           originalText: target,
           transformedText: "Our solver examines dispersion.",
           explanation: "已精简冗余套话并锁定学术术语",
@@ -194,6 +105,58 @@ test("V9 Stage 4.1: inline-selection-edit.js performs Ctrl+I localized selection
   assert.equal(currentText.startsWith(prefix), true, "Prefix outside selection must have zero byte drift");
   assert.equal(currentText.endsWith(suffix), true, "Suffix outside selection must have zero byte drift");
   root.unmount();
+});
+
+test("Ctrl+I limits preview, review and undo to the unchanged document", async t => {
+  const [{InlineSelectionEditBar}]=await loadShell("../ui/inline-selection-edit.js");
+  const {root,find,box}=mount(t);
+  const writes=[];
+  let ok=true;
+  const request=async()=>({ok:true,transformedText:"after",...(ok?{invariantPassed:true}:{})});
+  async function draw(value,filePath="a.tex") {
+    root.render(create(InlineSelectionEditBar,{projectId:"p",filePath,defaultOpen:true,request,value,
+      onChangeValue:next=>writes.push(next)}));
+    await tick();
+  }
+  const click=async(action)=>{
+    find("data-ctrl-i-"+action,"true")?.fire("click");
+    await tick();
+  };
+  const transform=async()=>{
+    find("data-ctrl-i-preset","polish").fire("click");
+    await tick();
+  };
+  await draw("before");
+  await transform();
+  await draw("new draft");
+  await click("apply");
+  assert.deepEqual(writes,[]);
+  assert.match(box.textContent,/重新选择/);
+  await draw("before");
+  ok=false;
+  await transform();
+  await click("apply");
+  assert.deepEqual(writes,[],"An unchecked old server response requires review");
+  assert.ok(find("data-ctrl-i-review","true"));
+  ok=true;
+  await transform();
+  await click("apply");
+  assert.deepEqual(writes,["after"]);
+  await draw("after");
+  await click("undo");
+  assert.deepEqual(writes,["after","before"]);
+  for (const [value,file] of [["after","b.tex"],["after manual edits","a.tex"]]){
+    root.render(null);
+    await tick();
+    await draw("before");
+    await transform();
+    await click("apply");
+    assert.equal(writes.at(-1),"after");
+    const count=writes.length;
+    await draw(value,file);
+    await click("undo");
+    assert.equal(writes.length,count,"Undo cannot overwrite another file or subsequent edits");
+  }
 });
 
 test("V9 Stage 4.2: split-diff-reviewer.js toggles Split <-> Unified with intraline word diff, per-hunk toggle, and line-gutter '+' comment basket", async () => {
@@ -233,7 +196,7 @@ test("V9 Stage 4.2: split-diff-reviewer.js toggles Split <-> Unified with intral
 
   const React = rtMod.n();
   const h = React.createElement;
-  const doc = createFakeDom();
+  const { doc } = createFakeDom();
   const box = doc.createElement("div");
   const root = rtMod.createRoot(box);
 
@@ -345,7 +308,7 @@ test("V9 Stage 4.3: Track B mounts OpenSessionChangesSummaryBar, inline PierreSp
 
   const React = rtMod.n();
   const h = React.createElement;
-  const doc = createFakeDom();
+  const { doc } = createFakeDom();
   const box = doc.createElement("div");
   const root = rtMod.createRoot(box);
 

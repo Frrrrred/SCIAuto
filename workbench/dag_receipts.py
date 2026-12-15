@@ -6,6 +6,7 @@ import sqlite3
 import time
 from uuid import uuid4
 
+from sciauto.contracts import DomainError
 from . import agent_tools, goal_plan
 from .project import Project
 from .identity import current_process, definitely_exited, sha256_file
@@ -24,16 +25,60 @@ def digest(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
 
 
-def input_version(root,step,meta,parents,*,with_hashes=False):
-    args=step.get("args",{})
+class Unsettled(DomainError):
+    def __init__(self, message):
+        super().__init__("recompute_changed", message, http_status=409)
+
+
+def version_record(row, scope):
+    item = json.loads(row["summary"])
+    if item["id"] != row["id"] or digest([*scope, item]) != row["sha"]:
+        raise Unsettled("备份清单校验失败。")
+    return dict(item, status=row["status"])
+
+
+def require_settled(db, paths):
+    """A staged adoption owns its files across workflows until recovery or commit."""
+    from . import turns
+    if not paths or not turns.exists(db, "workflow_versions"):
+        return
+    names = None
+    for row in db.execute("SELECT * FROM workflow_versions WHERE status='pending'"):
+        if names is None:
+            names = goal_plan.access_scope([], (p.strip().replace("\\", "/") for p in paths))["read"]
+        item = version_record(row, (row["chat"], row["workflow"], row["revision"]))
+        pending = goal_plan.access_scope((f["path"] for f in item["files"]), [])
+        if goal_plan.scopes_conflict(names, pending["write"]):
+            # Neither filenames nor identifiers from another chat belong in the error.
+            raise Unsettled("相关工作文件有未完成的写入，请先在原工作流的成果版本中核对并恢复原件。")
+
+
+def require_idle(db, paths):
+    """Reserve the other direction in the same write transaction as the backup."""
+    from . import turns
+    if not turns.exists(db, "dag_operations"):
+        return
+    scope = goal_plan.access_scope(paths, [])
+    for row in db.execute("SELECT scope FROM dag_operations WHERE state IN ('dispatched','unknown','accepted')"):
+        if goal_plan.access_conflict(scope, json.loads(row[0])):
+            raise Unsettled("相关文件仍有执行中或待核对的任务，请完成或核对任务后再预览。")
+
+
+def input_version(root,step,meta,parents,*,with_hashes=False,read_digest=sha256_file):
     versions={}
     for name in sorted(goal_plan.step_inputs(step, meta)):
         path,rel=agent_tools.resolve_workspace_path(root,name)
         if not path.is_file():
             raise ValueError("DAG 输入缺失："+rel)
-        versions[rel] = sha256_file(path)
-    version = digest([1,step["tool"],args,versions,parents,step.get("outputs",[]),meta.get("writeScope")])
+        versions[rel] = read_digest(path)
+    version = input_digest(step, meta, parents, versions)
     return version, versions if with_hashes else list(versions)
+
+
+def input_digest(step, meta, parents, versions):
+    """Rebuild the recorded identity even when the working files have since changed."""
+    return digest([1, step["tool"], step.get("args", {}), versions, parents,
+                   step.get("outputs", []), meta.get("writeScope")])
 
 
 @contextmanager
@@ -166,9 +211,26 @@ def supersede_reviewed(db, wf, node, epoch, prior, detail):
         _event(db, prior, 0, "explicit_rerun", detail)
 
 
+def operation_id(wf, node, epoch, version):
+    return digest([wf, node, epoch, version])
+
+
+def completed_result(db, state, node, receipt):
+    """Recover only the exact committed attempt for this checkpoint."""
+    row = db.execute("""SELECT result FROM dag_operations WHERE op=? AND wf=? AND node=?
+                        AND epoch=? AND input_sha=? AND fence=? AND state='done'""",
+                     (receipt.get("operationId"), state["id"], node, state["nodeEpochs"].get(node, 0),
+                      receipt.get("inputSha"), receipt.get("attempt"))).fetchone()
+    if row and row[0]:
+        try:
+            return json.loads(row[0])
+        except (ValueError, TypeError):
+            return None
+
+
 def claim(db, wf, node, epoch, version, writes, reads, *, safe=False, queryable=False, supersedes=None,
           recover_only=False, local_read=False):
-    op=digest([wf,node,epoch,version])
+    op = operation_id(wf, node, epoch, version)
     now=time.time()
     def wait(state):
         return dict(op=op,mode="wait",result={"ok":False,"operationId":op,"effectState":state})

@@ -1,5 +1,6 @@
 """Package a lightweight platform runtime supporting local Python venv and local Docker self-build."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,31 +11,37 @@ import sys
 import tempfile
 
 if __package__:
-    from . import mac_signing
+    from . import mac_signing, runtime_payload
 else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     import mac_signing
+    import runtime_payload
 
 HERE = Path(__file__).resolve().parent
+
+
+def _paired_launcher(runtime: Path, manifest: dict, setup: bytes) -> bytes:
+    if "unixLauncherSHA256" in manifest:
+        launcher = (runtime / "launch.sh").read_bytes()
+        if hashlib.sha256(launcher).hexdigest() != manifest["unixLauncherSHA256"]:
+            raise ValueError("launch.sh differs from the runtime manifest")
+    else:
+        # Older bundles supplied only local_setup.py. Never silently pair an old
+        # CLI with a new launch script that depends on additional subcommands.
+        if setup.replace(b"\r\n", b"\n") != (HERE / "local_setup.py").read_bytes().replace(b"\r\n", b"\n"):
+            raise ValueError("Unpaired local_setup.py version. Rebuild the slim runtime before packaging.")
+        launcher = (HERE / "launch.sh").read_bytes().replace(b"\r\n", b"\n")
+    return launcher
 
 
 def stage(runtime: Path, dest: Path, arch: str) -> str:
     manifest = json.loads((runtime / "components.json").read_bytes())
     if manifest["platform"] != "linux/" + arch:
         raise ValueError("Runtime architecture differs")
-    dest.mkdir(parents=True, exist_ok=True)
-
     if manifest.get("installerMode") == "local-self-configuring":
-        core_files = [
-            "components.json",
-            "LICENSE",
-            "THIRD_PARTY_NOTICES.md",
-            "third_party/hacl/CPython-LICENSE",
-            manifest["wheel"],
-            "local_setup.py",
-            "install_runtime.py",
-            ".dockerignore",
-            *[row["dockerfile"] for row in manifest["roles"].values()],
-        ]
+        files = runtime_payload.slim_payload(runtime, manifest, windows=False)
+        files["launch.sh"] = _paired_launcher(runtime, manifest, files["local_setup.py"])
+        runtime_payload.materialize(dest, files)
     else:
         core_files = [
             "runtime.tsv",
@@ -46,13 +53,13 @@ def stage(runtime: Path, dest: Path, arch: str) -> str:
             *[x["archive"] for x in manifest["images"].values()],
         ]
 
-    for file in core_files:
-        dst = dest / file
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(runtime / file, dst)
+        for file in core_files:
+            dst = dest / file
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(runtime / file, dst)
+        (dest / "launch.sh").write_bytes((HERE / "launch.sh").read_bytes().replace(b"\r\n", b"\n"))
 
     (dest / "architecture").write_text(arch + "\n", "ascii")
-    shutil.copyfile(HERE / "launch.sh", dest / "launch.sh")
     (dest / "launch.sh").chmod(0o755)
     return manifest["version"]
 

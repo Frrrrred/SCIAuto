@@ -95,6 +95,42 @@ _SITECUSTOMIZE_BYTES = (
     "                if not tail or any((not _JID_RE.match(t)) or (t not in _ALLOWED) for t in tail):\n"
     "                    raise PermissionError('SCIAuto CPython runtime audit guard blocked unauthorized scancel invocation')\n"
     "_sys.addaudithook(_sciauto_audit)\n"
+    "def _package_digest(names, detailed=False):\n"
+    "    if not names:\n"
+    "        return ''\n"
+    "    packages = names.split(',')\n"
+    "    unknown = '0' * (64 + (17 * len(packages) if detailed else 0))\n"
+    "    try:\n"
+    "        from importlib.metadata import version, PackageNotFoundError\n"
+    "        from hashlib import sha256\n"
+    "        digest = sha256()\n"
+    "        proofs = []\n"
+    "        for name in packages:\n"
+    "            try:\n"
+    "                value = version(name)\n"
+    "                state = 'v'\n"
+    "            except PackageNotFoundError:\n"
+    "                value = '<missing>'\n"
+    "                state = 'm'\n"
+    "            if not value or len(value)>256 or not value.isprintable():\n"
+    "                return unknown\n"
+    "            line = (name+'='+value+'\\n').encode()\n"
+    "            digest.update(line)\n"
+    "            if detailed:\n"
+    "                proofs.append(state+sha256(line).hexdigest()[:16])\n"
+    "        return digest.hexdigest()+''.join(proofs)\n"
+    "    except Exception:\n"
+    "        return unknown\n"
+    "_request = _os.environ.pop('SCIAUTO_PYTHON_TOKEN', '')\n"
+    "_token = _request[:32]\n"
+    "if _re.fullmatch('[a-f0-9]{32}', _token):\n"
+    "    try:\n"
+    "        _signal = _package_digest(_request[32:].lstrip(':'), _request[32:33] == ':')\n"
+    "        _os.write(2, (_token + '%03d%03d%03d' % _sys.version_info[:3] + _signal).encode('ascii'))\n"
+    "        del _signal\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "del _token, _request\n"
 ).encode("utf-8")
 _SHIM_EXPECTED = {
     "scancel": (_POSIX_SHIM_BYTES, hashlib.sha256(_POSIX_SHIM_BYTES).hexdigest()),
@@ -242,7 +278,13 @@ def _close_job_tree(proc: subprocess.Popen, job_ctx) -> None:
     terminate_process_tree(proc, job_ctx=job_ctx, timeout=2.0)
 
 
-def _start_pipe_reader(raw_pipe, sink: list[bytes], max_bytes: int, tail_sink: list[bytes] | None = None):
+def _pipe_chunks(fd, python_startup):
+    chunks = iter(lambda: os.read(fd, 8192), b"")
+    return python_startup.filter_stderr(chunks) if python_startup else chunks
+
+
+def _start_pipe_reader(raw_pipe, sink: list[bytes], max_bytes: int, tail_sink: list[bytes] | None = None,
+                       *, python_startup=None):
     """Read raw OS fd via `os.read` (`bufsize=0`) keeping BOTH head and rolling tail so end-of-run tracebacks are never lost!"""
     import threading
 
@@ -253,10 +295,7 @@ def _start_pipe_reader(raw_pipe, sink: list[bytes], max_bytes: int, tail_sink: l
         kept = 0
         tail_buf = bytearray()
         try:
-            while True:
-                chunk = os.read(fd, 8192)
-                if not chunk:
-                    break
+            for chunk in _pipe_chunks(fd, python_startup):
                 if kept < max_bytes:
                     take = chunk[: max_bytes - kept]
                     sink.append(take)
@@ -500,6 +539,7 @@ def _run_guarded_process(
     custom_env: dict | None = None,
     staged_container: bool = False,
     on_started=None,
+    python_startup=None,
     policy_root: Path | None = None,
 ):
     from time import sleep
@@ -526,6 +566,8 @@ def _run_guarded_process(
             has_blind_locks=has_blind,
             workspace_root=cwd,
         )
+    if python_startup:
+        env["SCIAUTO_PYTHON_TOKEN"] = python_startup.request
     if Path(str(cmd[0])).name.casefold() in ("docker", "docker.exe"):
         env = _local_docker_env(env)
     if staged_container:
@@ -570,7 +612,8 @@ def _run_guarded_process(
     err_chunks: list[bytes] = []
     err_tail: list[bytes] = []
     t_out = _start_pipe_reader(proc.stdout, out_chunks, 32768, out_tail)
-    t_err = _start_pipe_reader(proc.stderr, err_chunks, 16384, err_tail)
+    t_err = _start_pipe_reader(proc.stderr, err_chunks, 16384, err_tail,
+                               python_startup=python_startup)
 
     def _merge_head_tail(head_parts: list[bytes], tail_parts: list[bytes], head_chars: int, tail_chars: int) -> str:
         head_s = b"".join(head_parts).decode("utf-8", "replace")

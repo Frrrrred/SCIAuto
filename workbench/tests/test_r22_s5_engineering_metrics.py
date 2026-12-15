@@ -101,7 +101,9 @@ class R22Stage5EngineeringMetricsTests(unittest.TestCase):
                 calls.append(Path(cmd[0]).stem.lower())
                 if "tectonic" in Path(cmd[0]).stem.lower():
                     return SimpleNamespace(returncode=101, stdout=b"", stderr=b"offline bundle panic")
-                (proj / "sample.pdf").write_bytes(b"%PDF-1.5 xelatex ok\n%%EOF\n")
+                out = Path(cmd[cmd.index("-output-directory")+1])
+                job = next(a.split("=",1)[1] for a in cmd if a.startswith("-jobname="))
+                (out / (job+".pdf")).write_bytes(b"%PDF-1.5 xelatex ok\n%%EOF\n")
                 return SimpleNamespace(returncode=0, stdout=b"Output written on sample.pdf", stderr=b"")
 
             which_map = {"tectonic": "/usr/local/bin/tectonic", "xelatex": "/usr/bin/xelatex"}
@@ -115,7 +117,7 @@ class R22Stage5EngineeringMetricsTests(unittest.TestCase):
                 self.assertEqual(["xelatex"], calls)
 
                 calls.clear()
-                (proj / "sample.pdf").unlink()
+                self.assertFalse((proj / "sample.pdf").exists())
                 with patch.dict(sandbox_runner.os.environ, {"NO_PROXY": ""}, clear=False):
                     r_fallback = sandbox_runner._run_typeset(proj, "sample.tex", "typeset_tex", 60, "typesetter")
                 self.assertTrue(r_fallback["ok"])

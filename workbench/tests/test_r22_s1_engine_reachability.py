@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
@@ -54,6 +55,137 @@ def _configure(ws: Path, chat: str, prompt: str) -> dict:
 class R22EngineReachabilityTests(unittest.TestCase):
     def setUp(self):
         _reset_sessions()
+
+    def test_menu_registers_optional_labels_once_and_refreshes_on_next_request(self):
+        from workbench import tool_permissions
+        bridge = Mock()
+        bridge.registered_labels.side_effect = [{"mcp__fixture": "first"}, {"mcp__fixture": "second"}]
+        with patch.object(toolpack_router, "load_mcp_bridge", return_value=bridge), \
+             patch.dict(tool_permissions.TOOLS):
+            first = toolpack_router.offered_tools(options={"toolpacks": "all"})
+            self.assertEqual(tool_permissions.TOOLS["mcp__fixture"], "first")
+            second = toolpack_router.offered_tools(options={"toolpacks": ["all"]})
+            self.assertEqual(tool_permissions.TOOLS["mcp__fixture"], "second")
+            self.assertEqual(bridge.registered_labels.call_count, 2)
+            self.assertEqual(first, second)
+            self.assertEqual(len(first), len({s["name"] for s in first}))
+            self.assertIn("sciauto_run_r", [s["name"] for s in first])
+            bridge.offered_mcp_schemas.assert_not_called()
+
+    def test_idle_turn_skips_pack_module_lookups_without_changing_ttl(self):
+        router = toolpack_router
+        router.activate_session_packs("fixture", ["fast_tools"], ttl_turns=2)
+        with patch.object(router, "_try_import", wraps=router._try_import) as load:
+            protected = router.advance_session_pack_window("fixture", used_tools=[], respect_cache_window=True)
+            self.assertTrue(protected["cacheProtected"])
+            router.advance_session_pack_window("fixture", used_tools=iter(()))
+            self.assertEqual(router.get_session_pack_state("fixture")["ttlByPack"], {"fast_tools":1})
+            load.assert_not_called()
+            router.advance_session_pack_window("fixture", used_tools=["sciauto_batch_search"])
+            self.assertEqual(router.get_session_pack_state("fixture")["ttlByPack"], {"fast_tools":2})
+            self.assertEqual([args.args[0] for args in load.call_args_list], ["workbench.tools_pkg.fast_tools"])
+        router.advance_session_pack_window("fixture", used_tools=["sciauto_read_file"])
+        self.assertEqual(router.advance_session_pack_window("fixture")["evictedPacks"], ["fast_tools"])
+
+    def test_active_pack_lookup_assumes_unique_tool_ownership(self):
+        mapping = {}
+        for pack in toolpack_router.OPTIONAL_PACKS:
+            for module in pack["modules"]:
+                for schema in getattr(toolpack_router._try_import(module), "SCHEMAS", ()):
+                    self.assertEqual(mapping.setdefault(schema["name"], pack["id"]), pack["id"])
+        self.assertIn("sciauto_batch_search", mapping)
+
+    def test_goal_menu_registers_once_and_uses_only_the_current_handler_set(self):
+        from workbench import goal_plan, tool_permissions
+        from types import SimpleNamespace
+        router = toolpack_router
+        lookup = router._try_import
+        bridge = Mock()
+        bridge.registered_labels.return_value = {}
+        handler = Mock(side_effect=AssertionError("menu invoked a handler"))
+        fake = SimpleNamespace(SCHEMAS=[{"name":"sciauto_synthetic_route"}], HANDLERS={})
+        def load(name):
+            return fake if name == "workbench.research_planning_pack" else lookup(name)
+        with patch.object(router, "load_mcp_bridge", return_value=bridge), patch.dict(tool_permissions.TOOLS), \
+                patch.object(router, "_try_import", side_effect=load) as imports:
+            for active in (False, True, False):
+                fake.HANDLERS = {"sciauto_synthetic_route":handler} if active else {}
+                bridge.reset_mock()
+                imports.reset_mock()
+                menu = goal_plan._agent_schemas()
+                self.assertEqual("sciauto_synthetic_route" in menu, active)
+                self.assertIn("sciauto_read_file", menu)
+                self.assertIn("sciauto_call_tool", menu)
+                self.assertEqual(bridge.registered_labels.call_count, 1)
+                calls = [args.args[0] for args in imports.call_args_list]
+                self.assertEqual(len(calls), len(set(calls)))
+            handler.assert_not_called()
+            bridge.offered_mcp_schemas.assert_not_called()
+
+    def test_module_initialization_still_sees_labels_registered_by_previous_packs(self):
+        from types import SimpleNamespace
+        from workbench import tool_permissions
+        router = toolpack_router
+        seen = []
+        def load(name):
+            if name == "workbench.science_precision":
+                return SimpleNamespace(LABELS={"synthetic_first":"visible"})
+            if name == "workbench.research_contracts":
+                seen.append(tool_permissions.TOOLS.get("synthetic_first"))
+            return None
+        with patch.dict(tool_permissions.TOOLS), patch.object(router, "_try_import", side_effect=load), \
+                patch.object(router, "load_mcp_bridge", return_value=None):
+            router.offered_tools(options={"toolpacks":"all"})
+            self.assertEqual(seen, ["visible"])
+
+    def test_unavailable_pack_retries_next_menu_and_never_reuses_connector_schemas(self):
+        from workbench import tool_permissions
+        router = toolpack_router
+        original = router._try_import
+        available = False
+        def load(name):
+            if name == "workbench.research_planning_pack" and not available:
+                return None
+            return original(name)
+        bridge = Mock()
+        bridge.registered_labels.return_value = {"mcp__a":"first","mcp__b":"second"}
+        bridge.offered_mcp_schemas.side_effect = [[{"name":"mcp__a"}], [{"name":"mcp__b"}], PermissionError("denied")]
+        with patch.object(router,"_try_import",side_effect=load), patch.dict(tool_permissions.TOOLS), \
+                patch.object(router,"load_mcp_bridge",return_value=bridge):
+            connector = router.ProjectConnector("synthetic", None)
+            def menu():
+                return {s["name"] for s in router.offered_tools(options={"toolpacks":"all"}, connector=connector)}
+            first = menu()
+            available = True
+            second = menu()
+            self.assertIn("mcp__a", first)
+            self.assertNotIn("mcp__a", second)
+            self.assertIn("mcp__b", second)
+            self.assertNotIn("sciauto_submission_planner", first)
+            self.assertIn("sciauto_submission_planner", second)
+            with self.assertRaises(PermissionError):
+                menu()
+            self.assertEqual(bridge.offered_mcp_schemas.call_count, 3)
+
+    def test_attachment_iterator_reaches_both_optional_and_core_tools(self):
+        files = [{"name":"analysis.R"}, {"name":"references.bib"}]
+        options = {"cacheStable": True, "toolpacks": ["fast_tools"]}
+        expected = toolpack_router.offered_tools(files=files, options=options)
+        names = {s["name"] for s in expected}
+        self.assertTrue({"sciauto_run_r", "sciauto_search_attachment_chunks", "sciauto_batch_search"} <= names)
+        self.assertNotIn("sciauto_delegate_parallel", names)
+        self.assertIn("sciauto_search_attachment_chunks", [s["name"] for s in toolpack_router.offered_tools(prompt="附件")])
+        self.assertEqual(toolpack_router.offered_tools(files=iter(files), options=options), expected)
+        self.assertEqual(toolpack_router.offered_tools(files=iter(()), options=options),
+                         toolpack_router.offered_tools(files=(), options=options))
+
+    def test_safe_mode_does_not_register_or_offer_optional_tools(self):
+        from workbench import tool_permissions
+        with patch("workbench.process_monitor.project_safe_mode", return_value=True), \
+             patch.object(toolpack_router, "load_mcp_bridge", side_effect=AssertionError("unexpected bridge")):
+            reply = toolpack_router.offered_tools(files=["analysis.R"], options={"toolpacks":"all"},
+                                                 extra_schemas=[{"name":"mcp__fixture"}])
+            self.assertEqual(reply, [s for s in agent_tools.SCHEMAS if s["name"] in tool_permissions.READ_ONLY_SAFE_TOOLS])
 
     def test_01_intent_routing_covers_everyday_research_phrasing(self):
         misses = []
