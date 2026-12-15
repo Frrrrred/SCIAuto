@@ -264,12 +264,20 @@ def _app_contract(cfg: dict) -> str:
     return ""
 
 
-def _discovered_proxy(home: Path) -> CCSwitchConnection:
+def live_apps(home: Path) -> dict:
     live = _read_json_safe(home / "live-state.json")
     apps = live.get("apps") if isinstance(live, dict) else None
-    apps = apps if isinstance(apps, dict) else {}
+    if not isinstance(apps, dict):
+        return {}
+    # A malformed app must not trigger legacy discovery of unrelated ports.
+    return {k: v if isinstance(v, dict) else {} for k, v in apps.items()}
+
+
+def _discovered_proxy(home: Path, apps=None) -> CCSwitchConnection:
+    if apps is None:
+        apps = live_apps(home)
     active = {name: cfg for name, cfg in apps.items() if name in cc_profiles.LABELS
-              and isinstance(cfg, dict) and cfg.get("mode") == "proxy"}
+              and cfg.get("mode") == "proxy"}
     preferred = "claude" if "claude" in active else next(iter(active), "claude")
     endpoints = _proxy_endpoints(home, preferred, "claude-desktop" in active)
     if endpoints is None and not apps:
@@ -409,13 +417,14 @@ def resolve_cc_switch_connection(
     *,
     cc_home: str | Path | None = None,
     override: dict[str, Any] | None = None,
+    apps: dict | None = None,
 ) -> CCSwitchConnection | None:
     """Resolve the proxy and its own contract without mutating CC Switch state."""
     override = override or {}
     if override.get("enabled", True) is False:
         return None
     home = resolve_cc_switch_home(cc_home)
-    conn = _apply_proxy_override(_discovered_proxy(home), override)
+    conn = _apply_proxy_override(_discovered_proxy(home, apps), override)
     if conn.mode == "disabled":
         return None
     if conn.source == "custom" or (home / "live-state.json").is_file() or (home / "cc-switch.db").is_file():
@@ -614,7 +623,7 @@ def read_traffic_and_quota_snapshot(
     return traffic_snapshot(home, conn_info, live_probe=live_probe)
 
 
-def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_probe: bool = False) -> dict:
+def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_probe: bool = False, apps=None) -> dict:
     """Read a ledger for the same endpoint used by the caller's catalogue probe."""
     exe_path = detect_cc_switch_binary()
     db_path = home / "cc-switch.db"
@@ -628,6 +637,8 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
     running = probe_health(conn_info, timeout=1.8) if live_probe else False
 
     providers_list: list[dict[str, Any]] = []
+    counts = {}
+    hints = []
     prov_index: dict[str, dict[str, Any]] = {}
     proxy_apps: list[dict[str, Any]] = []
 
@@ -638,6 +649,9 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
     if db_path.is_file():
         try:
             with _open_ro_sqlite(db_path) as db:
+                columns = _table_columns(db, "providers")
+                counts = cc_profiles.provider_counts(db, columns)
+                hints = cc_profiles.model_hints(db, columns)
                 if _table_exists(db, "proxy_config"):
                     pcols = _table_columns(db, "proxy_config")
                     pe_expr = "proxy_enabled" if "proxy_enabled" in pcols else "1"
@@ -662,7 +676,7 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
                         )
 
                 if _table_exists(db, "providers"):
-                    # Strict column whitelist: physically NEVER read settings_config, meta, or notes!
+                    # Only ledger fields here. Optional model IDs are projected separately.
                     for r in db.execute(
                         "SELECT id, app_type, name, is_current, in_failover_queue, cost_multiplier, "
                         "limit_daily_usd, limit_monthly_usd, provider_type FROM providers"
@@ -945,16 +959,20 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
     )[:24]
 
     configured = bool(db_path.is_file() or (home / "live-state.json").is_file() or (conn_info and conn_info.source == "custom"))
+    sources = (conn_info, *conn_info.peers) if conn_info else ()
+    routed = {c.profile for c in sources if c.mode == "proxy"}
     return {
+        "localProxyProfiles": cc_profiles.configuration_summary(apps if apps is not None else live_apps(home), counts, routed),
+        "localModelHints": hints,
         "configured": configured,
         "installed": bool(exe_path or configured),
         "executable": Path(exe_path).name if exe_path else ("local-proxy" if configured else ""),
         "running": bool(running),
-        "host": conn_info.host if conn_info else DEFAULT_CC_SWITCH_HOST,
-        "listenPort": conn_info.port if conn_info else DEFAULT_CC_SWITCH_PORT,
-        "baseUrl": conn_info.base_url if conn_info else f"http://{DEFAULT_CC_SWITCH_HOST}:{DEFAULT_CC_SWITCH_PORT}",
+        "host": conn_info.host if conn_info else "",
+        "listenPort": conn_info.port if conn_info else 0,
+        "baseUrl": conn_info.base_url if conn_info else "",
         "mode": conn_info.mode if conn_info else "offline",
-        "appType": conn_info.app_type if conn_info else "claude",
+        "appType": conn_info.app_type if conn_info else "",
         "hasContractKey": bool(conn_info and conn_info.api_key),
         "stackEnabled": bool(conn_info and conn_info.stack_enabled),
         "stackMemberCount": len(conn_info.stack_members) if conn_info else 0,

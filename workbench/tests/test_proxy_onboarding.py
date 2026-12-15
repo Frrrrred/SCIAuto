@@ -34,6 +34,114 @@ class GatewayAccess(unittest.TestCase):
     def proxy(self):
         return self.hub.status(live_probe=True)["gateway"]
 
+    def direct_apps(self):
+        apps = {app: {"mode": "direct"} for app in ("claude", "claude-desktop", "codex")}
+        apps["codex"]["stack"] = {"enabled": True, "keys": {"saved": "stale-key"}}
+        (self.home / "live-state.json").write_text(json.dumps({"apps": apps}), encoding="utf-8")
+        with closing(sqlite3.connect(self.home / "cc-switch.db")) as db:
+            db.executescript("""
+                CREATE TABLE proxy_config(app_type,proxy_enabled,enabled,listen_address,listen_port);
+                INSERT INTO proxy_config VALUES ('claude',0,0,'127.0.0.1',15721),('codex',0,0,'127.0.0.1',15721);
+                CREATE TABLE providers(app_type,category,is_current,settings_config);
+                INSERT INTO providers VALUES ('claude','aggregator',1,'private-data'),
+                    ('codex','official',1,'private-data'),('codex','official',0,'private-data'),
+                    ('dsh','cn_official',0,'private-data'),('unknown@private','official',1,'private-data');
+            """)
+
+    def test_direct_is_visible_without_inventing_a_listener_or_models(self):
+        self.direct_apps()
+        state = self.proxy()
+        self.assertEqual(state["localProxyStatus"], "direct")
+        self.assertTrue(state["localProxyDetected"])
+        self.assertFalse(state["localProxyRunning"])
+        self.assertFalse(state["listenPort"] or state["localProxyUrl"] or state["baseUrl"])
+        profiles = {row["profile"]: row for row in state["localProxyProfiles"]}
+        self.assertEqual(set(profiles), {"claude", "claude-desktop", "codex", "dsh"})
+        self.assertEqual(profiles["codex"], dict(profile="codex", label="Codex", mode="direct",
+                                                providerCount=2, official=True, officialCount=2, aggregatorCount=0))
+        self.assertEqual(profiles["claude"]["aggregatorCount"], 1)
+        self.assertEqual(profiles["claude"]["mode"], "direct")
+        self.assertFalse(profiles["claude"]["official"])
+        self.assertEqual(profiles["claude-desktop"], dict(profile="claude-desktop", label="Claude Desktop",
+                         mode="direct", providerCount=0, official=False, officialCount=0, aggregatorCount=0))
+        self.assertEqual(profiles["dsh"]["mode"], "client")
+        self.assertNotRegex(json.dumps(profiles), "private|stale-key")
+        self.assertFalse(state["localProxyModels"] or state["models"] or state["suggestedModels"])
+        self.assertFalse(self.hub.catalog_rows())
+        self.http.assert_not_called()
+
+    def test_only_whitelisted_model_ids_are_returned_without_opening_any_account_fields(self):
+        from workbench.cc_profiles import model_hints
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE providers(app_type,meta,settings_config)")
+            db.execute("INSERT INTO providers VALUES ('claude-desktop',?,'do-not-open')", (json.dumps({
+                "claudeDesktopModelRoutes":{"a":{"model":"test-a"},"b":{"model":"a6api"}},
+                "other":{"model":"unrelated"}}),))
+            db.set_authorizer(lambda op, table, col, *_: sqlite3.SQLITE_DENY
+                              if op == sqlite3.SQLITE_READ and col=="settings_config" else sqlite3.SQLITE_OK)
+            with patch.object(route_policy, "_ADMITTED_CCSWITCH_MODELS", {"a6api"}):
+                self.assertEqual(model_hints(db, {"app_type","meta"}), [{"profile":"claude-desktop","id":"test-a"}])
+
+    def test_direct_profiles_do_not_shadow_a_route_or_make_an_inactive_route_look_live(self):
+        self.direct_apps()
+        path = self.home / "live-state.json"
+        path.write_text(json.dumps({"apps": {"claude": {"mode": "proxy"}, "codex": {"mode": "direct"}}}))
+        inactive = self.proxy()
+        self.assertEqual(next(p["mode"] for p in inactive["localProxyProfiles"] if p["profile"]=="claude"), "inactive")
+        self.http.assert_not_called()
+        with closing(sqlite3.connect(self.home / "cc-switch.db")) as db, db:
+            db.execute("UPDATE proxy_config SET enabled=1,proxy_enabled=1 WHERE app_type='claude'")
+        mixed = self.proxy()
+        self.assertEqual(mixed["localProxyStatus"], "ready")
+        self.assertEqual(mixed["localProxyModelCount"], 1)
+        self.assertEqual([(p["profile"], p["mode"]) for p in mixed["localProxyProfiles"]],
+                         [("claude","proxy"), ("codex","direct"), ("dsh","client")])
+        self.http.assert_called_once()
+        self.assertNotIn("x-api-key", self.http.return_value.request.call_args.kwargs["headers"])
+
+    def test_direct_status_respects_explicit_endpoints_disabled_and_model_only_grants(self):
+        from workbench.host_pair import paired_catalogue_view
+        self.direct_apps()
+        view = self.proxy()
+        self.assertTrue(paired_catalogue_view(view, {"*"})["localProxyProfiles"])
+        self.assertNotIn("localProxyProfiles", paired_catalogue_view(view, {"demo"}))
+        self.assertEqual(self.hub.configure_ccswitch({"enabled":False})["gateway"]["localProxyStatus"], "disabled")
+        self.http.assert_not_called()
+        self.hub.configure_ccswitch({"enabled":True, "baseUrl":"19001"})
+        self.assertEqual(self.proxy()["localProxyStatus"], "ready")
+        self.assertEqual(self.http.call_args.args[:2], ("127.0.0.1",19001))
+        self.assertNotIn("x-api-key", self.http.return_value.request.call_args.kwargs["headers"])
+
+    def test_client_configs_cannot_become_proxy_routes_or_login_credentials(self):
+        from workbench.cc_profiles import PROTOCOLS
+        from workbench.host_pair import paired_catalogue_view
+        self.direct_apps()
+        clients = {"dsh","opencode","openclaw","hermes","pi","mcode","kimi","omp","copilot",
+                   "workbuddy","codebuddy","zcode","qoder"}
+        with closing(sqlite3.connect(self.home / "cc-switch.db")) as db, db:
+            db.executemany("INSERT INTO providers VALUES (?, 'custom', 0, 'private-data')",
+                           [(name,) for name in clients - {"dsh"}])
+            db.execute("ALTER TABLE providers ADD COLUMN meta")
+            db.execute("UPDATE providers SET meta='invalid'")
+            meta = {"stackModels":[{"model":v} for v in ["Lab/alpha", "Lab/alpha", "sk-hidden", "a@b.test", "bad id"]],
+                    "apiKey":"private-data"}
+            db.execute("UPDATE providers SET meta=? WHERE app_type='claude'", (json.dumps(meta),))
+        state = self.proxy()
+        rows = state["localProxyProfiles"]
+        self.assertEqual({p["profile"] for p in rows if p["mode"]=="client"}, clients)
+        self.assertFalse(clients.intersection(PROTOCOLS))
+        self.assertEqual(state["localModelHints"], [{"profile":"claude", "id":"Lab/alpha"}])
+        self.assertNotIn("localModelHints", paired_catalogue_view(state, {"demo"}))
+        self.assertEqual(state["models"], [])
+        self.http.assert_not_called()
+
+    def test_inactive_proxy_is_distinct_from_uninstalled_and_direct(self):
+        self.write_endpoint(18181)
+        with closing(sqlite3.connect(self.home / "cc-switch.db")) as db, db:
+            db.execute("UPDATE proxy_config SET enabled=0")
+        self.assertEqual(self.proxy()["localProxyStatus"], "inactive")
+        self.http.assert_not_called()
+
     def test_no_live_state_uses_binary_and_only_checks_catalogue_once(self):
         self.hub = ProviderHub(credentials_dir=self.hub.credentials_dir)
         cc.detect_cc_switch_binary.return_value = "cc-switch.exe"
@@ -193,7 +301,10 @@ class GatewayAccess(unittest.TestCase):
         apps.pop("codex")
         (self.home / "live-state.json").write_text(json.dumps({"apps": apps}), encoding="utf-8")
         self.http.reset_mock()
-        self.assertEqual(self.proxy()["localProxyStatus"], "not_found")
+        state = self.proxy()
+        self.assertEqual(state["localProxyStatus"], "inactive")
+        self.assertFalse(state["localProxyUrl"])
+        self.assertEqual([p["mode"] for p in state["localProxyProfiles"]], ["inactive"])
         self.http.assert_not_called()
 
     def test_picker_ids_match_the_real_gateway_and_paired_catalogues(self):

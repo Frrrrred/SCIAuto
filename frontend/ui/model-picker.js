@@ -33,7 +33,13 @@ export const PROVIDER_PROTOCOLS = [
     "openai_compatible",
     "OpenAI 兼容直连",
     "https://api.deepseek.com/v1",
-    "DeepSeek / OpenAI / vLLM / SiliconFlow 标准兼容渠道",
+    "Chat Completions · DeepSeek / OpenAI / vLLM",
+  ],
+  [
+    "openai_responses",
+    "OpenAI Responses",
+    "https://api.openai.com/v1",
+    "使用 /v1/responses 的 API 服务",
   ],
   [
     "gemini",
@@ -241,13 +247,14 @@ export function GatewayComposerSummaryBar({ gateway, ccSwitch, hostPairActive = 
   const snap = gateway || ccSwitch;
   if (!snap || typeof snap !== "object") return null;
   const isLocalProxy = proxyReady(snap);
-  const hasModels = isLocalProxy || Number(snap.modelCount || modelCount || 0) > 0 || (Array.isArray(snap.providers) && snap.providers.length > 0);
+  const hasModels = isLocalProxy || Number(snap.modelCount || modelCount || 0) > 0 ||
+    (!snap.localProxyStatus && Array.isArray(snap.providers) && snap.providers.length > 0);
   const port = snap.listenPort || 15721;
   const today = snap.today || {};
   const month = snap.month || {};
   const tiers = Array.isArray(snap.quotaTiers) ? snap.quotaTiers : [];
 
-  const problem = proxyProblem(snap);
+  const problem = proxyProblem(snap,modelCount);
   const statusText = snap.catalogOnly ? HOST_CATALOG_NAME : problem || (isLocalProxy && snap.localProxyStatus
     ? PROXY_NAME+(hostPairActive?" · 宿主机":"")
     : isLocalProxy
@@ -399,6 +406,7 @@ function ProviderSettings({
   const [showUsage,setShowUsage] = React.useState(false);
 
   const [showChannelForm, setShowChannelForm] = React.useState(null);
+  const [independentSetup,setIndependentSetup] = React.useState(false);
   const [loadError, setLoadError] = React.useState("");
   const [syncNeeded,setSyncNeeded] = React.useState(false);
   const [removeId, setRemoveId] = React.useState("");
@@ -491,13 +499,14 @@ function ProviderSettings({
     setProtocol(nextProto);
     const meta = PROVIDER_PROTOCOLS.find(([k]) => k === nextProto);
     const knownDefaults = new Set(PROVIDER_PROTOCOLS.map((r) => r[2]));
-    if (!baseUrl || knownDefaults.has(baseUrl.trim())) {
+    if (!independentSetup && (!baseUrl || knownDefaults.has(baseUrl.trim()))) {
       setBaseUrl(meta ? meta[2] : "");
     }
   };
 
   function clearChannel() {
     invalidateProbe();
+    setIndependentSetup(false);
     setEditId("");
     setApiKey("");
     setName("");
@@ -509,7 +518,7 @@ function ProviderSettings({
     setCostMultiplier("1.0");
     setPriority("100");
     setInFailoverQueue(true);
-    setShowChannelForm(false);
+    setShowChannelForm(gwSnap.localProxyProfiles?.length ? null : false);
   }
 
   function editProvider(prov) {
@@ -518,6 +527,7 @@ function ProviderSettings({
       return;
     }
     setRemoveId("");
+    setIndependentSetup(false);
     invalidateProbe();
     setManualSlug("");
     setEditId(prov.id);
@@ -625,7 +635,7 @@ function ProviderSettings({
       .map((slug) => ({ slug, label: slug }));
     const bySlug = new Map();
     for (const m of [...picked, ...extra]) {
-      if (m?.slug && !bySlug.has(m.slug)) bySlug.set(m.slug, m);
+      if (m?.slug && selectedSlugs[m.slug] !== false && !bySlug.has(m.slug)) bySlug.set(m.slug, m);
     }
     return Array.from(bySlug.values());
   };
@@ -663,7 +673,7 @@ function ProviderSettings({
       setSelectedSlugs(sel);
       setBanner({
         tone: "ok",
-        text: `探测成功：发现 ${list.length} 个可用模型，勾选后点击「保存并启用」即可生效。`,
+        text: `共 ${list.length} 个候选模型，尚未发送对话验证。请勾选需要保存的模型。`,
       });
     } catch (err) {
       if (version === probeVersion.current) setBanner({ tone: "error", text: err?.message || "探测直连模型渠道失败" });
@@ -672,10 +682,31 @@ function ProviderSettings({
     }
   };
 
+  async function syncSavedChannel(savedProv) {
+    try {
+      if (await syncCatalog()===false) throw Error();
+      const firstSlug = savedProv.models?.[0]?.slug;
+      setBanner({
+        tone: "ok",
+        text: `已保存并启用渠道「${savedProv.name || "模型服务"}」。`,
+        quickModelId:firstSlug ? `hub-${savedProv.id}--${firstSlug}` : "",
+      });
+    } catch {
+      setBanner({tone:"error",text:"直连渠道已保存，模型列表未同步。",retryProvider:savedProv});
+    }
+  }
+
+  async function retrySavedChannel(savedProv) {
+    if (!beginOperation("sync",true)) return;
+    try { await syncSavedChannel(savedProv); }
+    finally { finishOperation(); }
+  }
+
   const handleSaveProvider = async () => {
     if (!beginOperation("save")) return;
     try {
       const modelsPayload = buildCandidateModels();
+      if (probedModels.length && !modelsPayload.length) throw Error("请至少勾选一个模型。");
       const parsedDaily = limitDailyUsd.trim() ? Number(limitDailyUsd) : null;
       const parsedMonthly = limitMonthlyUsd.trim() ? Number(limitMonthlyUsd) : null;
       const parsedMult = costMultiplier.trim() ? Number(costMultiplier) : 1.0;
@@ -702,15 +733,7 @@ function ProviderSettings({
         throw Error("无法确认保存结果，已保留表单。请刷新渠道列表核对。");
       clearChannel();
       await loadStatus(false);
-      await syncCatalog();
-      const savedProv = res?.provider;
-      const firstSlug = savedProv?.models?.[0]?.slug;
-      const firstFullId = savedProv?.id && firstSlug ? `hub-${savedProv.id}--${firstSlug}` : "";
-      setBanner({
-        tone: "ok",
-        text: `已保存并启用渠道「${savedProv?.name || "模型服务"}」。`,
-        quickModelId: firstFullId,
-      });
+      await syncSavedChannel(res.provider);
     } catch (err) {
       setBanner({ tone: "error", text: err?.message || "保存模型直连渠道失败" });
     } finally {
@@ -774,7 +797,19 @@ function ProviderSettings({
   const saved = customProviders.find(p => p.id === editId);
   const reuseKey = saved?.hasApiKey && saved.protocol === protocol && providerBase(saved.baseUrl) === providerBase(baseUrl);
   const stagePolicies = quotaData?.stagePolicies && typeof quotaData.stagePolicies === "object" ? quotaData.stagePolicies : null;
-  const channelFormOpen = showChannelForm ?? (!catalogItems && !proxyRunning && customProviders.length===0 && !!statusData);
+  const channelFormOpen = showChannelForm ?? (!catalogItems && !proxyRunning && customProviders.length===0 &&
+    !!statusData && !gwSnap.localProxyProfiles?.length);
+  function openDirect() {
+    // Host pairing controls proxy settings only. The independent provider belongs to SCIAuto.
+    if (!channelFormOpen && showChannelForm===null) {
+      setIndependentSetup(true);
+      setInFailoverQueue(false);
+      setProtocol("");
+      setBaseUrl("");
+    }
+    if (channelFormOpen) channelEditor.current?.focus?.();
+    else setShowChannelForm(true);
+  }
   React.useLayoutEffect(()=>{
     if (channelFormOpen && showChannelForm) channelEditor.current?.focus?.();
   },[channelFormOpen,showChannelForm,editId]);
@@ -796,6 +831,10 @@ function ProviderSettings({
           className: `sciauto-provider-banner ${banner.tone === "error" ? "is-error" : "is-ok"}`,
         },
         h("span", null, banner.text),
+        banner.retryProvider && writable && h("button",{
+          type:"button","data-direct-retry-catalog":"true",disabled:!!busyKey,
+          onClick:()=>retrySavedChannel(banner.retryProvider),className:"sciauto-provider-inline-cta",
+        },"重试同步模型列表"),
         banner.quickModelId &&
           onQuickSelectModel && (!catalogItems || catalogItems.some(m=>m.id===banner.quickModelId)) &&
           h(
@@ -817,6 +856,7 @@ function ProviderSettings({
         onClick:()=>loadStatus(false)},"重新读取")),
 
     h(LocalProxyCard,{data:statusData,loading,failed:loadError,busy:!!busyKey,writable,
+      openDirect:!editId && openDirect,
       retrySync:syncNeeded && retrySync,
       items:catalogItems || [],refresh:refreshProxy,save:saveProxy,choose:onQuickSelectModel && useModel}),
 
@@ -1193,6 +1233,10 @@ function ProviderSettings({
         h(
           "div",
           { "data-fallback-provider-form": "true", className: "space-y-2.5 pt-1" },
+          independentSetup && h("div",{className:"sciauto-provider-subline"},
+            "此渠道仅保存到当前 SCIAuto，不改动 "+PROXY_NAME+"。请选择服务商支持的协议并填写 API 地址。"),
+          independentSetup && !loadError && !statusData?.hostPairReadOnly && !statusData?.hostPairNotice &&
+            h(ConfiguredModelHints,{gateway:gwSnap,disabled:editorLocked,manualSlug,setManualSlug}),
           h(
             "div",
             { role: "radiogroup", "aria-label": "模型渠道协议类型", className: "sciauto-provider-proto-grid" },
@@ -1228,7 +1272,7 @@ function ProviderSettings({
                 disabled: editorLocked,
                 value: name,
                 placeholder:
-                  protocol === "ollama"
+                  !protocol ? "渠道名称" : protocol === "ollama"
                     ? "本机 Ollama"
                     : protocol === "gemini"
                       ? "Gemini 科研直连"
@@ -1248,7 +1292,7 @@ function ProviderSettings({
                 "data-provider-input": "baseUrl",
                 disabled: editorLocked,
                 value: baseUrl,
-                placeholder: PROVIDER_PROTOCOLS.find(([k]) => k === protocol)?.[2] || "https://api.anthropic.com",
+                placeholder: independentSetup ? "请核对服务商的 API 地址" : PROVIDER_PROTOCOLS.find(([k]) => k === protocol)?.[2],
                 onInput: changeBase,
                 onChange: changeBase,
                 className: "font-mono",
@@ -1415,6 +1459,7 @@ function ProviderSettings({
                     { key: m.slug, className: "sciauto-provider-model-check" },
                     h("input", {
                       type: "checkbox",
+                      "data-provider-model": m.slug,
                       checked,
                       disabled: editorLocked,
                       onChange: (e) => setSelectedSlugs((prev) => ({ ...prev, [m.slug]: Boolean(e.target.checked) })),
@@ -1433,7 +1478,7 @@ function ProviderSettings({
               {
                 type: "button",
                 "data-provider-action": "probe",
-                disabled: !writable || !baseUrl.trim() || !!busyKey,
+                disabled: !writable || !protocol || !baseUrl.trim() || !!busyKey,
                 onClick: handleProbe,
                 className: "sciauto-provider-outline-btn",
               },
@@ -1444,7 +1489,8 @@ function ProviderSettings({
               {
                 type: "button",
                 "data-provider-action": "save",
-                disabled: !writable || !baseUrl.trim() || !!busyKey,
+                disabled: !writable || !protocol || !baseUrl.trim() || !!busyKey ||
+                  (probedModels.length>0 && !buildCandidateModels().length),
                 onClick: handleSaveProvider,
                 className: "sciauto-provider-primary-btn",
               },
@@ -1559,6 +1605,22 @@ function duplicateNames(items) {
     seen.add(name);
   }
   return repeated;
+}
+
+function ConfiguredModelHints({gateway,disabled,manualSlug,setManualSlug}) {
+  const hints=gateway.localModelHints;
+  if (!Array.isArray(hints) || !hints.length) return null;
+  const labels=new Map((gateway.localProxyProfiles || []).map(p=>[p.profile,p.label]));
+  const selected=new Set(manualSlug.split(/[,;\n]+/).map(s=>s.trim()));
+  return h("details",null,
+    h("summary",{className:"sciauto-provider-subline"},"从 "+PROXY_NAME+" 配置中选择模型 ID（未验证）"),
+    h("div",{className:"sciauto-provider-subline"},
+      "这些 ID 可能来自其他供应商或旧配置。请确认当前 API 账号支持后再填入。"),
+    h("div",{className:"flex flex-wrap items-center gap-2"},
+      hints.map(({profile,id})=>h("button",{key:profile+"-"+id,type:"button",disabled:disabled || selected.has(id),
+        className:"sciauto-provider-outline-btn","data-cc-model-hint":id,
+        onClick:()=>setManualSlug([manualSlug.trim(),id].filter(Boolean).join(", "))},
+        labels.get(profile)+" · "+id))));
 }
 
 export function StudioModelPicker({
@@ -1686,7 +1748,7 @@ export function StudioModelPicker({
 
   const effectiveGateway = !problem && !refreshing && (proxyView(liveProviderSnap) || suppliedGateway);
   const selectableProxy = proxySelectable(effectiveGateway);
-  const disconnected = problem || (effectiveGateway && !selectableProxy && proxyProblem(effectiveGateway));
+  const disconnected = problem || (effectiveGateway && !selectableProxy && proxyProblem(effectiveGateway,safeItems.length));
   const choicesLocked = Boolean(disabled || !writable || refreshing || syncFailed);
   React.useEffect(()=>{
     if (disconnected) {

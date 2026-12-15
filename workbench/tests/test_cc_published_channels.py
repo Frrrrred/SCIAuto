@@ -152,6 +152,39 @@ class PublishedChannels(unittest.TestCase):
         self.assertEqual((reason, "".join(chunks)), ("end_turn","success"))
         return self.proxy.sent[-1]
 
+    def test_independent_responses_provider_with_all_apps_direct_reaches_only_selected_account(self):
+        for cfg in self.apps.values():
+            cfg["mode"] = "direct"
+        self.save()
+        live = (self.home / "live-state.json").read_bytes()
+        self.assertEqual(self.hub.gateway_status()["localProxyStatus"], "direct")
+        self.assertEqual(self.proxy.reads, [])
+        self.proxy.catalogues["codex"] = {"models":[
+            {"slug":"solo", "wire_api":"responses"},
+            {"slug":"private", "visibility":"hide"},
+            {"slug":"chat-only", "wire_api":"chat"},
+        ]}
+        base = f"http://127.0.0.1:{self.proxy.server_port}/v1"
+        for account in ("first","second"):
+            fields = dict(protocol="openai_responses", id=account, name=account,
+                          baseUrl=base, apiKey="fixture-"+account, inFailoverQueue=False)
+            found = self.hub.probe_provider(fields)
+            self.assertEqual([m["slug"] for m in found["models"]], ["solo"])
+            self.hub.save_provider(dict(fields, models=found["models"]))
+        view = self.hub.gateway_status()
+        self.assertEqual((view["localProxyStatus"],view["mode"]), ("direct","standalone"))
+        self.assertEqual((view["modelCount"], view["localProxyModelCount"]), (2,0))
+        self.assertNotIn("fixture-second", json.dumps(view))
+        chosen = {m.id:m for m in self.choices()}
+        self.assertEqual(set(chosen), {"hub-first--solo","hub-second--solo"})
+        path, body, headers = self.send(chosen["hub-second--solo"])
+        self.assertEqual((path,body["model"],body["stream"],body["store"]), ("/v1/responses","solo",True,False))
+        self.assertEqual(body["max_output_tokens"], 8192)
+        self.assertEqual(headers.get("Authorization"), "Bearer fixture-second")
+        self.assertEqual([h.get("Authorization") for _,_,h in self.proxy.reads], ["Bearer fixture-first","Bearer fixture-second"])
+        self.assertEqual(len(self.proxy.sent), 1)
+        self.assertEqual((self.home / "live-state.json").read_bytes(), live)
+
     def test_both_pickers_and_real_gateway_agree_and_dispatch_exact_model(self):
         state = self.hub.gateway_status(live_probe=True)
         items = self.choices()

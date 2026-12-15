@@ -110,6 +110,169 @@ test("leaving during a return probe cannot synchronize the previous project's mo
   assert.equal(v.events.length,2);
 });
 
+const directConfig={
+  localProxyStatus:"direct",localProxyDetected:true,listenPort:15721,localProxyUrl:ready.localProxyUrl,
+  localProxyProfiles:[
+    {profile:"claude",mode:"direct",label:"Claude Code",providerCount:4,official:false},
+    {profile:"codex",mode:"direct",label:"Codex",providerCount:5,official:true},
+    {profile:"dsh",mode:"client",label:"DeepSeek Harness",providerCount:1,official:false},
+  ],
+};
+test("host direct mode lists app configurations without implying a discovered URL or usable models",async t=>{
+  const v=await panel(t,{...status(ready),hostPairActive:true,hostGateway:directConfig});
+  const text=v.card().textContent;
+  assert.match(text,/宿主机/);
+  assert.match(text,/Claude Code.*直连.*4 个供应商/);
+  assert.match(text,/Codex.*直连.*5 个供应商/);
+  assert.match(text,/DeepSeek Harness.*独立客户端/);
+  assert.doesNotMatch(text,/DeepSeek Harness.*1 个供应商/);
+  assert.match(text,/官方登录.*API 密钥/);
+  assert.match(text,/「路由」.*无需聚合/);
+  assert.doesNotMatch(text,/15721|未检测到|手动补充|个模型|在线/);
+  assert.ok(!v.find("data-ccswitch-use","true"));
+  await click(v.find("data-ccswitch-open-direct","true"));
+  const input=key=>v.find("data-provider-input",key);
+  for(const k of ["name","baseUrl","apiKey","manualModels"])assert.equal(input(k).value,"");
+  assert.match(v.find("data-fallback-provider-form","true").textContent,/当前 SCIAuto/);
+  await click(v.find("data-provider-protocol","openai_compatible"));
+  assert.equal(input("baseUrl").value,"");
+  assert.ok(v.find("data-provider-action","probe").disabled);
+  await setText(input("baseUrl"),"https://example.invalid/v1");
+  await setText(input("apiKey"),"draft");
+  await click(v.find("data-toggle-fallback-drawer","true"));
+  await click(v.find("data-ccswitch-open-direct","true"));
+  assert.equal(input("apiKey").value,"draft");
+  assert.equal(input("baseUrl").value,"https://example.invalid/v1");
+  assert.deepEqual(v.events,[["model-providers","status",{}]]);
+  await click(v.find("data-toggle-ccswitch-override","true"));
+  assert.doesNotMatch(v.card().textContent,/手动补充代理模型/);
+});
+
+test("profile hints need a manual choice and never bring in accounts or endpoints",async t=>{
+  const gateway={...directConfig,localModelHints:[{profile:"claude",id:"lab/alpha"}]};
+  const v=await panel(t,{...status(ready),hostPairActive:true,hostGateway:gateway});
+  assert.match(v.card().textContent,/开始路由/);
+  assert.match(v.card().textContent,/官方订阅/);
+  assert.ok(!v.find("data-cc-model-hint","lab/alpha"));
+  await click(v.find("data-ccswitch-open-direct","true"));
+  await click(v.find("data-provider-protocol","openai_responses"));
+  const input=key=>v.find("data-provider-input",key);
+  assert.equal(input("manualModels").value,"");
+  await setText(input("manualModels"),"previous");
+  await click(v.find("data-cc-model-hint","lab/alpha"));
+  assert.equal(input("manualModels").value,"previous, lab/alpha");
+  assert.equal(input("apiKey").value,"");
+  assert.equal(input("baseUrl").value,"");
+  assert.deepEqual(v.events,[["model-providers","status",{}]]);
+});
+
+test("unchecking a model hint wins over manual input and clearing every pick never imports all models",async t=>{
+  const v=await panel(t,null,{reply:p=>p.op==="probe"
+    ? {ok:true,models:[{slug:"only-a"},{slug:"only-b"}]}:status(directConfig)});
+  await click(v.find("data-ccswitch-open-direct","true"));
+  await click(v.find("data-provider-protocol","openai_responses"));
+  for (const [k,x] of Object.entries({baseUrl:"https://example.invalid",apiKey:"demo",manualModels:"only-a"}))
+    await setText(v.find("data-provider-input",k),x);
+  await click(v.find("data-provider-action","probe"));
+  assert.doesNotMatch(v.box.textContent,/2 个可用模型/);
+  const check=async (slug,on)=>{
+    const item=v.find("data-provider-model",slug);
+    item.checked=on; item.fire("input"); await tick();
+  };
+  await check("only-a",false);
+  await check("only-b",false);
+  assert.equal(v.find("data-provider-action","save").disabled,true);
+  await check("only-b",true);
+  await click(v.find("data-provider-action","save"));
+  const args=v.events.find(([,op])=>op==="save")[2];
+  assert.deepEqual(args.models.map(m=>m.slug),["only-b"]);
+  assert.equal(args.inFailoverQueue,false);
+});
+
+test("inactive profiles do not allege direct routing and mixed profiles preserve the working proxy",async t=>{
+  const inactive={...directConfig,localProxyStatus:"inactive",localProxyProfiles:[
+    {profile:"dsh",label:"DeepSeek Harness",mode:"client",providerCount:1}]};
+  const v=await panel(t,status(inactive));
+  assert.match(v.card().textContent,/代理未启用/);
+  assert.match(v.card().textContent,/DeepSeek Harness/);
+  assert.doesNotMatch(v.card().textContent,/15721|未检测到|手动补充|直连模式/);
+  const mixed=await panel(t,status({...directConfig,...ready}));
+  assert.match(mixed.card().textContent,/Claude Code.*直连/);
+  assert.match(mixed.card().textContent,/15721/);
+  assert.doesNotMatch(mixed.card().textContent,/代理未启用/);
+  await click(mixed.find("data-ccswitch-use","true"));
+  assert.deepEqual(mixed.events.at(-1),["choose","p-a"]);
+});
+
+test("direct profile actions and host details respect permissions, stale reads and existing edits",async t=>{
+  const pair={...status(ready),hostPairActive:true,hostGateway:directConfig};
+  for (const v of [
+    await panel(t,{...pair,hostPairReadOnly:true}),
+    await panel(t,status(directConfig),{writable:false}),
+    await panel(t,{...status(directConfig),hostPairNotice:"offline"}),
+  ]) {
+    assert.ok(!v.find("data-ccswitch-open-direct","true"));
+    assert.doesNotMatch(v.card().textContent,/Claude Code|DeepSeek Harness|15721/);
+  }
+  const editing=await panel(t,{...pair,customProviders:[{id:"keep",name:"Untouched"}]});
+  await click(editing.find("data-edit-provider","keep"));
+  assert.ok(!editing.find("data-ccswitch-open-direct","true"));
+  assert.equal(editing.find("data-provider-input","name").value,"Untouched");
+  const stale=await panel(t,null,{reply:p=>p.op==="status"?pair:{ok:false}});
+  await click(stale.find("data-provider-refresh-live","true"));
+  assert.ok(!stale.find("data-ccswitch-open-direct","true"));
+});
+
+test("a saved independent provider can retry a rejected catalog sync without resaving the key",async t=>{
+  let synced=0;
+  const v=await panel(t,null,{reply:p=>p.op==="save"
+    ? {ok:true,provider:{id:"fresh",name:"Fresh",models:[{slug:"m"}]}}
+    : status(directConfig),onCatalogChanged:()=>++synced>1});
+  await click(v.find("data-ccswitch-open-direct","true"));
+  await click(v.find("data-provider-protocol","openai_compatible"));
+  await setText(v.find("data-provider-input","baseUrl"),"https://example.invalid/v1");
+  await click(v.find("data-provider-action","save"));
+  assert.match(v.box.textContent,/已保存.*模型列表未同步/);
+  assert.ok(!v.find("data-quick-switch-saved-model","hub-fresh--m"));
+  await click(v.find("data-direct-retry-catalog","true"));
+  assert.equal(synced,2);
+  assert.deepEqual(v.events.map(e=>e[1]),["status","save","status"]);
+  assert.doesNotMatch(v.box.textContent,/模型列表未同步/);
+  await click(v.find("data-ccswitch-open-direct","true"));
+  assert.equal(v.find("data-provider-input","baseUrl").value,"");
+});
+
+test("a direct setup opened from the standalone modal starts with no implied API endpoint",async t=>{
+  const v=await panel(t,status(directConfig),{catalogItems:undefined});
+  await click(v.find("data-ccswitch-open-direct","true"));
+  assert.equal(v.find("data-provider-input","baseUrl").value,"");
+  assert.ok(v.find("data-provider-action","save").disabled);
+  await setText(v.find("data-provider-input","baseUrl"),"https://host.invalid");
+  assert.ok(v.find("data-provider-action","save").disabled);
+  await click(v.find("data-provider-protocol","anthropic_compatible"));
+  assert.ok(!v.find("data-provider-action","save").disabled);
+});
+
+test("older missing snapshots suppress placeholder ports while explicit endpoints remain visible",async t=>{
+  const old=await panel(t,status({localProxyStatus:"not_found",listenPort:15721,localProxyUrl:ready.localProxyUrl}));
+  assert.doesNotMatch(old.card().textContent,/15721/);
+  const disabled=await panel(t,status({...directConfig,localProxyStatus:"disabled",customBaseUrl:"http://127.0.0.1:18888",localProxyUrl:""}));
+  assert.match(disabled.card().textContent,/已停用/);
+  assert.equal(disabled.find("data-ccswitch-input","baseUrl").value,"http://127.0.0.1:18888");
+  assert.ok(!disabled.find("data-ccswitch-open-direct","true"));
+});
+test("the picker distinguishes usable independent models from configured providers with no proxy",async t=>{
+  const v=mount(t);
+  for (const localProxyStatus of ["direct","inactive"]) {
+    const gateway={...directConfig,localProxyStatus,providers:[{id:"unusable"}]};
+    v.root.render(h(GatewayComposerSummaryBar,{gateway,modelCount:0}));
+    assert.doesNotMatch(v.box.textContent,/在线|状态未知/);
+    v.root.render(h(GatewayComposerSummaryBar,{gateway,modelCount:1}));
+    assert.match(v.box.textContent,/内置多渠道网关 · 在线/);
+    assert.ok(v.find("data-ccswitch-online","false"));
+  }
+});
+
 test("a direct channel does not imply that CC Switch is connected, even in the picker",async t=>{
   const snap={running:true,mode:"standalone",listenPort:15721,modelCount:1,localProxyStatus:"unreachable"};
   const v=await panel(t,status(snap));

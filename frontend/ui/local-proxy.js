@@ -7,6 +7,8 @@ export const HOST_CATALOG_NAME = "宿主机授权模型";
 export const PROXY_KEYWORDS = [PROXY_NAME, "CCSwitch", "CC-Switch", "本机代理"];
 
 const messages = {
+  direct: ["已识别直连配置", "直连请求由各应用自行发送，当前没有共享的代理模型目录。"],
+  inactive: ["已识别配置 · 代理未启用", "当前没有可用的代理模型目录。"],
   disabled: ["已停用", "确认代理地址后保存，即可重新启用本机代理。"],
   not_found: ["未检测到", "请先开启本地代理，再检测。使用其他端口时可在连接设置中填写。"],
   unreachable: ["无法连接", "请检查本地代理是否已启动，端口是否一致。"],
@@ -36,9 +38,14 @@ export function proxyView(data) {
   return data.gateway || data.ccSwitch || null;
 }
 
-export function proxyProblem(snap) {
+function noProxy(status) {
+  return status==="direct" || status==="inactive";
+}
+
+export function proxyProblem(snap,modelCount=0) {
   const status=snap.localProxyStatus;
   if (!status || status==="ready") return "";
+  if (noProxy(status) && (snap.modelCount>0 || modelCount>0)) return "";
   return PROXY_NAME+" · "+(messages[status]?.[0] || "状态未知");
 }
 
@@ -247,7 +254,8 @@ function ProxyEditor({snap, busy, save, suggestions}) {
     changed && snap.customKeyMasked && h("div",{className:"sciauto-provider-subline"},"切换端口后需重新填写密钥。"),
     h("div",{className:"sciauto-provider-subline"},"手填地址时只检测该端口的渠道。不要填写上游服务商的 API 密钥。"),
     !changed && h(SuggestedModels,{suggestions,rows,setRows:setDraft,busy}),
-    h(ManualModels,{rows,setRows:setDraft,busy}),
+    (!noProxy(snap.localProxyStatus) || address.trim() || rows.length>0) &&
+      h(ManualModels,{rows,setRows:setDraft,busy}),
     rows.length>0 && h("div",{className:"sciauto-provider-subline"},changed
       ? "请先移除旧手动模型并保存，核对新地址和渠道后重新添加。"
       : "手动模型绑定到原代理。端口或供应商变化时，请移除过期项并保存，核对新渠道后重新添加。"),
@@ -325,6 +333,7 @@ function ProxyHeader({live,label,count,canEdit,editing,toggle,busy,refresh,loadi
 }
 
 function ProxyAddress({snap,host}) {
+  if (!isManual(snap) && (noProxy(snap.localProxyStatus) || snap.localProxyStatus==="not_found")) return null;
   const endpoint = snap.localProxyUrl || snap.customBaseUrl || (snap.listenPort ? "127.0.0.1:"+snap.listenPort : "");
   if (!endpoint) return null;
   return h("div",{className:"sciauto-provider-subline"},
@@ -390,12 +399,42 @@ function ProxyHint({data,canEdit,editing,hint,...setup}) {
   return hint && h("div",{className:"sciauto-provider-subline"},hint);
 }
 
-function ProxyConnection({data,canEdit,editing,hint,status,snap,busy,refresh,save,failed}) {
+const profileModes={direct:"直连",inactive:"未启用代理",client:"独立客户端"};
+function profileText(row) {
+  const count=row.mode!=="client" && row.providerCount>0 ? " · "+row.providerCount+" 个供应商" : "";
+  const kinds=[];
+  if (row.mode!=="client" && row.officialCount>0) kinds.push("官方 "+row.officialCount);
+  if (row.mode!=="client" && row.aggregatorCount>0) kinds.push("中转 "+row.aggregatorCount);
+  return row.label+" · "+profileModes[row.mode]+count+(kinds.length?"（"+kinds.join("，")+"）":row.official?" · 官方":"");
+}
+
+function DirectProfiles({snap,host,busy,openDirect}) {
+  const rows=Array.isArray(snap.localProxyProfiles) ? snap.localProxyProfiles.filter(row=>
+    row?.label && Object.hasOwn(profileModes,row.mode)) : [];
+  if (!rows.length && !noProxy(snap.localProxyStatus)) return null;
+  return h("div",{className:"space-y-1.5"},
+    h("div",{className:"flex flex-wrap items-center gap-2"},
+      h("span",{className:"sciauto-provider-subline"},host?"宿主机":"本机"),
+      rows.map(row=>h("span",{key:row.profile,className:"sciauto-provider-chip"},profileText(row)))),
+    h("div",{className:"sciauto-provider-subline"},
+      "可保留直连，在 SCIAuto 单独配置服务商 API。官方登录不能替代 API 密钥。",
+      rows.some(row=>row.mode!=="client") && "支持转发的供应商可在 CC Switch 选「路由」并点击「开始路由」，再检测，无需聚合。"),
+    h("details",null,h("summary",{className:"sciauto-provider-subline"},"官方订阅和多个账号如何接入"),
+      h("div",{className:"sciauto-provider-subline"},
+        "官方订阅由原客户端或 CC Switch 授权。仅当该账号支持路由时，才能经代理使用。切换账号后请重新检测。",
+        "独立客户端使用自己的配置，不向 SCIAuto 发布目录。多个 API 账号请分开添加并命名。")),
+    openDirect && h("button",{type:"button","data-ccswitch-open-direct":"true",
+      className:"sciauto-provider-outline-btn",disabled:busy,onClick:openDirect},"在 SCIAuto 配置直连"));
+}
+
+function ProxyConnection({data,canEdit,editing,hint,status,snap,busy,refresh,save,failed,openDirect}) {
   const suggestions=canEdit && !failed ? suggestionsFor(snap) : [];
   return h(React.Fragment,null,
     !snap.catalogOnly && !data?.hostPairReadOnly && h(ProxyAddress,{snap,host:data?.hostPairActive}),
     canEdit && h(ChannelSummary,{snap,editing}),
     h(ProxyHint,{data,canEdit,editing,hint,snap,status,busy,refresh}),
+    canEdit && !failed && !editing && status!=="disabled" &&
+      h(DirectProfiles,{snap,host:data.hostPairActive,busy,openDirect}),
     !editing && suggestions.length>0 && h("div",{className:"sciauto-provider-subline"},
       "在「连接设置」查看近期使用的模型，核对后可手动补充。"),
     canEdit && editing && h(ProxyEditor,{key:snap.customBaseUrl || "auto",snap,busy:busy || !!failed,save,suggestions}));
@@ -414,13 +453,13 @@ function proxyOptions(data,items,writable,failed,choose) {
   return {snap,status,live,selectable,label,hint,canEdit,models,count:ids.size};
 }
 
-export function LocalProxyCard({data,loading,failed,busy,writable,items,refresh,save,choose,retrySync}) {
+export function LocalProxyCard({data,loading,failed,busy,writable,items,refresh,save,choose,retrySync,openDirect}) {
   const [expanded,setExpanded] = React.useState(null);
   const {snap,status,live,selectable,label,hint,canEdit,models,count} = proxyOptions(data,items,writable,failed,choose);
   const editing = expanded ?? ["auth_required","invalid_url","disabled"].includes(status);
   const locked = busy || loading;
   return h("section",{"data-ccswitch-gateway-card":"true",className:"sciauto-provider-section"},
     h(ProxyHeader,{live,label,count,canEdit,editing,toggle:()=>setExpanded(!editing),busy:locked,refresh,loading,writable,catalogOnly:snap.catalogOnly,retry:selectable && writable && retrySync}),
-    h(ProxyConnection,{data,canEdit,editing,hint,status,snap,busy:locked,refresh,save,failed}),
+    h(ProxyConnection,{data,canEdit,editing,hint,status,snap,busy:locked,refresh,save,failed,openDirect}),
     models && !retrySync && h(ProxyChoice,{models,busy:locked,choose,catalogOnly:snap.catalogOnly}));
 }

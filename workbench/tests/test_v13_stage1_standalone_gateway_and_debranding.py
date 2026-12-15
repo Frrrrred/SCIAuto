@@ -126,7 +126,7 @@ class TestV13Stage1StandaloneGatewayAndDebranding(unittest.TestCase):
                 hub = provider_hub.ProviderHub(credentials_dir=creds, cc_home=empty_home / ".nonexistent")
                 self.assertEqual(
                     set(provider_hub.SUPPORTED_PROTOCOLS),
-                    {"ollama", "openai_compatible", "anthropic_compatible", "gemini"},
+                    {"ollama", "openai_compatible", "openai_responses", "anthropic_compatible", "gemini"},
                 )
 
                 # 1. Probe & save Anthropic-compatible channel with daily/monthly USD budget cap

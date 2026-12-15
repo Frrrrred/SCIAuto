@@ -46,6 +46,33 @@ class ProviderDiscovery(TestCase):
         self.assertEqual(caught.exception.code, code)
         self.assertNotIn(KEY, str(caught.exception))
 
+    def test_adding_a_second_account_never_overwrites_or_borrows_from_the_first(self):
+        fields = dict(name="Shared gateway", protocol="openai_responses", baseUrl=BASE, models="example")
+        first = self.hub.save_provider(dict(fields,apiKey="fixture-first"))["provider"]
+        with self.assertRaises(mod.DomainError) as caught:
+            self.hub.save_provider(fields)
+        self.assertEqual(caught.exception.code, "missing_api_key")
+        second = self.hub.save_provider(dict(fields,apiKey="fixture-second"))["provider"]
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertNotEqual(first["name"], second["name"])
+        self.assertEqual([p["apiKey"] for p in self.hub._load_store()["providers"]], ["fixture-first","fixture-second"])
+        self.hub.save_provider(dict(fields,id=first["id"],name="Renamed"))
+        self.assertEqual(len(self.hub._load_store()["providers"]), 2)
+
+    def test_responses_catalogue_falls_back_only_for_missing_listing(self):
+        self.reply({}, 404)
+        self.assertEqual(self.request("openai_responses", models="solo")["models"][0]["slug"], "solo")
+        self.connections.clear()
+        self.reply({}, 401)
+        self.error("probe_failed", "openai_responses", models="solo")
+
+    def test_explicit_exclusions_cannot_be_resurrected_by_adding_a_configured_id(self):
+        for reason in ({"visibility":"hide"}, {"supported_in_api":False}, {"wire_api":"chat"}):
+            with self.subTest(reason=reason):
+                self.connections.clear()
+                self.reply({"models":[{"slug":"hidden", **reason},{"slug":"visible"}]})
+                self.error("model_excluded", "openai_responses", models="hidden")
+
     def sent(self, conn, path):
         call = conn.request.call_args
         self.assertEqual(call.args, ("GET", path))

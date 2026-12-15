@@ -3,7 +3,7 @@ and Silent Opportunistic Local Loopback Proxy Adapter (`workbench/provider_hub.p
 
 Pure MIT L1 Workbench component (zero imports from `frontend` or `release`).
 Implements:
-- Standalone 4-protocol direct channels (`openai_compatible`, `anthropic_compatible`, `gemini`, `ollama`) with zero external tool dependency;
+- Direct Chat Completions, Responses, Messages, Gemini and Ollama channels;
 - Native SQLite daily/monthly usage rollup & budget ledger (`gateway_usage.sqlite3`: `limitDailyUsd`, `limitMonthlyUsd`, `costMultiplier`, `priority`, `inFailoverQueue`, 30-day per-model cost breakdown, and automatic budget/error failover);
 - Silent opportunistic compatibility with an existing local loopback aggregator proxy if running on the host (completely invisible when absent);
 - `0600` atomic private credential persistence with strict API-key masking (zero plaintext key echo);
@@ -38,13 +38,14 @@ from sciauto.contracts import DomainError
 from sciauto.json_codec import strict_loads
 from . import cc_profiles, cc_switch_client, identity, telemetry
 
-SUPPORTED_PROTOCOLS = ("openai_compatible", "anthropic_compatible", "gemini", "ollama")
 PROTOCOL_LABELS = {
     "openai_compatible": "OpenAI 兼容渠道 (OpenAI / DeepSeek / vLLM)",
+    "openai_responses": "OpenAI Responses API",
     "anthropic_compatible": "Anthropic 兼容渠道 (Claude Messages API)",
     "gemini": "Google Gemini 渠道 (Generative Language API)",
     "ollama": "Ollama / 本地开源推理渠道",
 }
+SUPPORTED_PROTOCOLS = tuple(PROTOCOL_LABELS)
 
 # Built-in fallback USD per 1M tokens (input, output, cache_read) when custom prices are unset
 _FAMILY_PRICING_PER_1M: tuple[tuple[str, float, float, float], ...] = (
@@ -229,6 +230,20 @@ def slugify_provider_id(raw_id_or_name: str, protocol: str = "local") -> str:
     if not _PROVIDER_ID_RE.fullmatch(cleaned):
         cleaned = f"p-{uuid.uuid4().hex[:8]}"
     return cleaned
+
+
+def _new_channel(name, protocol, providers):
+    # Only an explicit id means "edit". Two accounts can share a label and a model.
+    names = {p.get("name") for p in providers}
+    ids = {p.get("id") for p in providers}
+    stem = slugify_provider_id(name, protocol)
+    pid, label, number = stem, name, 1
+    while pid in ids or label in names:
+        number += 1
+        suffix = f"-{number}"
+        pid = stem[:48-len(suffix)].rstrip("-") + suffix
+        label = name[:80-len(suffix)] + " " + str(number)
+    return pid, label
 
 
 def _ensure_not_bare_external_paid_relay(*texts: str) -> None:
@@ -567,7 +582,7 @@ def _catalogue_rows(protocol, doc):
         return None
     if protocol in ("gemini", "tags"):
         return doc.get("models")
-    if protocol == "anthropic_compatible" and not doc.get("data"):
+    if protocol in ("anthropic_compatible", "openai_responses") and not doc.get("data"):
         return doc.get("models", doc.get("data"))
     return doc.get("data")
 
@@ -580,8 +595,8 @@ def _probe_listing(base, protocol, key, allow_manual):
         if code == 200 and isinstance(tags, list):
             return "tags", tags
     code, doc = _http_json_get(_probe_url(base, protocol), headers)
-    # Some Anthropic-compatible endpoints expose messages but not a model listing.
-    if protocol == "anthropic_compatible" and allow_manual and code in (404, 405):
+    # Single-purpose endpoints may omit a model list. Never mask authentication errors.
+    if protocol in ("anthropic_compatible", "openai_responses") and allow_manual and code in (404, 405):
         return protocol, []
     rows = _catalogue_rows(protocol, doc) if code == 200 else None
     if not isinstance(rows, list):
@@ -602,6 +617,9 @@ def _ollama_tag(row):
 
 
 def _applicable_model(source, row, mid, label):
+    if source == "openai_responses" and (row.get("supported_in_api") is False or
+            row.get("visibility") in ("hide", "hidden") or row.get("wire_api", "responses") != "responses"):
+        return False
     if source == "gemini":
         methods = row.get("supportedGenerationMethods")
         if isinstance(methods, list) and methods and "generateContent" not in methods:
@@ -620,6 +638,8 @@ def _model_fields(source, row):
     if source == "gemini":
         return _gemini_fields(row)
     mid = _text_field(row, "id")
+    if source == "openai_responses":
+        mid = _text_field(row, "slug") or mid
     if source == "ollama":
         return mid, mid, None
     label = _text_field(row, "display_name") or _text_field(row, "name") or mid
@@ -627,7 +647,7 @@ def _model_fields(source, row):
     return mid, label, row.get("context_window") or row.get(alternate)
 
 
-def _probe_models(source, rows):
+def _probe_models(source, rows, manual_ids=()):
     recognized = False
     for row in rows:
         if not isinstance(row, dict):
@@ -637,6 +657,8 @@ def _probe_models(source, rows):
             continue
         recognized = True
         if not _applicable_model(source, row, mid, label):
+            if mid in manual_ids:
+                raise DomainError("model_excluded", "目录明确排除了指定模型，请核对协议和模型 ID。", http_status=400)
             continue
         entry = {"slug": mid, "label": label}
         if type(window) is int and window > 0:
@@ -1011,6 +1033,9 @@ def _verify_reply_model(frame, protocol, expected_slug):
 
 
 def _read_model_reply(resp, reply, protocol, is_cancelled, *, expected_slug=None):
+    if protocol == "openai_responses":
+        from .cc_responses import read_reply
+        return read_reply(resp, reply, is_cancelled, expected_slug)
     native = protocol == "anthropic_compatible"
     forward = reply.gemini if protocol == "gemini" else reply.openai
 
@@ -1322,9 +1347,11 @@ class ProviderHub:
         suggestions = []
         enabled = override.get("enabled", True) is not False
         issues = []
+        home = cc_switch_client.resolve_cc_switch_home(self._cc_home)
+        apps = cc_switch_client.live_apps(home) if enabled else {}
         try:
             url = cc_switch_client.normalize_proxy_url(str(override.get("baseUrl") or ""))
-            conn = cc_switch_client.resolve_cc_switch_connection(cc_home=self._cc_home, override=override)
+            conn = cc_switch_client.resolve_cc_switch_connection(cc_home=self._cc_home, override=override, apps=apps)
             catalogue = cc_routes.discover(conn)
             status, rows = catalogue.status if enabled else "disabled", catalogue.rows
             issues = catalogue.issues
@@ -1332,7 +1359,10 @@ class ProviderHub:
             suggestions = cc_routes.suggestions(self._cc_home, conn, catalogue)
         except ValueError:
             url, status, rows, conn = "", "invalid_url", [], None
-        snapshot = cc_switch_client.traffic_snapshot(cc_switch_client.resolve_cc_switch_home(self._cc_home), conn)
+        snapshot = cc_switch_client.traffic_snapshot(home, conn, apps=apps)
+        if status == "not_found" and conn is None and snapshot["configured"]:
+            direct = any(p["mode"] == "direct" for p in snapshot["localProxyProfiles"])
+            status = "direct" if direct else "inactive"
         models = [{"id": r["id"], "label": r["display_name"]} for r in rows]
         custom_key = str(override.get("apiKey") or "").strip()
         sources = (conn, *conn.peers) if conn else ()
@@ -1483,10 +1513,12 @@ class ProviderHub:
         all_models = [*proxy_models, *direct_models_out]
         if proxy_running and has_enabled_direct:
             gw_mode = "hybrid"
-        elif proxy_running or proxy_configured:
+        elif proxy_running:
             gw_mode = str(proxy_snap.get("mode") or "proxy")
         elif has_enabled_direct or native_top:
             gw_mode = "standalone"
+        elif proxy_configured:
+            gw_mode = str(proxy_snap.get("mode") or "offline")
         else:
             gw_mode = "unconfigured"
 
@@ -1569,7 +1601,8 @@ class ProviderHub:
             source, rows = _probe_listing(resolve_outbound_url(base_url), protocol, key, bool(manual))
         except (OSError, http.client.HTTPException) as exc:
             raise DomainError("probe_unreachable", "无法连接到模型服务端点，请检查网络和服务状态。", http_status=502) from exc
-        merged_by_slug = {m["slug"]: m for m in _probe_models(source, rows)}
+        manual_ids = {m["slug"] for m in manual}
+        merged_by_slug = {m["slug"]: m for m in _probe_models(source, rows, manual_ids)}
         for m in manual:
             merged_by_slug.setdefault(m["slug"], m)
         final_models = list(merged_by_slug.values())
@@ -1596,7 +1629,10 @@ class ProviderHub:
         with self._lock:
             store = self._load_store()
             providers: list[dict[str, Any]] = list(store["providers"])
-            pid = slugify_provider_id(raw_id or name, protocol=protocol)
+            if raw_id:
+                pid = slugify_provider_id(raw_id, protocol=protocol)
+            else:
+                pid, name = _new_channel(name, protocol, providers)
             existing = next((p for p in providers if p.get("id") == pid), None)
 
             api_key = _provider_key(fields, existing, base_url, protocol)
@@ -1691,7 +1727,7 @@ class ProviderHub:
         gw_st = self.gateway_status(live_probe=live_probe)
         native_entry = {
             "host": "unified-gateway",
-            "label": "本机聚合网关" if gw_st.get("localProxyDetected") else "内置统一模型网关",
+            "label": "本机代理网关" if gw_st.get("localProxyRunning") else "内置统一模型网关",
             "installed": True,
             "executable": gw_st["executable"],
             "admitted": gw_st["running"],
@@ -1891,7 +1927,15 @@ class ProviderHub:
 
     def _stream_provider(self, *, protocol, provider, outbound_base, api_key, slug,
                          returned_model, host_tag, body, send, is_cancelled):
-        if protocol == "anthropic_compatible":
+        if protocol == "openai_responses":
+            from .cc_responses import build_payload
+            url = outbound_base + ("/responses" if re.search(r"/v\d+$", outbound_base) else "/v1/responses")
+            headers = _probe_headers(protocol, api_key)
+            payload = build_payload(slug, body)
+            limit = body.get("max_tokens")
+            if type(limit) is int and limit > 0:
+                payload["max_output_tokens"] = limit
+        elif protocol == "anthropic_compatible":
             url = outbound_base + ("/messages" if re.search(r"/v\d+$", outbound_base) else "/v1/messages")
             headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
             payload = {**body, "model": slug, "stream": True}

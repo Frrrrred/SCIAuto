@@ -131,10 +131,10 @@ test("V12 Stage 2.1: StudioModelPicker renders CC Switch traffic/package summary
     hooks.deregister();
   }
 
-  // Self-contained 4-protocol gateway list
+  // Keep Chat Completions and Responses explicit and independently selectable.
   assert.deepEqual(
     pickerMod.PROVIDER_PROTOCOLS.map(([k]) => k),
-    ["anthropic_compatible", "openai_compatible", "gemini", "ollama"],
+    ["anthropic_compatible", "openai_compatible", "openai_responses", "gemini", "ollama"],
   );
 
   // Threshold & countdown helpers
