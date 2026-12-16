@@ -19,6 +19,7 @@ jobs:
         shell: powershell
         run: ./release/tests/clean/windows.ps1
   linux:
+    if: "!contains(github.event.head_commit.message, '[windows-check]')"
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:

@@ -8,7 +8,7 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'tru
     throw 'Requires the isolated GitHub-hosted administrator and test harness'
 }
 
-$stateDir = Join-Path $env:LOCALAPPDATA 'SCIAuto\state'
+$stateDir = "$env:LOCALAPPDATA\SCIAuto\state"
 $desktop = Join-Path $env:LOCALAPPDATA 'Programs\SCIAuto\SCIAuto.exe'
 $assembly = [Reflection.Assembly]::LoadFrom($desktop)
 $static = [Reflection.BindingFlags]'NonPublic,Static'

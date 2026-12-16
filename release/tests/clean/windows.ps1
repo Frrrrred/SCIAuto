@@ -19,9 +19,9 @@ function Get-Asset([string]$url,[string]$save,[string]$sha) {
  if(!(Test-Path -LiteralPath $save) -or (Get-FileHash $save).Hash -ne $sha){throw "download/hash $save"}
  Write-Proof "verified $save bytes=$((Get-Item $save).Length)"
 }
-$homeDir=Join-Path $env:LOCALAPPDATA 'Programs\SCIAuto'
+$homeDir="$env:LOCALAPPDATA\Programs\SCIAuto"
 $app=Join-Path $homeDir 'SCIAuto.exe'
-$stateDir=Join-Path $env:LOCALAPPDATA 'SCIAuto\state'
+$stateDir="$env:LOCALAPPDATA\SCIAuto\state"
 $setup='C:\setup-r9.exe'
 function Invoke-NewInstall {
  if((Test-Path $app) -or (Test-Path $stateDir) -or (Test-Path "$env:USERPROFILE\.cc-switch")){throw 'not empty'}
