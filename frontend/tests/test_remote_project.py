@@ -27,6 +27,63 @@ class RemoteProjectTest(unittest.TestCase):
         self.assertEqual(first,self.migrate())
         self.files["counts.csv"]=""
         with self.assertRaises(ValueError):self.migrate()
+    def test_archived_job_allows_file_retrieval_but_no_workstation_execution(self):
+        from unittest.mock import patch
+        root=Path(self.migrate()["directory"])
+        self.assertNotIn("archived",self.action("list-artifacts"))
+        (root/".sciauto-gpu").mkdir()
+        for reply in (self.action("list-artifacts"), self.migrate()):
+            self.assertTrue(reply["archived"])
+            self.assertIn("旧调度",reply["reason"])
+        raw=b'{"legacy":"output"}'
+        (root/"gpu-result.json").write_bytes(raw)
+        output=self.action("download-artifact", artifact="gpu-result.json")
+        self.assertEqual(base64.b64decode(output["data"]), raw)
+        with patch.object(peer, "run_command_task", return_value={}) as launch:
+            with self.assertRaisesRegex(ValueError,"旧调度"):
+                self.action("run-command", command=["fixture"])
+            launch.assert_not_called()
+        with self.assertRaisesRegex(ValueError,"旧调度"):
+            self.action("run")
+        status=self.action("batch-progress",batchScript="study.py",expected=0)
+        self.assertFalse(status["available"])
+        self.assertEqual(status["mode"],"archive")
+
+    def test_management_host_refuses_execution_without_breaking_file_access(self):
+        from unittest.mock import patch
+        self.migrate()
+        with patch.object(peer.socket,"gethostname",return_value="login02.example.invalid"):
+            with self.assertRaisesRegex(ValueError,"工作站"):
+                self.action("run")
+            self.assertEqual(self.action("list-artifacts")["artifacts"][0]["path"],"files/counts.csv")
+
+    def test_python3_script_uses_verified_peer_interpreter_if_alias_absent(self):
+        from unittest.mock import patch
+        script = b"print(sum(range(5)))"
+        self.files["analysis.py"] = base64.b64encode(script).decode()
+        self.migrate()
+        request = ["python3", "./analysis.py"]
+        real_run = peer.subprocess.run
+        def checked_run(argv, **kwargs):
+            self.assertEqual(argv[0],peer.sys.executable)
+            return real_run(argv,**kwargs)
+        with patch("shutil.which", return_value=None), patch.object(peer.subprocess,"run",side_effect=checked_run) as launch:
+            result = self.action("run-command", command=request)
+            self.assertEqual(launch.call_args.args[0],[peer.sys.executable,"./analysis.py"])
+        self.assertEqual(result["command"],request)
+        self.assertEqual((result["exitCode"],result["stdout"].strip()),(0,"10"))
+
+    def test_explicit_executable_and_available_python3_are_preserved(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        self.migrate()
+        for command, found in ((["custom", "x"],None), (["python3", "./analysis.py"],"/bin/python3")):
+            with self.subTest(command=command), patch("shutil.which", return_value=found), patch.object(
+                    peer.subprocess,"run",return_value=SimpleNamespace(stdout="",stderr="",returncode=0)) as launch:
+                result = peer.run_command_task(Path(self.home)/("sciauto-r3-"+self.intent),dict(command=command))
+                self.assertEqual(launch.call_args.args[0],command)
+                self.assertEqual(result["command"],command)
+
     def test_roundtrip(self):
         migration=self.migrate()
         self.assertEqual(migration["files"]["counts.csv"],hashlib.sha256(self.raw).hexdigest())
@@ -68,11 +125,31 @@ class RemoteProjectTest(unittest.TestCase):
             with patch.object(peer.sys,"stdin",inp),patch.object(peer.sys,"stdout",out),patch.object(peer.os,"umask"),patch.object(Path,"home",return_value=self.home):
                 peer.main()
             return json.loads(out.buffer.getvalue())
-        message={"op":"gpu-read","credential":self.owner,"intent":self.intent}
+        message={"op":"read","credential":self.owner,"intent":self.intent}
         self.assertEqual(wire(message)["kind"],"FileNotFoundError")
         self.assertEqual(wire(dict(message,credential=self.reader))["error"],"access-denied")
         self.assertEqual(wire(dict(message,op="run"))["ok"]["intent"],self.intent)
-        self.assertEqual(wire(dict(message,intent="bad"))["detail"],"invalid project")
+        self.assertEqual(wire(dict(message,intent="bad"))["kind"],"ValueError")
+
+    def test_deprecated_requests_cannot_reach_workstation_execution(self):
+        from unittest.mock import patch
+        self.migrate()
+        with patch.object(peer, "workstation_task") as start:
+            for op in ("gpu-submit", "gpu-status", "gpu-cancel", "gpu-preflight", "gpu-read"):
+                with self.subTest(op=op), self.assertRaisesRegex(ValueError, "unknown operation"):
+                    self.action(op)
+            start.assert_not_called()
+
+    def test_managed_environment_prohibits_compute_and_returns_actionable_detail(self):
+        from unittest.mock import patch
+        self.migrate()
+        request = peer.encoded(dict(op="run",intent=self.intent,credential=self.owner))
+        for env in ({"SCIAUTO_SLURM_LOGIN_NODES":"compute17"}, {"SLURM_JOB_ID":"123"}):
+            with self.subTest(env=env), patch.dict(peer.os.environ, env), patch.object(
+                    peer.socket,"gethostname",return_value="compute17.example.invalid"), patch.object(Path,"home",return_value=self.home):
+                result = json.loads(peer._answer(request))
+                self.assertIn("独立工作站", result["detail"])
+                self.assertNotIn("提交", result["detail"])
 
     def test_grant_and_revoke_same_reader(self):
         self.migrate()

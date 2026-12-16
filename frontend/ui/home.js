@@ -10,12 +10,12 @@ import {Editor,Suggestions,commands,taskIcon} from "./sciauto-editor.js";
 import {ContextStrip} from "./sciauto-editor-context.js";
 import {MemberPicker} from "./sciauto-member-picker.js";
 import * as sessionMenuMod from "./sciauto-session-menu.js";
+const SessionMenu=sessionMenuMod.SessionMenu;
 import * as proseCraftMod from "./sciauto-prose-craft.js";
 import * as modelPickerMod from "./sciauto-model-picker.js";
 import * as _studioPrim from "./studio-primitives.js";
 const StudioSelect = _studioPrim.StudioSelect || _studioPrim.t;
 const R=react(),h=R.createElement, noCatalog={items:[]};
-const SessionMenu=sessionMenuMod.SessionMenu,clusterPrompt=sessionMenuMod.clusterPrompt||(x=>x);
 const readActiveResponseStyle=proseCraftMod.readActiveResponseStyle||(()=>"");
 const StudioModelPicker=modelPickerMod.StudioModelPicker||(()=>null),reconcileEffortForModel=modelPickerMod.reconcileEffortForModel||((m,o)=>o||defaultOptionsFor(m));
 const commandLabels={
@@ -222,8 +222,6 @@ function HomeControls({locked,available,catalog,setup,update,reload,upload,membe
     scope:{project:setup.target||""},
     request:request||(()=>Promise.resolve({items:[]})),
     researchConnector:setup.researchConnector||null,
-    clusterMode:Boolean(setup.clusterMode),
-    setClusterMode:flag=>update({clusterMode:Boolean(flag)}),
     delegateMode:Boolean(setup.delegateMode),
     setDelegateMode:flag=>update({delegateMode:Boolean(flag)}),
     reviewerMode,
@@ -356,7 +354,7 @@ export function bodyFor(setup,draft){
     ...(isPlanCmd?{forcePlanMode:true}:{}),
     project:setup.target,
     model:setup.model,
-    prompt:clusterPrompt(rawText,setup.clusterMode && !trimmed.startsWith("/")),
+    prompt:rawText,
     folder:setup.folder,
     files:[...cleanFiles,...refs,...connectorRef,...extraGoalFlag],
   };

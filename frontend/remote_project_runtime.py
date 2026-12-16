@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import socket
 import stat
 import sqlite3
@@ -133,7 +134,7 @@ def migration(path, req, owner):
             owner_only(role(access(db), owner))
         require((path/"receipt.json").read_bytes() == encoded(proof), "migration intent conflict")
         verify_copy(path, req["manifest"], proof)
-        return dict(proof, directory=str(path))
+        return dict(proof, directory=str(path), **archive_details(path))
 
 
 def database(path):
@@ -186,42 +187,9 @@ def publish_result(path, data):
         temp.unlink(missing_ok=True)
 
 
-def gpu_result_bytes(path):
-    artifact=path/"gpu-result.json"
-    require(not artifact.is_symlink(), "linked GPU result")
-    flags=os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0)|getattr(os,"O_BINARY",0)
-    with os.fdopen(os.open(artifact,flags),"rb") as stream:
-        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "GPU result must be a regular file")
-        raw=stream.read(LIMIT+1)
-    require(len(raw)<=LIMIT, "GPU result too large")
-    result=json.loads(raw)
-    import gpu_slurm
-    require(isinstance(result,dict) and isinstance(result.get("execution"),dict),"missing GPU execution record")
-    job=result["execution"].get("slurmJobId")
-    require(isinstance(job,str) and job.isdecimal(),"missing Slurm job identifier")
-    rec=gpu_slurm.registration_path(gpu_slurm.directory(path),job)
-    registration=json.loads(gpu_slurm.regular(rec,65536))
-    if not registration.get("customJob"):
-        validate_gpu_result(result,calculate(path))
-    gpu_slurm.check_execution(path,result)
-    return raw
-
-
-def validate_gpu_result(result,expected):
-    require(isinstance(result,dict) and result.get("task")=="gpu-integer-count-summary-v1","unexpected GPU task")
-    for key in ("source","inputSha256","statistics"):
-        require(encoded(result.get(key))==encoded(expected[key]),"GPU result differs from project: "+key)
-    execution=result.get("execution")
-    require(isinstance(execution,dict),"missing GPU execution record")
-    for name in ("device","backend"):
-        value=execution.get(name)
-        require(isinstance(value,str) and bool(value.strip()),"missing GPU "+name)
-
-
-def read_result(path,op="read"):
-    gpu=op=="gpu-read"
-    raw=gpu_result_bytes(path) if gpu else result_file(path).read_bytes()
-    return {"name": "gpu-result.json" if gpu else "result.json", "sha256": digest(raw), "bytes": len(raw),
+def read_result(path):
+    raw = result_file(path).read_bytes()
+    return {"name": "result.json", "sha256": digest(raw), "bytes": len(raw),
             "data": base64.b64encode(raw).decode("ascii")}
 
 
@@ -253,7 +221,7 @@ def list_artifacts(path: Path) -> dict:
                 continue
             st = entry.stat()
             items.append({"path": rel, "name": entry.name, "bytes": st.st_size})
-    return {"artifacts": items}
+    return {"artifacts": items, **archive_details(path)}
 
 
 def download_artifact(path: Path, rel_path: str) -> dict:
@@ -293,8 +261,13 @@ def run_command_task(path: Path, req: dict) -> dict:
     workdir = path / "files"
     workdir.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
+    # The peer may have booted as `python` on a host without a python3 alias.
+    # Keep the requested command in the receipt for the caller's exact-match check.
+    launch_argv = argv
+    if argv[0] == "python3" and not shutil.which("python3") and sys.executable:
+        launch_argv = [sys.executable, *argv[1:]]
     proc = subprocess.run(
-        argv,
+        launch_argv,
         cwd=str(workdir),
         capture_output=True,
         text=True,
@@ -352,8 +325,18 @@ def workstation_lock(path):
         yield
 
 
+_ARCHIVE_REASON = "旧调度作业仅供查阅，请取回已有结果，另建副本后再计算。"
+
+
+def archive_details(path):
+    # This directory may belong to an unfinished job on another machine.
+    if os.path.lexists(path / ".sciauto-gpu"):
+        return {"archived": True, "reason": _ARCHIVE_REASON}
+    return {}
+
+
 def workstation_task(path, req, key):
-    import slurm_policy
+    import workstation_policy
     import uuid
     claim = uuid.uuid4().hex
     command = req["op"] == "run-command"
@@ -365,7 +348,8 @@ def workstation_task(path, req, key):
             owner_only(role(current, key))
             generation = current[2]
             require(req.get("expected", generation) == generation, "stale generation")
-            slurm_policy.require_workstation()
+            require(not archive_details(path), _ARCHIVE_REASON)
+            workstation_policy.require_workstation()
             db.execute("CREATE TABLE IF NOT EXISTS task_claims(id TEXT PRIMARY KEY, operation TEXT, generation INTEGER, state TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS task_publications(claim TEXT PRIMARY KEY, name TEXT, generation INTEGER, data BLOB)")
             settle_workstation_results(db, path, generation)
@@ -403,26 +387,6 @@ def workstation_task(path, req, key):
         return {"name": artifact.name, "sha256": digest(raw), "bytes": len(raw), "result": json.loads(raw)}
 
 
-def _log_tail(area, job, limit=16384):
-    """Display bounded output from the selected registered job only."""
-    if not re.fullmatch("[1-9][0-9]*",str(job)):
-        return {}
-    name="slurm-"+str(job)+".log"
-    try:
-        path=area/name
-        flags=os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0)|getattr(os,"O_BINARY",0)
-        before=path.lstat()
-        if before.st_nlink!=1 or not stat.S_ISREG(before.st_mode):
-            return {}
-        with os.fdopen(os.open(path,flags),"rb") as stream:
-            if not os.path.samestat(before,os.fstat(stream.fileno())):
-                return {}
-            stream.seek(max(0,before.st_size-limit))
-            return dict(logTail=stream.read(limit).decode("utf8","replace"),logTruncated=before.st_size>limit)
-    except OSError:
-        return {}
-
-
 def operate(path, req, key):
     checked_dir(path)
     if req["op"] in ("run", "run-command"):
@@ -433,8 +397,8 @@ def operate(path, req, key):
         subject = role(current, key)
         if req["op"] not in ("grant","revoke"):
             settle_workstation_results(db, path, current[2])
-        if req["op"] in ("read","gpu-read"):
-            return dict(read_result(path,req["op"]), generation=current[2], role=subject, credentialTag=key[:16])
+        if req["op"] == "read":
+            return dict(read_result(path), generation=current[2], role=subject, credentialTag=key[:16])
         if req["op"] == "download-artifact":
             return dict(download_artifact(path, req.get("artifact", "")), generation=current[2], role=subject, credentialTag=key[:16])
         if req["op"] == "list-artifacts":
@@ -443,7 +407,10 @@ def operate(path, req, key):
         if req["op"]=="batch-progress":
             import remote_batch
             require(req["expected"]==current[2],"stale generation")
-            return remote_batch.progress(path,req["batchScript"])
+            status = remote_batch.progress(path,req["batchScript"])
+            if archive_details(path):
+                status.update(available=False, mode="archive", reason=_ARCHIVE_REASON)
+            return status
         if req["op"] in ("storage-info","clear-cache"):
             import remote_blocks
             require(req["expected"]==current[2],"stale generation")
@@ -451,22 +418,6 @@ def operate(path, req, key):
         if req["op"]=="block-get":
             import remote_blocks
             return dict(remote_blocks.download(path,req,member),generation=current[2],role=subject,credentialTag=key[:16])
-        if req["op"] in ("gpu-preflight","gpu-submit","gpu-status","gpu-cancel"):
-            require(req.get("expected")==current[2],"工程副本授权代次已变化，请重新核对工程副本")
-            import gpu_slurm
-            if req["op"]=="gpu-preflight":
-                res=gpu_slurm._normalize_resources(req)
-                proof=gpu_slurm.idle(req["node"],req["partition"],allow_mixed=req.get("allowMixed") is True,req_gpus=res["gpus"],req_cpus=res["cpus"],req_mem=res["mem"])
-                return {"idleCheck":proof,"schedulerVerified":True,"state":proof["state"].lower(),"directory":str(path)}
-            if req["op"]=="gpu-cancel":
-                result=gpu_slurm.cancel(path,req,mark_replay=True)
-            else:
-                result=gpu_slurm.status(path,req) if req["op"]=="gpu-status" else gpu_slurm.submit(path,req,mark_replay=True)
-            owned=bool(req.get("sessionScope") and result.get("sessionScope")==req["sessionScope"])
-            if owned and req["op"]=="gpu-status" and result.get("schedulerVerified") is True:
-                result.update(_log_tail(gpu_slurm.directory(path),result.get("jobId")))
-            return dict({k:v for k,v in result.items() if k!="sessionScope"},sessionOwned=owned)
-
         require(req["op"] in ("grant", "revoke"), "unknown operation")
         return change_access(db, req, current)
 
@@ -474,11 +425,7 @@ def operate(path, req, key):
 def dispatch(home, req):
     require(bool(re.fullmatch("[0-9a-f]{32}", req["intent"])), "invalid project")
     require(bool(re.fullmatch("[0-9a-f]{64}", req["credential"])), "invalid credential")
-    if req["op"].startswith("gpu-"):
-        from slurm_policy import migrated_root
-        path = migrated_root(home,req["intent"],req.get("workspacePrefix"))
-    else:
-        path = home/("sciauto-r3-"+req["intent"])
+    path = home/("sciauto-r3-"+req["intent"])
     key = digest(req["credential"].encode("ascii"))
     if req["op"] in ("block-plan","block-put"):
         import remote_blocks
@@ -507,11 +454,10 @@ def _answer(raw,transfer=False):
                  "credentialTag": digest(req["credential"].encode("ascii"))[:16]}
     except (ValueError, OSError, KeyError, sqlite3.Error, TypeError, subprocess.TimeoutExpired) as exc:
         reply = {"error": "invalid-project-or-task", "kind": type(exc).__name__}
-        if isinstance(exc,ValueError) and str(exc).startswith("远端缓存"):
-            reply["detail"]=str(exc)
-        if isinstance(exc,ValueError) and str(exc).startswith("集群计算请使用"):
-            reply["detail"]="这台主机使用集群调度。请选择「用 Slurm 运行」，填写计算节点和分区后提交。"
-        if isinstance(exc,ValueError) and isinstance(req,dict) and (req.get("batchScript") or str(req.get("op","")).startswith("gpu-")):
+        if isinstance(exc,ValueError) and (
+            str(exc).startswith(("远端缓存", "仅允许在独立工作站", "旧调度作业"))
+            or (isinstance(req,dict) and req.get("batchScript"))
+        ):
             reply["detail"]=str(exc)[:400]
     return encoded(reply)
 

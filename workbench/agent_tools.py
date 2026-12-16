@@ -28,6 +28,7 @@ from . import docx_preview, member_io
 
 from . import figure_store, research_engine
 from .identity import attach_win_job_kill_on_close, is_reparse_or_link, terminate_process_tree
+from .tools_pkg.registry import RUN_R
 
 REPARSE_ATTR = 0x400
 MAX_READ_BYTES = 8 * 1024 * 1024
@@ -46,7 +47,7 @@ LABELS = {
     "sciauto_write_file": "创建或覆写工程文件",
     "sciauto_edit_file": "精确编辑工程文件",
     "sciauto_run_python": "运行工程 Python 分析脚本",
-    "sciauto_run_r": "运行工程 R 统计脚本",
+    RUN_R: "运行工程 R 统计脚本",
     "sciauto_run_command": "运行受控工程命令",
     "sciauto_notebook_cell": "执行可复跑 Notebook 单元",
     "sciauto_literature_search": "多源公开文献检索",
@@ -112,7 +113,8 @@ def ensure_registered():
                     schema=schema_by_name.get(t_name, {"name": t_name}),
                     handler=t_handler,
                     read_only=t_name in getattr(tool_permissions, "READ_ONLY_SAFE_TOOLS", ()),
-                    core=True,
+                    core=t_name not in toolpack_router.NATIVE_PACK_IDS,
+                    pack_id=toolpack_router.NATIVE_PACK_IDS.get(t_name, "core"),
                 )
             )
         for s_ft in fast_tools.SCHEMAS:
@@ -194,7 +196,7 @@ SCHEMAS = [
     _obj_schema("sciauto_run_python", "Execute a Python analysis, data-processing, or scientific plotting script in the project workspace (or isolated Docker image). Newly written SVG figures are registered automatically.",
                 {"code": _s("Python source code to execute."), "use_docker": _b("Run inside isolated local scientific Docker container."), "timeout_sec": _i("Timeout in seconds (1..90)."), **_program_options()},
                 required=("code",)),
-    _obj_schema("sciauto_run_r", "Execute an R statistical or ggplot/SVG script in the project workspace via Rscript / scientific R Docker image.",
+    _obj_schema(RUN_R, "Execute an R statistical or ggplot2/SVG script in the project workspace via Rscript / scientific R Docker image.",
                 {"code": _s("R script source code."), "timeout_sec": _i("Timeout in seconds (1..90)."), **_program_options()}, required=("code",)),
     _obj_schema("sciauto_run_command", "Run a bounded, non-destructive scientific CLI command (python, Rscript, git, tectonic, typst, node) inside the project workspace.",
                 {"argv": _arr(_s(), "Command and arguments."), "timeout_sec": _i("Timeout in seconds (1..60).")}, required=("argv",)),
@@ -287,6 +289,16 @@ def is_known_tool(name, *, modules=None):
     return name in TOOL_NAMES or toolpack_router.find_optional_handler(name, modules=modules) is not None
 
 
+def native_pack_specs(names):
+    """Only return registered tools that are explicitly part of a specialist pack."""
+    from .tools_pkg.registry import GLOBAL_TOOL_REGISTRY
+
+    for name in names:
+        spec = GLOBAL_TOOL_REGISTRY.get(name)
+        if spec and not spec.core and name in TOOL_NAMES:
+            yield spec
+
+
 @dataclass
 class ToolContext:
     project_path: Path | None
@@ -303,7 +315,6 @@ class ToolContext:
     file_changes: list = field(default_factory=list)
     manuscripts: list = field(default_factory=list)
     delegations: list = field(default_factory=list)
-    allowed_slurm_job_ids: tuple = ()
     static_mode: str = "project"
     from_model_turn: bool = False
     call_id: str = ""
@@ -325,7 +336,6 @@ class ToolContext:
     program_expected: dict | None = field(default=None, init=False, repr=False, compare=False)
     selected_mcp: object = None
     reviewer_policy: dict | None = None
-    slurm_cancel: object = None
     plan_mode: bool = False
     root_key: str = ""
     context_utilization: float | None = None
@@ -388,7 +398,7 @@ def context_for_task(task, *, guard=None, request_fn=None, reply=None, call_id="
 
     bound = _TASK_BINDINGS.get(task.id, {})
     model_id = getattr(getattr(task, "model", None), "id", "") or bound.get("model_id", "")
-    consent_src, named_targets, slurm_ids = turn_permission._trusted_host_consent(task)
+    consent_src, named_targets = turn_permission._trusted_host_consent(task)
     ctx = ToolContext(
         project_path=bound.get("project_path"),
         root_key=bound.get("root_key", ""),
@@ -401,13 +411,11 @@ def context_for_task(task, *, guard=None, request_fn=None, reply=None, call_id="
         guard=guard or (lambda: None),
         request_fn=request_fn,
         selected_mcp=getattr(task,"selected_mcp",None),
-        slurm_cancel=getattr(task,"slurm_cancel",None),
         figures=reply.figures if reply is not None else [],
         notebooks=reply.notebooks if reply is not None else {},
         file_changes=reply.file_changes if reply is not None else [],
         manuscripts=reply.manuscripts if reply is not None else [],
         delegations=reply.delegations if reply is not None else [],
-        allowed_slurm_job_ids=slurm_ids,
         reviewer_policy=(getattr(task,"turn",None) or {}).get("reviewerPolicy"),
         from_model_turn=True,
         call_id=str(call_id or ""),

@@ -36,7 +36,6 @@ class Task:
     user_draft: str | None = None
     selected_mcp: object = field(default=None, compare=False, repr=False)
     cancelled: Event = field(default_factory=Event, compare=False, repr=False)
-    slurm_cancel: object = field(default=None, compare=False, repr=False)
     host_project: object = field(default=None, compare=False, repr=False)
     routing_stage: str = "locked"
     tool_offer_recorded: Event = field(default_factory=Event, compare=False, repr=False)
@@ -334,10 +333,7 @@ class Jobs:
                 selection = (turn or {}).get("researchConnector")
                 resolve = getattr(self, "selected_mcp", None)
                 bound = ProjectConnector(selection["name"], lambda:resolve(selection),selection.get("version")) if selection and resolve else None
-                def cancel(route):
-                    self.project.check(lease)
-                    return library.slurm_action(route["alias"],route["version"],self.project.id,chat,"cancel","","",route["job"],"")
-                task = Task(key,lease,chat,catalogue,model,prompt,slurm_cancel=cancel if library else None,selected_mcp=bound,user_draft=user_draft,turn=turn,panel_notebook=panel,project_path=self.project.path,host_project=self.project,
+                task = Task(key,lease,chat,catalogue,model,prompt,selected_mcp=bound,user_draft=user_draft,turn=turn,panel_notebook=panel,project_path=self.project.path,host_project=self.project,
                             routing_stage=turns.routing_stage(db, chat, model.id),
                             agent_memory=grant(self.project,lease,turn) if grant and (turn or {}).get("memorySources") else None)
                 db.execute("""INSERT INTO jobs(id,chat,actor,generation,model,label,status,owner_pid,owner_birth)

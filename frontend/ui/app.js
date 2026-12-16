@@ -314,7 +314,6 @@ const r7ToolLabels={
   sciauto_memory_store:"写入双轨受监督科研记忆",
   sciauto_memory_recall:"检索工程语义记忆与只读 RufloCodex 经验",
   sciauto_handoff_pack:"生成跨会话科研交接单",
-  sciauto_slurm_job:"Slurm 集群门禁预检与断点续训作业",
   sciauto_browser_research:"学术网页提取与人机验证安全移交",
   sciauto_activate_toolpack:"按需装载专业科研工具包",
   sciauto_ask_question:"结构化科研决策提问",

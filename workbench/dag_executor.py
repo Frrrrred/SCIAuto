@@ -678,7 +678,7 @@ def _child_context(root, parent, operation):
         project_path=root, root_key=getattr(parent, "root_key", ""), chat_id=parent.chat_id,
         job_id=parent.job_id, project_id=parent.project_id, model_id=parent.model_id,
         catalogue=parent.catalogue, lease=parent.lease, guard=parent.guard, request_fn=parent.request_fn,
-        allowed_slurm_job_ids=parent.allowed_slurm_job_ids, static_mode=parent.static_mode,
+        static_mode=parent.static_mode,
         from_model_turn=parent.from_model_turn, call_id=operation, consent_source=parent.consent_source,
         named_targets=parent.named_targets, reviewer_policy=parent.reviewer_policy,
         plan_mode=parent.plan_mode, _dag_disjoint_wave=True,

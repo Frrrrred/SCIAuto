@@ -1,4 +1,4 @@
-"""R8 Phase 5 behavioral tests: Dynamic MCP multi-tool bridge + mid-flight revocation, Paper2Agent 3 workflows with live stdio MCP handshake, UB-mode quality gate & on-demand memory, Slurm headnode ban & idle-node preflight, browser takeover gate, and Library/Laboratory R8 routes."""
+"""R8 Phase 5 behavioral tests: Dynamic MCP multi-tool bridge + mid-flight revocation, Paper2Agent 3 workflows with live stdio MCP handshake, UB-mode quality gate & on-demand memory, browser takeover gate, and Library/Laboratory R8 routes."""
 import pathlib as _sciauto_pathlib, sys as _sciauto_sys
 _SCIAUTO_REPO_ROOT = _sciauto_pathlib.Path(__file__).resolve().parents[2]
 if str(_SCIAUTO_REPO_ROOT) not in _sciauto_sys.path:
@@ -149,69 +149,7 @@ class TestR8EcosystemAndCluster(unittest.TestCase):
         self.assertTrue(handoff["ok"])
         self.assertTrue((self.workdir / handoff["handoffPath"]).is_file())
 
-    def test_slurm_headnode_ban_idle_node_preflight_path_prefix_and_browser_takeover(self):
-        # 1) Direct compute on headnode MUST be mechanically refused!
-        bad_head = json.loads(
-            agent_tools.execute_tool(
-                self.ctx,
-                "sciauto_slurm_job",
-                {
-                    "action": "direct-ssh",
-                    "target_node": "headnode",
-                    "remote_workdir": "/cephfs/xryu/proj1",
-                    "command": "python train.py --epochs 100",
-                },
-            )
-        )
-        self.assertFalse(bad_head["ok"])
-        self.assertIn("headnode", bad_head["error"].lower())
-
-        # 2) Unauthorized remote path outside /cephfs/xryu MUST be refused!
-        bad_path = json.loads(
-            agent_tools.execute_tool(
-                self.ctx,
-                "sciauto_slurm_job",
-                {
-                    "action": "submit-sbatch",
-                    "remote_workdir": "/root/unauthorized",
-                    "allowed_prefix": "/cephfs/xryu",
-                    "command": "python train.py",
-                    "mock_sinfo": "PARTITION AVAIL TIMELIMIT NODES STATE NODELIST\ngpu* up infinite 2 idle node03,node06\n",
-                },
-            )
-        )
-        self.assertFalse(bad_path["ok"])
-
-        # 3) Valid login-shell sinfo preflight selects idle compute node (node03/node06, skipping alloc node01) and generates checkpoint-resume sbatch!
-        good_slurm = json.loads(
-            agent_tools.execute_tool(
-                self.ctx,
-                "sciauto_slurm_job",
-                {
-                    "action": "submit-sbatch",
-                    "remote_workdir": "/cephfs/xryu/stem_run",
-                    "allowed_prefix": "/cephfs/xryu",
-                    "job_name": "stem_ptychography",
-                    "gpus": 1,
-                    "checkpoint_path": "/cephfs/xryu/stem_run/ckpt_latest.pt",
-                    "command": "python train.py --seed 42",
-                    "mock_sinfo": (
-                        "PARTITION AVAIL TIMELIMIT NODES STATE NODELIST\n"
-                        "gpu* up infinite 2 alloc node01,node02\n"
-                        "gpu* up infinite 2 idle node03,node06\n"
-                    ),
-                },
-            )
-        )
-        self.assertTrue(good_slurm["ok"], good_slurm)
-        self.assertIn(good_slurm["selectedNode"], ("node03", "node06"))
-        self.assertFalse(good_slurm["schedulerVerified"])
-        self.assertEqual(good_slurm["mode"], "offline-preview")
-        sbatch_txt = (self.workdir / good_slurm["sbatchScriptPath"]).read_text(encoding="utf-8")
-        self.assertIn("#SBATCH --nodelist=", sbatch_txt)
-        self.assertIn("ckpt_latest.pt", sbatch_txt)
-
-        # 4) Browser research tool flags CAPTCHA / login challenge with needsHumanTakeover=True instead of bypassing!
+    def test_browser_takeover_and_local_address_guard(self):
         from unittest.mock import patch
         with patch("workbench.agent_tools._http_get_text", return_value="<html><body><div class='cf-turnstile'>Verify you are human</div></body></html>"):
             br = json.loads(agent_tools.execute_tool(self.ctx, "sciauto_browser_research", {"url": "https://example.org/paper"}))
@@ -223,39 +161,6 @@ class TestR8EcosystemAndCluster(unittest.TestCase):
         self.assertFalse(br_login["ok"])
         self.assertTrue(br_login["needsHumanTakeover"])
 
-        # 5) Additional hardened Slurm gate checks: direct-ssh to compute node, comma-injected headnode, and unauthorized checkpoint_path
-        bad_direct_compute = json.loads(
-            agent_tools.execute_tool(
-                self.ctx,
-                "sciauto_slurm_job",
-                {"action": "direct-ssh", "target_node": "node03", "remote_workdir": "/cephfs/xryu/p", "command": "python run.py"},
-            )
-        )
-        self.assertFalse(bad_direct_compute["ok"])
-        bad_comma_head = json.loads(
-            agent_tools.execute_tool(
-                self.ctx,
-                "sciauto_slurm_job",
-                {"action": "submit-sbatch", "target_node": "headnode,node03", "remote_workdir": "/cephfs/xryu/p", "command": "python run.py"},
-            )
-        )
-        self.assertFalse(bad_comma_head["ok"])
-        bad_ckpt = json.loads(
-            agent_tools.execute_tool(
-                self.ctx,
-                "sciauto_slurm_job",
-                {"action": "submit-sbatch", "remote_workdir": "/cephfs/xryu/p", "checkpoint_path": "/etc/passwd", "command": "python run.py"},
-            )
-        )
-        self.assertFalse(bad_ckpt["ok"])
-        bad_shell_inject = json.loads(
-            agent_tools.execute_tool(
-                self.ctx,
-                "sciauto_slurm_job",
-                {"action": "submit-sbatch", "remote_workdir": "/cephfs/xryu/p", "command": "python run.py; ssh headnode whoami"},
-            )
-        )
-        self.assertFalse(bad_shell_inject["ok"])
         bad_ssrf = json.loads(
             agent_tools.execute_tool(
                 self.ctx,
@@ -265,8 +170,6 @@ class TestR8EcosystemAndCluster(unittest.TestCase):
         )
         self.assertFalse(bad_ssrf["ok"])
         self.assertIn("安全门禁", bad_ssrf["error"])
-        self.assertEqual(good_slurm["sbatchScriptPath"], "slurm/stem_ptychography.sbatch")
-        self.assertFalse(good_slurm["submitted"])
 
     def test_library_and_laboratory_r8_routes_end_to_end(self):
         ep = models.Endpoint(str(Path(sys.executable).resolve()), "d" * 64, 15721)

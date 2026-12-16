@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import Any, Callable
 
+RUN_R = "sciauto_run_r"
+
 
 @dataclass(frozen=True)
 class ToolSpec:

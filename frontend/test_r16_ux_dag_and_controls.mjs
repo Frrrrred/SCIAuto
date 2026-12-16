@@ -110,7 +110,7 @@ function collectText(node) {
   return "";
 }
 
-test("R16 P4.01: Backend process_monitor (7 pools + /doctor), academic_closures (7 closures), ub AST mutation probe, and Library r16 ops", () => {
+test("R16 P4.01: Backend process_monitor (6 pools + /doctor), academic_closures (7 closures), ub AST mutation probe, and Library r16 ops", () => {
   const pyCode = [
     "import json, sys, tempfile",
     "from pathlib import Path",
@@ -123,9 +123,9 @@ test("R16 P4.01: Backend process_monitor (7 pools + /doctor), academic_closures 
     "    proj = lib.create('R16P4Lab')",
     "    pid = proj['id']",
     "    ws = Path(proj['workdir'])",
-    "    # 1. 7-pool process monitor + /doctor",
+    "    # 1. Process monitor + /doctor",
     "    mon = lib.lab_resources(pid, 'r16-process-monitor', {'action': 'snapshot'})",
-    "    expected_pools = {'turnsAndDags','subagentSwimlanes','jupyterKernels','terminals','remoteVnc','slurmJobs','mcpPools'}",
+    "    expected_pools = {'turnsAndDags','subagentSwimlanes','jupyterKernels','terminals','remoteVnc','mcpPools'}",
     "    assert expected_pools.issubset(set(mon['pools'].keys())), mon['pools'].keys()",
     "    doc = lib.lab_resources(pid, 'r16-doctor', {})",
     "    assert doc['ok'] == (next(c for c in doc['checks'] if c['id']=='gateway')['status']=='ok') and doc['a6apiCount']==0",
@@ -185,10 +185,12 @@ test("R16 P4.02: 12 unified / slash commands, 6 @ mention scopes, read-only Plan
 
   const homeSrc = fs.readFileSync(path.join(HERE, "ui/home.js"), "utf8");
   assert.doesNotMatch(homeSrc, /请按需调用 sciauto_delegate_subagent 拆分子任务/, "home.js must retire unconditional delegateMode prompt splitting");
+  assert.doesNotMatch(homeSrc, /clusterPrompt|clusterMode/);
   assert.match(homeSrc, /r16-mentions/, "home.js must support @file/@folder/@memory/@agent/@turn fuzzy search");
 
   const convSrc = fs.readFileSync(path.join(HERE, "ui/conversation.js"), "utf8");
   assert.doesNotMatch(convSrc, /请按需调用 sciauto_delegate_subagent \/ sciauto_delegate_parallel 拆分子任务/, "conversation.js must retire unconditional delegateMode prompt splitting");
+  assert.doesNotMatch(convSrc, /clusterPrompt|clusterMode/);
 
   const menuSrc = fs.readFileSync(path.join(HERE, "ui/session-menu.in.js"), "utf8");
   assert.match(menuSrc, /\["plan",\s*"只读规划/, "session-menu.in.js must offer native read-only Plan Mode");
@@ -287,7 +289,6 @@ test("R16 P4.04: New side-chat.js, dag-workflow.js, process-monitor.js, and term
         jupyterKernels: [],
         terminals: [],
         remoteVnc: [],
-        slurmJobs: [],
         mcpPools: [],
       },
       totalActive: 1,

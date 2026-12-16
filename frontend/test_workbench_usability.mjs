@@ -11,7 +11,7 @@ async function click(node) {
   node.fire("click");
   await tick();
 }
-const poolKeys = ["turnsAndDags","subagentSwimlanes","jupyterKernels","terminals","remoteVnc","slurmJobs","mcpPools"];
+const poolKeys = ["turnsAndDags","subagentSwimlanes","jupyterKernels","terminals","remoteVnc","mcpPools"];
 const empty = () => Object.fromEntries(poolKeys.map(key => [key,[]]));
 const task = {id:"t1", project:"p1", chat:"c1", label:"样本分析", canStop:true, status:"running"};
 
@@ -44,6 +44,7 @@ test("monitor folds idle categories into one row and links each to its own works
   assert.equal(v.find("data-monitor-pool","terminals"),undefined);
   await click(v.button("查看全部分类"));
   for(const key of poolKeys) assert.equal(v.find("data-monitor-pool",key).tagName,"BUTTON");
+  assert.equal(v.box.all().filter(el=>el.attrs["data-monitor-pool"]).length,poolKeys.length);
   await click(v.find("data-monitor-pool","mcpPools"));
   assert.deepEqual(v.actions,["close","/settings/connectors"]);
   assert.equal(v.stops.length,0);
@@ -51,11 +52,11 @@ test("monitor folds idle categories into one row and links each to its own works
 
 test("partial snapshots and authorization are never represented as idle or running",async t=>{
   const pools = {...empty(),mcpPools:[{...task,status:"authorized",canStop:false}]};
-  const v=await monitor(t,()=>({ok:false,pools,totalActive:null,poolStates:{slurmJobs:{state:"offline",issues:[{reason:"调度状态待刷新"}]}}}));
+  const v=await monitor(t,()=>({ok:false,pools,totalActive:null,poolStates:{remoteVnc:{state:"offline",issues:[{reason:"桌面状态待刷新"}]}}}));
   assert.doesNotMatch(v.box.textContent,/活跃 0|1 活跃/);
   assert.match(v.box.textContent,/部分状态待确认/);
   assert.match(v.find("data-monitor-pool","mcpPools").textContent,/已授权/);
-  assert.match(v.box.textContent,/调度状态待刷新/);
+  assert.match(v.box.textContent,/桌面状态待刷新/);
   assert.match(v.box.textContent,/待刷新/);
   assert.match(v.box.textContent,/已授权/);
   assert.equal(v.summaries.at(-1).totalActive,null);
@@ -220,7 +221,7 @@ test("global search takes a concrete need to the right setting or inspector",asy
   const {root,find}=mount(t), actions=[];
   root.render(h(CommandPaletteModal,{open:true,onSelectSurface:p=>actions.push(p),onRunQuickAction:a=>actions.push(a)}));
   const input=find("role","combobox");
-  for (const [q,path] of [["SSH","/hosts/ssh"],["Slurm","/hosts/ssh"],["批量导入","/settings/imports"]]) {
+  for (const [q,path] of [["SSH","/hosts/ssh"],["跳板机","/hosts/ssh"],["批量导入","/settings/imports"]]) {
     input.value=q;input.fire("input");await tick();
     input.fire("keydown",{key:"Enter"});
     assert.equal(actions.at(-1),path,q);

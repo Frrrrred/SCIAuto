@@ -196,8 +196,7 @@ def _authorize(project, ctx, step, reviewed):
     mode, _, runs = _model_turn_authority(ctx, tool, step["args"])
     verdict = evaluate_permission_cascade(workspace_path=project.path, tool_name=tool, args=step["args"],
                                          active_run_ids=runs, static_mode=mode, consent_source=ctx.consent_source,
-                                         named_targets=ctx.named_targets, allowed_slurm_job_ids=(),
-                                         reviewed_digests=reviewed)
+                                         named_targets=ctx.named_targets, reviewed_digests=reviewed)
     if ctx.sandbox_only or verdict["decision"] != "allow":
         raise PermissionError(f"当前工程工具权限不允许步骤 {step['id']} 重算。请核对脚本引用的文件和运行环境，原件未改动。")
     ctx.static_mode = mode

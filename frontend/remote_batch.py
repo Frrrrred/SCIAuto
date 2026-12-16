@@ -29,16 +29,14 @@ def _sha(data):
 
 
 def _source():
-    if "_standalone" in globals():
-        return _standalone
     from workbench import program_records
     return Path(program_records.__file__).read_text("utf8") + "\n" + Path(__file__).read_text("utf8")
 
 
 def portable():
-    """Bundle the same checkpoint parser for the login node and the allocated node."""
+    """Bundle the checkpoint parser with the standalone SSH peer."""
     return ("import types,sys\nm=types.ModuleType('remote_batch')\nsys.modules[m.__name__]=m\n"
-            "m._standalone=" + ascii(_source()) + "\nexec(m._standalone,m.__dict__)\n").encode("ascii")
+            "exec(" + ascii(_source()) + ",m.__dict__)\n").encode("ascii")
 
 
 def _language(script):
@@ -57,7 +55,8 @@ def _area(script):
 def _validate(req):
     _require(re.fullmatch("[a-f0-9]{32}", str(req.get("batchAttempt"))) and
              isinstance(req["batchAttempt"], str), "缺少有效的批次操作编号")
-    _require(not any(key in req for key in ("script", "worker", "allowMultiple")),
+    _require(req.get("op", "run-command") == "run-command" and
+             not any(key in req for key in ("script", "worker", "allowMultiple", "resumeJob", "sessionScope", "batchIdentity")),
              "分批计算不能同时提交自定义命令或并行副本")
     return _language(req.get("batchScript"))
 
@@ -116,7 +115,7 @@ def _attempt_summary(prior, running):
     result = dict(completed=0, total=None, available=False, running=running, finished=False,
                   attempt=prior["attempt"] if prior else None)
     if prior:
-        result["mode"] = prior["mode"]
+        result["mode"] = prior.get("mode")
         if not running:
             for field in ("exitCode", "durationMs"):
                 if field in prior:
@@ -161,7 +160,9 @@ def progress(path, script):
         return _progress(area, script, False)
     with _lock(area) as fd:
         result = _progress(area, script, fd is None)
-        if result["available"]:
+        if result["attempt"] and result.get("mode") != "workstation":
+            result.update(mode="archive", available=False, reason="旧断点仅供查阅，不能在工作站续算。")
+        elif result["available"]:
             try:
                 receipt = _record(area)
                 if receipt["stamp"] != _input_stamp(path):
@@ -222,19 +223,19 @@ def _verified_script(root, script):
 def _prepare(root, req, area):
     language = _validate(req)
     script = req["batchScript"]
-    mode = "slurm" if req.get("op") == "gpu-submit" else "workstation"
+    mode = "workstation"
     stamp = _input_stamp(root)
     code, files = _verified_script(root, script)
     _require(stamp == _input_stamp(root), "检查期间输入发生变化")
-    scope = [script, files, req["batchPrelude"], req.get("expected"), req.get("sessionScope"), mode]
+    # Preserve the existing workstation checkpoint identity across upgrades.
+    scope = [script, files, req["batchPrelude"], req.get("expected"), None, mode]
     identity = _hash_files(scope)
     previous = _record(area)
     status = _progress(area, script, False)
     if "priorAttempt" in req:
         _require(req["priorAttempt"] == status["attempt"], "原计算或断点已变化，请刷新进度")
-    if "batchIdentity" in req:
-        _require(req["batchIdentity"] == identity and "priorAttempt" in req, "排队期间副本内容或断点已变化")
     if previous:
+        _require(previous.get("mode") == mode, "旧断点仅供查阅，不能在工作站续算。")
         _require(previous["identity"] == identity, "授权、脚本或运行环境已改变")
         _require(status["available"], "没有未完成且可校验的断点，请检查已有输出")
     _require(not os.path.lexists(area / req["batchAttempt"]), "该次计算已登记，请刷新进度")
@@ -243,8 +244,7 @@ def _prepare(root, req, area):
         argv = ["Rscript", "--vanilla", "-"]
         body = prelude + "\nsci_resuming <- " + str(bool(previous)).upper() + "\n" + code
     else:
-        # Slurm can start Python with no exported PATH. Reuse the actual
-        # interpreter even when CPython could not resolve its invocation name.
+        # Some noninteractive shells leave PATH empty.
         executable = sys.executable or str(Path("/proc/self/exe").resolve(strict=True))
         argv = [executable, "-I", "-B", "-"]
         body = (prelude + "\nsci_resuming = " + str(bool(previous)) + "\n__file__ = " + repr(script)
@@ -292,23 +292,5 @@ def _execute(root, req, timeout=None):
 def workstation(path, req):
     language = _validate(req)
     command = ["python3" if language == "python" else "Rscript", "./" + req["batchScript"]]
-    _require(req.get("command") == command and not req.get("resumeJob"), "命令与批次脚本不符")
+    _require(req.get("command") == command, "命令与批次脚本不符")
     return dict(_execute(path, req, max(1, min(3600, int(req.get("timeoutSec", 120))))), command=command)
-
-
-def slurm_script(root, req, previous):
-    _validate(req)
-    area = _folder(root, req["batchScript"])
-    area.mkdir(mode=0o700, exist_ok=True)
-    with _lock(area) as fd:
-        _require(fd is not None, "原计算仍在运行")
-        record = _record(area)
-        _require((record["attempt"] if record else None) == previous, "原作业与断点不一致")
-        approved, _, _ = _prepare(root, req, area)
-    keys = ("op", "batchAttempt", "batchScript", "batchPrelude", "expected", "sessionScope")
-    spec = {key: req[key] for key in keys if key in req}
-    spec.update(batchIdentity=approved["identity"], priorAttempt=previous)
-    return ("#!/bin/sh\nset -eu\numask 077\nexec python3 -I -B - <<'SCIAUTO_REMOTE_BATCH'\n"
-            + _source() + "\nresult = _execute(Path.cwd(), " + ascii(spec) + ")\n"
-            + "print(result['stdout'],end='')\nprint(result['stderr'],file=sys.stderr,end='')\n"
-            + "sys.exit(result['exitCode'])\nSCIAUTO_REMOTE_BATCH\n")

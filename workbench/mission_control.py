@@ -45,7 +45,6 @@ HUMANIZED_TOOL_NAMES: dict[str, str] = {
     "sciauto_memory_store": "记录工程科研记忆",
     "sciauto_memory_recall": "检索工程科研记忆",
     "sciauto_handoff_pack": "生成 Process.md 交接摘要",
-    "sciauto_slurm_job": "检查集群调度作业",
     "sciauto_ask_question": "等待研究者决策确认",
 }
 

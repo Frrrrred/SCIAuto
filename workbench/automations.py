@@ -57,7 +57,7 @@ AUTOMATION_TEMPLATES: tuple[dict, ...] = (
     },
     {
         "id": "cluster_experiment_watch",
-        "title": "集群与实验队列快照巡检",
+        "title": "实验工作流巡检",
         "description": "巡检当前工程活跃 DAG 波次、人工门禁断点与复现产物校验清单状态。",
         "defaultIntervalMinutes": 30,
         "paramSchema": {},
@@ -831,22 +831,21 @@ def _execute_template(
     wfs = dag_executor.list_active_workflows(ws) if (ws and ws.is_dir()) else []
     gated = [w for w in wfs if w.get("status") == "awaiting_human_gate"]
     pools = process_monitor.snapshot_all_pools(library)
-    slurm_active = len((pools.get("pools") or {}).get("slurmJobs") or [])
     turns_active = len((pools.get("pools") or {}).get("turnsAndDags") or [])
     status = "attention" if gated else "ok"
     summary = (
-        f"检测到 {len(gated)} 个实验工作流节点正等待人工门禁确认（活跃任务 {turns_active} 项，集群作业 {slurm_active} 项）。"
+        f"检测到 {len(gated)} 个实验工作流节点正等待人工门禁确认（活跃任务 {turns_active} 项）。"
         if gated
-        else f"实验与集群队列平稳（活跃回合/DAG {turns_active} 项，Slurm 作业 {slurm_active} 项，无阻塞断点）。"
+        else f"实验工作流平稳（活跃回合/DAG {turns_active} 项，无阻塞断点）。"
     )
     artifact_rel = _write_receipt_md(
         f"{run_id}-experiment-watch.md",
-        f"# 实验与集群队列巡检 ({run_id})\n- 活跃工作流：{len(wfs)}\n- 待确认门禁：{len(gated)}\n- 活跃回合：{turns_active}\n- 集群作业：{slurm_active}\n",
+        f"# 实验工作流巡检 ({run_id})\n- 活跃工作流：{len(wfs)}\n- 待确认门禁：{len(gated)}\n- 活跃回合：{turns_active}\n",
     )
     return (
         status,
         summary,
-        {"workflowCount": len(wfs), "gatedCount": len(gated), "activeTurns": turns_active, "slurmJobs": slurm_active},
+        {"workflowCount": len(wfs), "gatedCount": len(gated), "activeTurns": turns_active},
         artifact_rel,
     )
 

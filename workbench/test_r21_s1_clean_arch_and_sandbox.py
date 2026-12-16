@@ -19,7 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 
 class TestR21Stage1CleanArchAndSandbox(unittest.TestCase):
     def test_01_l0_contracts_and_concurrent_locked_json_update(self):
-        from sciauto import contracts, fs_atomic, privacy, public_http, slurm_policy, sqlite_utils
+        from sciauto import contracts, fs_atomic, privacy, public_http, sqlite_utils
 
         err = contracts.DomainError("invalid_gate_override", "断点参数覆写须为合法 JSON 对象", http_status=422)
         self.assertEqual(err.code, "invalid_gate_override")
@@ -37,7 +37,6 @@ class TestR21Stage1CleanArchAndSandbox(unittest.TestCase):
         self.assertFalse(obs.is_error)
 
         # Verify L0 canonical modules work without importing workbench/frontend
-        self.assertEqual(slurm_policy.token("gpu-a100-01"), "gpu-a100-01")
         self.assertTrue(callable(privacy.redact))
         self.assertTrue(callable(public_http.endpoint))
         self.assertTrue(callable(sqlite_utils.table_exists))

@@ -26,7 +26,6 @@ def _run_science_container(ctx, root, cname, timeout_sec, *, code=None, argv=Non
         root, cname, image,
         argv if argv is not None else ["python3", "-I", "-B", "-"],
         ctx.guard, max(timeout_sec, 45), ctx=ctx, stdin_bytes=code,
-        allowed_slurm_job_ids=tuple(getattr(ctx, "allowed_slurm_job_ids", ()) or ()),
         scoped_target_rel=notebook,
         **({"progress": progress} if progress else {}),
     )
@@ -79,7 +78,7 @@ def _run_python_program(ctx, root, args, progress, *, packages=()):
     if _host_has_real_scancel(os.environ.get("PATH", ""), shim_dir):
         if not runtime_paths.find_tool("docker") and not rpc_avail:
             raise PermissionError(
-                "检测到 Slurm 集群主机环境：子进程工具强制要求无网络 Docker 容器沙箱隔离；取消集群作业请使用宿主受控工具 sciauto_slurm_job。"
+                "检测到受调度主机环境，子进程工具强制要求无网络 Docker 容器沙箱隔离。"
             )
         use_docker = True
     elif git_blind_docker:
@@ -112,7 +111,6 @@ def _run_python_program(ctx, root, args, progress, *, packages=()):
             raise PermissionError("科研 Python 已变化，请重新核对脚本及执行环境。")
         execution = _host_python(
             exe, ["-B", "-s", "-P", "-"], root, ctx.guard, timeout_sec, stdin_bytes=code_bytes, packages=packages,
-            allowed_slurm_job_ids=tuple(getattr(ctx, "allowed_slurm_job_ids", ()) or ()),
             **({"on_started": ctx.program_watch.started} if getattr(ctx, "program_watch", None) else {}),
         )
     result = execution_receipt.record(ctx, "python", started, code_bytes, **execution)
@@ -182,8 +180,7 @@ def _tool_run_command(ctx, args):
 
     timeout_sec = int(args.get("timeout_sec") or 30)
     shim_dir = _ensure_capability_shim_dir()
-    slurm_ids = tuple(getattr(ctx, "allowed_slurm_job_ids", ()) or ())
-    needs_slurm_docker = _host_has_real_scancel(os.environ.get("PATH", ""), shim_dir)
+    scheduler_isolation = _host_has_real_scancel(os.environ.get("PATH", ""), shim_dir)
     needs_git_blind_docker = _blind_locks_require_docker(root)
     is_typeset_cmd = prog in ("tectonic", "typst", "xelatex", "pdflatex", "lualatex", "latexmk", "bibtex", "biber")
     use_typeset_sidecar = is_typeset_cmd and container_rpc.can_use_project_sandbox(root, is_typeset=True)
@@ -197,13 +194,13 @@ def _tool_run_command(ctx, args):
                                  timeout_sec=max(timeout_sec, 45), prefer_typesetter=use_typeset_sidecar)
         return execution_receipt.record(ctx, language, started, source, rpc=rpc)
 
-    if ctx.sandbox_only or needs_slurm_docker or needs_git_blind_docker:
+    if ctx.sandbox_only or scheduler_isolation or needs_git_blind_docker:
         if not runtime_paths.find_tool("docker"):
             if ctx.sandbox_only:
                 raise PermissionError("Sandbox-Auto requires the offline Docker executor")
-            if needs_slurm_docker:
+            if scheduler_isolation:
                 raise PermissionError(
-                    "检测到 Slurm 集群主机环境：子进程命令强制要求无网络 Docker 容器沙箱隔离；取消集群作业请使用宿主受控工具 sciauto_slurm_job。"
+                    "检测到受调度主机环境，子进程命令强制要求无网络 Docker 容器沙箱隔离。"
                 )
             raise PermissionError(
                 "盲法保护锁拦截：当前工程存在未揭盲保留集，子进程命令强制要求无网络 Docker 容器沙箱隔离以隔离宿主盲法保险库与控制面。"
@@ -217,13 +214,12 @@ def _tool_run_command(ctx, args):
         for flag in argv[1:]:
             if flag.startswith("-") and not flag.startswith("--") and any(ch in flag[1:] for ch in ("I", "E", "S")):
                 raise PermissionError("禁止通过 -I/-E/-S 参数旁路 Python 运行时审计钩子")
-        execution = _host_python(runtime_paths.execution_python(), argv[1:], root, ctx.guard, timeout_sec,
-                                 allowed_slurm_job_ids=slurm_ids)
+        execution = _host_python(runtime_paths.execution_python(), argv[1:], root, ctx.guard, timeout_sec)
         return execution_receipt.record(ctx, language, started, source, **execution)
     exe = runtime_paths.find_tool(raw_cmd)
     if not exe:
         raise FileNotFoundError(f"本机环境未找到可执行命令: {raw_cmd}")
-    process = _run_guarded_process([exe, *argv[1:]], root, ctx.guard, timeout_sec, allowed_slurm_job_ids=slurm_ids)
+    process = _run_guarded_process([exe, *argv[1:]], root, ctx.guard, timeout_sec)
     return execution_receipt.record(ctx, language, started, source, process=process, executable=exe)
 
 
@@ -263,20 +259,19 @@ def _tool_notebook_cell(ctx, args):
 
     code = args["code"]
     shim_dir = _ensure_capability_shim_dir()
-    slurm_ids = tuple(getattr(ctx, "allowed_slurm_job_ids", ()) or ())
-    needs_slurm_docker = _host_has_real_scancel(os.environ.get("PATH", ""), shim_dir)
+    scheduler_isolation = _host_has_real_scancel(os.environ.get("PATH", ""), shim_dir)
     needs_git_blind_docker = _blind_locks_require_docker(root)
     rpc_nb_avail = container_rpc.can_use_project_sandbox(root, is_typeset=False)
     started = time.monotonic()
     if rpc_nb_avail:
         execution = dict(rpc=_project_execution(root, kind="python", code=code, timeout_sec=45))
-    elif ctx.sandbox_only or needs_slurm_docker or needs_git_blind_docker:
+    elif ctx.sandbox_only or scheduler_isolation or needs_git_blind_docker:
         if not runtime_paths.find_tool("docker"):
             if ctx.sandbox_only:
                 raise PermissionError("Sandbox-Auto requires the offline Docker executor")
-            if needs_slurm_docker:
+            if scheduler_isolation:
                 raise PermissionError(
-                    "检测到 Slurm 集群主机环境：Notebook 单元执行强制要求无网络 Docker 容器沙箱隔离；取消集群作业请使用宿主受控工具 sciauto_slurm_job。"
+                    "检测到受调度主机环境，Notebook 单元执行强制要求无网络 Docker 容器沙箱隔离。"
                 )
             raise PermissionError(
                 "盲法保护锁拦截：当前工程存在未揭盲保留集，Notebook 单元执行强制要求无网络 Docker 容器沙箱隔离以隔离宿主盲法保险库与控制面。"
@@ -294,7 +289,6 @@ def _tool_notebook_cell(ctx, args):
             ctx.guard,
             30,
             stdin_bytes=code.encode("utf-8"),
-            allowed_slurm_job_ids=slurm_ids,
         )
     result = execution_receipt.record(ctx, "python", started, code.encode("utf-8"), **execution)
     if result.get("effectUnknown"):

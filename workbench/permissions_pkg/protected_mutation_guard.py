@@ -113,17 +113,6 @@ def _guard_commands(scan, tool, args):
             _guard_raw(scan, raw)
         scan.writes.extend(writes)
         _guard_raw_reads(scan, reads)
-    elif tool == "sciauto_slurm_job":
-        raw = args.get("command")
-        if _guard_text(raw):
-            scan.references.extend(raw.split())
-            expanded = _expand_shell_segments(raw, 0, redir_acc=reads, write_redir_acc=writes)
-            if expanded is None:
-                scan.reads.append(_UNRESOLVED_MUT_SENTINEL)
-                return _guard_clauses(scan, raw)
-            segments.extend(expanded)
-            scan.writes.extend(writes)
-            scan.reads.extend(reads)
     return segments
 
 
@@ -511,7 +500,7 @@ def _guard_python_source(scan, text, base):
     return "\n".join(cleaned)
 
 
-def _guard_script_block(scan, kind, text, base, tool):
+def _guard_script_block(scan, kind, text, base):
     if kind == "sh":
         return _guard_shell_block(scan, text, base)
     if kind == "r":
@@ -520,7 +509,7 @@ def _guard_script_block(scan, kind, text, base, tool):
     else:
         parsed = _extract_python_mutated_paths(
             _guard_python_source(scan, text, base), cur_rel_dir=base, ws_root=scan.root,
-            allow_vault_placeholder_glob=(tool != "sciauto_slurm_job"),
+            allow_vault_placeholder_glob=True,
         )
         if parsed is None:
             return _guard_unknown(scan)
@@ -547,7 +536,7 @@ def _guard_collect(tool, args, workspace_path):
     _guard_drain(scan)
     # New script references append to this list and are visited in discovery order.
     for kind, text, base in scan.blocks:
-        _guard_script_block(scan, kind, text, base, tool)
+        _guard_script_block(scan, kind, text, base)
         _guard_drain(scan)
     return scan
 
@@ -628,7 +617,7 @@ def _check_subprocess_protected_mutation(
 ) -> tuple[str | None, str]:
     from workbench import hooks
 
-    if tool_name not in hooks.SUBPROCESS_TOOL_NAMES and tool_name != "sciauto_slurm_job":
+    if tool_name not in hooks.SUBPROCESS_TOOL_NAMES:
         return None, ""
     scan = _guard_collect(tool_name, norm_args, workspace_path)
     return _guard_reads(scan) or _guard_writes(scan, tool_name, norm_args, workspace_path)

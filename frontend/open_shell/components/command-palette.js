@@ -49,7 +49,7 @@ const QUICK_SURFACES = [
   { path: "/settings/models", label: "模型设置", hint: "模型服务、API Key 与流量配额", keywords:PROXY_KEYWORDS, icon: SlidersSvg },
   { path: "/settings/connectors", label: "连接器", hint: "配置 MCP 服务与工具", icon: ServerNodeSvg },
   { path: "/settings/imports", label: "批量导入与导出", hint: "技能、插件和 MCP 配置", icon: SlidersSvg },
-  { path: "/hosts/ssh", label: "SSH 主机", hint: "管理远程主机和 Slurm 作业", icon: ServerNodeSvg },
+  { path: "/hosts/ssh", label: "SSH 主机", hint: "管理远程主机、跳板机、认证与终端", icon: ServerNodeSvg },
   { path: "/settings/rules", label: "规则配置", hint: "管理全局、项目和对话规则", icon: SlidersSvg },
   { path: "/settings/runtime", label: "上下文与诊断", hint: "查看运行记录和上下文设置", icon: SlidersSvg },
   { path: "/settings/environment", label: "环境管理", hint: "环境诊断与缺失组件", keywords:["/doctor","环境配置","Python","R 环境","Docker","LaTeX","Typst","沙箱"], icon: ShieldCheckSvg },

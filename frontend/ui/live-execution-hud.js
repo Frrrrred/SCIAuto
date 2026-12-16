@@ -54,7 +54,6 @@ export const TOOL_HUMAN_LABELS = {
   sciauto_memory_store: "记录受监督科研记忆",
   sciauto_memory_recall: "检索工程科研记忆",
   sciauto_handoff_pack: "生成 Process.md 交接文档",
-  sciauto_slurm_job: "查询集群调度作业",
   sciauto_browser_research: "提取学术网页结构化信息",
   sciauto_activate_toolpack: "按需装载专业工具包",
   sciauto_ask_question: "征询研究者决策选项",

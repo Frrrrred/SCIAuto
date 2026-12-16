@@ -9,6 +9,7 @@ from threading import Lock
 from time import monotonic
 
 from local_subagents import InvalidProfile
+import ssh_endpoint
 from workbench.project import Busy
 from workbench import turns
 
@@ -31,7 +32,8 @@ class UnknownHost(InvalidProfile):
 
 def endpoint(row):
     host, port = row["hostName"].lower(), row["port"]
-    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", host) or type(port) is not int or not 1 <= port <= 65535:
+    ssh_endpoint.check_address(host)
+    if type(port) is not int or not 1 <= port <= 65535:
         raise InvalidProfile("请核对 SSH 主机地址和端口。")
     return host, port
 
@@ -67,6 +69,8 @@ def parse_key(text, row, algorithm):
 
 def read_public_key(program, row, algorithm):
     """Only query the registered endpoint after OpenSSH explicitly reports an unknown key."""
+    if row.get("proxyJump"):
+        raise InvalidProfile("不能对跳板机后的地址进行直连扫描")
     host, port = endpoint(row)
     reader = program.with_name("ssh-keyscan" + program.suffix)
     try:
@@ -116,21 +120,35 @@ def stored(db, row):
             return tuple(pair)
 
 
-def forget_unused(db, row):
+def forget_unused(db, row, *, routes):
     if turns.exists(db, "ssh_host_trust"):
-        db.execute("""DELETE FROM ssh_host_trust WHERE host=? AND port=? AND NOT EXISTS
-                      (SELECT 1 FROM ssh_hosts WHERE lower(hostName)=? AND port=?)""",
+        # Only direct profiles share the application's endpoint pin. Gateways use OpenSSH trust.
+        direct = " AND json_extract(connectionOptions, '$.proxyJump') IS NULL" if routes else ""
+        db.execute(f"""DELETE FROM ssh_host_trust WHERE host=? AND port=? AND NOT EXISTS
+                      (SELECT 1 FROM ssh_hosts WHERE lower(hostName)=? AND port=?{direct})""",
                    endpoint(row) * 2)
 
 
 def known_hosts(row):
     """Recreate an OpenSSH file from the pin; no caller-supplied paths or global SSH edits."""
-    global _files
     if "_trustedKey" not in row:
         return ["-o", "UserKnownHostsFile=~/.ssh/known_hosts"]
     kind, key = row["_trustedKey"]
     fingerprint(kind, key)
     line = f"{host_label(row)} {kind} {key}\n".encode("ascii")
+    path = _ephemeral(line)
+    return ["-o", f'UserKnownHostsFile="{path.as_posix()}"', "-o", "GlobalKnownHostsFile=none"]
+
+
+def jump_config():
+    # OpenSSH also passes -F to the gateway client. Do not inherit an interactive
+    # prompt, forwarding configuration or the destination's password on that hop.
+    return _ephemeral(b"Host *\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  ForwardAgent no\n"
+                      b"  BatchMode yes\n  ConnectTimeout 15\n  ConnectionAttempts 1\n")
+
+
+def _ephemeral(line):
+    global _files
     with _file_lock:
         if _files is None:
             _files = tempfile.TemporaryDirectory(prefix="sciauto-ssh-")
@@ -140,4 +158,4 @@ def known_hosts(row):
                 out.write(line)
         if path.is_symlink() or path.read_bytes() != line:
             raise InvalidProfile(_BAD_KEY)
-    return ["-o", f'UserKnownHostsFile="{path.as_posix()}"', "-o", "GlobalKnownHostsFile=none"]
+    return path

@@ -126,13 +126,6 @@ def _collect_subprocess_source_text(
     from pathlib import Path
     from workbench.event_log import is_reparse_or_link
 
-    is_remote_slurm_spec = (tool_name == "sciauto_slurm_job") or (
-        not tool_name
-        and bool(norm_args)
-        and set(norm_args.keys()) <= _SLURM_JOB_SCHEMA_KEYS
-        and "remote_workdir" in norm_args
-        and norm_args.get("action") in ("direct-ssh", "submit-sbatch", "status", "cancel")
-    )
     chunks: list[str] = []
     tokens_for_scripts: list[str] = []
     for k in ("code", "script", "command", "cmd", "source"):
@@ -171,10 +164,6 @@ def _collect_subprocess_source_text(
     redir_targets: list[str] = []
     for k in ("command", "cmd", "argv"):
         v_ps = norm_args.get(k)
-        if is_remote_slurm_spec:
-            if v_ps is not None and (not isinstance(v_ps, str) or (v_ps.strip() and not _is_safe_remote_slurm_command(v_ps))):
-                chunks.append(_FAIL_CLOSED_SENTINEL)
-            continue
         if isinstance(v_ps, (list, tuple)) and v_ps:
             t_in = [str(x) for x in v_ps if str(x).strip()]
             unwrapped_segs = _unwrap_tok_segment(t_in, 0, dec_chunks, redir_targets, _from_argv=True) if t_in else []
@@ -290,7 +279,7 @@ def _collect_subprocess_source_text(
                 if len(seen_scripts) > _MAX_INSPECTED_SCRIPTS:
                     chunks.append(_FAIL_CLOSED_SENTINEL)
                     if script_texts_out is not None:
-                        script_texts_out.append("scancel -u __overflow__")
+                        script_texts_out.append(_FAIL_CLOSED_SENTINEL)
                     break
                 sz = cand.stat().st_size
                 if sz <= MAX_INSPECTED_SCRIPT_BYTES:
@@ -409,12 +398,11 @@ def evaluate_permission_cascade(
     static_mode: str = "project",
     consent_source: str = "none",
     named_targets: set[str] | tuple[str, ...] = (),
-    allowed_slurm_job_ids: set[str] | tuple[str, ...] = (),
     reconsideration_note: str = "",
     reviewed_digests=None,
 ) -> dict:
     """C5 4-Tier Scientific Risk & Session-Created Ownership Permission Cascade:
-    1) HARD_DENY (deterministic hooks, protected_raw/.sciauto write, blinded_holdout read/exec, wildcard scancel — NEVER overridable)
+    1) HARD_DENY (deterministic hooks, protected_raw/.sciauto write, blinded_holdout read/exec, direct scheduler commands — NEVER overridable)
     2) OWNERSHIP_ALLOW (transcript-proven session_created workspace files or safe non-blinded reads)
     3) STATIC_POLICY (explicit 'deny' or 'allow' when no hard/named boundary is crossed)
     4) NAMED_CONSENT_ASK (modifying pre-existing manuscript/assets, env install, remote GPU submit;
@@ -451,7 +439,11 @@ def evaluate_permission_cascade(
     def _res(tier: str, decision: str, rule_path: list[str], reason: str, *, rev: bool = True, peer: bool = peer_rejected, **extra) -> dict:
         return {"tier": tier, "decision": decision, "rulePath": rule_path, "reason": reason, "reversible": rev, "peerConsentRejected": peer, **extra}
 
-    # Tier 1: HARD_DENY (Hooks + Manuscript suffix guard + Blinded Holdout + Cross-session batch kill)
+    # A stale approval or replay must never restore the removed scheduler tool.
+    if tool_name == "sciauto_slurm_job":
+        return _res("HARD_DENY", "deny", ["hard_rule","retired_tool"], "该工具已停用。", rev=False)
+
+    # Tier 1: HARD_DENY (Hooks + Manuscript suffix guard + Blinded Holdout)
     if tool_name == "sciauto_compile_manuscript":
         comp_kind = str(norm_args.get("kind") or "").strip().lower()
         comp_rel_chk = rel_target or (f"main.{comp_kind}" if comp_kind in ("tex", "typ") else "")
@@ -494,12 +486,14 @@ def evaluate_permission_cascade(
     if sub_mut_guard is not None:
         return _res("HARD_DENY", "deny", ["hook", sub_mut_guard], sub_mut_reason)
 
-    if _is_forbidden_batch_scancel(tool_name, norm_args, allowed_job_ids=allowed_slurm_job_ids, workspace_path=workspace_path, **review):
+    source = _collect_subprocess_source_text(norm_args, workspace_path=workspace_path, tool_name=tool_name, **review)
+    subprocess_tool = tool_name in hooks.SUBPROCESS_TOOL_NAMES
+    if _is_forbidden_batch_scancel(tool_name, norm_args, source=source):
         return _res("HARD_DENY", "deny", ["hard_rule", "wildcard_job_kill"],
-                    "绝对安全底线拦截：禁止跨会话批量或越权取消集群作业（仅允许取消本会话已登记归属的单个数字 Job ID）。", rev=False)
+                    "禁止通过子进程调用调度命令或执行无法核实的脚本。", rev=False)
 
-    if tool_name in hooks.SUBPROCESS_TOOL_NAMES or tool_name == "sciauto_slurm_job":
-        pre_src_low = _collect_subprocess_source_text(norm_args, workspace_path=workspace_path, tool_name=tool_name, **review).casefold()
+    if subprocess_tool:
+        pre_src_low = source.casefold()
         if hooks._mentions_host_vault(pre_src_low):
             return _res("HARD_DENY", "deny", ["host_vault_immutable"],
                         "绝对安全底线拦截：严禁任何子进程或脚本访问或修改宿主安全保险库（`.sciauto_blind_vault`）。", rev=False)
@@ -530,7 +524,7 @@ def evaluate_permission_cascade(
                     or res_blind_hit or hooks._aliases_protected_inode(cand, workspace_path, only_blind=True) == "blind_data_locked"):
                 return _res("HARD_DENY", "deny", ["blind_lock", cand],
                             f"盲法保护锁拦截：路径 `{cand}` 在统计分析方案冻结揭盲前禁止智能体读取或访问。")
-        if active_blind_locks and (tool_name in hooks.SUBPROCESS_TOOL_NAMES or tool_name == "sciauto_slurm_job"):
+        if active_blind_locks and subprocess_tool:
             src_low = _at._d145_fold(pre_src_low)
             if _invokes_git_or_blind_store(tool_name, norm_args, src_low):
                 return _res("HARD_DENY", "deny", ["blind_lock_git_or_vault"],
@@ -553,14 +547,10 @@ def evaluate_permission_cascade(
             return _res("OWNERSHIP_ALLOW", "allow", ["ownership", "session_created"],
                         f"路径 `{rel_target}` 经转录实证为当前会话新建文件，免打扰自动放行。")
 
-    if tool_name == "sciauto_slurm_job" and norm_args.get("action") == "cancel":
-        return _res("NAMED_CONSENT_ASK", "ask", ["session_job_cancel"],
-                    "取消本会话登记的 Slurm 作业需要针对本次作业号的单次审批", rev=False)
-
-    reversible = tool_name not in ("sciauto_slurm_job", "report")
+    reversible = tool_name != "report"
     qualified_target = f"{tool_name}:{rel_target}" if rel_target else tool_name
     target_key = rel_target if (tool_name in FILE_SCOPED_CONSENT_TOOLS and rel_target) else tool_name
-    subprocess_blind_gate = bool(active_blind_locks and (tool_name in hooks.SUBPROCESS_TOOL_NAMES or tool_name == "sciauto_slurm_job"))
+    subprocess_blind_gate = bool(active_blind_locks and subprocess_tool)
     named_set = set(named_targets or ())
     matched_named_consent = (
         qualified_target in named_set

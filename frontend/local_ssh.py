@@ -1,5 +1,7 @@
-"""User-owned connection profiles consumed by Windows OpenSSH."""
+"""User-owned connection profiles consumed by the active OpenSSH client."""
+import json
 import re
+import ssh_endpoint
 import local_ssh_transport
 import local_ssh_trust as trust
 from uuid import uuid4
@@ -7,8 +9,7 @@ import local_subagents as profiles
 from workbench import turns
 from workbench.project import Busy
 
-PATTERNS={"alias":r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", "user":r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}",
-          "hostName":r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}"}
+ALIAS = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 SCHEMA="""CREATE TABLE IF NOT EXISTS ssh_hosts(alias TEXT PRIMARY KEY COLLATE NOCASE, user TEXT NOT NULL,
     hostName TEXT NOT NULL, port INTEGER NOT NULL, note TEXT NOT NULL, version TEXT NOT NULL)"""
 # Older personal databases also carry hostKey. Leave extra columns private and intact.
@@ -16,19 +17,31 @@ PROFILE_COLUMNS = "alias,user,hostName,port,note,version"
 
 
 def valid(fields):
-    profiles.ensure(isinstance(fields,dict) and fields.keys()==PATTERNS.keys()|{"port","note"},"服务器字段无效")
-    for name,pattern in PATTERNS.items():
-        profiles.ensure(isinstance(fields[name],str) and re.fullmatch(pattern,fields[name]),"服务器名称、用户或地址无效")
-    profiles.ensure(type(fields["port"]) is int and 1<=fields["port"]<=65535,"端口应为 1 至 65535")
+    required={"alias","user","hostName","port","note"}
+    profiles.ensure(isinstance(fields,dict) and required <= fields.keys() <= required.union(ssh_endpoint.OPTIONAL),"服务器字段无效")
+    profiles.ensure(isinstance(fields["alias"],str) and re.fullmatch(ALIAS,fields["alias"]),"服务器别名无效")
+    ssh_endpoint.validate(fields)
     profiles.ensure(isinstance(fields["note"],str) and len(fields["note"])<=200,"备注限 200 字")
     return fields | {"note":" ".join(fields["note"].split())}
+
+
+def _columns(db):
+    extra = any(row[1]=="connectionOptions" for row in db.execute("PRAGMA table_info(ssh_hosts)"))
+    return PROFILE_COLUMNS + (",connectionOptions" if extra else "")
+
+
+def _profile(row):
+    fields = dict(row)
+    options = json.loads(fields.pop("connectionOptions", "{}"))
+    profiles.ensure(isinstance(options,dict) and options.keys() <= set(ssh_endpoint.OPTIONAL), "SSH 连接选项无效")
+    return fields | options
 
 
 def listing(project,lease):
     with project.transaction() as db:
         project.authorize(db,lease,"manage")
-        rows=db.execute(f"SELECT {PROFILE_COLUMNS} FROM ssh_hosts ORDER BY alias") if turns.exists(db,"ssh_hosts") else ()
-        return {"items":[dict(row) for row in rows]}
+        rows=db.execute(f"SELECT {_columns(db)} FROM ssh_hosts ORDER BY alias") if turns.exists(db,"ssh_hosts") else ()
+        return {"items":[_profile(row) for row in rows]}
 
 
 def save(project,lease,version,fields):
@@ -36,6 +49,9 @@ def save(project,lease,version,fields):
         project.authorize(db,lease,"manage")
         db.execute(SCHEMA)
         fields=fields|{"version":uuid4().hex}
+        options = {k: fields[k] for k in ssh_endpoint.OPTIONAL if k in fields}
+        if options and _columns(db)==PROFILE_COLUMNS:
+            db.execute("""ALTER TABLE ssh_hosts ADD COLUMN connectionOptions TEXT NOT NULL DEFAULT '{}'""")
         if version is None:
             changed=db.execute(f"""INSERT INTO ssh_hosts({PROFILE_COLUMNS})
                                    VALUES(:alias,:user,:hostName,:port,:note,:version)
@@ -45,18 +61,23 @@ def save(project,lease,version,fields):
             previous = selected(db, fields["alias"], version)
             changed=db.execute("""UPDATE ssh_hosts SET user=:user,hostName=:hostName,port=:port,note=:note,version=:version
                                   WHERE alias=:alias AND version=:previous""",fields|{"previous":version})
-            trust.forget_unused(db, previous)
         profiles.changed(changed)
+        if options or (version is not None and _columns(db)!=PROFILE_COLUMNS):
+            db.execute("UPDATE ssh_hosts SET connectionOptions=? WHERE alias=? AND version=?",
+                       (json.dumps(options),fields["alias"],fields["version"]))
+        if version is not None:
+            trust.forget_unused(db, previous, routes=_columns(db)!=PROFILE_COLUMNS)
         return fields
 
 
 def selected(db,alias,version):
     profiles.token(version)
     if turns.exists(db,"ssh_hosts"):
-        row=db.execute(f"SELECT {PROFILE_COLUMNS} FROM ssh_hosts WHERE alias=? AND version=?",(alias,version)).fetchone()
+        row=db.execute(f"SELECT {_columns(db)} FROM ssh_hosts WHERE alias=? AND version=?",(alias,version)).fetchone()
         if row:
-            profile = dict(row)
-            pin = trust.stored(db, profile)
+            profile = _profile(row)
+            ssh_endpoint.validate(profile)
+            pin = None if profile.get("proxyJump") else trust.stored(db, profile)
             if pin:
                 profile["_trustedKey"] = pin
             return profile
@@ -65,8 +86,7 @@ def selected(db,alias,version):
 
 def identity_reply(raw):
     name=raw.rstrip(b"\r\n").decode("ascii")
-    if not re.fullmatch(PATTERNS["hostName"],name):
-        raise ValueError("远端未返回有效的主机名称")
+    ssh_endpoint.check_address(name)
     return name
 
 
@@ -83,6 +103,8 @@ def identity(project,lease,alias,version,password="",lib=None):
     try:
         host=identify(row,password)
     except trust.UnknownHost as error:
+        if row.get("proxyJump"):
+            raise profiles.InvalidProfile("跳板连接需在工作台运行环境的 OpenSSH 中预先核对跳板机和目标主机指纹。未直连扫描内网地址。") from error
         if "_trustedKey" in row or lib is None:
             raise profiles.InvalidProfile("主机与已确认的指纹不匹配，连接已停止。请联系管理员核对。") from error
         program = local_ssh_transport.client(password)[0]
@@ -99,7 +121,12 @@ def export(project,lease,alias,version):
     with project.transaction() as db:
         project.authorize(db,lease,"manage")
         row=selected(db,alias,version)
-        return {"text":"Host {alias}\n    HostName {hostName}\n    User {user}\n    Port {port}\n".format_map(row)}
+        text = "Host {alias}\n    HostName {hostName}\n    User {user}\n    Port {port}\n".format_map(row)
+        if row.get("proxyJump"):
+            text += "    ProxyJump " + row["proxyJump"] + "\n"
+        if row.get("identityName"):
+            text += "    IdentityFile ~/.ssh/" + row["identityName"] + "\n    IdentitiesOnly yes\n"
+        return {"text":text}
 
 
 def remove(project,lease,alias,version):
@@ -107,5 +134,5 @@ def remove(project,lease,alias,version):
         project.authorize(db,lease,"manage")
         row = selected(db,alias,version)
         db.execute("DELETE FROM ssh_hosts WHERE alias=? AND version=?",(alias,version))
-        trust.forget_unused(db, row)
+        trust.forget_unused(db, row, routes=_columns(db)!=PROFILE_COLUMNS)
     return {"removed":True}

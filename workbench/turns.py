@@ -164,6 +164,7 @@ def configure(body, options, files=(), connector=None):
                 prompt_text,
                 project_id=str(eff_opts.get("projectId") or ""),
                 workspace_path=eff_opts.get("workspacePath"),
+                plan_mode=is_plan,
             )
         eff_prompt = "" if eff_opts.get("cacheStable") else prompt_text
         if tools := research_turn.offered(files, connector, prompt=eff_prompt, options=eff_opts):

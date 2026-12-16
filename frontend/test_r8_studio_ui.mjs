@@ -26,7 +26,7 @@ test("R8 HarnessBoard, Conversation, App, SessionMenu, Laboratory, and local_ass
   const appCode = fs.readFileSync(path.join(HERE, "ui/app.js"), "utf8");
   assert.match(appCode, /sciauto_delegate_parallel/);
   assert.match(appCode, /sciauto_paper2agent/);
-  assert.match(appCode, /sciauto_slurm_job/);
+  assert.doesNotMatch(appCode, /sciauto_slurm_job/);
   assert.match(appCode, /推理思考过程|data-thinking-block/);
 
   const convCode = fs.readFileSync(path.join(HERE, "ui/conversation.js"), "utf8");
@@ -34,7 +34,7 @@ test("R8 HarnessBoard, Conversation, App, SessionMenu, Laboratory, and local_ass
   assert.match(convCode, /Token/i);
 
   const sessionMenu = fs.readFileSync(path.join(HERE, "ui/session-menu.in.js"), "utf8");
-  assert.doesNotMatch(sessionMenu, /\["cluster",\s*"集群",\s*true\]/, "Cluster mode must be unlocked in R8 SessionMenu");
+  assert.doesNotMatch(sessionMenu, /clusterMode|集群受控调度/);
 
   const assetsPy = fs.readFileSync(path.join(HERE, "legacy_assets.py"), "utf8");
   assert.match(assetsPy, /sciauto-science-viewers\.js/);

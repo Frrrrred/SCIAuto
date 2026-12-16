@@ -16,7 +16,6 @@ class ScienceImageSelection(unittest.TestCase):
         root.mkdir()
         self.ctx = tools.ToolContext(root, "chat", "job")
         self.ctx.sandbox_only = True
-        self.ctx.allowed_slurm_job_ids = ("sample",)
         self.manifest = home / "images.json"
         self.image = "sha256:" + "a" * 64
         self.manifest.write_text(json.dumps({"images": {"science_notebook": self.image}}), "utf8")
@@ -39,7 +38,7 @@ class ScienceImageSelection(unittest.TestCase):
         self.assertEqual(command[command.index("--pull") + 1], "never")
         self.assertEqual(command[command.index("-w") + 2:], [expected, *args.get("argv", ["python3", "-I", "-B", "-"])])
         self.assertEqual(params["stdin_bytes"], args["code"].encode() if "code" in args else None)
-        self.assertEqual(params["allowed_slurm_job_ids"], self.ctx.allowed_slurm_job_ids)
+        self.assertNotIn("allowed_slurm_job_ids", params)
 
     def test_science_tools_resolve_each_invocation_with_explicit_precedence(self):
         self.run_tool("sciauto_run_python", {"code": "print(1)"}, tools.DOCKER_PY_IMAGE)

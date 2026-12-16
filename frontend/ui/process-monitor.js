@@ -18,7 +18,6 @@ const POOL_META = [
   ["jupyterKernels", "Jupyter 内核", "notebook"],
   ["terminals", "终端", "/hosts"],
   ["remoteVnc", "远程桌面", "/hosts"],
-  ["slurmJobs", "Slurm 作业", "/hosts"],
   ["mcpPools", "MCP 服务", "/settings/connectors"],
 ];
 
@@ -92,7 +91,7 @@ function TaskPools({snapshot, ...controls}) {
   const visible = groups.filter(group=>group.issue || group.rows.length);
   const idle = groups.filter(group=>!visible.includes(group));
   const render = pool=>h(TaskPool,{key:pool.key,pool,...controls});
-  return h("section", {"aria-label":"7 类后台进程池",className:"space-y-1.5"},
+  return h("section", {"aria-label":POOL_META.length+" 类后台进程池",className:"space-y-1.5"},
     h("div", {className:"flex items-center justify-between gap-2"},
       h("strong",{className:"text-muted-foreground"}, visible.length ? "后台任务" : "暂无活跃任务"),
       idle.length > 0 && h(Button,{size:"sm",variant:"ghost","aria-expanded":all,onClick:()=>setAll(!all)},

@@ -45,12 +45,12 @@ def is_safe_mode(library=None) -> bool:
 def snapshot_all_pools(library) -> dict:
     import hashlib, json
     from sciauto.contracts import get_mcp_bridge_provider
-    from . import parallel_subagents as lanes, slurm_observations, turns
+    from . import parallel_subagents as lanes, turns
 
     mcp = get_mcp_bridge_provider()
     open_session = getattr(library, "open_project_session", None)
     parse_goal = getattr(library, "parse_goal_public", None)
-    names=("turnsAndDags","subagentSwimlanes","jupyterKernels","terminals","remoteVnc","slurmJobs","mcpPools")
+    names=("turnsAndDags","subagentSwimlanes","jupyterKernels","terminals","remoteVnc","mcpPools")
     pools={k:[] for k in names}
     issues={k:[] for k in names}
     projects,owned={},{}
@@ -83,28 +83,6 @@ def snapshot_all_pools(library) -> dict:
                         owned[goal["id"]]=(pid,str(project.path),row["chat"])
                         if goal["status"] in ("ready","running","unknown","resume"):
                             item("turnsAndDags",goal["id"],goal["objective"],goal["status"],kind="dag",project=pid,chat=row["chat"],canStop=lease.role!="reader" and goal["status"] in ("ready","running"))
-                observations={}
-                if turns.exists(db,"slurm_job_routes"):
-                    for r in db.execute("SELECT chat,alias,version,job FROM slurm_job_routes WHERE actor=? AND generation=?",scope):
-                        observations[tuple(r)]=(0,"registered")
-                if turns.exists(db,"slurm_observations"):
-                    for r in db.execute("SELECT chat,observed,payload FROM slurm_observations WHERE actor=? AND generation=?",scope):
-                        info=json.loads(r[2])
-                        if info.get("jobId"):
-                            observations[(r[0],info.get("host",""),info.get("profileVersion",""),str(info["jobId"]))]=(r[1],info.get("state","unknown"))
-                if turns.exists(db,"monitored_slurm_jobs"):
-                    for r in db.execute("SELECT chat,host,version,job,observed,state FROM monitored_slurm_jobs WHERE actor=? AND generation=?",scope):
-                        observations[tuple(r[:4])]=(r[4],r[5])
-                for (chat,host,version,job),(observed,state) in observations.items():
-                    if str(state).upper() in ("COMPLETED","FAILED","CANCELLED","TIMEOUT","OUT_OF_MEMORY"):continue
-                    if not observed or str(state).lower() in ("unknown","registered","submitted"):
-                        issues["slurmJobs"].append(dict(state="unknown",reason="作业已登记，等待调度状态"))
-                    elif not 0<=time.time()-observed<=slurm_observations.DISPLAY_SECONDS:
-                        issues["slurmJobs"].append(dict(state="offline",reason="调度状态待刷新"))
-                    elif str(state).upper() in ("PENDING","RUNNING","CONFIGURING","COMPLETING","SUSPENDED","QUEUED"):
-                        item("slurmJobs",job,host,state,project=pid,chat=chat)
-                    else:
-                        issues["slurmJobs"].append(dict(state="unknown",reason="调度状态待识别"))
         except Exception as exc: problem(names[:-1],exc)
 
     def inspect(pool):

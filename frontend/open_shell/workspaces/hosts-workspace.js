@@ -1,4 +1,4 @@
-// Dedicated First-Class Hosts, Multi-Column Finder Browser, SSH/Slurm Cluster & ANSI Terminal Workstation (/hosts).
+// Hosts, file browser, SSH profiles and terminal workstation (/hosts).
 // Zero hardcoded fake host names, zero raw JSON.stringify dumps.
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { WorkspaceHeader } from "../components/tabs.js";
@@ -22,9 +22,8 @@ import { QuotaObservation } from "../../ui/quota-observation.js";
 import { DownloadPanel, useProjectDownloads } from "../components/project-downloads.js";
 import { ModalDialog } from "../components/modal-dialog.js";
 import { isScientificPreviewFile, ScientificFileViewer } from "../components/science-viewers-open.js";
-import { HostScheduler } from "./host-scheduler.js";
 import { RemoteWorkflow } from "./remote-workflow.js";
-import { SshHostForm, dropSshHost, emptyHost, putSshHost, validHost } from "./connection-fields.js";
+import { SshHostForm, dropSshHost, emptyHost, putSshHost, validHost, sshLabel, sshDraft } from "./connection-fields.js";
 
 const React = react(),
   h = React.createElement;
@@ -95,7 +94,7 @@ function FingerprintReview({offer,accept,onClose}) {
   return h("div",{className:"space-y-3 text-xs","data-ssh-host-review":"true"},
     h("p",null,"首次连接这台主机。请向管理员或通过服务器控制台核对下方指纹。"),
     h("div",{className:"rounded-xl border p-3 space-y-1.5"},
-      h("strong",null,offer.hostName+":"+offer.port),
+      h("strong",null,(offer.hostName.includes(":")?"["+offer.hostName+"]":offer.hostName)+":"+offer.port),
       h("p",{className:"text-muted-foreground"},offer.algorithm),
       h("code",{className:"block break-all font-mono",style:{userSelect:"all"}},offer.fingerprint)),
     h("p",{className:"text-muted-foreground"},"确认后，工作台会记住此地址和端口的指纹。指纹变化时会停止连接。"),
@@ -112,7 +111,7 @@ function SshPasswordAuthModal(props) {
     {
       open: true,
       title: offer ? "确认主机指纹" : `SSH 主机认证与连通测试 · ${hostItem.alias}`,
-      subtitle: `${hostItem.user}@${hostItem.hostName}:${hostItem.port || 22}`,
+      subtitle: sshLabel(hostItem)+(hostItem.proxyJump?" · 经 "+hostItem.proxyJump:""),
       maxWidth: "30rem",
       dataAttr: "data-ssh-auth-modal",
       onClose,
@@ -128,7 +127,8 @@ function SshPasswordAuthModal(props) {
           h("strong", { className: "block" }, `✓ ${hostItem.alias} 认证与连通正常`),
           h("span",{className:"font-mono text-[11px]"},"主机标识 "+result.host),
         ),
-      !result && h(
+      !result && hostItem.identityName && h("p",null,"使用工作台运行环境中的 ~/.ssh/"+hostItem.identityName+"。加密密钥需预先由 SSH Agent 解锁。"),
+      !result && !hostItem.identityName && h(
         "label",
         { className: "sciauto-field" },
         h("span", null, "登录密码仅用于当前会话。使用免密公钥时留空。"),
@@ -194,19 +194,22 @@ function retainVerified(auth,hosts) {
   return Object.fromEntries(hosts.filter(row=>auth[row.version]).map(row=>[row.version,auth[row.version]]));
 }
 
-function HostRow({sh,status,disabled,missing,verify,remove,openTerminal}) {
+function HostRow({sh,status,disabled,missing,verify,remove,openTerminal,editHost}) {
   return h("li",{className:"sciauto-topo-tile"},
     h("div",{className:"min-w-0 flex-1"},
       h("div",{className:"flex items-center gap-1.5"},
         h("span",{className:"sciauto-led "+(status?"sciauto-led-ok":"sciauto-led-idle")}),
         h("code",{className:"font-mono font-semibold text-foreground"},sh.alias),
-        h("span",{className:"truncate font-mono text-[11px] text-muted-foreground"},sh.user+"@"+sh.hostName+":"+sh.port)),
+        h("span",{className:"truncate font-mono text-[11px] text-muted-foreground"},sshLabel(sh))),
+      sh.proxyJump && h("span",{className:"block truncate text-xs text-muted-foreground"},"经 "+sh.proxyJump),
       status && h("span",{className:"block font-mono text-[10px] text-emerald-600"},status.summary)),
     h("div",{className:"flex items-center gap-1"},
       status && h(Button,{size:"sm",variant:"outline","aria-label":"打开 "+sh.alias+" 终端",disabled,
         onClick:()=>openTerminal(sh)},"终端"),
       h(Button,{size:"sm",variant:"outline","data-ssh-auth-trigger":sh.alias,disabled:disabled||missing,
         onClick:()=>verify(sh),className:"rounded-full gap-1"},h(ActivityPulseSvg,{className:"size-3"}),"认证测试"),
+      h(Button,{size:"sm",variant:"ghost","aria-label":"编辑 SSH 主机 "+sh.alias,disabled:disabled||!editHost,
+        onClick:()=>editHost?.(sh)},"编辑"),
       h("button",{type:"button","aria-label":"移除 SSH 主机 "+sh.alias,disabled,onClick:()=>remove(sh),
         className:"sciauto-icon-action sciauto-icon-action-danger"},h(TrashSvg,{className:"size-3.5"}))));
 }
@@ -240,7 +243,8 @@ function createProfileEditor(scope) {
   }
   return {scope,submit,snapshot:()=>state,
     subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn);},
-    show:edit=>{if(!state.saving)update({edit});},
+    show:edit=>{if(!state.saving)update(!edit && state.form.version && !state.receipt ? {edit,form:emptyHost,error:""} : {edit});},
+    editHost:row=>{if(!state.saving && !state.edit && !state.receipt)update({edit:true,form:sshDraft(row),error:""});},
     confirm:receipt=>{if(state.receipt===receipt)update({receipt:null,edit:false,form:emptyHost});},
     setForm:form=>{if(!state.saving)update({form,error:"",receipt:null});}};
 }
@@ -276,7 +280,7 @@ function useHostEditor({view,request,writable,busy,hostState,scope}) {
     if (!row && receipt) return view.loadHostTelemetry(true);
     return store.submit(request,state,row);
   }
-  return {disabled,edit,show:store.show,form,setForm:store.setForm,profile,verify,pending,remove,error,saving,change,receipt};
+  return {disabled,edit,show:store.show,editHost:store.editHost,form,setForm:store.setForm,profile,verify,pending,remove,error,saving,change,receipt};
 }
 
 function HostList({view,editor}) {
@@ -287,6 +291,7 @@ function HostList({view,editor}) {
   if (!sshHosts.length) return !hostError && h("p",{className:"py-3 text-center text-muted-foreground"},"尚未配置 SSH 主机。");
   return h("ul",{className:"space-y-1.5"},sshHosts.map(sh=>
     h(HostRow,{key:sh.version,sh,status:auth[sh.version],disabled,missing:view.client?.ready===false,
+      editHost:editor.edit || editor.pending || editor.receipt ? null : editor.editHost,
       verify,remove,openTerminal:view.openTerminal})));
 }
 
@@ -504,14 +509,13 @@ function HostSession({ project, session, writable = true, request, onNavigateSur
   const queue=useProjectDownloads(pid,request,downloads);
   const managing=initialSection==="ssh";
   const [terminal,setTerminal]=React.useState(null);
-  const [batch,bindBatch]=React.useState(null);
   const terminalPanel=React.useRef(null);
   React.useEffect(()=>{if (terminal) terminalPanel.current?.scrollIntoView?.({block:"nearest"});},[terminal]);
   const {columnPaths, dirMap, selectedItem, preview, closePreview, backTo, selectEntryInColumn,
     handleFinderKeyDown, refreshColumns, clearIfSelected} = useHostFinder(pid, managing ? null : request, hostState);
   const [clipboard, setClipboard] = React.useState(null); // { mode: "copy" | "cut", item }
   const [inlinePrompt, setInlinePrompt] = React.useState(null); // { op: "new-file" | "new-dir" | "rename", folderPath, item, value }
-  // Live host health, SSH & Slurm state
+  // Live host health and SSH state
   const view=useHostTelemetry(pid,request,cid,writable);
   view.openTerminal=host=>setTerminal(old=>({target:host?"ssh:"+host.alias:"__local__",id:(old?.id||0)+1}));
   const {quota,quotaFailed,sshHosts,loadHostTelemetry}=view;
@@ -869,15 +873,10 @@ function HostSession({ project, session, writable = true, request, onNavigateSur
           ),
     ),
 
-    h("div",{className:sshHosts.length?"sciauto-bento-2":"space-y-2"},
-      h(HostProfiles,{key:profileScope,scope:profileScope,view,request,writable,busy,hostState,reveal:managing}),
-      !view.hostError && sshHosts.length>0 && h("section",{className:"sciauto-rail-card space-y-2.5"},
-        h("strong",{className:"block text-foreground"},"Slurm 作业与队列"),
-        h(HostScheduler,{pid,chat:cid,request,writable,busy,hosts:sshHosts,auth:view.auth,
-          link:batch && view.auth[batch.version] && batch.chat===cid ? batch:null,unlink:()=>bindBatch(null)}))),
+    h(HostProfiles,{key:profileScope,scope:profileScope,view,request,writable,busy,hostState,reveal:managing}),
 
     writable && pid && !project.personal && !project.title?.startsWith(".personal-") &&
-      h(RemoteWorkflow,{key:profileScope,hosts:sshHosts,auth:view.auth,project,request,queue,chat:cid,bindBatch}),
+      h(RemoteWorkflow,{key:profileScope,hosts:sshHosts,auth:view.auth,project,request,queue}),
     // Reading the terminal inventory may start a local shell. SSH management alone doesn't need it.
     managing && !terminal ? h(Button,{size:"sm",variant:"outline",onClick:()=>view.openTerminal(sshHosts.find(sh=>view.auth[sh.version]))},"打开终端") : h(
       "section",

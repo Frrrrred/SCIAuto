@@ -79,7 +79,7 @@ test("R13 P1: ChatComposer removes permanent top telemetry/reviewer bar and inte
         };
       }
       const stub =
-        "export const t='ButtonStub',n='TipBody',h='Trigger',r='Content',c='Group',l='Radio',i='Markdown',EditorField='EditorField',AttachmentChips='AttachmentChips',NativeFiles='NativeFiles',AddMenu='AddMenu',HomeMenus='HomeMenus',uploadValues=()=>[],fileDrop=()=>{},useSkills=()=>[],selectedSkills=()=>[],MemberPicker='MemberPicker',SessionMenu='SessionMenu',clusterPrompt=d=>d;";
+        "export const t='ButtonStub',n='TipBody',h='Trigger',r='Content',c='Group',l='Radio',i='Markdown',EditorField='EditorField',AttachmentChips='AttachmentChips',NativeFiles='NativeFiles',AddMenu='AddMenu',HomeMenus='HomeMenus',uploadValues=()=>[],fileDrop=()=>{},useSkills=()=>[],selectedSkills=()=>[],MemberPicker='MemberPicker',SessionMenu='SessionMenu';";
       return { url: "data:text/javascript," + encodeURIComponent(stub), shortCircuit: true };
     },
   });

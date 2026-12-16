@@ -6,7 +6,7 @@
 4. >32 Notebook cells, >192KiB Notebook PNGs, >768KiB kernel frames, and extended ipywidgets models.
 5. >4MiB PDFs, .cls/.sty/.bst/.svg/.eps manuscript packages, draft PDF on undefined citations, venue-aware citation_audit,
    and >60s chunked WAV audio support.
-6. Parameterized Slurm jobs (MIXED shared nodes, custom script/GPUs/CPUs/mem/walltime, multi-job history), opt-in ~/.ssh/config,
+6. Isolated SSH configuration,
    8MiB MCP limit, dynamic MCP tools/list + tools/call, and persistent stdio MCP client pooling.
 """
 from __future__ import annotations
@@ -32,7 +32,6 @@ for _p in (str(ROOT), str(ROOT / "frontend")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import gpu_slurm
 import local_manuscript_package
 import local_mcp
 import local_mcp_agent_bridge
@@ -378,56 +377,16 @@ class R15P2PlotNotebookAndManuscriptTests(unittest.TestCase):
         )
 
 
-class R15P2ParameterizedSlurmAndDynamicMcpTests(unittest.TestCase):
-    def test_parameterized_slurm_mixed_node_custom_resources_and_ssh_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-
-            def fake_slurm(*args):
-                if args[0] == "scontrol":
-                    return "NodeName=gpu08 State=MIXED CPUAlloc=8 CfgTRES=cpu=64,mem=256G,gres/gpu=8 Gres=gpu:a100:8 Partitions=gpu AllocTRES=cpu=8,gres/gpu=2"
-                if args[0] == "sinfo":
-                    return "gpu08|gpu*|mix|up"
-                if args[0] == "squeue":
-                    return "101"
-                if args[0] == "sbatch":
-                    # Verify parameterized flags were forwarded
-                    joined = " ".join(args)
-                    assert "--cpus-per-task=8" in joined, joined
-                    assert "--mem=32G" in joined, joined
-                    assert "--gres=gpu:2" in joined, joined
-                    assert "--time=04:00:00" in joined, joined
-                    return "8801"
-                return ""
-
-            with patch.object(gpu_slurm, "command", side_effect=fake_slurm):
-                rec = gpu_slurm.submit(
-                    root,
-                    {
-                        "node": "gpu08",
-                        "partition": "gpu",
-                        "allowMixed": True,
-                        "allowMultiple": True,
-                        "gpus": 2,
-                        "cpus": 8,
-                        "mem": "32G",
-                        "walltime": "04:00:00",
-                        "script": "#!/bin/bash\nset -eu\npython3 train_ddp.py --epochs 50\n",
-                        "sessionScope": "sess_1",
-                    },
-                )
-                self.assertEqual(rec["jobId"], "8801")
-                self.assertEqual(rec["idleCheck"]["state"], "MIXED")
-                self.assertEqual(rec["resources"], {"gpus": 2, "cpus": 8, "mem": "32G", "walltime": "04:00:00"})
-
-        # Opt-in ~/.ssh/config support in local_ssh_transport.arguments
+class R15P2SshAndDynamicMcpTests(unittest.TestCase):
+    def test_ssh_config_is_not_enabled_by_a_legacy_flag(self):
+        # Even a stale profile flag must not expose the personal SSH configuration.
         with patch("pathlib.Path.is_file", return_value=True):
             argv_default, _ = local_ssh_transport.arguments({"hostName": "cluster.edu", "port": 22, "user": "alice"}, "")
             self.assertIn("none", argv_default)
             argv_cfg, _ = local_ssh_transport.arguments(
                 {"hostName": "cluster.edu", "port": 22, "user": "alice", "useSshConfig": True}, ""
             )
-            self.assertNotIn("none", argv_cfg)
+            self.assertEqual(argv_cfg[argv_cfg.index("-F")+1], "none")
 
     def test_dynamic_mcp_tools_list_and_arbitrary_tool_call(self):
         self.assertGreaterEqual(local_mcp.LIMIT, 8 * 1024 * 1024)

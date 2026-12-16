@@ -9,8 +9,9 @@ def directory(source):
   const r={id:"local"},o=null,s=true,a=false;
   const c={...state,data:state.data?.items,isFetching:state.isPending,refetch:refresh};
   const t=[r],i=()=>{};
-  const Tt=row=>row.user+"@"+row.hostName+(row.port===22?"":":"+row.port);
-  const gJ=()=>"登记此 Windows 用户的 SSH 服务器。",DJ=()=>"搜索服务器",jt=()=>"新建服务器",
+  const Tt=row=>row.user+"@"+(row.hostName.includes(":")?"["+row.hostName+"]":row.hostName)
+    +(row.port===22?"":":"+row.port)+(row.proxyJump?" · 经 "+row.proxyJump:"");
+  const gJ=()=>"登记工作台可访问的 SSH 服务器。",DJ=()=>"搜索服务器",jt=()=>"新建服务器",
     RJ=({query})=>"没有匹配“"+query+"”的服务器",G=()=>"暂无服务器",zt=At=hT=()=>"",Vt=String;
   let """.replace("zt=At=hT=()=>\"\"","zt=()=>\"\",At=zt,hT=zt"))
     page=page.replace(between(page,"          (0, Q.jsx)(LZ, {","        ],\n      }),\n      r"),"")
@@ -33,6 +34,7 @@ def form(source):
   const i={isPending:pending,reset:()=>{setProblem("");setConfig("");},mutate:(value,{onSuccess})=>{
     const {mode,privateKey,...updates}=value, merged={...n,...updates};
     const fields=Object.fromEntries(["alias","user","hostName","port","note"].map(key=>[key,merged[key]]));
+    for(const key of ["proxyJump","identityName"]) if(n?.[key]) fields[key]=n[key];
     write("put-ssh",{version:n?.version??null,fields},onSuccess);
   }};
   const a={isPending:pending,reset:()=>{},mutate:(alias,{onSuccess})=>write("drop-ssh",{alias,version:n.version},onSuccess)};

@@ -65,7 +65,7 @@ async function profileDesk(t,readHosts=items=>({items})) {
     if (op==="ssh-hosts") return readHosts(rows);
     if (op!=="put-ssh") return {};
     const job=Promise.withResolvers();
-    writes.push({...job,fields:args.fields});
+    writes.push({...job,fields:args.fields,version:args.version});
     const receipt=await job.promise;
     if(receipt?.version) rows=[receipt];
     return receipt;
@@ -95,6 +95,24 @@ async function profileDesk(t,readHosts=items=>({items})) {
   await render();await fill("node1");
   return {...ui,alias,form,render,fill,finish,click,writes,calls,hostState};
 }
+
+test("editing a host retains its alias and version when a cloud command is pasted",async t=>{
+  const ui=await profileDesk(t);
+  ui.form().fire("submit");await settle();await ui.finish();
+  ui.find("aria-label","编辑 SSH 主机 node1").fire("click");await settle();
+  assert.equal(ui.alias().value,"node1");
+  assert.ok(ui.alias().disabled);
+  ui.find("aria-label","粘贴 SSH 连接信息").value="Host external\nHostName 2001:db8::7\nUser test\nProxyJump relay\nPort 2626";
+  await ui.click("填入表单");
+  ui.form().fire("submit");await settle();
+  assert.equal(ui.writes[1].version,"v0");
+  assert.deepEqual(ui.writes[1].fields,{alias:"node1",hostName:"2001:db8::7",port:2626,user:"test",note:"",proxyJump:"relay"});
+  await ui.finish(1);
+  assert.ok(!ui.alias());
+  assert.match(ui.box.textContent,/经 relay/);
+  assert.equal(ui.calls.includes("drop-ssh"),false);
+  assert.equal(ui.calls.includes("ssh-identity"),false);
+});
 
 test("a saved host stays unconfirmed until a fresh list matches both its alias and version",async t=>{
   let next;

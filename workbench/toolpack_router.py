@@ -6,8 +6,19 @@ import re
 from threading import RLock
 
 from sciauto import contracts as _contracts, fs_atomic as _fs_atomic
+from .tools_pkg.registry import RUN_R
 
 OPTIONAL_PACKS = (
+    {
+        "id": "r_analysis",
+        "summary": "R 统计分析与 ggplot2 绘图",
+        "modules": (),
+        "native": (RUN_R,),
+        "extensions": (".r", ".rmd"),
+        "keywords": ("rscript", "renv", "ggplot", "bioconductor", "tidyverse", "dplyr", RUN_R),
+        # ASCII boundaries accept 用R做回归 and analysis.Rmd without matching "review".
+        "pattern": re.compile(r"(?<![a-z0-9_\\])r(?:md)?(?![a-z0-9_²&]|\s*[=<>≈^])"),
+    },
     {
         "id": "parallel_agents",
         "summary": "并行委派多名子智能体独立分析",
@@ -49,12 +60,12 @@ OPTIONAL_PACKS = (
         "intents": ("代码质量", "变异测试"),
     },
     {
-        "id": "cluster_browser",
-        "summary": "Slurm 集群/远程 GPU/浏览器",
+        "id": "browser",
+        "summary": "公开学术网页浏览",
         "modules": ("workbench.cluster_and_browser_tools",),
-        "extensions": (".slurm", ".sbatch"),
-        "keywords": ("slurm", "sbatch", "sinfo", "squeue", "集群", "远程gpu", "浏览器", "网页", "browser"),
-        "intents": ("远程 gpu", "提交作业", "算力节点"),
+        "extensions": (),
+        "keywords": ("浏览器", "网页", "browser"),
+        "intents": ("浏览网站", "阅读网站"),
     },
     {
         "id": "dag_orchestrator",
@@ -108,6 +119,7 @@ OPTIONAL_PACKS = (
     },
 )
 
+NATIVE_PACK_IDS = {name: p["id"] for p in OPTIONAL_PACKS for name in p.get("native", ())}
 ACTIVATE_TOOL_NAME = "sciauto_activate_toolpack"
 ACTIVATE_TOOL_LABEL = "按需动态装载专业科研工具包"
 ACTIVATE_TOOL_SCHEMA = {
@@ -420,23 +432,34 @@ def _pack_terms(pack) -> tuple[str, ...]:
     return tuple(str(t).casefold() for t in (*pack.get("keywords", ()), *pack.get("intents", ())))
 
 
-def match_intent_packs(prompt: str) -> list[str]:
+def _matches_intent(pack, low) -> bool:
+    pattern = pack.get("pattern")
+    return bool(pattern and pattern.search(low)) or any(term and term in low for term in _pack_terms(pack))
+
+
+def match_intent_packs(prompt: str, *, plan_mode: bool = False) -> list[str]:
     """Return pack ids whose keywords or everyday intent phrases occur in the prompt."""
     low = str(prompt or "").casefold()
     if not low.strip():
         return []
-    return [p["id"] for p in OPTIONAL_PACKS if any(term and term in low for term in _pack_terms(p))]
+    blocked = set()
+    if plan_mode:
+        from . import models
+        blocked = {pid for name, pid in NATIVE_PACK_IDS.items() if not models.is_plan_mode_safe_tool(name)}
+    return [p["id"] for p in OPTIONAL_PACKS if p["id"] not in blocked and _matches_intent(p, low)]
 
 
-def mount_intent_packs(chat_id: str, prompt: str, *, project_id: str = "", workspace_path: str | Path | None = None) -> list[str]:
+def mount_intent_packs(chat_id: str, prompt: str, *, project_id: str = "", workspace_path: str | Path | None = None,
+                       plan_mode: bool = False) -> list[str]:
     """Add-only sticky mounting for cache-stable live turns.
 
     The tool list changes only on the first turn that needs a new capability; afterwards the pack stays
     in the sticky set, so `body["tools"]` remains byte-stable across turns.
     """
-    if not str(chat_id or "").strip():
+    from . import process_monitor
+    if not str(chat_id or "").strip() or process_monitor.project_safe_mode(workspace_path):
         return []
-    wanted = match_intent_packs(prompt)
+    wanted = match_intent_packs(prompt, plan_mode=plan_mode)
     if not wanted:
         return []
     state = get_session_pack_state(chat_id, project_id=project_id, workspace_path=workspace_path)
@@ -478,7 +501,7 @@ def _selection(prompt, files, opts):
     cache_stable = bool(opts.get("cacheStable", False))
     low_prompt = "" if cache_stable else str(prompt or "").casefold()
     for pack in OPTIONAL_PACKS:
-        if exts.intersection(pack["extensions"]) or (low_prompt and any(term in low_prompt for term in _pack_terms(pack))):
+        if exts.intersection(pack["extensions"]) or (low_prompt and _matches_intent(pack, low_prompt)):
             selected.add(pack["id"])
     return [p["id"] for p in OPTIONAL_PACKS if p["id"] in selected], False, low_prompt, exts
 
@@ -490,11 +513,8 @@ def offered_tools(*, prompt="", files=(), options=None, connector=None, extra_sc
 
 
 def _deferred_core(mount_all, low_p, exts, opts_dict):
-    deferred_core = {name for pack in OPTIONAL_PACKS for name in pack.get("native", ())}
+    deferred_core = set(NATIVE_PACK_IDS)
     if not mount_all:
-        # Keep `sciauto_dag_workflow` always mounted in the 20-tool core; defer `sciauto_run_r` unless R files/keywords are present!
-        if ".r" not in exts and ".rmd" not in exts and not any(k in low_p for k in ("r语言", "rscript", "renv", "ggplot", "bioconductor")):
-            deferred_core.add("sciauto_run_r")
         if not exts and not any(k in low_p for k in ("chunk", "attachment", "附件", "日志分块")):
             deferred_core.add("sciauto_search_attachment_chunks")
         if not opts_dict.get("contract") and not any(k in low_p for k in ("harness", "驾驭", "契约", "人审门")):
@@ -524,7 +544,7 @@ def _pack_schemas(modules, active_ids):
             continue
         if native := pack.get("native"):
             from . import agent_tools
-            yield from (s for s in agent_tools.SCHEMAS if s["name"] in native)
+            yield from (spec.schema for spec in agent_tools.native_pack_specs(native))
         for mod_name in pack["modules"]:
             yield from getattr(modules.get(mod_name), "SCHEMAS", ())
 

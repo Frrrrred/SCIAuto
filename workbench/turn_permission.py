@@ -4,7 +4,7 @@ from pathlib import Path
 from time import sleep
 from .event_log import host_db_tx_scope
 from . import tool_permissions as permits
-from . import tool_events, slurm_observations
+from . import tool_events
 
 
 class DiagnosticRequest(dict):
@@ -25,15 +25,13 @@ def _optional_diagnostic(call):
     return host
 
 
-def _trusted_host_consent(task) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
-    """Read human consent and registered Slurm job IDs ONLY from host-controlled task attributes."""
+def _trusted_host_consent(task) -> tuple[str, tuple[str, ...]]:
+    """Read human consent and named targets ONLY from host-controlled task attributes."""
     src = getattr(task, "host_consent_source", None)
     targets = getattr(task, "host_named_targets", None)
-    slurm_ids = getattr(task, "allowed_slurm_job_ids", None)
     clean_src = str(src or "none") if isinstance(src, str) else "none"
     clean_targets = tuple(str(x) for x in targets) if isinstance(targets, (list, tuple, set, frozenset)) else ()
-    clean_slurm = tuple(str(x) for x in slurm_ids) if isinstance(slurm_ids, (list, tuple, set, frozenset)) else ()
-    return clean_src, clean_targets, clean_slurm
+    return clean_src, clean_targets
 
 
 def once(jobs, task, call):
@@ -42,20 +40,17 @@ def once(jobs, task, call):
     jobs.live.check()
     raw_path = getattr(jobs.project, "path", None)
     proj_root = raw_path if isinstance(raw_path, (str, Path)) else None
-    consent_src, named_targets, slurm_ids = _trusted_host_consent(task)
+    consent_src, named_targets = _trusted_host_consent(task)
 
     with jobs.project.transaction(write=False) as db:
         jobs._check(db, task)
         run_ids = permits.session_run_ids(db,task.chat,task.lease,task.id)
         pref = permits.policy(db, who, call["name"])
 
-    route=slurm_observations.cancel_route(proj_root,task.chat,task.lease,call["name"],call.get("input"))
-    if route:
-        slurm_ids=(route["job"],)
     cascade = permits.evaluate_permission_cascade(
         workspace_path=proj_root, tool_name=call["name"], args=call.get("input"),
         active_run_ids=run_ids, static_mode=pref["mode"], consent_source=consent_src,
-        named_targets=named_targets, allowed_slurm_job_ids=slurm_ids,
+        named_targets=named_targets,
     )
 
     deny_reason = None
@@ -101,7 +96,6 @@ def once(jobs, task, call):
             static_mode=pref["mode"],
             consent_source=consent_src,
             named_targets=named_targets,
-            allowed_slurm_job_ids=slurm_ids,
         )
         mem_scope_2 = host_db_tx_scope(":memory:") if db_target is None else nullcontext()
         with mem_scope_2, jobs.project.transaction(write=True) as db:

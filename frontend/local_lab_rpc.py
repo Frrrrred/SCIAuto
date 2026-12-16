@@ -143,25 +143,11 @@ def _connector_action(lib, key, op, args):
         return {"ok":not result.get("isError",False),"tool":tool,"result":result}
 
 
-def _slurm_action(lib, key, args):
-    target = lib._home_target_key(key)
-    chat = args.get("chat", "")
-    op = args.get("slurmOp", "preflight")
-    result = lib.slurm_action(args.get("alias",""),args.get("version",""),target,chat,op,
-                              args.get("node",""),args.get("partition",""),args.get("job",""),
-                              args.get("password",""),extra=args.get("extra"))
-    if op != "queue":
-        lib._publish_event("subagents", project=target, chat=chat)
-    return result
-
-
 def handle_r15_resource(lib, key, op, args) -> dict:
     if op == "r15-bootstrap":
         return bootstrap_payload(lib, key)
     if op in ("r15-mcp-tools", "r15-mcp-call"):
         return _connector_action(lib, key, op, args)
-    if op == "r15-slurm-action":
-        return _slurm_action(lib, key, args)
     raise ValueError(f"未知的 R15 资源操作: {op}")
 
 

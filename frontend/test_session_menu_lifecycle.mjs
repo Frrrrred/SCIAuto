@@ -48,9 +48,10 @@ async function restored(t, request, settings={}) {
 
 test("a failed mode change preserves the current execution flags and exposes the backend error",async t=>{
   const ui=await restored(t,async op=>{if(op==="options")throw Error("connection lost");return {};});
-  ui.choice("cluster").fire("click");await tick();
+  assert.equal(ui.choice("cluster"),undefined);
+  ui.choice("delegate").fire("click");await tick();
   assert.equal(ui.chat.notice,"connection lost");
-  assert.equal(Boolean(ui.chat.clusterMode),false);
+  assert.equal(Boolean(ui.chat.delegateMode),false);
 });
 
 test("a second mode click or a late save cannot set flags after changing session",async t=>{
@@ -58,11 +59,11 @@ test("a second mode click or a late save cannot set flags after changing session
   let count=0;
   const ui=await restored(t,async op=>{if(op!=="options")return {};count++;return wait.promise;});
   ui.choice("delegate").fire("click");
-  ui.choice("cluster").fire("click");
+  ui.choice("quick").fire("click");
   await ui.draw({...ui.chat,scope:{project:"p",chat:"two"}});
   wait.resolve({options:{mode:"research",effort:"high"}});await tick();
   assert.equal(count,1);
-  assert.equal(Boolean(ui.chat.clusterMode||ui.chat.delegateMode),false);
+  assert.equal(Boolean(ui.chat.delegateMode),false);
 });
 
 test("restored template handles missing connector metadata and limits reviewer choices",async t=>{
@@ -76,7 +77,7 @@ test("restored template handles missing connector metadata and limits reviewer c
 test("restored mode changes wait for the saved wire mode, leaving other settings intact",async t=>{
   const ui=await restored(t,async(op,args)=>op==="options"?{options:args.options}:{});
   ui.choice("delegate").fire("click");await tick();
-  assert.equal(ui.chat.delegateMode,true);assert.equal(ui.chat.clusterMode,false);
+  assert.equal(ui.chat.delegateMode,true);
   await ui.draw();
   ui.choice("plan").fire("click");await tick();
   assert.deepEqual(ui.chat.session.options,{mode:"plan",effort:"high"});
@@ -547,16 +548,15 @@ test("home mode and permission choices preserve synchronous setters, typography,
   const ui=await restored(t,async()=>({}),{permissionControl});
   const home={...ui.chat,configure:options=>changes.push(options),
     setDelegateMode:flag=>changes.push(["delegate",flag]),
-    setClusterMode:flag=>changes.push(["cluster",flag]),
     setReviewerMode:mode=>changes.push(["reviewer",mode])};
   await ui.draw(home);
-  ui.choice("cluster").fire("click");await tick();
+  ui.choice("delegate").fire("click");await tick();
   ui.choice("auto_edit").fire("click");
   ui.choice("b").fire("click");
   ui.choice("serif").fire("click");await tick();
   assert.match(ui.box.textContent,/学术衬线/);
   ui.choice("low").fire("click");
-  assert.deepEqual(changes,[{mode:"research",effort:"high"},["delegate",false],["cluster",true],
+  assert.deepEqual(changes,[{mode:"research",effort:"high"},["delegate",true],
     "auto_edit",["reviewer","b"],{mode:"research",effort:"low"}]);
 });
 
@@ -582,8 +582,8 @@ test("explicit reviewer survives only while present in the model directory",()=>
 
 test("an absent saved option never enables a local mode or leaks a JavaScript exception",async t=>{
   const ui=await restored(t,async op=>op==="options"?{options:null}:{});
-  ui.choice("cluster").fire("click");await tick();
-  assert.equal(Boolean(ui.chat.clusterMode),false);
+  ui.choice("delegate").fire("click");await tick();
+  assert.equal(Boolean(ui.chat.delegateMode),false);
   assert.doesNotMatch(ui.chat.notice,/null|undefined|TypeError/);
 });
 test("queued and empty prompts do not touch the workbench store",async()=>{

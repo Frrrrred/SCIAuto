@@ -262,14 +262,13 @@ SAFE_PROJECT_DEFAULT_TOOLS = CONTAINER_ONLY_SUBPROCESS_TOOLS | frozenset({
 
 _REDIR_OP_RE = re.compile(r"(?:<<-|<<<|<<|<>|<&|>&|>>|>\|?|<)")
 _REDIR_PREFIX_RE = re.compile(r"^\d*(?:&>>|&>|<<-|<<<|<<|<>|<&|>&|>>|>\|?|<)")
-_SCANCEL_JOBID_RE = re.compile(r"^\d+(?:_\d+)?$")
 _POSIX_SHELL_STEMS = frozenset({"sh", "bash"})
 _CMD_STEMS = frozenset({"cmd"})
 _PS_STEMS = frozenset({"powershell", "pwsh"})
 _PYTHON_STEMS = frozenset({"python", "python3"})
 _BENIGN_LITERAL_STEMS = frozenset({
     "echo", "cat", "head", "tail", "wc", "ls", "pwd", "true", "false", "mkdir", "touch", "stat",
-    "uname", "whoami", "date", "grep", "diff", "rm", "scancel", "squeue", "sinfo", "sacct", "nvidia-smi", "sciauto-csv",
+    "uname", "whoami", "date", "grep", "diff", "rm", "nvidia-smi", "sciauto-csv",
 })
 _ALLOWED_GIT_GLOBAL_FLAGS = frozenset({"--no-pager", "-p", "--paginate", "--no-optional-locks"})
 _ALLOWED_GIT_READONLY_SUBCMDS = frozenset({"status", "log", "diff", "show", "branch", "rev-parse", "ls-files", "describe"})

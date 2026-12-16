@@ -80,6 +80,24 @@ class HostTrust(TestCase):
         with self.assertRaises(Busy):
             self.lib.ssh_confirm_host("lab", self.version, FP)
 
+    def test_gateway_profiles_do_not_keep_direct_trust_alive(self):
+        self.challenge()
+        self.lib.ssh_confirm_host("lab", self.version, FP)
+        direct = self.lib.put_ssh(None, self.fields | {"alias": "another"})
+        via = self.lib.put_ssh(self.version, self.fields | {"proxyJump":"example.invalid"})
+        self.assertNotIn("_trustedKey", self.selected(self.lib, via))
+        self.assertIn("_trustedKey", self.selected(self.lib, direct))
+        self.lib.drop_ssh("another", direct["version"])
+        restored = self.lib.put_ssh(via["version"], self.fields)
+        self.assertNotIn("_trustedKey", self.selected(self.lib, restored))
+
+    def test_changing_the_only_direct_profile_to_a_gateway_drops_old_pin(self):
+        self.challenge()
+        self.lib.ssh_confirm_host("lab",self.version,FP)
+        self.lib.put_ssh(self.version, self.fields | {"proxyJump":"example.invalid"})
+        direct = self.lib.put_ssh(None, self.fields | {"alias":"direct"})
+        self.assertNotIn("_trustedKey", self.selected(self.lib,direct))
+
     def test_offers_are_bounded_and_cannot_move_to_another_endpoint(self):
         pending = {}
         with patch.object(trust, "monotonic", return_value=10):

@@ -11,6 +11,14 @@ import remote_project_runtime as peer
 
 
 class ProjectTransport(TestCase):
+    def test_routes_have_separate_bindings_and_preserve_direct_keys(self):
+        endpoint = dict(user="lab", hostName="Workstation", port=22)
+        direct = '["lab","workstation",22]'
+        self.assertEqual(bridge.endpoint_key(endpoint), direct)
+        self.assertEqual(bridge.endpoint_key(dict(endpoint,proxyJump="")), direct)
+        keys = {bridge.endpoint_key(dict(endpoint, proxyJump=via)) for via in ("","gateway-a","gateway-b")}
+        self.assertEqual(len(keys), 3)
+
     def test_runner_transport_waits_for_the_bounded_command(self):
         req=dict(op="run-command",intent="a"*32,command=["python3","./analysis.py"],timeoutSec=120)
         with patch.object(transport,"exchange",return_value=b'{"ok":{"intent":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","exitCode":0}}') as send:
@@ -39,6 +47,31 @@ class RemoteBridge(TestCase):
 
     def action(self,op):
         return self.lib.ssh_project("sample",self.profile["version"],self.src["id"],op,"")
+
+    def test_malformed_requests_are_rejected_before_transfer(self):
+        self.action("migrate")
+        self.seen.clear()
+        for op,target in (
+            ("run-command", {"command":["fixture"], "resumeJob":"100"}),
+            ("run-command", {"command":["fixture"], "batchAttempt":"a"*32}),
+            ("download-artifact", {"artifact":"result.json","path":"other.json"}),
+            ("read", {"snapshot":"a"*32}), ("storage-info", {}), ([], None),
+        ):
+            with self.subTest(op=op,target=target), self.assertRaises(ValueError):
+                self.lib.ssh_project("sample",self.profile["version"],self.src["id"],op,"",target)
+        self.assertEqual(self.seen,[])
+
+    def test_removed_routes_stop_locally_before_transport(self):
+        self.action("migrate")
+        self.seen.clear()
+        with patch.object(transport, "project_request", side_effect=AssertionError("transport")):
+            for op in ("gpu-submit", "gpu-read", "reader-gpu-read", "gpu-status", "gpu-cancel", "gpu-preflight"):
+                with self.subTest(op=op), self.assertRaisesRegex(ValueError,"未知"):
+                    self.action(op)
+            with self.assertRaisesRegex(ValueError, "未知"):
+                self.lib.lab_resources(self.src["id"],"r15-slurm-action",{})
+        self.assertFalse(hasattr(self.lib, "submit_gpu"))
+        self.assertFalse(hasattr(self.lib, "slurm_action"))
 
     def test_blind_lock_blocks_both_migrations_before_publication(self):
         from workbench.provenance import ProvenanceLedger
@@ -73,44 +106,20 @@ class RemoteBridge(TestCase):
         self.action("reader-read")
         self.assertNotEqual(old,self.seen[-1]["credential"])
 
-    def test_gpu_download_is_an_independent_scoped_artifact(self):
+    def test_archive_download_uses_artifact_permissions_and_preserves_existing_output(self):
         import base64
-        import json
-        copy=self.action("migrate")
-        cpu=self.action("run")
-        root=Path(copy["directory"])
-        with self.assertRaises(FileNotFoundError):self.action("gpu-read")
-        artifact=root/"gpu-result.json"
-        artifact.write_bytes((root/"result.json").read_bytes())
-        with self.assertRaises(ValueError):self.action("gpu-read")
-        import gpu_worker
-        worker=Path(gpu_worker.__file__).read_bytes();kernel=hashlib.sha256(gpu_worker.KERNEL).hexdigest()
-        job=root/".sciauto-gpu";job.mkdir();(job/"worker.py").write_bytes(worker)
-        registration={"jobId":"321","idleCheck":{"node":"node03"},"workerSha256":hashlib.sha256(worker).hexdigest(),"kernelSha256":kernel}
-        (job/"submission.json").write_text(json.dumps(registration))
-        fixture={**cpu["result"],"host":"node03","task":"gpu-integer-count-summary-v1",
-                 "execution":{"device":"fixture-device","backend":"CUDA Driver","slurmJobId":"321","node":"node03","kernelSha256":kernel,
-                              "visibleDeviceCount":1,"pciBusId":"0000:21:00.0","driverVersion":12010}}
-        raw=json.dumps(fixture).encode()
-        artifact.write_bytes(raw)
-        self.assertEqual(base64.b64decode(self.action("gpu-read")["data"]),raw)
+        root = Path(self.action("migrate")["directory"])
+        (root/".sciauto-gpu").mkdir()
+        output = root/"gpu-result.json"
+        output.write_bytes(b'{"legacy": "result"}')
+        def fetch(op):
+            return self.lib.ssh_project("sample",self.profile["version"],self.src["id"],op,"",{"path":output.name})
+        self.assertEqual(base64.b64decode(fetch("download-artifact")["data"]),output.read_bytes())
         self.action("grant")
-        download=self.action("reader-gpu-read")
-        credential=self.seen[-1]["credential"]
-        self.assertEqual(download["name"],"gpu-result.json")
-        self.assertEqual(download["sha256"],hashlib.sha256(raw).hexdigest())
+        self.assertEqual(fetch("reader-download-artifact")["sha256"],hashlib.sha256(output.read_bytes()).hexdigest())
         self.action("revoke")
-        with self.assertRaises(peer.GrantDenied):self.action("reader-gpu-read")
-        self.assertEqual(credential,self.seen[-1]["credential"])
-        self.assertEqual(self.action("read")["sha256"],cpu["sha256"])
-        for field,value in (("source","other"),("inputSha256","0"*64),("statistics",{}),("execution",{})):
-            artifact.write_text(json.dumps(dict(fixture,**{field:value})))
-            with self.subTest(field=field),self.assertRaises(ValueError):self.action("gpu-read")
-        for key,bad in (("backend","CPU"),("slurmJobId","444"),("node","node06"),("kernelSha256","0"*64)):
-            artifact.write_text(json.dumps(dict(fixture,execution=dict(fixture["execution"],**{key:bad}))))
-            with self.subTest(key=key),self.assertRaises(ValueError):self.action("gpu-read")
-        artifact.write_bytes(b" "*65537)
-        with self.assertRaises(ValueError):self.action("gpu-read")
+        with self.assertRaises(peer.GrantDenied):
+            fetch("reader-download-artifact")
 
     def test_repeated_sync_keeps_older_results_and_scopes_history(self):
         def call(op,snapshot=None,**target):
@@ -161,21 +170,6 @@ class RemoteBridge(TestCase):
         with self.assertRaises(transport.InvalidProfile):check({"ok":{"intent":"wrong"}})
         self.assertEqual(check({"ok":{"intent":request["intent"]}}),{"intent":request["intent"]})
         with self.assertRaises(transport.InvalidProfile):transport.project_reply(request,b"bad json")
-
-    def test_gpu_submission_through_library_requires_owner_and_reuses_job(self):
-        import gpu_slurm
-        self.action("migrate")
-        def route(row,password,args):
-            self.assertEqual(args["op"],"gpu-submit")
-            req=dict(args,worker="# local fixture\n",kernelSha256="a"*64)
-            return dict(peer.dispatch(self.remote,req),intent=req["intent"])
-        with patch.object(transport,"project_request",side_effect=route),patch.object(gpu_slurm,"idle",return_value={"node":"node03","partition":"3080"}) as idle,patch.object(gpu_slurm,"command",return_value="89") as schedule:
-            def submit():return self.lib.submit_gpu("sample",self.profile["version"],self.src["id"],"node03","3080","")
-            self.assertEqual(submit()["jobId"],"89")
-            self.assertEqual(submit()["jobId"],"89")
-            idle.assert_called_once()
-            schedule.assert_called_once()
-        with self.assertRaises(ValueError):self.action("gpu-submit")
 
     def test_revoke_finishes_while_workstation_command_is_running(self):
         from concurrent.futures import ThreadPoolExecutor

@@ -10,7 +10,6 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
-import gpu_slurm as gpu
 import remote_batch as batch
 
 PY = """from __future__ import annotations
@@ -120,47 +119,25 @@ class RemoteBatch(TestCase):
         self.assertFalse(status["available"])
         self.assertIn("断点", status["reason"])
 
-    def test_portable_slurm_payload_can_resume_after_verified_preemption(self):
-        # Run only the generated Python payload on this machine. All scheduler
-        # responses are synthetic and no shell or remote transport is started.
-        params = batch.attach(dict(self.request, node="node03", partition="cpu", sessionScope="authorized",
-                                   gpus=0, op="gpu-submit"))
-        proof = dict(node="node03", partition="cpu", state="IDLE", queueEmpty=True)
-        jobs = []
-        def scheduler(tool, *argv):
-            if tool == "sbatch":
-                jobs.append(Path(argv[-1]))
-                return str(10 + len(jobs))
-            if tool == "scontrol":
-                raise ValueError("job already retired from controller")
-            if tool == "sacct":
-                return f"11|PREEMPTED|0:0|node03|5|cpu=1|{first['jobName']}|fixture|cpu|{self.root}"
-            raise AssertionError(tool)
-
-        def execute_saved():
-            text = jobs[-1].read_text("utf8")
-            body = text.split("<<'SCIAUTO_REMOTE_BATCH'\n", 1)[1].rsplit("\nSCIAUTO_REMOTE_BATCH", 1)[0]
-            return subprocess.run([sys.executable, "-I", "-B", "-"], input=body.encode("utf8"),
-                                  capture_output=True, cwd=self.root, timeout=20)
-
-        with patch.object(gpu, "idle", return_value=proof), patch.object(gpu.getpass, "getuser", return_value="fixture"), \
-                patch.object(gpu, "command", side_effect=scheduler):
-            first = gpu.submit(self.root, params)
-            self.assertEqual(execute_saved().returncode, 75)
-            self.assertTrue(gpu.status(self.root)["schedulerVerified"])
-            resume = dict(params, resumeJob="11", batchAttempt="b"*32)
-            self.assertEqual(gpu.submit(self.root, resume)["jobId"], "12")
-            self.assertTrue(gpu.submit(self.root, resume, mark_replay=True)["replayed"])
-            self.assertEqual(len(jobs), 2)
-            second = execute_saved()
-            self.assertEqual(second.returncode, 0, second.stderr)
-            self.assertNotIn(b"step 2", second.stdout)
-            self.assertIn(b"result 15", second.stdout)
+    def test_old_execution_modes_are_visible_but_never_resumed(self):
+        self.call()
+        area = batch._folder(self.root, self.script)
+        receipt = batch._record(area)
+        for mode in ("slurm", "future"):
+            with self.subTest(mode=mode):
+                batch._save(area, dict(receipt, mode=mode))
+                status = batch.progress(self.root, self.script)
+                self.assertEqual(status["completed"], 2)
+                self.assertFalse(status["available"])
+                self.assertEqual(status["mode"], "archive")
+                with patch.object(batch.subprocess, "run") as launch, self.assertRaisesRegex(ValueError, "仅供查阅"):
+                    self.call("b")
+                launch.assert_not_called()
 
     def test_python_resume(self):
         self.check_resume()
 
-    @skipUnless(sys.platform.startswith("linux"),"Slurm worker with an empty PATH")
+    @skipUnless(sys.platform.startswith("linux"),"SSH session with an empty PATH")
     def test_allocated_python_with_no_executable_name(self):
         with patch.object(sys,"executable",""), patch.dict(os.environ,{"PATH":""}):
             self.check_resume()
@@ -204,15 +181,11 @@ class RemoteBatch(TestCase):
             with self.assertRaises(ValueError):
                 self.call("b")
 
-    def test_workstation_and_slurm_cannot_consume_each_others_slots(self):
-        self.call()
-        self.assertEqual(batch.progress(self.root, self.script)["mode"], "workstation")
-        slurm = batch.attach(dict(self.request, op="gpu-submit", sessionScope="authorized", batchAttempt="b"*32))
-        with self.assertRaises(ValueError):
-            batch.slurm_script(self.root, slurm, None)
-        with self.assertRaises(ValueError):
-            batch.slurm_script(self.root, slurm, "a"*32)
-        self.assertEqual(self.call("c")["exitCode"], 0)
+    def test_stale_batch_and_mixed_requests_cannot_start_workstation_tasks(self):
+        for invalid in (dict(op="gpu-submit"), dict(resumeJob="12"), dict(sessionScope="old"), dict(script="echo x")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.call(**invalid)
+        self.assertIsNone(batch.progress(self.root, self.script)["attempt"])
 
     def test_portable_peer_works_without_installing_workbench(self):
         payload = batch.attach(dict(self.request, command=self.cmd))
@@ -225,49 +198,3 @@ class RemoteBatch(TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(proc.stdout)["checkpoint"]["completed"], 2)
         self.assertEqual(self.call("b")["exitCode"], 0)
-
-    @skipUnless(os.name == "posix", "uses the POSIX sbatch interpreter")
-    def test_slurm_queued_first_run_is_pinned_to_the_preflighted_files(self):
-        req = batch.attach(dict(self.request, op="gpu-submit", sessionScope="authorized"))
-        script = batch.slurm_script(self.root, req, None)
-        self.seed(self.script, PY + "\nprint('changed')\n")
-        result = subprocess.run(["sh"], input=script, text=True, cwd=self.root, capture_output=True)
-        self.assertNotIn("step 1", result.stdout)
-        self.assertFalse(list(self.root.rglob("state.bin")))
-
-    @skipUnless(os.name == "posix", "uses the POSIX sbatch interpreter")
-    def test_generated_slurm_script_resumes_only_terminal_owned_job(self):
-        params = batch.attach(dict(self.request, node="node03", partition="cpu", sessionScope="authorized",
-                                   gpus=0, op="gpu-submit"))
-        proof = dict(node="node03", partition="cpu", state="IDLE", queueEmpty=True)
-        control = dict(schedulerVerified=True, state="RUNNING", jobId="11", sessionScope="authorized")
-        with patch.object(gpu, "idle", return_value=proof), patch.object(gpu, "status", return_value=control), \
-                patch.object(gpu, "command", side_effect=["11", "12"]) as command:
-            first = gpu.submit(self.root, params)
-            self.assertEqual(first["jobId"], "11")
-            def execute():
-                argv = command.call_args.args
-                self.assertEqual(argv[0], "sbatch")
-                return subprocess.run(["sh", argv[-1]], cwd=self.root, capture_output=True, text=True)
-            result = execute()
-            self.assertEqual(result.returncode, 75, result)
-            self.assertEqual(batch.progress(self.root, self.script)["mode"], "slurm")
-            with self.assertRaises(ValueError):
-                self.call("c")
-            resume = dict(params, resumeJob="11", batchAttempt="b"*32)
-            with self.assertRaises(ValueError):
-                gpu.submit(self.root, resume)
-            control["state"] = "FAILED"
-            with self.assertRaises(ValueError):
-                gpu.submit(self.root, dict(resume, sessionScope="other"))
-            with self.assertRaises(ValueError):
-                gpu.submit(self.root, dict(resume, resumeJob="14"))
-            second = gpu.submit(self.root, resume)
-            self.assertEqual(second["jobId"], "12")
-            self.assertEqual(gpu.submit(self.root, resume)["jobId"], "12")
-            self.assertEqual(command.call_count, 2)
-            saved = execute()
-            self.assertEqual(saved.returncode, 0, saved)
-            self.assertNotIn("step 2", saved.stdout)
-            self.assertIn("result 15", saved.stdout)
-            self.assertNotEqual(execute().returncode, 0)

@@ -263,14 +263,9 @@ class DesktopApi:
         _lib_call("local_project_migration", "migrate_project"),
         "project", "target", "stamp", "name", "history", "intent",
     )
-    submit_gpu = _lib_call("local_remote_project", "submit_gpu")
     ssh_project = _rpc(
         _lib_call("local_remote_project", "remote_action"),
         "alias", "version", "project", "op", "password", "target",
-    )
-    slurm_action = _rpc(
-        _lib_call("local_remote_project", "slurm_action"),
-        "alias", "version", "project", "chat", "op", "node", "partition", "job", "password", route="ssh-slurm",
     )
     rename_member = _rpc(_lib_call("local_rename", "rename_member"), "project", "folder", "item", "name")
     replay_task = _chat_rpc(_lib_call("local_replay", "route"), "op", "args")

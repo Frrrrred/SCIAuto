@@ -64,7 +64,7 @@ In this example, group A takes **2 seconds** longer on average. Set aside the 14
 - **Track the run.** Follow Python or R progress and [resume interrupted batch jobs](docs/program-checkpoints.md) from saved checkpoints.
 - **Review changes.** Check which figures and manuscripts depend on the data in **Research results**. Open the workflow, preview the affected steps and confirm the rerun. Compare outputs before you adopt them. Adoption backs up the working files so you can restore them from **Result versions**.
 - **Compare samples.** Match rows across tables by sample ID, group and time point. To resume after restarting, explicitly save local progress each time. Saving recovery records is off by default.
-- **Run on a server.** Sync your project over SSH, transferring only changed data blocks. Submit jobs to a remote workstation or Slurm cluster, follow progress and logs, and bring results back to the project.
+- **Run on a server.** Connect to a standalone workstation, cloud VM or SSH-enabled cloud container. Sync changed data blocks, run scripts, review checkpoints and bring results back to the project.
 - **Revise the paper.** Rerun the plotting script, preview the SVG and compile with LaTeX or Typst.
 
 ## Models and tools
@@ -197,7 +197,12 @@ Discovery reads the catalog without sending a test message. SCIAuto does not ins
 
 **[Windows v1.0.0-r6](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r6)** requires WebView2. The offline installer sets up the local workbench without internet access. Cloud models and online searches still need a connection. [Verify the Windows files](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SHA256SUMS)
 
-**Connecting over SSH?** Windows local mode supports password sign-in without Git. If OpenSSH is missing, use the offline setup and recheck option in host settings. Confirm the host fingerprint with your administrator before connecting. For interrupted remote batch scripts, [check the last saved batch and confirm resumption](docs/program-checkpoints.md#在远程工作站或-slurm-上续算).
+**Connecting over SSH?** In Hosts, add a host and paste a login command such as `ssh -p 22022 user@vm.example.org`, a URI such as `ssh://user@[2001:db8::2]:22022`, or a single OpenSSH Host block. Fill the form, review the fields, choose an alias and save. Parsing never runs a command or loads your SSH config. Keep passwords, keys and tokens out of this field.
+
+- Supported options are `-p`, `-l`, one `-J` hop and `-i ~/.ssh/cloud.pem`. Host blocks accept Host, HostName, User, Port, ProxyJump and IdentityFile. With IdentityFile you can keep `IdentitiesOnly yes`. Remove extra options and remote commands. Use a session password, an SSH agent, default keys or a key filename. Windows local mode supports password sign-in without Git.
+- If the cloud address or port changes, edit the existing host. Save your work first. Saving the profile disconnects its terminals and remote desktop sessions. Authenticate again and verify the remote copy before submitting work.
+- Verify the host fingerprint first. A jump host needs noninteractive authentication. OpenSSH must already trust both endpoints in the runtime running SCIAuto. The app never scans a private endpoint directly through another route. Docker can only use SSH credentials and host records visible inside the container. No personal host directory is mounted automatically.
+- The login terminal works without a project transfer. Project operations require a standalone Unix-like host with command execution, a writable home directory and Python 3 via `python3` or `python`. R scripts also require Rscript. For interrupted batch scripts, [review the checkpoint and confirm resumption](docs/program-checkpoints.md#在远程工作站或云主机上续算). Earlier scheduled jobs are no longer submitted or cancelled from the workbench. Existing artifacts and history are preserved.
 
 **Using an Apple Silicon Mac?** [Get the preview and installation guide](release/desktop/MACOS.md#apple-silicon-preview). The DMG includes Python. Drag SCIAuto into Applications to install it. Preview builds are available through GitHub Actions and have yet to be notarized by Apple, so macOS may block them.
 

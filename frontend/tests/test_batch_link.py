@@ -48,6 +48,32 @@ class BatchLink(TestCase):
         self.assertTrue(result["finished"])
         self.assertFalse(result["available"])
 
+    def test_shipped_workstation_program_runs_without_installed_sciauto(self):
+        import subprocess
+        import sys
+        # Run only the isolated peer payload against the temporary peer home.
+        bootstrap = """import sys, pathlib, json
+r = sys.stdin.buffer
+program = r.read(int(r.readline()))
+ns = {"__name__":"standalone_peer"}
+exec(program, ns)
+request = json.loads(r.read())
+output = ns["dispatch"](pathlib.Path.cwd(), request)
+print(json.dumps({"ok": dict(output, intent=request["intent"])}))
+"""
+        def local(row,password,command,data,timeout,**kw):
+            reply = subprocess.run([sys.executable, "-I", "-B", "-c", bootstrap], input=data, cwd=self.c.home,
+                                   capture_output=True, timeout=20)
+            self.assertEqual(reply.returncode, 0, reply.stderr)
+            return reply.stdout
+        with patch.object(ssh,"project_request",project_request), patch.object(ssh,"exchange",side_effect=local):
+            result = self.c.call("run-command", **self.request, priorAttempt=None)
+            self.assertEqual(result["exitCode"],0)
+            self.assertEqual(result["stdout"].strip(),"6")
+            status = self.c.call("batch-progress",batchScript="analysis.py")
+            self.assertTrue(status["finished"])
+            self.assertEqual(status["attempt"],self.request["batchAttempt"])
+
     def test_portable_peer_receives_runtime_and_blocks_bad_mixes(self):
         def local(row,password,command,data,timeout,**kw):
             content=data.split(b"\n",1)[1]
@@ -57,4 +83,4 @@ class BatchLink(TestCase):
         with patch.object(ssh,"exchange",side_effect=local):
             self.assertEqual(project_request({},"",args)["exitCode"],0)
             with self.assertRaises(ValueError):
-                project_request({},"",dict(args,op="gpu-submit",script="echo x"))
+                project_request({},"",dict(args,script="echo x"))

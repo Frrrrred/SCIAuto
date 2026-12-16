@@ -4,13 +4,14 @@ import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
 const [{HostsAndComputeWorkspace: Hosts},{CapabilitiesAndSettingsWorkspace: Settings}] =
   await loadShell("workspaces/hosts-workspace.js","workspaces/settings-workspace.js");
 const host={alias:"lab",version:"v1",user:"test",hostName:"fixture.invalid",port:22};
-const proof={node:"compute17",partition:"science",state:"IDLE",queueEmpty:true};
-const job={state:"RUNNING",jobId:"721",sessionOwned:true,schedulerVerified:true};
-const history={source:"session-history",schedulerVerified:false,jobs:[{jobId:"721",state:"RUNNING",observedAt:1800000000000}]};
-const results={queue:history,status:job,preflight:{state:"idle",directory:"work",schedulerVerified:true,idleCheck:proof},
-  submit:{jobId:"721",state:"submitted",sessionOwned:true,idleCheck:proof},cancel:{jobId:"721",state:"cancel-requested",sessionOwned:true}};
 const settle=async()=>{await tick();await tick();};
 const verifiedHost=()=>({...host,host:"compute"});
+test("SSH management provides profiles and terminal without scheduler controls or requests",async t=>{
+  const v=await screen(t,{},Hosts,{initialSection:"ssh"});
+  assert.ok(v.btn("打开终端"));
+  assert.doesNotMatch(v.box.textContent,/作业与队列|查询集群|Slurm/i);
+  assert.ok(v.calls.every(([op,p])=>op!=="lab-resources" || p.op==="r12-quota-ledger"));
+});
 test("typing a password never restores the trigger until the dialog closes",async t=>{
   const listeners=new Map();
   let restores=0;
@@ -118,7 +119,7 @@ test("history highlights the interrupted result and continues it without a secon
   assert.deepEqual(ops,["copy-history","list-artifacts","fetch-result"]);
 });
 
-test("paused uploads resume the original snapshot, then submit an explicitly confirmed CPU job",async t=>{
+test("paused uploads resume the original snapshot without running scripts",async t=>{
   let resolve;
   const remoteId="c".repeat(32),files={"data set/mean.R":"f".repeat(64)};
   const calls=[];
@@ -128,27 +129,15 @@ test("paused uploads resume the original snapshot, then submit an explicitly con
     assert.ok(target.chunked);
     if(calls.length===1)return new Promise(done=>{resolve=()=>done({remoteId,pending:true,totalBytes:10,doneBytes:4});});
     return {source:"p",remoteId,files};
-  },"lab-resources":p=>({...results[p.args.slurmOp],remoteId})},Hosts,{initialSection:"ssh"});
+  }},Hosts,{initialSection:"ssh"});
   await v.click("认证测试");await v.submit();await v.click("关闭");
   await v.click("同步工程");await v.click("暂停传输");resolve();await settle();
   assert.equal(calls.length,1);
   await v.click("继续传输");
   assert.equal(calls[1].snapshot,calls[0].snapshot);
-  await v.click("用 Slurm 运行");
-  await v.fill("Slurm 计算节点",proof.node);await v.fill("Slurm 分区",proof.partition);
-  await v.click("提交作业");
-  assert.equal(v.actions().length,0);
-  await v.click("确认提交作业");
-  const extra=v.actions().at(-1).extra;
-  assert.equal(extra.snapshot,calls[0].snapshot);
-  assert.equal(extra.gpus,0);
-  assert.match(extra.script,/Rscript '\.\/data set\/mean\.R'/);
-  await v.click("查询集群");
-  assert.equal(v.actions().at(-1).extra.snapshot,extra.snapshot);
-  await v.fill("Slurm 操作模式","queue");
-  await v.click("查询集群");
-  assert.equal(v.actions().at(-1).extra.snapshot,extra.snapshot);
-  assert.equal(v.actions().at(-1).password,undefined);
+  assert.equal(calls.length,2);
+  assert.ok(v.btn("提交计算"));
+  assert.ok(v.calls.every(([op,p])=>op!=="ssh-project" || p.op==="migrate"));
 });
 
 test("remote space inspection requires a second confirmation before cache cleanup",async t=>{
@@ -179,7 +168,7 @@ async function batchView(t, checkpoint, handlers={}) {
     if(op==="list-artifacts")return {remoteId,artifacts:[{path:"files/job.R"}]};
     if(op==="run-command")return handlers.run(target,remoteId);
     throw Error(op);
-  },"lab-resources":({args})=>({...results[args.slurmOp],remoteId,...handlers.slurm?.(args)})},Hosts,{initialSection:"ssh"});
+  }},Hosts,{initialSection:"ssh"});
   await v.click("认证测试");await v.submit();await v.click("关闭");await v.click("同步工程");
   await v.fill("脚本运行方式","batch");
   return {...v,ops};
@@ -225,53 +214,61 @@ test("a workstation result with the wrong attempt cannot report success",async t
   assert.ok(!v.btn("从断点继续"));
 });
 
-test("resuming Slurm binds the verified job to the actual checkpoint and restores resources",async t=>{
-  let reply={state:"TIMEOUT",batchScript:"job.R",batchAttempt:"e".repeat(32),logTail:"step 2 saved",idleCheck:proof,
-    resources:{gpus:1,walltime:"03:20:00",cpus:2,mem:"4G"}};
-  const v=await batchView(t,{...partial,mode:"slurm"},{slurm:args=>args.slurmOp==="status"?reply:args.extra});
-  await v.click("用 Slurm 运行");
-  await v.fill("Slurm 操作模式","status");await v.fill("Slurm 作业号","721");await v.click("查询集群");
-  assert.match(v.box.textContent,/step 2 saved/);
-  assert.ok(!v.btn("从此作业续算"));
-  reply.batchAttempt=partial.attempt;
-  reply.batchScript="unrelated.py";
-  await v.click("查询集群");assert.ok(!v.btn("从此作业续算"));
-  reply.batchScript="job.R";
-  await v.click("查询集群");
-  await v.click("从此作业续算");
-  assert.equal(v.actions().length,3);
-  await v.click("提交作业");
-  assert.match(v.box.textContent,/1 张 GPU.*03:20:00/);
-  await v.click("确认提交作业");
-  const {extra}=v.actions().at(-1);
-  assert.equal(extra.batchScript,"job.R");
-  assert.equal(extra.resumeJob,"721");
-  assert.equal(extra.script,undefined);
-  assert.equal(extra.gpus,1);
-  assert.equal(extra.cpus,2);
-  assert.equal(extra.mem,"4G");
-  assert.equal(extra.walltime,"03:20:00");
-  assert.match(extra.batchAttempt,/^[0-9a-f]{32}$/);
+for (const mode of ["archive","retired",null]) test("a prior non-workstation checkpoint can only be inspected "+mode,async t=>{
+  const v=await batchView(t,{...partial,mode});
+  assert.match(v.box.textContent,/仅供查阅|人工核对/);
+  assert.ok(!v.btn("从断点继续")&&!v.btn("提交计算"));
+  assert.ok(!v.field("脚本运行方式")||v.field("脚本运行方式").disabled);
+  await v.click("刷新文件");
+  assert.ok(v.btn("取回结果"));
+  assert.ok(!v.btn("从断点继续")&&!v.btn("提交计算"));
+  assert.deepEqual(v.ops.map(r=>r.op),["migrate","batch-progress","list-artifacts"]);
 });
 
-test("lost Slurm submission opens the current registration query without an automatic retry",async t=>{
-  const v=await batchView(t,{completed:0,total:null,attempt:null,available:false,running:false,finished:false},
-    {slurm:args=>{if(args.slurmOp==="submit") throw Error("lost");return {state:"submission-unknown",jobId:null,schedulerVerified:false};}});
-  await v.click("用 Slurm 运行");
-  await v.fill("Slurm 计算节点",proof.node);await v.fill("Slurm 分区",proof.partition);
-  await v.click("提交作业");await v.click("确认提交作业");
-  assert.ok(v.btn("查询集群")&&!v.btn("提交作业"));
-  await v.click("查询集群");
-  assert.deepEqual(v.actions().map(row=>row.slurmOp),["submit","status"]);
-  assert.equal(v.actions()[1].job,"");
-  assert.equal(v.actions()[0].extra.snapshot,v.actions()[1].extra.snapshot);
+test("archived checkpoints cannot be switched to plain mode by an earlier handler",async t=>{
+  const status={...partial,mode:"workstation"};
+  const v=await batchView(t,status);
+  // Capture the actions already queued before the DOM retires its live listeners.
+  const stale=v.btn("从断点继续")._sciautoProps.onClick;
+  const choose=v.field("脚本运行方式")._sciautoProps.onChange;
+  Object.assign(status,{mode:"archive",available:false,reason:"旧调度作业仅供查阅。"});
+  await v.click("刷新断点");
+  choose({target:{value:"plain"}});await settle();
+  stale({});await settle();
+  assert.ok(!v.btn("提交计算"));
+  assert.ok(!v.ops.some(r=>r.op==="run-command"));
+});
+
+for (const source of ["migrate","list-artifacts"]) test("an archived "+source+" receipt keeps files available without launching a command",async t=>{
+  const snapshot="d".repeat(32),remoteId="a".repeat(32),ops=[];
+  const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":({op})=>{
+    ops.push(op);
+    const archived=op===source;
+    if(op==="copy-history") return {items:[{snapshot,remoteId}]};
+    if(op==="migrate") return {source:"p",remoteId,files:{"task.py":"d"},archived};
+    if(op==="list-artifacts") return {remoteId,archived,artifacts:[{path:"files/task.py"},{path:"files/mean.csv"}]};
+    throw Error(op);
+  }},Hosts,{initialSection:"ssh"});
+  await v.click("认证测试");await v.submit();await v.click("关闭");
+  if(source==="migrate") await v.click("同步工程");
+  else {await v.click("历史同步");await v.fill("选择历史副本",snapshot);}
+  assert.ok(!v.btn("提交计算")&&!v.field("脚本运行方式"));
+  await v.click("刷新文件");
+  assert.ok(!v.btn("提交计算")&&!v.btn("从断点继续"));
+  assert.match(v.box.textContent,/仅供查阅/);
+  assert.ok(v.btn("取回结果"));
+  assert.ok(!ops.includes("run-command"));
+});
+
+test("new batches with no prior attempt can still start on a workstation",async t=>{
+  const v=await batchView(t,{completed:0,total:null,attempt:null,mode:null,available:false});
+  assert.ok(v.btn("提交计算"));
 });
 
 async function screen(t,handlers={},View=Hosts,init={}) {
   const {root,box,find}=mount(t), calls=[];
   const api={
     "ssh-hosts":()=>({items:[host]}),
-    "lab-resources":p=>p.op==="r15-slurm-action"?results[p.args.slurmOp]:{},
     "members":()=>({items:[]}),"terminal-create":()=>{throw Error("offline");},
     "terminal-list":()=>({sessions:[]}),...handlers};
   async function request(op,b) {
@@ -289,123 +286,9 @@ async function screen(t,handlers={},View=Hosts,init={}) {
   const fill=async(k,v)=>{
     const el=field(k);assert.ok(el,k);el.value=v;el.fire(el.events.input?"input":"change");await settle();
   };
-  const actions=()=>calls.filter(([,b])=>b?.op==="r15-slurm-action").map(([,b])=>b.args);
   const submit=async()=>{box.all().find(n=>n.tagName==="FORM").fire("submit");await settle();};
-  return {box,field,btn,click,fill,render,calls,actions,api,submit};
+  return {box,field,btn,click,fill,render,calls,api,submit};
 }
-
-test("history is local, only a matching live session job permits explicit cancellation", async t=>{
-  const v=await screen(t);
-  await v.click("查询集群");
-  assert.deepEqual(v.actions(),[{alias:"lab",version:"v1",chat:"c",slurmOp:"queue"}]);
-  assert.ok(!v.btn("取消作业"));
-  await v.click("核对作业 721");
-  assert.equal(v.actions().at(-1).job,"721");
-  assert.match(v.box.textContent,/RUNNING/);
-  await v.click("取消作业");
-  assert.equal(v.actions().length,2);
-  await v.click("确认取消作业 721");
-  assert.equal(v.actions().at(-1).slurmOp,"cancel");
-  assert.match(v.box.textContent,/已请求取消/);
-  assert.ok(!v.btn("取消作业"));
-});
-
-test("status errors, non-owned, historical and completed jobs cannot be cancelled",async t=>{
-  const v=await screen(t);
-  await v.fill("Slurm 操作模式","status");
-  await v.fill("Slurm 作业号","721");
-  for (const row of [null,{...job,jobId:"722"},{...job,sessionOwned:false},{...job,schedulerVerified:false},{...job,state:"COMPLETED"}]) {
-    v.api["lab-resources"]=()=>row;
-    await v.click("查询集群");
-    assert.ok(!v.btn("取消作业"));
-    if(!row||row.jobId!=="721")assert.ok(v.box.all().some(n=>n.attrs.role==="alert"));
-  }
-});
-
-test("a list disguised as a job ID is never accepted as a live job or a submission receipt",async t=>{
-  const v=await screen(t,{"lab-resources":p=>({...results[p.args.slurmOp],jobId:["721"]})});
-  await v.fill("Slurm 操作模式","status");
-  await v.fill("Slurm 作业号","721");
-  await v.click("查询集群");
-  assert.ok(!v.btn("取消作业"));
-  assert.match(v.box.textContent,/作业号不符/);
-  await v.fill("Slurm 操作模式","submit");
-  await v.fill("Slurm 计算节点",proof.node);
-  await v.fill("Slurm 分区",proof.partition);
-  await v.fill("sbatch 作业脚本内容","echo ok");
-  await v.click("提交作业");await v.click("确认提交作业");
-  assert.match(v.box.textContent,/未收到本会话作业回执/);
-});
-
-test("preflight and explicit script submission bind the same node and partition, no double click",async t=>{
-  const v=await screen(t);
-  await v.fill("Slurm 操作模式","preflight");
-  await v.click("查询集群");
-  assert.equal(v.actions().length,0);
-  await v.fill("Slurm 计算节点",proof.node);
-  await v.fill("Slurm 分区",proof.partition);
-  await v.click("查询集群");
-  assert.equal(v.actions()[0].node,proof.node);
-  await v.fill("Slurm 操作模式","submit");
-  await v.click("提交作业");
-  assert.equal(v.actions().length,1);
-  const text="#!/bin/sh\necho ok\n";
-  await v.fill("sbatch 作业脚本内容",text);
-  await v.click("提交作业");
-  const confirm=v.btn("确认提交作业");
-  confirm.fire("click");confirm.fire("click");await settle();
-  assert.equal(v.actions().length,2);
-  assert.deepEqual(v.actions()[1],{...v.actions()[0],slurmOp:"submit",extra:{script:text}});
-  assert.match(v.box.textContent,/721/);
-});
-
-test("recovered receipts identify the original job without implying another dispatch",async t=>{
-  const v=await screen(t,{"lab-resources":p=>({...results[p.args.slurmOp],replayed:p.args.slurmOp!=="status"})});
-  await v.fill("Slurm 操作模式","submit");
-  await v.fill("Slurm 计算节点",proof.node);
-  await v.fill("Slurm 分区",proof.partition);
-  await v.fill("sbatch 作业脚本内容","echo ok");
-  await v.click("提交作业");await v.click("确认提交作业");
-  assert.match(v.box.textContent,/721.*未重复提交/);
-  await v.click("查询集群");
-  await v.click("取消作业");await v.click("确认取消作业 721");
-  assert.match(v.box.textContent,/此前的取消请求/);
-  assert.doesNotMatch(v.box.textContent,/已请求取消/);
-});
-
-test("failed submission and uncertain cancellation direct the user to check registration",async t=>{
-  const v=await screen(t);
-  await v.fill("Slurm 操作模式","submit");
-  await v.fill("Slurm 计算节点",proof.node);
-  await v.fill("Slurm 分区",proof.partition);
-  await v.fill("sbatch 作业脚本内容","echo ok");
-  v.api["lab-resources"]=()=>null;
-  await v.click("提交作业");await v.click("确认提交作业");
-  assert.match(v.box.textContent,/核对/);
-  await v.fill("Slurm 操作模式","status");
-  v.api["lab-resources"]=()=>job;
-  await v.click("查询集群");
-  await v.click("取消作业");
-  v.api["lab-resources"]=()=>({...job,state:"cancel-unknown"});
-  await v.click("确认取消作业 721");
-  assert.doesNotMatch(v.box.textContent,/已取消作业/);
-  assert.match(v.box.textContent,/取消结果待核对/);
-});
-
-test("changing conversations discards old responses and revoked controls cannot send requests",async t=>{
-  const pending=Promise.withResolvers();
-  const v=await screen(t);
-  v.api["lab-resources"]=()=>pending.promise;
-  await v.fill("Slurm 操作模式","status");
-  const stale=v.btn("查询集群").events.click;
-  await v.click("查询集群");
-  await v.render({session:{id:"other"},writable:false});
-  pending.resolve(job);await settle();
-  stale({});await settle();
-  assert.equal(v.actions().length,1);
-  assert.doesNotMatch(v.box.textContent,/RUNNING/);
-  assert.ok(!v.btn("移除 SSH 主机 lab") || v.btn("移除 SSH 主机 lab").attrs.disabled!==undefined);
-});
 
 const fingerprint="SHA256:"+"A".repeat(43);
 const firstHost={alias:host.alias,version:host.version,confirmation:{
@@ -465,19 +348,16 @@ test("settings diagnostics obey catalogue permissions and only refresh a verifie
 });
 
 test("host credentials do not follow another conversation or appear in a history request",async t=>{
-  const v=await screen(t,{"ssh-identity":()=>({alias:host.alias,version:host.version,host:"lab.invalid"})});
+  const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":()=>({items:[]})},Hosts,{initialSection:"ssh"});
   await v.click("认证测试");await v.fill("SSH 密码或私钥口令","fixture-only");await v.submit();
   assert.match(v.box.textContent,/认证与连通正常/);
   await v.click("关闭");
-  await v.click("查询集群");
-  assert.equal(v.actions().at(-1).password,undefined);
-  await v.fill("Slurm 操作模式","status");
-  await v.click("查询集群");
-  assert.equal(v.actions().at(-1).password,"fixture-only");
-  await v.render({session:{id:"next"}});
-  await v.fill("Slurm 操作模式","status");
-  await v.click("查询集群");
-  assert.equal(v.actions().at(-1).password,undefined);
+  await v.click("历史同步");
+  const ops=()=>v.calls.filter(([k])=>k==="ssh-project").map(([,p])=>p);
+  assert.deepEqual(ops().map(r=>[r.op,r.password]),[["copy-history",""]]);
+  await v.render({initialSection:"ssh",session:{id:"next"}});
+  assert.ok(!v.btn("历史同步")&&!v.btn("同步工程"));
+  assert.equal(ops().length,1);
 });
 
 test("profile changes need verified receipts and a stale removal cannot be confirmed",async t=>{

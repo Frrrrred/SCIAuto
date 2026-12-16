@@ -99,7 +99,7 @@ class ProtectedGuardContract(unittest.TestCase):
                 self.assertIn("out", self.decisions(COMMAND, dict(argv=argv)))
         for name in ("command","cmd","argv"):
             self.assertIn("out", self.decisions(COMMAND, {name:"echo sample > out"}))
-        self.assertIn("out", self.decisions("sciauto_slurm_job", dict(command="echo sample > out")))
+        self.assertIn("out", self.decisions("terminal", dict(command="echo sample > out")))
 
     def test_script_queue_tracks_context_and_breaks_cycles(self):
         folder = self.root / "notes"
@@ -117,7 +117,7 @@ class ProtectedGuardContract(unittest.TestCase):
 
     def test_indeterminate_lexer_and_interpreter_inputs_are_kept(self):
         with patch.object(perms, "_expand_shell_segments", return_value=None):
-            for tool in (COMMAND, "sciauto_slurm_job"):
+            for tool in (COMMAND, "terminal"):
                 with self.subTest(tool=tool):
                     self.assertIn("result", self.decisions(tool, dict(command="echo demo > result")))
             self.assertIn(UNKNOWN, self.decisions(PYTHON, dict(code="!echo demo")))

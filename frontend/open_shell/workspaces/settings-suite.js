@@ -1,6 +1,6 @@
 // Clean-room MIT Governance & Connectivity Suite for SCIAuto Open Shell (/settings):
 // 1. Three-Layer Instructions Editor (Host AGENTS.md, Project, Session) + Rule Hit Inspector
-// 2. Visual Topology Tiles + Collapsible Drawers for MCP Connectors & SSH/Slurm Compute
+// 2. Visual Topology Tiles + Collapsible Drawers for MCP Connectors & SSH Hosts
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { AccessibleTabs } from "../components/tabs.js";
 import { t as Button } from "./sciauto-button-primitive.js";
@@ -10,10 +10,7 @@ import { EmptyStateGraphic } from "../components/visual-graphics.js";
 import { ProjectPathPickerField } from "../components/member-picker-field.js";
 import { EcosystemHubPanel } from "../../ui/ecosystem-manager.js";
 import { DynamicMcpBench, readCatalogue } from "../../ui/dynamic-mcp.js";
-import { slurmQuery, checkSlurmQuery, SlurmQueryResult } from "./slurm-query.js";
-import { ConnectionDrawer, SshHostForm, dropSshHost, emptyHost, filled, putSshHost, validHost } from "./connection-fields.js";
-import * as _studioPrim from "../../ui/studio-primitives.js";
-const StudioSelect = _studioPrim.StudioSelect || _studioPrim.t;
+import { ConnectionDrawer, SshHostForm, dropSshHost, emptyHost, filled, putSshHost, validHost, sshLabel, sshDraft } from "./connection-fields.js";
 
 const React = react(),
   h = React.createElement;
@@ -240,7 +237,7 @@ function Banner({value}) {
   return h("p",{role:error?"alert":"status",className:"rounded-lg px-3 py-1.5 "+(error?"sciauto-banner-error":"sciauto-banner-ok")},value.text);
 }
 
-function Card({s,kind,title,icon,count,add,refresh,form,children}) {
+function Card({s,kind,title,icon,count,add,refresh,form,children,closeForm}) {
   const open = !!(s.open && form);
   const emptyForm = count===0 && form && !open;
   return h("section",{["data-"+kind+"-topology-card"]:"true",tabIndex:-1,className:"sciauto-rail-card space-y-2.5"},
@@ -251,7 +248,7 @@ function Card({s,kind,title,icon,count,add,refresh,form,children}) {
       h("div",{className:"flex items-center gap-1"},
         refresh && h(Action,{title:"刷新 "+title,icon:RefreshSvg,disabled:s.busy,click:refresh}),
         form && !emptyForm && h(Action,{title:open?"收起 "+title+"表单":add,icon:open?CloseXSvg:PlusSvg,
-          disabled:s.busy,active:open,click:()=>s.update({open:!open})}))),
+          disabled:s.busy,active:open,click:()=>s.update(open && closeForm ? closeForm : {open:!open})}))),
     h(Banner,{value:s.banner}),open && form,children,
     emptyForm && h("div",{className:"flex justify-center"},h(Button,{size:"sm",variant:"outline",disabled:s.busy,
       onClick:()=>s.update({open:true})},add)));
@@ -399,9 +396,9 @@ async function loadHosts(s,ack="",verify=()=>true) {
   try {
     const items=hostInventory(await s.request("ssh-hosts",{}));
     if (!verify(items)) throw Error("主机清单与变更回执不一致");
-    return {items,active:null,result:null,banner:ack?notice(ack):null};
+    return {items,active:null,banner:ack?notice(ack):null};
   } catch (err) {
-    return {items:null,active:null,result:null,banner:failure([ack,err.message || "读取主机清单失败"].filter(Boolean).join("，"))};
+    return {items:null,active:null,banner:failure([ack,err.message || "读取主机清单失败"].filter(Boolean).join("，"))};
   }
 }
 
@@ -430,51 +427,20 @@ function Host({s,row}) {
     h("div",{className:"flex min-w-0 flex-wrap items-center gap-1.5"},
       h("span",{className:"sciauto-led "+(s.active===row.version?"sciauto-led-ok":"sciauto-led-idle")}),
       h("code",{className:"font-mono font-semibold text-foreground"},row.alias),
-      h("code",{className:"truncate font-mono text-[11px] text-muted-foreground"},row.user+"@"+row.hostName+":"+row.port),
+      h("code",{className:"break-all font-mono text-[11px] text-muted-foreground"},sshLabel(row)),
+      row.proxyJump && h("span",{className:"break-all text-xs text-muted-foreground"},"经 "+row.proxyJump),
       row.note && h("span",{className:"sciauto-chip text-[10px]"},row.note)),
     s.writable && h("div",{className:"flex shrink-0 items-center gap-1"},
       h(Action,{label:"测试连通 "+row.alias,title:"测试 SSH 连通性",icon:ActivityPulseSvg,disabled:s.busy,click:()=>run(s,()=>identify(s,row))}),
+      h(Button,{size:"sm",variant:"ghost","aria-label":"编辑 SSH 主机 "+row.alias,disabled:s.busy||s.open,
+        onClick:()=>s.update({open:true,form:sshDraft(row),banner:null})},"编辑"),
       h(Action,{label:"移除主机 "+row.alias,title:"移除 SSH 主机",icon:TrashSvg,disabled:s.busy,danger:true,click:()=>run(s,()=>removeHost(s,row))})));
-}
-
-async function query(s,form) {
-  const host=s.items.find(row=>row.alias===form.alias);
-  const args=slurmQuery({...form,version:host?.version,chat:s.chat});
-  const reply=await s.request("lab-resources",{project:s.pid,op:"r15-slurm-action",args});
-  return {result:checkSlurmQuery(args,reply)};
-}
-
-function Query({s}) {
-  const form={slurmOp:"preflight",node:"",partition:"",job:"",...s.query};
-  if (!s.items.some(row=>row.alias===form.alias)) form.alias=s.items[0].alias;
-  const field=(name,label)=>({"aria-label":label,value:form[name],disabled:s.busy,
-    onChange:e=>s.update({query:{...form,[name]:e.target.value},result:null,banner:null})});
-  const input=(key,label,placeholder)=>h("input",{...field(key,label),placeholder,className:"w-28 font-mono text-xs"});
-  function execute(next) {
-    run(s,()=>{
-      s.update({result:null,query:next});
-      return query(s,next);
-    });
-  }
-  return h(React.Fragment,null,
-    h("div",{className:"flex flex-wrap items-center gap-1.5 rounded-xl border bg-muted/30 p-2"},
-      h(StudioSelect,{...field("alias","选择 Slurm 集群节点"),className:"text-xs"},
-        s.items.map(row=>h("option",{key:row.alias,value:row.alias},row.alias))),
-      h(StudioSelect,{...field("slurmOp","选择 Slurm 查询动作"),className:"text-xs"},
-        h("option",{value:"preflight"},"现场预检"),h("option",{value:"status"},"作业状态"),h("option",{value:"queue"},"会话记录")),
-      form.slurmOp==="preflight" ? h(React.Fragment,null,
-        input("node","Slurm 计算节点","计算节点"),input("partition","Slurm 分区名","分区"))
-        : form.slurmOp==="status" && input("job","Slurm 作业号","当前作业（可选）"),
-      h(Button,{size:"sm",variant:"secondary",disabled:s.busy,onClick:()=>execute(form),className:"rounded-full"},"查询")),
-    h(SlurmQueryResult,{result:s.result,onInspect:job=>execute({...form,slurmOp:"status",job})}));
 }
 
 function HostList({s}) {
   if (!s.items) return s.busy && h("p",{role:"status"},"正在读取主机清单…");
   if (!s.items.length) return !s.open && h(EmptyStateGraphic,{kind:"files",title:"暂无远程主机"});
-  return h("div",{className:"space-y-2"},
-    h("ul",{className:"space-y-1.5"},s.items.map(row=>h(Host,{key:row.alias,s,row}))),
-    s.writable && s.pid && (s.chat ? h(Query,{s}) : h("p",null,"选择对话后可查询 Slurm 作业。")));
+  return h("ul",{className:"space-y-1.5"},s.items.map(row=>h(Host,{key:row.alias,s,row})));
 }
 
 function HostCard({request,writable,pid,chat}) {
@@ -482,11 +448,12 @@ function HostCard({request,writable,pid,chat}) {
   Object.assign(s,{request,writable,pid,chat});
   const refresh=()=>run(s,()=>loadHosts(s));
   React.useLayoutEffect(()=>{
-    s.update({items:null,result:null,banner:null});
+    s.update({items:null,banner:null});
     if (request) refresh();
   },[s.lease]);
   const form=writable && h(SshHostForm,drawerProps(s,saveHost));
   return h(Card,{s,form,kind:"ssh",title:"SSH 主机",icon:ServerNodeSvg,add:"新增 SSH 算力主机",
+    closeForm:s.form.version ? {open:false,form:emptyHost,banner:null} : null,
     count:s.items?.length ?? "—",refresh:request && refresh},h(HostList,{s}));
 }
 

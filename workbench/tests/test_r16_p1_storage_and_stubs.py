@@ -1,6 +1,6 @@
 """R16 Phase 1 TDD & behavioral verification suite:
 Covers storage unification (subagents, instructions, MemoryFabric), project migration/clone/delete,
-generalized SSH/Slurm/VNC/MCP/Images backends, and live Notebook + ResearchDesk synchronization.
+generalized SSH/VNC/MCP/Images backends, and live Notebook + ResearchDesk synchronization.
 """
 from __future__ import annotations
 
@@ -33,7 +33,6 @@ from workbench import (
 )
 from workbench.project import Busy, Project
 import desktop_peer
-import gpu_slurm
 from local_backend import Library
 import local_images
 import local_mcp
@@ -192,7 +191,7 @@ class R16Phase1StorageAndStubsTests(unittest.TestCase):
                 self.assertTrue(del_res["deleted"])
                 self.assertFalse(Path(cloned["workdir"]).exists())
 
-    def test_05_remote_command_artifact_download_multigpu_and_general_vnc(self):
+    def test_05_remote_command_artifact_download_and_general_vnc(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             intent = "b" * 32
@@ -233,27 +232,6 @@ class R16Phase1StorageAndStubsTests(unittest.TestCase):
                 },
             )
             self.assertEqual(b"ok-123", base64.b64decode(dl["data"]))
-
-            # Multi-GPU / custom Slurm job output download without counts.csv
-            area = proj_dir / ".sciauto-gpu"
-            area.mkdir(exist_ok=True)
-            (area / "submission.json").write_text(
-                json.dumps({"jobId": "8801", "customJob": True, "idleCheck": {"node": "gpu-node-02", "partition": "gpu"}}),
-                encoding="utf-8",
-            )
-            (proj_dir / "gpu-result.json").write_text(
-                json.dumps(
-                    {
-                        "task": "custom-pytorch-ddp",
-                        "host": "gpu-node-02",
-                        "metrics": {"loss": 0.041},
-                        "execution": {"node": "gpu-node-02", "slurmJobId": "8801", "backend": "CUDA", "visibleDeviceCount": 4},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            gpu_dl = remote_project_runtime.dispatch(home, {"op": "gpu-read", "intent": intent, "credential": cred})
-            self.assertEqual(0.041, json.loads(base64.b64decode(gpu_dl["data"]))["metrics"]["loss"])
 
             # General desktop_peer target creation without result.json
             ws_target = desktop_peer.workspace_target(proj_dir, allow_general=True)

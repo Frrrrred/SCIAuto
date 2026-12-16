@@ -29,7 +29,7 @@ REQUIRES_UNBLINDED = frozenset(
         "delegate_parallel","literature_ingest","verify_references","humanize_prose","export_ppt",
         "export_patent","zotero_sync","peer_review_response","publication_figure_kit","biomed_registry_query",
         "idea_challenger","specialist_review","export_repro_bundle","rigor_repro_audit","paper2agent",
-        "slurm_job","browser_research","quality_gate","memory_store","memory_recall","handoff_pack",
+        "browser_research","quality_gate","memory_store","memory_recall","handoff_pack",
         "inspect_table_precision","drawio_diagram","panel_redraw","read_attachment","csv_summary",
         "column_notebook","mcp_summary","send_artifact","open_artifact","artifact_feedback",
         # scientific_engines pack

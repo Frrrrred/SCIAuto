@@ -152,7 +152,7 @@ test("V8.S3.01: Zero raw JSON.stringify UI dumps, zero hardcoded host labels, ze
   }
 });
 
-test("V8.S3.02: Dedicated HostsAndComputeWorkspace (/hosts) renders multi-column Finder browser, SSH password modal, structured Slurm queue table, and ANSI color direct-keystroke HostTerminal", async () => {
+test("V8.S3.02: Dedicated HostsAndComputeWorkspace (/hosts) renders multi-column Finder browser, SSH password modal, and ANSI color direct-keystroke HostTerminal", async () => {
   const hooks = registerHooks({
     resolve(specifier, context, next) {
       if (specifier in openMap) return { url: pathToFileURL(openMap[specifier]).href, shortCircuit: true };
@@ -177,7 +177,7 @@ test("V8.S3.02: Dedicated HostsAndComputeWorkspace (/hosts) renders multi-column
 
   root.render(
     h(hostsMod.HostsAndComputeWorkspace, {
-      project: { id: "p1", title: "冷冻电镜集群课题" },
+      project: { id: "p1", title: "冷冻电镜课题" },
       session: { id: "c1" },
       writable: true,
       request: async (op, payload) => {
@@ -188,7 +188,7 @@ test("V8.S3.02: Dedicated HostsAndComputeWorkspace (/hosts) renders multi-column
               folder: { path: "" },
               items: [
                 { name: "datasets", path: "datasets", directory: true, kind: "directory" },
-                { name: "run.slurm", path: "run.slurm", directory: false, kind: "file" },
+                { name: "run.py", path: "run.py", directory: false, kind: "file" },
               ],
             };
           }
@@ -205,11 +205,6 @@ test("V8.S3.02: Dedicated HostsAndComputeWorkspace (/hosts) renders multi-column
         }
         if (op === "lab-resources" && payload?.op === "r12-quota-ledger") {
           return { a6apiCount: 7, countSource: "本地出口账本" };
-        }
-        if (op === "lab-resources" && payload?.op === "r15-slurm-action") {
-          return {
-            jobs: [{ jobId: "88412", partition: "gpu-a100", name: "relion_refine", state: "RUNNING", time: "01:24:10", nodes: "gpu03" }],
-          };
         }
         if (op === "terminal-workspace") return { sessions: [{ id: "pty_1", number: 1 }] };
         if (op === "terminal-attach") return { connection: "lease_1", sequence: 0 };

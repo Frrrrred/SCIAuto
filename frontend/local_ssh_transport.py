@@ -15,6 +15,7 @@ from local_block_channel import close_block_channels
 from local_subagents import InvalidProfile
 import local_ssh_trust as trust
 import gui_askpass
+import ssh_endpoint
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -56,19 +57,22 @@ def _auth_environment(extra, password):
 def arguments(row,password):
     if not isinstance(password,str) or len(password)>1024 or any(c in password for c in "\x00\r\n"):
         raise InvalidProfile("本次 SSH 认证信息格式无效")
+    ssh_endpoint.validate(row)
+    if row.get("identityName") and password:
+        raise InvalidProfile("已指定 SSH 密钥，请将密码留空。加密密钥可先由 SSH Agent 解锁。")
     program, auth, extra = client(password)
     if not program.is_file():
         raise InvalidProfile("本机没有找到 OpenSSH 客户端")
-    cfg_args = [] if row.get("useSshConfig") else ["-F", "none"]
-    fwd_args = ["-o", "ForwardAgent=no"] if row.get("useSshConfig") else ["-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes"]
-    args=[str(program),*cfg_args,"-T","-o","StrictHostKeyChecking=yes","-o","UpdateHostKeys=no",
-          *fwd_args,"-o","ConnectionAttempts=1",
+    cfg = str(trust.jump_config()) if row.get("proxyJump") else "none"
+    args=[str(program),"-F",cfg,"-T","-o","StrictHostKeyChecking=yes","-o","UpdateHostKeys=no",
+          "-o","ForwardAgent=no","-o","ClearAllForwardings=yes","-o","ConnectionAttempts=1",
           "-o","ConnectTimeout=15",*trust.known_hosts(row),*auth]
     if row.get("proxyJump"):
-        pj = str(row["proxyJump"]).strip()
-        if not re.fullmatch(r"[A-Za-z0-9_.@-]+(?::[0-9]{1,5})?", pj):
-            raise InvalidProfile("SSH ProxyJump 跳板主机格式无效")
-        args.extend(["-J", pj])
+        if password:
+            args.extend(["-o","BatchMode=no"])
+        args.extend(["-J",row["proxyJump"]])
+    if row.get("identityName"):
+        args.extend(["-o","IdentitiesOnly=yes","-o","IdentityFile=~/.ssh/"+row["identityName"]])
     args.extend(["-p",str(row["port"]),"-l",row["user"],"--",row["hostName"]])
     return args, _auth_environment(extra, password)
 
@@ -85,7 +89,8 @@ def connection_error(stderr):
 
 def failure(stderr):
     detail=stderr.lower()
-    for marker,reason in ((b"host key","SSH 主机密钥未通过已信任记录核对"),(b"permission denied","SSH 认证遭拒"),
+    for marker,reason in ((b"sciauto-no-python","SSH 已连接。远端工程操作需要 Python 3，请检查远端非交互终端的 PATH。"),
+                          (b"host key","SSH 主机密钥未通过已信任记录核对"),(b"permission denied","SSH 认证遭拒"),
                           (b"refused","目标拒绝 SSH 连接"),(b"timed out","连接目标 SSH 端口超时"),
                           (b"resolve hostname","SSH 主机名解析失败"),(b"connection reset","目标重置了 SSH 连接")):
         if marker in detail:return reason
@@ -158,43 +163,44 @@ def exchange(row,password,command,data,timeout, *, stdout_limit=PROJECT_REPLY_LI
 
 
 def hostname(row,password=""):
-    return exchange(row,password,"hostname",b"",16,stdout_limit=4096)
+    return exchange(row,password,"hostname 2>/dev/null || uname -n",b"",16,stdout_limit=4096)
 
 
 def portable_module(name):
-    target = (
-        Path(__file__).resolve().parents[1] / "sciauto" / "slurm_policy.py"
-        if name == "slurm_policy"
-        else Path(__file__).with_name(name + ".py")
-    )
+    target = Path(__file__).with_name(name + ".py")
     content = target.read_bytes()
     return ("import sys,types\nm=types.ModuleType("+repr(name)+");sys.modules[m.__name__]=m\nexec("
             +repr(content)+",m.__dict__)\n").encode("ascii")
 
 
+def python_command(loader):
+    # Resolve the interpreter before the first byte is read. Never retry a remote operation.
+    return ("if command -v python3 >/dev/null 2>&1; then py=python3; "
+            "elif command -v python >/dev/null 2>&1; then py=python; "
+            "else echo SCIAUTO-NO-PYTHON >&2; exit 127; fi; "
+            'exec "$py" -I -B -c ' + shlex.quote(loader))
+
+
 def project_request(row,password,request):
     request=dict(request)
+    if request["op"].removeprefix("reader-").startswith("gpu-"):
+        raise InvalidProfile("旧调度操作已停用，未发起 SSH 请求")
     scope=request.pop("_streamScope",None)
     program=Path(__file__).with_name("remote_project_runtime.py").read_bytes()
     if request["op"].startswith("block-") or request["op"] in ("storage-info","clear-cache"):
         program=portable_module("remote_blocks")+program
-    if request["op"].startswith("gpu-") or request["op"] in ("run","run-command"):
-        shared=portable_module("slurm_policy")
-        program=shared+(portable_module("gpu_slurm") if request["op"].startswith("gpu-") else b"")+program
+    if request["op"] in ("run","run-command"):
+        program=portable_module("workstation_policy")+program
     if request.get("batchScript") or request["op"]=="batch-progress":
         import remote_batch
         program=remote_batch.portable()+program
-        if request["op"] in ("gpu-submit","run-command"):
+        if request["op"]=="run-command":
             request=remote_batch.attach(request)
-    if request["op"]=="gpu-submit" and not request.get("script") and not request.get("batchScript"):
-        from gpu_worker import KERNEL
-        worker=shared.decode("ascii")+Path(__file__).with_name("gpu_worker.py").read_text(encoding="utf8")
-        request=dict(request,worker=worker,kernelSha256=hashlib.sha256(KERNEL).hexdigest())
     loader="import sys; r=sys.stdin.buffer; exec(compile(r.read(int(r.readline())), '<SCIAuto>', 'exec'))"
     timeout=600 if request["op"] in ("block-plan","block-finish","block-get","storage-info","clear-cache") or request.get("batchScript") else 45
     if request["op"]=="run-command":
         timeout=max(45,min(3600,int(request.get("timeoutSec") or 120))+30)
-    command="python3 -I -c "+shlex.quote(loader)
+    command=python_command(loader)
     if scope and row.get("_trustedKey") and request["op"] in ("block-plan","block-put","block-finish","block-get"):
         return local_block_channel.transfer(sys.modules[__name__],row,password,scope,request,program,command,timeout)
     frame=str(len(program)).encode("ascii")+b"\n"+program+json.dumps(request).encode("ascii")
@@ -204,11 +210,9 @@ def project_request(row,password,request):
 
 def project_error(request,reply):
     if reply.get("kind")=="TimeoutExpired":
-        return "计算超时，进程已停止。请检查已有文件，长任务建议使用 Slurm。"
+        return "计算超时，进程已停止。请检查已有文件，长任务建议使用支持断点的分批脚本。"
     if request.get("op")=="run-command" and reply.get("kind")=="FileNotFoundError":
         return "未找到远程运行环境或工程文件，请检查服务器上的解释器和所选副本。"
-    if request.get("op")=="gpu-read" and reply.get("kind")=="FileNotFoundError":
-        return "未找到远端 GPU 产物或其 Slurm 登记"
     if reply.get("detail"):return "远端工程："+str(reply["detail"])
     return "远程工程操作未完成（"+str(reply.get("kind","unknown"))+"）"
 

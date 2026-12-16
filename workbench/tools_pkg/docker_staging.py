@@ -550,7 +550,6 @@ def _run_staged_docker_exec(
     *,
     ctx=None,
     stdin_bytes: bytes | None = None,
-    allowed_slurm_job_ids: tuple[str, ...] = (),
     scoped_target_rel: str | None = None,
     progress=None,
 ):
@@ -603,7 +602,6 @@ def _run_staged_docker_exec(
                 timeout_sec,
                 staged_container=True,
                 stdin_bytes=stdin_bytes,
-                allowed_slurm_job_ids=allowed_slurm_job_ids,
             )
         except TimeoutError as exc:
             if not progress:

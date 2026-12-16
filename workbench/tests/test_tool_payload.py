@@ -23,7 +23,7 @@ class ToolPayload(TestCase):
     def test_skill_cost_counts_only_new_schemas_in_a_fresh_research_turn(self):
         baseline = research_turn.offered([], options={"cacheStable":True})
         core = {s["name"] for s in baseline}
-        for body in ("hello", "DAG", "Slurm", "memory", "Slurm 批量读取"):
+        for body in ("hello", "DAG", "浏览器", "memory", "浏览器 批量读取"):
             with self.subTest(body=body):
                 cost = skill_sources.skill_projection("fixture", "", body)
                 menu = research_turn.offered([], options={"cacheStable":True, "toolpacks":cost["packIds"]})
@@ -38,7 +38,7 @@ class ToolPayload(TestCase):
         def lookup(name):
             return module if name == "workbench.cluster_and_browser_tools" else None
         def names():
-            return skill_sources.skill_projection("fixture", "", "slurm")["schemaNames"]
+            return skill_sources.skill_projection("fixture", "", "browser")["schemaNames"]
         with patch.object(toolpack_router,"_try_import",side_effect=lookup), \
                 patch.object(toolpack_router,"load_mcp_bridge",side_effect=AssertionError("unexpected bridge")):
             self.assertEqual(names(), ["fixture"])
@@ -85,8 +85,8 @@ class ToolPayload(TestCase):
         from tools.check_context_reuse import task_payload
         for mode in ("plan","research"):
             files = [{"name":"sample.csv","text":"id,y\n1,2\n"}]
-            scoped = task_payload("slurm", files=files, mode=mode)
-            for key,packs in (("baseline",[]),("selected",["cluster_browser"]),("all","all")):
+            scoped = task_payload("browser", files=files, mode=mode)
+            for key,packs in (("baseline",[]),("selected",["browser"]),("all","all")):
                 menu = research_turn.offered(files,options={"cacheStable":True,"mode":mode,"toolpacks":packs})
                 self.assertEqual(scoped[key]["tools"],len(menu))
                 self.assertEqual(scoped[key]["schemaBytes"],len(json.dumps(menu,ensure_ascii=False).encode()))

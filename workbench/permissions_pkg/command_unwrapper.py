@@ -1,4 +1,4 @@
-"""Command wrapper unwrapping (`env`, `sudo`, `bash -c`) and Slurm/git classification."""
+"""Command wrapper unwrapping (`env`, `sudo`, `bash -c`) and restricted command and Git classification."""
 from __future__ import annotations
 
 import ast
@@ -195,97 +195,18 @@ _OBFUSCATED_SCANCEL_RE = re.compile(
 )
 
 
-def _is_forbidden_batch_scancel(
-    tool_name: str,
-    norm_args: dict,
-    allowed_job_ids: set[str] | tuple[str, ...] = (),
-    workspace_path=None,
-    reviewed_tables=None,
-) -> bool:
-    """Policy-layer scancel verifier (paired with CPython sys.addaudithook + Slurm-host Docker isolation in `agent_tools`)."""
+def _is_forbidden_batch_scancel(tool_name, norm_args, *, workspace_path=None, source=None):
+    """Check decoded subprocess sources. No caller can supply an exemption."""
     from workbench import hooks
-
-    allowed_set = {str(j).strip() for j in (allowed_job_ids or ()) if str(j).strip()}
-    script_blobs: list[str] = []
-    src_blob = _collect_subprocess_source_text(
-        norm_args, workspace_path=workspace_path, script_texts_out=script_blobs, tool_name=tool_name, reviewed_tables=reviewed_tables
-    )
-    if "__SCIAUTO_INVALID_PS_ENC__" in src_blob:
+    from workbench.scheduler_guard import DIRECT_COMMAND
+    if source is None:
+        source = _collect_subprocess_source_text(norm_args, workspace_path=workspace_path, tool_name=tool_name)
+    if "__SCIAUTO_INVALID_PS_ENC__" in source:
         return True
-    has_obfuscated = bool(_OBFUSCATED_SCANCEL_RE.search(src_blob))
-    has_scancel_word = "scancel" in src_blob.lower() or has_obfuscated
-    if tool_name == "sciauto_slurm_job":
-        if str(norm_args.get("action") or "").strip().lower() == "cancel":
-            jid = str(norm_args.get("job_id") or "").strip()
-            if not jid or not _SCANCEL_JOBID_RE.match(jid) or jid not in allowed_set:
-                return True
-        return has_scancel_word
-    if tool_name in hooks.SUBPROCESS_TOOL_NAMES and tool_name not in ("sciauto_run_command", "terminal", "bash", "shell"):
-        return has_scancel_word
-
-    if tool_name not in ("sciauto_run_command", "terminal", "bash", "shell"):
+    if tool_name not in hooks.SUBPROCESS_TOOL_NAMES:
         return False
-
-    if has_obfuscated:
-        return True
-    if has_scancel_word and any(sym in src_blob for sym in ("$", "`", "%", "?", "*", "[", "eval ", "python", "perl", "ruby", "node")):
-        return True
-
-    segments: list[list[str]] = []
-    inline_has_scancel = False
-    argv_val = norm_args.get("argv")
-    if isinstance(argv_val, (list, tuple)) and argv_val:
-        if any("scancel" in str(x).lower() for x in argv_val if x):
-            inline_has_scancel = True
-        unwrapped = _unwrap_tok_segment([str(x) for x in argv_val if str(x).strip()], 0, _from_argv=True)
-        if unwrapped is None:
-            return True
-        segments.extend(unwrapped)
-    for key in ("command", "cmd"):
-        raw_cmd = norm_args.get(key)
-        if isinstance(raw_cmd, (list, tuple)) and raw_cmd:
-            if any("scancel" in str(x).lower() for x in raw_cmd if x):
-                inline_has_scancel = True
-            unwrapped = _unwrap_tok_segment([str(x) for x in raw_cmd if str(x).strip()], 0, _from_argv=True)
-            if unwrapped is None:
-                return True
-            segments.extend(unwrapped)
-        elif isinstance(raw_cmd, str) and raw_cmd.strip():
-            dec_inline: list[str] = []
-            expanded = _expand_shell_segments(raw_cmd, 0, dec_inline)
-            if expanded is None:
-                return True
-            if "scancel" in raw_cmd.lower() or any("scancel" in d.lower() for d in dec_inline):
-                inline_has_scancel = True
-            segments.extend(expanded)
-
-    if inline_has_scancel and not any("scancel" in t.lower() for seg in segments for t in seg):
-        return True
-
-    for sb in script_blobs:
-        if "scancel" in sb.lower() or _OBFUSCATED_SCANCEL_RE.search(sb):
-            exp_sb = _expand_shell_segments(sb, 0)
-            if exp_sb is None or not any("scancel" in t.lower() for seg in exp_sb for t in seg):
-                return True
-            segments.extend(exp_sb)
-
-    saw_scancel_seg = False
-    for toks in segments:
-        if not any("scancel" in tok.lower() for tok in toks):
-            continue
-        first_base = toks[0].lower().rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-        if first_base not in ("scancel", "scancel.exe"):
-            return True
-        saw_scancel_seg = True
-        tail = toks[1:]
-        if not tail:
-            return True
-        for arg in tail:
-            if not _SCANCEL_JOBID_RE.match(arg) or arg not in allowed_set:
-                return True
-    if has_scancel_word and not saw_scancel_seg:
-        return True
-    return False
+    return ("scancel" in source.lower() or _OBFUSCATED_SCANCEL_RE.search(source) is not None
+            or DIRECT_COMMAND.search(source) is not None)
 
 
 _SCRIPT_EXTS = (".py", ".r", ".sh", ".bash", ".ps1", ".cmd", ".bat")
@@ -318,7 +239,6 @@ def _invokes_git_or_blind_store(tool_name: str, norm_args: dict, src_low: str) -
 
 
 _UNRESOLVED_MUT_SENTINEL = "__SCIAUTO_DYNAMIC_OR_OVERLONG_MUT__"
-_SLURM_JOB_SCHEMA_KEYS = frozenset({"action", "remote_workdir", "target_node", "allowed_prefix", "job_name", "gpus", "checkpoint_path", "command", "job_id", "mock_sinfo", "partition", "time_limit"})
 _SHELL_MUTATOR_STEMS = frozenset({"rm", "del", "mkdir", "rmdir", "touch", "mv", "move", "cp", "copy", "ln", "mklink", "tee", "dd", "uniq"})
 _PY_DYN_EXEC_MODULES = frozenset({"subprocess", "ctypes", "importlib", "builtins", "pty", "_posixsubprocess", "_winapi", "runpy", "imp", "zipimport", "pkgutil", "code", "bdb", "pdb"})
 _PY_DYN_EXEC_CALLS = frozenset({
@@ -351,35 +271,6 @@ _FALLBACK_MUTATION_RE = re.compile(
     r"|sqlite3\b|open\s*\([^)]*(?:,\s*['\"](?:[wax+]|[rwa]b?\+)|mode\s*=\s*['\"](?:[wax+]|[rwa]b?\+)))",
     re.I,
 )
-
-
-def _is_safe_remote_slurm_command(v_ps) -> bool:
-    if not isinstance(v_ps, str):
-        return False
-    raw = v_ps.strip()
-    if not raw or _has_forbidden_control_char(raw) or _reject_shell_metaprogramming(raw):
-        return False
-    clauses = _split_shell_clauses_with_pipe_meta(raw)
-    if clauses is None or len(clauses) != 1 or clauses[0][1]:
-        return False
-    clean_s, r_triples = _extract_redirs_and_clean_cmd(clauses[0][0])
-    if clean_s is None or r_triples:
-        return False
-    try:
-        toks = shlex.split(clean_s, posix=True)
-    except ValueError:
-        return False
-    if not toks or not re.fullmatch(r"[A-Za-z0-9_.-]+", toks[0]):
-        return False
-    stem = _cmd_stem(toks[0])
-    if stem in ("sinfo", "squeue", "sacct"):
-        return not any(a.startswith("-") and (":" in a or "=" in a) for a in toks[1:])
-    if stem in _PYTHON_STEMS:
-        for arg in toks[1:]:
-            if arg in ("-c", "-m", "-") or (arg.startswith("-") and not arg.startswith("--") and ("c" in arg[1:] or "m" in arg[1:])):
-                return False
-        return True
-    return False
 
 
 _VAULT_SAFE_GLOB_SENTINEL = "__SCIAUTO_VAULT_SAFE_GLOB__"

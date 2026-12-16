@@ -26,7 +26,7 @@ INTENT_CASES = [
     ("把上次失败的会话做成可复现的 benchmark 用例", "research_planning"),
     ("记录这次只改学习率的实验结果，决定保留还是回滚", "research_planning"),
     ("把 DAG 工作流拆成并行波次", "dag_orchestrator"),
-    ("在 Slurm 集群上提交这个作业", "cluster_browser"),
+    ("在浏览器里阅读这个网页", "browser"),
 ]
 
 NEW_TOOLS = (

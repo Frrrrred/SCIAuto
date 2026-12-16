@@ -260,34 +260,80 @@ def activate_skill(ctx, args: dict | None) -> dict:
     }
 
 
-def find_tools(ctx, args: dict | None) -> dict:
-    from . import research_mcp_server, toolpack_router
+def _specialists(modules):
+    """Share the declared specialist set between search and dispatch."""
+    from . import agent_tools, toolpack_router
 
+    for spec in agent_tools.native_pack_specs(toolpack_router.NATIVE_PACK_IDS):
+        yield spec.schema, spec.pack_id
+    for mod in modules:
+        handlers = getattr(mod, "HANDLERS", {})
+        for schema in getattr(mod, "SCHEMAS", ()):
+            if callable(handlers.get(schema["name"])):
+                yield schema, None
+
+
+def _searchable_tools(ctx, query):
+    from . import models, process_monitor, research_mcp_server, toolpack_router
+
+    if process_monitor.project_safe_mode(getattr(ctx, "project_path", None)):
+        return
+    matched = toolpack_router.match_intent_packs(query)
+    for schema, pack_id in _specialists(toolpack_router.iter_loaded_optional_modules()):
+        if getattr(ctx, "plan_mode", False) and not models.is_plan_mode_safe_tool(schema["name"]):
+            continue
+        yield schema, "specialist", pack_id in matched
+    for schema in research_mcp_server.MCP_TOOLS:
+        yield schema, "research_mcp", False
+
+
+def _search_score(name, description, tokens):
+    if not tokens:
+        return 1
+    return sum(3 if t in name else int(t in description) for t in tokens)
+
+
+def find_tools(ctx, args: dict | None) -> dict:
     payload = args if isinstance(args, dict) else {}
     q = str(payload.get("query") or "").strip().lower()
     limit = max(1, min(int(payload.get("limit") or 10), 25))
     tokens = [t for t in re.split(r"[\s,;/|_-]+", q) if t]
 
-    candidates: list[tuple[int, dict]] = []
-    for mod in toolpack_router.iter_loaded_optional_modules():
-        for s in getattr(mod, "SCHEMAS", ()):
-            hay = f"{s.get('name', '')} {s.get('description', '')}".lower()
-            score = sum(3 if t in s.get("name", "").lower() else (1 if t in hay else 0) for t in tokens) if tokens else 1
-            if score > 0:
-                candidates.append((score, {"name": s["name"], "kind": "specialist", "description": s.get("description", ""), "inputSchema": s.get("input_schema", {})}))
+    candidates: list[tuple[bool, int, dict]] = []
+    for schema, kind, matched in _searchable_tools(ctx, q):
+        name, description = schema["name"], schema.get("description", "")
+        score = _search_score(name.lower(), description.lower(), tokens)
+        if matched or score:
+            item = {"name": name, "kind": kind, "description": description,
+                    "inputSchema": schema.get("input_schema", schema.get("inputSchema", {}))}
+            candidates.append((matched, score, item))
 
-    for m in research_mcp_server.MCP_TOOLS:
-        hay = f"{m.get('name', '')} {m.get('description', '')}".lower()
-        score = sum(3 if t in m.get("name", "").lower() else (1 if t in hay else 0) for t in tokens) if tokens else 1
-        if score > 0:
-            candidates.append((score, {"name": m["name"], "kind": "research_mcp", "description": m.get("description", ""), "inputSchema": m.get("inputSchema", {})}))
+    candidates.sort(key=lambda row: (not row[0], -row[1], row[2]["name"]))
+    return {"ok": True, "query": q, "matches": [item for _, _, item in candidates[:limit]]}
 
-    candidates.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
-    return {"ok": True, "query": q, "matches": [it for _, it in candidates[:limit]]}
+
+def _call_specialist(ctx, name, arguments):
+    from . import agent_tools
+
+    modules = agent_tools.ensure_registered()
+    if not any(schema["name"] == name for schema, _ in _specialists(modules.values())):
+        raise ValueError(f"Unknown tool: {name!r}")
+    # The target tool still requires its own permission checks and approval ticket.
+    output = agent_tools.execute_tool(ctx, name, arguments)
+    return json.loads(output) if isinstance(output, str) else output
+
+
+def _call_bound_cli(ctx, arguments):
+    action = arguments.get("action", "schemas")
+    if action == "build":
+        raise ValueError("MCP 不提供包装器写入")
+    if action == "execute" and getattr(ctx, "plan_mode", False):
+        raise PermissionError("当前会话处于只读规划模式")
+    return _call_specialist(ctx, "sciauto_cli_factory", dict(arguments, action=action))
 
 
 def call_discovered_tool(ctx, args: dict | None) -> dict:
-    from . import agent_tools, research_mcp_server, tool_permissions, toolpack_router
+    from . import research_mcp_server
 
     payload = args if isinstance(args, dict) else {}
     tname = str(payload.get("tool_name") or "").strip()
@@ -300,19 +346,8 @@ def call_discovered_tool(ctx, args: dict | None) -> dict:
         eff_targs = dict(targs)
         if getattr(ctx, "project_path", None) is not None and "project_path" not in eff_targs:
             eff_targs["project_path"] = str(ctx.project_path)
-        if tname=="bound_scientific_cli":
-            if eff_targs.get("action","schemas")=="build":
-                raise ValueError("MCP 不提供包装器写入")
-            if eff_targs.get("action")=="execute" and getattr(ctx,"plan_mode",False):
-                raise PermissionError("当前会话处于只读规划模式")
-            tool_permissions.ensure_registered()
-            output = agent_tools.execute_tool(ctx, "sciauto_cli_factory", dict(eff_targs, action=eff_targs.get("action", "schemas")))
-            return json.loads(output) if isinstance(output, str) else output
+        if tname == "bound_scientific_cli":
+            return _call_bound_cli(ctx, eff_targs)
         return research_mcp_server.dispatch_research_mcp_tool(tname, eff_targs)
 
-    handler = toolpack_router.find_optional_handler(tname)
-    if handler is not None or agent_tools.is_known_tool(tname):
-        tool_permissions.ensure_registered()
-        return agent_tools.execute_tool(ctx, tname, targs)
-
-    raise ValueError(f"Unknown tool: {tname!r}")
+    return _call_specialist(ctx, tname, targs)

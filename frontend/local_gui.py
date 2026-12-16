@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 import queue
 import secrets
-import shlex
 import subprocess
 from threading import Lock,Thread,Event
 from time import monotonic
@@ -30,7 +29,7 @@ def frame(record,op,session="",allow_general=False):
     return str(len(program)).encode()+b"\n"+program+args+b"\n"
 
 
-LOADER="python3 -I -B -c "+shlex.quote("import sys; r=sys.stdin.buffer; exec(compile(r.read(int(r.readline())), '<SCIAuto desktop>', 'exec'))")
+LOADER=ssh.python_command("import sys; r=sys.stdin.buffer; exec(compile(r.read(int(r.readline())), '<SCIAuto desktop>', 'exec'))")
 
 
 def result(line):

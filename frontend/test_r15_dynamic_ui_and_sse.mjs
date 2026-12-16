@@ -513,11 +513,11 @@ test("R15 P4.15: connectors.in.js wires DynamicMcpBench with r15-mcp-tools & r15
   assert.match(connSrc, /\/\* ORIGINAL_DIRECTORY \*\//);
 });
 
-test("R15 P4.16: subagents.in.js wires parameterized Slurm (allowMixed, GPUs, walltime, script) and >8 lane expand while preserving ORIGINAL anchors", () => {
+test("R15 P4.16: legacy SSH keeps transfers and credentials without scheduler operations; >8 lanes can expand", () => {
   const subSrc = fs.readFileSync(path.join(HERE, "ui/subagents.in.js"), "utf8");
-  assert.match(subSrc, /r15-slurm-action/);
-  assert.match(subSrc, /allowMixed/);
-  assert.match(subSrc, /自定义 Slurm 作业脚本/);
+  assert.doesNotMatch(subSrc, /gpu-submit|gpu-cancel|allowMixed|Slurm/i);
+  assert.match(subSrc, /ssh-project/);
+  assert.match(subSrc, /自定义远端产物路径/);
   assert.match(fs.readFileSync(path.join(HERE,"open_shell/subagents-open.js"),"utf8"), /showAllLanes/);
   assert.match(subSrc, /\/\* ORIGINAL_COMPONENTS \*\//);
   assert.match(subSrc, /\/\* ORIGINAL_DIRECTORY \*\//);

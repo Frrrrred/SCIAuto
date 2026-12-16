@@ -452,7 +452,7 @@ DAG_READ_TOOLS = frozenset({"sciauto_list_files", "sciauto_read_file"})
 
 
 def execute_tool(ctx, name, args):
-    from workbench import builtin_harness, hooks, toolpack_router, slurm_observations
+    from workbench import builtin_harness, hooks, toolpack_router
     from workbench.event_log import get_workspace_guard_lock
     from workbench.tool_permissions import READ_ONLY_SAFE_TOOLS, ToolDenied, evaluate_permission_cascade
 
@@ -528,7 +528,6 @@ def execute_tool(ctx, name, args):
             eff_static_mode, has_approved_ticket, run_ids = _model_turn_authority(ctx, name, raw_args)
             ctx._last_eff_static_mode = eff_static_mode
             ctx._last_has_approved_ticket = has_approved_ticket
-            route=slurm_observations.cancel_route(ctx.project_path,ctx.chat_id,ctx.lease,name,args)
             hard_check = evaluate_permission_cascade(
                 workspace_path=ctx.project_path,
                 tool_name=name,
@@ -538,7 +537,6 @@ def execute_tool(ctx, name, args):
                 static_mode=eff_static_mode,
                 consent_source=str(getattr(ctx, "consent_source", "none") or "none"),
                 named_targets=tuple(getattr(ctx, "named_targets", ()) or ()),
-                allowed_slurm_job_ids=(route["job"],) if route else tuple(getattr(ctx,"allowed_slurm_job_ids",()) or ()),
             )
             if hard_check["decision"] == "deny":
                 rule_first = (hard_check.get("rulePath") or [""])[0]

@@ -14,7 +14,6 @@ export const SESSION_MODES = [
   ["quick","快速响应"],
   ["solo","单轮直答"],
   ["delegate","主从并行协同"],
-  ["cluster","集群受控调度"],
 ];
 
 export const UNIFIED_EFFORT_TIERS = [
@@ -88,7 +87,6 @@ function useCraft(){
 
 function displayMode(chat,mode){
   if(mode!=="research")return mode;
-  if(chat.clusterMode)return "cluster";
   return chat.delegateMode?"delegate":mode;
 }
 
@@ -107,7 +105,7 @@ function useConfigure(chat,options){
   return async (key,value)=>{
     const active=current.current;
     if(chat.disabled||!active||active.pending)return;
-    const mode=["delegate","cluster"].includes(value)?"research":value;
+    const mode=value==="delegate"?"research":value;
     const next={...options,[key]:key==="mode"?mode:value};
     active.pending=true;
     try{
@@ -119,7 +117,6 @@ function useConfigure(chat,options){
       }
       if(key!=="mode")return;
       applySetting(chat,"delegateMode",value==="delegate");
-      applySetting(chat,"clusterMode",value==="cluster");
       chat.notify?.();
     }catch(error){
       if(active===current.current){chat.notice=error.message||"会话选项保存失败";chat.notify?.();}
@@ -167,7 +164,7 @@ function ConnectorMenu({chat,mode}){
 }
 
 function sessionTrigger(chat,mode,effort,reviewer,model){
-  const badge={plan:"先审方案",delegate:"主从协同",cluster:"集群调度"}[mode];
+  const badge={plan:"先审方案",delegate:"主从协同"}[mode];
   const paired=!["off","auto","inherit"].includes(reviewer);
   const window=formatWindowBadge(model?.window||model?.contextWindow);
   return originalTrigger(chat.session.model,chat.session.label,mode,effort,chat.disabled,window,badge||(paired?"双模复核":""));
@@ -202,8 +199,4 @@ function SessionOptions({chat,onInstructions,onCompact,permissionControl}){
       h("div",{"data-session-context-summary":"true",className:"border-t px-2.5 py-1.5 text-[11px] font-mono text-muted-foreground tabular-nums"},windowDescription(items,id,chat.session.telemetry)),
       (chat.session?.messages?.length>0)&&h("div",{className:"max-w-64 px-2.5 pb-1.5 text-[11px] leading-snug text-muted-foreground"},"KV Cache 缓存前缀提示：长对话中途换模会重算历史前缀；局部疑问建议用 /btw，跨阶段换模建议用 /handoff 净窗接力。"),
       onCompact&&h(Item,{disabled:chat.disabled,onClick:onCompact},"压缩上下文 (/compact)")));
-}
-
-export function clusterPrompt(draft, enabled){
-  return enabled && draft && !draft.trim().startsWith("/") ? "【集群受控模式：严禁在 headnode 直跑计算，使用 sciauto_slurm_job 读取本任务的调度器观测或生成本地脚本草案。请在 SSH 服务器面板核验节点并提交，取消时核对本会话作业号】\n" + draft : draft;
 }

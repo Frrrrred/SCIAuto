@@ -10,15 +10,16 @@ import subprocess
 from time import monotonic
 
 from workbench import runtime_paths
+from workbench.scheduler_guard import RESTRICTED_COMMANDS, CLIENT_NAMES
 from workbench.identity import attach_win_job_kill_on_close, is_reparse_or_link, terminate_process_tree
 
 _SCRUB_ENV_RE = re.compile(
-    r"(?:API_KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|AUTHORIZATION|SLURM_JWT|SCIAUTO_BLIND_VAULT|^PYTHON|^GIT_)",
+    r"(?:API_KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|AUTHORIZATION|SLURM_|SCIAUTO_BLIND_VAULT|^PYTHON|^GIT_)",
     re.I,
 )
 _CAPABILITY_SHIM_DIR: str | None = None
-_POSIX_SHIM_BYTES = b"#!/bin/sh\necho 'SCIAuto capability guard: direct scancel from subprocess is forbidden' >&2\nexit 126\n"
-_WIN_SHIM_BYTES = b"@echo off\r\necho SCIAuto capability guard: direct scancel from subprocess is forbidden 1>&2\r\nexit /b 126\r\n"
+_POSIX_SHIM_BYTES = b"#!/bin/sh\necho 'SCIAuto capability guard: direct scheduler invocation is forbidden' >&2\nexit 126\n"
+_WIN_SHIM_BYTES = b"@echo off\r\necho SCIAuto capability guard: direct scheduler invocation is forbidden 1>&2\r\nexit /b 126\r\n"
 _BLIND_PLACEHOLDER_SHIM = (
     b"# SCIAUTO_BLIND_HOLDOUT_LOCKED: content sequestered in encrypted host vault until formal unblinding\n"
 )
@@ -29,9 +30,8 @@ _SITECUSTOMIZE_BYTES = (
     "    _sys.path.remove(_SHIM_D)\n"
     "except ValueError:\n"
     "    pass\n"
-    "_JID_RE = _re.compile(r'^\\d+(?:_\\d+)?$')\n"
     "_SPLIT_RE = _re.compile(r'[\\s\"\\x27;|&()]+')\n"
-    "_ALLOWED = {s.strip() for s in _os.environ.get('SCIAUTO_ALLOWED_SLURM_JOBS', '').split(',') if s.strip()}\n"
+    f"_BLOCKED = {RESTRICTED_COMMANDS!r}\n"
     "_BLIND_ACTIVE = _os.environ.get('SCIAUTO_HAS_BLIND_LOCKS', '') == '1'\n"
     "def _norm_abs(p_arg):\n"
     "    try:\n"
@@ -78,7 +78,7 @@ _SITECUSTOMIZE_BYTES = (
     "            elif item:\n"
     "                cand_tokens.append(item)\n"
     "        saw_py = False\n"
-    "        for idx, tok in enumerate(cand_tokens):\n"
+    "        for tok in cand_tokens:\n"
     "            clean_t = tok.strip('\"\\x27 ')\n"
     "            base = clean_t.replace('\\\\', '/').rsplit('/', 1)[-1].lower()\n"
     "            for ext in ('.exe', '.cmd', '.bat', '.sh'):\n"
@@ -90,10 +90,8 @@ _SITECUSTOMIZE_BYTES = (
     "                raise PermissionError('SCIAuto CPython runtime audit guard blocked -I/-E/-S audit bypass during blind lock')\n"
     "            if _BLIND_ACTIVE and base in ('git', '.git'):\n"
     "                raise PermissionError('SCIAuto CPython runtime audit guard blocked git invocation during blind lock')\n"
-    "            if base == 'scancel':\n"
-    "                tail = [t.strip('\"\\x27 ') for t in cand_tokens[idx + 1:] if t != tok]\n"
-    "                if not tail or any((not _JID_RE.match(t)) or (t not in _ALLOWED) for t in tail):\n"
-    "                    raise PermissionError('SCIAuto CPython runtime audit guard blocked unauthorized scancel invocation')\n"
+    "            if base in _BLOCKED:\n"
+    "                raise PermissionError('SCIAuto CPython runtime audit guard blocked scheduler invocation')\n"
     "_sys.addaudithook(_sciauto_audit)\n"
     "def _package_digest(names, detailed=False):\n"
     "    if not names:\n"
@@ -133,9 +131,9 @@ _SITECUSTOMIZE_BYTES = (
     "del _token, _request\n"
 ).encode("utf-8")
 _SHIM_EXPECTED = {
-    "scancel": (_POSIX_SHIM_BYTES, hashlib.sha256(_POSIX_SHIM_BYTES).hexdigest()),
-    "scancel.cmd": (_WIN_SHIM_BYTES, hashlib.sha256(_WIN_SHIM_BYTES).hexdigest()),
-    "scancel.bat": (_WIN_SHIM_BYTES, hashlib.sha256(_WIN_SHIM_BYTES).hexdigest()),
+    **{name+suffix:(data, hashlib.sha256(data).hexdigest())
+       for name in RESTRICTED_COMMANDS
+       for suffix, data in (("",_POSIX_SHIM_BYTES),(".cmd",_WIN_SHIM_BYTES),(".bat",_WIN_SHIM_BYTES))},
     "sitecustomize.py": (_SITECUSTOMIZE_BYTES, hashlib.sha256(_SITECUSTOMIZE_BYTES).hexdigest()),
     "blind_placeholder.txt": (_BLIND_PLACEHOLDER_SHIM, hashlib.sha256(_BLIND_PLACEHOLDER_SHIM).hexdigest()),
 }
@@ -189,11 +187,11 @@ def _ensure_capability_shim_dir() -> str:
 
 
 def _host_has_real_scancel(orig_path_str: str | None = None, shim_dir: str | None = None) -> bool:
-    """Detect whether the host OS has Slurm (`scancel` binary, `SLURM_CONF`, `/etc/slurm/slurm.conf`, or munge socket)."""
-    if os.environ.get("SLURM_CONF") or os.path.exists("/etc/slurm/slurm.conf") or os.path.exists("/var/run/munge/munge.socket.2"):
+    """Isolate subprocesses on hosts with scheduler credentials or installed clients."""
+    if any((os.environ.get("SLURM_CONF"), os.path.exists("/etc/slurm/slurm.conf"), os.path.exists("/var/run/munge/munge.socket.2"))):
         return True
     shim_norm = os.path.normcase(os.path.abspath(shim_dir)) if shim_dir else ""
-    candidates = ["/usr/bin/scancel", "/usr/local/bin/scancel", "/opt/slurm/bin/scancel"]
+    folders = ["/usr/bin", "/usr/local/bin", "/opt/slurm/bin"]
     raw_path = orig_path_str if orig_path_str is not None else os.environ.get("PATH", "")
     for p_dir in raw_path.split(os.pathsep):
         if not p_dir:
@@ -203,14 +201,22 @@ def _host_has_real_scancel(orig_path_str: str | None = None, shim_dir: str | Non
                 continue
         except OSError:
             continue
-        candidates.append(os.path.join(p_dir, "scancel"))
-        candidates.append(os.path.join(p_dir, "scancel.exe"))
-    return any(os.path.isfile(c) for c in candidates)
+        folders.append(p_dir)
+    return any(_has_scheduler_executable(p) for p in dict.fromkeys(folders))
+
+
+def _has_scheduler_executable(folder):
+    try:
+        with os.scandir(folder) as files:
+            return any(entry.name.casefold() in CLIENT_NAMES and entry.is_file() for entry in files)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return any(os.path.isfile(os.path.join(folder, name)) for name in CLIENT_NAMES)
 
 
 def _scrubbed_env(
     *,
-    allowed_slurm_job_ids: set[str] | tuple[str, ...] = (),
     has_blind_locks: bool = False,
     workspace_root: str | Path | None = None,
 ):
@@ -220,9 +226,6 @@ def _scrubbed_env(
     cleaned["MPLBACKEND"] = "Agg"
     shim_dir = _ensure_capability_shim_dir()
     cleaned["PYTHONPATH"] = f"{shim_dir}{os.pathsep}{orig_pypath}" if orig_pypath else shim_dir
-    cleaned["SCIAUTO_ALLOWED_SLURM_JOBS"] = ",".join(
-        sorted(str(j).strip() for j in (allowed_slurm_job_ids or ()) if str(j).strip())
-    )
     if workspace_root is not None:
         try:
             ws_parent = str(Path(workspace_root).resolve().parent)
@@ -239,8 +242,7 @@ def _scrubbed_env(
     safe_parts = [shim_dir]
     for p_dir in orig_parts:
         try:
-            dp = Path(p_dir)
-            if (dp / "scancel").is_file() or (dp / "scancel.exe").is_file():
+            if _has_scheduler_executable(p_dir):
                 continue
         except OSError:
             pass
@@ -535,7 +537,6 @@ def _run_guarded_process(
     timeout_sec,
     *,
     stdin_bytes=None,
-    allowed_slurm_job_ids: tuple[str, ...] = (),
     custom_env: dict | None = None,
     staged_container: bool = False,
     on_started=None,
@@ -562,7 +563,6 @@ def _run_guarded_process(
         env = dict(custom_env)
     else:
         env = _scrubbed_env(
-            allowed_slurm_job_ids=allowed_slurm_job_ids,
             has_blind_locks=has_blind,
             workspace_root=cwd,
         )

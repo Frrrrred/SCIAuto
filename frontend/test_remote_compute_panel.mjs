@@ -7,14 +7,12 @@ const host = {alias:"cluster", user:"demo", hostName:"compute.invalid", port:22,
 const other = {...host, alias:"backup", version:"2".repeat(32)};
 const server = {name:"library",version:"3".repeat(32)};
 const catalogue = {registrationVersion:server.version, catalogStatus:"complete", tools:["find_paper","read_paper"]};
-const preflight = {state:"idle",schedulerVerified:true,directory:"/research/demo",
-  idleCheck:{node:"gpu03",partition:"batch",state:"IDLE",queueEmpty:true}};
 const settle = async()=>{await tick();await tick();};
 
 async function setup(t, overrides={}, props={}) {
   const {root,box,find} = mount(t), calls=[];
   const api = {
-    "ssh-hosts":()=>({items:[host]}), "lab-resources":({op})=>op==="r15-mcp-tools"?catalogue:preflight,
+    "ssh-hosts":()=>({items:[host]}), "lab-resources":({op})=>op==="r15-mcp-tools"?catalogue:{},
     "ssh-identity":()=>({alias:host.alias,version:host.version,host:"ok.invalid"}),
     "drop-ssh":()=>({removed:true}), "drop-connector":()=>({removed:true}),
     "put-connector":({entry})=>({...entry,version:server.version}),"put-ssh":({fields})=>({...fields,version:host.version}),
@@ -216,98 +214,30 @@ test("invalid ports are rejected without substituting 22, and one successful ins
   assert.match(v.ssh().textContent,/backup/);
 });
 
-test("preflight requires node and partition, then reports verified evidence for the selected host",async t=>{
-  const v=await setup(t);
-  await v.click("查询");
+test("SSH settings edit an existing alias in place and reset the version on cancel",async t=>{
+  let current={...host,identityName:"cloud.pem",proxyJump:"relay"};
+  const v=await setup(t,{"ssh-hosts":()=>({items:[current]}),
+    "put-ssh":({fields})=>current={...fields,version:other.version}});
+  await v.click("编辑 SSH 主机 cluster");
+  assert.equal(v.target("SSH 密钥文件名").value,"cloud.pem");
+  await v.fill("SSH 跳板机","");
+  await v.submitHost();
+  assert.equal(v.log("put-ssh")[0].version,host.version);
+  assert.equal(current.proxyJump,undefined);
+  assert.equal(current.identityName,"cloud.pem");
+  await v.click("编辑 SSH 主机 cluster");
+  await v.click("收起 SSH 主机表单");
+  await v.click("新增 SSH 算力主机");
+  assert.equal(v.target("SSH 主机别名").value,"");
+});
+
+test("SSH settings show IPv6 and jump hosts without offering workload submission",async t=>{
+  const row={...host,hostName:"2001:db8::8",port:1222,proxyJump:"research@bastion.invalid:8022"};
+  const v=await setup(t,{"ssh-hosts":()=>({items:[row]})});
+  assert.match(v.ssh().textContent,/demo@\[2001:db8::8\]:1222/);
+  assert.match(v.ssh().textContent,/经.*research@bastion\.invalid:8022/);
+  assert.ok(!v.target("查询"));
   assert.equal(v.log("lab-resources").length,0);
-  await v.fill("Slurm 计算节点","gpu03");
-  await v.fill("Slurm 分区名","batch");
-  await v.click("查询");
-  assert.deepEqual(v.log("lab-resources"),[{op:"r15-slurm-action",project:"project",args:{
-    alias:host.alias,version:host.version,chat:"talk",slurmOp:"preflight",node:"gpu03",partition:"batch"}}]);
-  assert.match(v.ssh().textContent,/已核验/);
-  assert.match(v.ssh().textContent,/gpu03/);
-  await v.fill("Slurm 分区名","other");
-  assert.doesNotMatch(v.ssh().textContent,/已核验/);
-});
-
-test("status uses the supported operation and distinguishes old state, verified state and no job",async t=>{
-  const v=await setup(t,{"lab-resources":()=>({state:"not-submitted",schedulerVerified:false})});
-  await v.fill("选择 Slurm 查询动作","status");
-  await v.click("查询");
-  assert.deepEqual(v.log("lab-resources")[0].args,{alias:host.alias,version:host.version,chat:"talk",slurmOp:"status",job:""});
-  assert.match(v.ssh().textContent,/暂无.*作业/);
-  await v.fill("Slurm 作业号","125");
-  v.api["lab-resources"]=()=>({state:"RUNNING",schedulerVerified:false,jobId:"125"});
-  await v.click("查询");
-  assert.match(v.ssh().textContent,/未核验/);
-  v.api["lab-resources"]=()=>({state:"RUNNING",schedulerVerified:true,jobId:"125",statusSource:"sacct"});
-  await v.click("查询");
-  assert.match(v.ssh().textContent,/已核验/);
-  assert.match(v.ssh().textContent,/RUNNING/);
-  v.api["lab-resources"]=()=>({state:"RUNNING",schedulerVerified:true,jobId:"126"});
-  await v.click("查询");
-  assert.match(v.alert(),/作业号/);
-  assert.doesNotMatch(v.ssh().textContent,/RUNNING/);
-});
-
-test("session history is marked as local, cannot masquerade as verified and can query one selected job",async t=>{
-  const history={source:"session-history",schedulerVerified:false,jobs:[{jobId:"711",state:"PENDING",observedAt:1700000000000}]};
-  const v=await setup(t,{"lab-resources":()=>history});
-  await v.fill("选择 Slurm 查询动作","queue");
-  await v.click("查询");
-  assert.deepEqual(v.log("lab-resources")[0].args,{alias:host.alias,version:host.version,chat:"talk",slurmOp:"queue"});
-  assert.match(v.ssh().textContent,/本会话.*未实时核验.*711.*PENDING/);
-  v.api["lab-resources"]=()=>({state:"COMPLETED",jobId:"711",schedulerVerified:true});
-  await v.click("核对作业 711");
-  assert.equal(v.log("lab-resources")[1].args.job,"711");
-  assert.equal(v.log("lab-resources")[1].args.slurmOp,"status");
-  assert.match(v.ssh().textContent,/COMPLETED/);
-  await v.fill("选择 Slurm 查询动作","queue");
-  for(const reply of [{...history,schedulerVerified:true},{...history,source:"other"},{...history,jobs:[{jobId:"711"}]}]){
-    v.api["lab-resources"]=()=>reply;
-    await v.click("查询");
-    assert.match(v.alert(),/作业记录/);
-    assert.doesNotMatch(v.ssh().textContent,/PENDING|COMPLETED/);
-  }
-  v.api["lab-resources"]=()=>({...history,jobs:[]});
-  await v.click("查询");
-  assert.match(v.ssh().textContent,/暂无作业记录/);
-});
-
-test("a host removed after a query cannot lend its result or alias to the next profile",async t=>{
-  const v=await setup(t,{"ssh-hosts":()=>({items:[host,other]})});
-  await v.fill("选择 Slurm 查询动作","status");
-  v.api["lab-resources"]=()=>({state:"RUNNING",schedulerVerified:true,jobId:"113"});
-  await v.click("查询");
-  assert.match(v.ssh().textContent,/RUNNING/);
-  v.api["ssh-hosts"]=()=>({items:[other]});
-  await v.click("移除主机 cluster");
-  assert.deepEqual(v.log("drop-ssh"),[{alias:host.alias,version:host.version}]);
-  assert.doesNotMatch(v.ssh().textContent,/RUNNING/);
-  await v.click("查询");
-  assert.equal(v.log("lab-resources").at(-1).args.alias,other.alias);
-});
-
-test("a mismatched preflight, failed proof and invalid status payload never show verified success",async t=>{
-  const v=await setup(t);
-  await v.fill("Slurm 计算节点","gpu03");
-  await v.fill("Slurm 分区名","batch");
-  for(const reply of [null,{...preflight,schedulerVerified:null},{...preflight,idleCheck:{...preflight.idleCheck,node:"another"}},{...preflight,directory:""}]){
-    v.api["lab-resources"]=()=>reply;
-    await v.click("查询");
-    assert.match(v.alert(),/回执/);
-    assert.doesNotMatch(v.ssh().textContent,/查询时已核验/);
-  }
-  await v.fill("选择 Slurm 查询动作","status");
-  await v.fill("Slurm 作业号","123,456");
-  await v.click("查询");
-  assert.match(v.alert(),/有效作业号/);
-  assert.equal(v.log("lab-resources").length,4);
-  await v.fill("Slurm 作业号","");
-  v.api["lab-resources"]=()=>({state:"submission-unknown",schedulerVerified:false});
-  await v.click("查询");
-  assert.match(v.ssh().textContent,/未核验.*submission-unknown/);
 });
 
 test("incomplete host registrations and deletions never erase form input or refresh a stale inventory",async t=>{
@@ -336,20 +266,6 @@ test("a late probe cannot reach a different project or a replacement connector",
   await settle();
   assert.equal(v.log("refresh").length,0);
   assert.doesNotMatch(v.box.textContent,/find_paper|已就绪/);
-});
-
-test("a query from the previous conversation cannot overwrite the current state",async t=>{
-  const slow=Promise.withResolvers(), v=await setup(t,{"lab-resources":()=>slow.promise});
-  await v.fill("选择 Slurm 查询动作","status");
-  await v.click("查询");
-  await v.render({session:{id:"talk2"}});
-  v.api["lab-resources"]=()=>({state:"not-submitted",schedulerVerified:false});
-  await v.click("查询");
-  slow.resolve({state:"RUNNING",schedulerVerified:true,jobId:"25"});
-  await settle();
-  assert.match(v.ssh().textContent,/暂无.*作业/);
-  assert.doesNotMatch(v.ssh().textContent,/RUNNING/);
-  assert.equal(v.log("lab-resources")[1].args.chat,"talk2");
 });
 
 test("connector drafts survive invalid argument syntax and are cleared after a verified write even when refresh fails",async t=>{
@@ -394,7 +310,7 @@ test("a connector removal refreshes once and preserves the server's cleanup warn
   assert.match(v.alert(),/清理/);
 });
 
-test("project and conversation are required before a Slurm query, and old host listings cannot overwrite a new project",async t=>{
+test("old host listings cannot overwrite a new project, even without a conversation",async t=>{
   const slow=Promise.withResolvers();
   const v=await setup(t,{"ssh-hosts":()=>slow.promise});
   v.api["ssh-hosts"]=()=>({items:[other]});
@@ -408,17 +324,6 @@ test("project and conversation are required before a Slurm query, and old host l
   assert.equal(v.target("查询"),undefined);
 });
 
-test("job status cannot claim that an unsubmitted or unidentified job has been verified",async t=>{
-  const v=await setup(t);
-  await v.fill("选择 Slurm 查询动作","status");
-  for (const state of ["not-submitted","submission-unknown"]) {
-    v.api["lab-resources"]=()=>({state,jobId:"42",schedulerVerified:true});
-    await v.click("查询");
-    assert.ok(v.alert());
-    assert.doesNotMatch(v.ssh().textContent,/查询时已核验/);
-  }
-});
-
 test("a backend refresh marking the same registration stale retires its locally probed readiness",async t=>{
   const v=await setup(t);
   await v.click("探测工具清单 library");
@@ -426,18 +331,6 @@ test("a backend refresh marking the same registration stale retires its locally 
   await v.render({connectors:[{...server,catalogue:{status:"stale",lastComplete:catalogue}}]});
   assert.match(v.mcp().textContent,/stale/);
   assert.doesNotMatch(v.mcp().textContent,/find_paper/);
-});
-
-test("preflight cannot display a status from an unrelated or inconsistent response",async t=>{
-  const v=await setup(t);
-  await v.fill("Slurm 计算节点","gpu03");
-  await v.fill("Slurm 分区名","batch");
-  for(const reply of [{...preflight,state:"RUNNING"},{...preflight,source:"session-history",jobs:[]}]){
-    v.api["lab-resources"]=()=>reply;
-    await v.click("查询");
-    assert.match(v.alert(),/回执/);
-    assert.doesNotMatch(v.ssh().textContent,/查询时已核验|本会话作业记录/);
-  }
 });
 
 test("a parent inventory reload while registering does not restore an acknowledged draft",async t=>{

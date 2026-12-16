@@ -9,6 +9,7 @@ import { i as Streamdown } from "./chunk-BO2N2NFS-qeCpb_RQ.js";
 import {EditorField,AttachmentChips,NativeFiles,AddMenu,uploadValues,fileDrop,useSkills,selectedSkills} from "./sciauto-home.js";
 import {MemberPicker} from "./sciauto-member-picker.js";
 import * as sessionMenuMod from "./sciauto-session-menu.js";
+const SessionMenu = sessionMenuMod.SessionMenu;
 import { ChatState, readSessionReviewerMode, writeSessionReviewerMode } from "./sciauto-chat-state.js";
 import * as agentInstructionsMod from "./sciauto-agent-instructions.js";
 import * as contextMeterMod from "./sciauto-context-meter.js";
@@ -19,7 +20,6 @@ import {HomeMenus} from "./sciauto-home-menus.js";
 import {i as TipTrigger,n as TipBody,t as Tip} from "./tooltip-uef2cZUf.js";
 
 const React = react(), h = React.createElement;
-const SessionMenu = sessionMenuMod.SessionMenu, clusterPrompt = sessionMenuMod.clusterPrompt || (x => x);
 const ChatInstructions = agentInstructionsMod.ChatInstructions || (() => null);
 const ContextMicroRing = contextMeterMod.ContextMicroRing || (() => null);
 const ToolPermissions = toolPermsMod.ToolPermissions || (() => null);
@@ -173,15 +173,14 @@ export function ChatComposer({initial, project, reader, request, draft="", onDra
   function submit(event){
     event.preventDefault();
     const baseDraft = draft.trim() ? draft : (attachments.files.length ? "请阅读并分析所附科研文件，给出关键发现与建议。" : draft);
-    const effectiveDraft = clusterPrompt(baseDraft, chat.clusterMode && !chat.canSteerActive);
     const cleanAttachments = attachments.files.map(f => f.ticket
       ? f
       : (f.stagedPath
         ? { name: f.name, stagedPath: f.stagedPath, stagedReceipt: f.stagedReceipt, size: f.size, sha256: f.sha256, kind: f.kind, text: f.text }
         : { name: f.name, text: f.text }));
-    const isAgentGoal = /^\/goal(?:\s|$)/i.test(effectiveDraft.trim()) && !/^\/goal\s+(?:联合科研|clear|stop|off|reset|none|cancel)/i.test(effectiveDraft.trim());
+    const isAgentGoal = /^\/goal(?:\s|$)/i.test(baseDraft.trim()) && !/^\/goal\s+(?:联合科研|clear|stop|off|reset|none|cancel)/i.test(baseDraft.trim());
     const files=[...cleanAttachments,...selectedSkills(remembered(),baseDraft),...(isAgentGoal?[{agentWorkflow:true}]:[])];
-    chat.send(effectiveDraft,()=>{editor.current?.clear();attachments.clear();try{globalThis.sessionStorage?.removeItem(skillKey);}catch{}onSent?.(draft);},files);
+    chat.send(baseDraft,()=>{editor.current?.clear();attachments.clear();try{globalThis.sessionStorage?.removeItem(skillKey);}catch{}onSent?.(draft);},files);
   }
   const otherTasks=tasks.filter(t=>t.id!==initial.id);
   const inputLocked = chat.disabled && !chat.canSteerActive;
