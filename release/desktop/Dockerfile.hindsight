@@ -63,9 +63,16 @@ fetch_model embed "$embed" 828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0
 fetch_model rank "$rank" 5d3e70fd0c9ff14b9b5169a51e957b7a9c74897afd0a35ce4bd318150c1d4d4a
 MODELS
 
+# pg0 checks its postmaster by running ps. Without procps a listening
+# PostgreSQL instance reports no URI, so schema migrations cannot run.
+RUN apt-get -o Acquire::Retries=2 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends procps \
+    && rm -rf /var/lib/apt/lists/*
+
 # BGE uses the CLS vector. Override the ONNX provider's E5-specific
 # defaults. Credentials and LLM selection belong to runtime configuration.
 ENV HOME=/home/hindsight HINDSIGHT_API_DATABASE_URL=pg0 HINDSIGHT_API_LLM_PROVIDER=none \
+    HINDSIGHT_API_LLM_MAX_CONCURRENT=1 \
     HINDSIGHT_API_EMBEDDINGS_PROVIDER=onnx \
     HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_ID=BAAI/bge-small-en-v1.5 \
     HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_PATH=/opt/embed/model.onnx \
@@ -118,7 +125,7 @@ PROBE
 
 USER hindsight
 WORKDIR /home/hindsight
-RUN --network=none python3 -m pip check && hindsight-api --help >/dev/null
+RUN --network=none test -n "$(ps -p $$ -o comm=)" && python3 -m pip check && hindsight-api --help >/dev/null
 EXPOSE 8888 9999
 HEALTHCHECK --start-period=150s --interval=15s --timeout=12s --retries=4 CMD ["python3", "-IB", "/opt/health.py"]
 ARG SOURCE_COMMIT=local

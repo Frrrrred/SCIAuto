@@ -35,6 +35,12 @@ class HindsightRecipe(unittest.TestCase):
         self.assertIn("HF_HUB_OFFLINE=1", recipe)
         self.assertIn("HINDSIGHT_API_LLM_PROVIDER=none", recipe)
 
+    def test_pg0_can_recognize_its_postgres_process(self):
+        recipe = RECIPE.read_text("utf-8")
+        self.assertRegex(recipe, r"install -y --no-install-recommends [^\n]*\bprocps\b")
+        self.assertIn("ps -p $$ -o comm=", recipe)
+        self.assertIn("HINDSIGHT_API_LLM_MAX_CONCURRENT=1", recipe)
+
     def test_both_services_must_be_ready(self):
         recipe = RECIPE.read_text("utf-8")
         probe = re.search(r"^COPY <<'PROBE' [^\n]+\n(.*?)\nPROBE$", recipe, re.M | re.S)

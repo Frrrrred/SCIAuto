@@ -229,7 +229,12 @@ print(json.dumps(dict(action='import',sha256=arg('--sha256'),roles=roles)))");
                     cmd.Contains("io.sciauto.role-input=" + build.Digest) && cmd.Last()==root && cmd.Contains(build.Candidate)
                     && !cmd.Contains(build.Tag), "Missing no-cache, staged or local build");
         }
-        Require(!builds.Last().Arguments.Contains("--build-arg"), "Unexpected arguments to Hindsight");
+        var hsArgs = builds.Last().Arguments;
+        Require(hsArgs.Count(x=>x=="--build-arg")==3 &&
+                hsArgs.Contains("APT_MIRROR=" + Mirrors["official"][0]) &&
+                hsArgs.Contains("PYPI_MIRROR=" + Mirrors["official"][1]) &&
+                hsArgs.Contains("SOURCE_COMMIT=" + Convert.ToString(manifest["applicationCommit"])),
+                "Hindsight build must use the same verified sources");
         options.FromSource = options.Hindsight = false;
         var old = LocalImageBuilds(new List<string>{"workbench"},manifest,Mirrors["official"],options).Single();
         Require(!old.Arguments.Contains("--no-cache"), "Normal builds should still reuse layers");
