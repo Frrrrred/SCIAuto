@@ -138,6 +138,9 @@ def sanitize_runtime_wheel(raw_wheel: Path, out_wheel: Path, *, extra=None) -> s
 
 
 def _render_local_dockerfiles(wheel_name: str) -> dict[str, str]:
+    # One multi-platform index, so all four stages resolve the same Python
+    # and Debian base. An explicit PYTHON_BASE can still point to a local mirror.
+    base = "ARG PYTHON_BASE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016\n"
     apt_rewrite = (
         'if [ -f /etc/apt/sources.list.d/debian.sources ]; then '
         'sed -i "s|http://deb.debian.org|${APT_MIRROR}|g; s|https://deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; '
@@ -157,9 +160,96 @@ def _render_local_dockerfiles(wheel_name: str) -> dict[str, str]:
         'org.opencontainers.image.licenses="MIT"\n'
     )
 
+    # Exercise the installed wheel, with no source checkout or network. Sandbox
+    # services start privileged to switch users but their payloads run as 10001.
+    def check(command, sample):
+        return (
+            f"RUN --network=none python3 -m pip check && {command} --help >/dev/null\n"
+            "RUN --network=none python3 -I -B - <<'SCIAUTO_CHECK'\n"
+            f"{sample.strip()}\nSCIAUTO_CHECK\n"
+        )
+
+    def sandbox_check(role, sample, *, tools=()):
+        probe = f"""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from docker.sandbox_runner import execute_sandbox_payload
+
+def run(kind, **args):
+    result = execute_sandbox_payload(root, dict(project_rel='sample', kind=kind, **args), default_role='{role}')
+    if not result.get('ok'):
+        raise RuntimeError(f"{{kind}} failed: {{result}}")
+    return result
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    project = root / 'sample'
+    project.mkdir()
+{sample.rstrip()}
+"""
+        return (
+            'ENV NO_PROXY="*"\n'
+            "USER sandbox-exec\n"
+            + check("python3 -B /app/docker/sandbox_runner.py", probe)
+            + "".join(f"RUN --network=none {tool} --version\n" for tool in tools)
+            + "USER root\n"
+        )
+
+    workbench_check = check("sciauto-workbench", """
+import io, nibabel, numpy, pydicom, typst
+from frontend.local_server import local_assets
+from pypdf import PdfReader
+assets = local_assets.open_shell_files()
+if not assets.get('index.html') or not assets.get('assets/sciauto-open-app.js'):
+    raise RuntimeError('Missing workbench assets')
+if len(PdfReader(io.BytesIO(typst.compile(b'SCIAuto'))).pages) != 1:
+    raise RuntimeError('Typst preview failed')
+""")
+    paper_check = check("python3 -B -m workbench.research_mcp_server", """
+from docker.rpc_http import RpcHandler
+from workbench.research_mcp_server import handle_jsonrpc_message
+tools = handle_jsonrpc_message({'id': 1, 'jsonrpc': '2.0', 'method': 'tools/list'})['result']['tools']
+if not any(tool['name'] == 'paper_search' for tool in tools):
+    raise RuntimeError('Missing paper_search tool')
+""")
+    science_check = sandbox_check("science", r'''
+    run("python", code="""
+import numpy as np, pandas as pd, pyreadstat, sklearn, sympy
+from scipy.stats import linregress
+from matplotlib.figure import Figure
+x = np.arange(1, 5)
+y = pd.Series(2 * x + 3)
+fit = linregress(x, y)
+np.testing.assert_allclose([fit.intercept, fit.slope], [3, 2])
+figure = Figure()
+figure.subplots().plot(x, y)
+figure.savefig('sample.png')
+""")
+    run("r", code="""
+x <- 1:4; y <- 2*x + 3
+stopifnot(max(abs(coef(lm(y ~ x)) - c(3, 2))) < 1e-10)
+pdf('sample.pdf'); plot(x, y); dev.off()
+""")
+    if not (project / 'sample.png').read_bytes().startswith(b'\x89PNG\r\n\x1a\n'):
+        raise RuntimeError('Python plot missing')
+    if not (project / 'sample.pdf').read_bytes().rstrip().endswith(b'%%EOF'):
+        raise RuntimeError('R plot missing')
+''')
+    typesetter_check = sandbox_check("typesetter", r'''
+    import base64, io
+    for name, text in [('sample.typ', 'SCIAuto'), ('sample.tex', r'\documentclass{article}\begin{document}SCIAuto\end{document}')]:
+        (project / name).write_text(text, encoding='ascii')
+        data = base64.b64decode(run('typeset', path=name)['pdfBase64'], validate=True)
+        if not data.startswith(b'%PDF-'):
+            raise RuntimeError('No PDF from ' + name)
+        from pypdf import PdfReader
+        pages = PdfReader(io.BytesIO(data)).pages
+        if len(pages) != 1 or 'SCIAuto' not in ''.join(pages[0].extract_text().split()):
+            raise RuntimeError('PDF readback failed for ' + name)
+''', tools=("tectonic", "lualatex", "biber"))
+
     workbench_df = (
-        "ARG PYTHON_BASE=python:3.12-slim\n"
-        "FROM ${PYTHON_BASE} AS workbench\n"
+        base + "FROM ${PYTHON_BASE} AS workbench\n"
         "ARG APT_MIRROR=https://deb.debian.org\n"
         "ARG PYPI_MIRROR=https://pypi.org/simple\n"
         "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 SCIAUTO_CONTAINER_MODE=1 SCIAUTO_BIND_HOST=0.0.0.0\n"
@@ -176,13 +266,13 @@ def _render_local_dockerfiles(wheel_name: str) -> dict[str, str]:
         + "RUN install -d -m 0755 -o sciauto -g sciauto /data/projects \\\n"
         "    && install -d -m 0700 -o sciauto -g sciauto /home/sciauto/.sciauto_blind_vault /home/sciauto/.config/sciauto/credentials /run/sciauto-ipc\n"
         "USER sciauto\n"
-        "EXPOSE 56442\n"
+        + workbench_check
+        + "EXPOSE 56442\n"
         'CMD ["sciauto-workbench","--no-browser","--port","56442","--library","/data/projects"]\n'
     )
 
     paper_df = (
-        "ARG PYTHON_BASE=python:3.12-slim\n"
-        "FROM ${PYTHON_BASE} AS paper\n"
+        base + "FROM ${PYTHON_BASE} AS paper\n"
         "ARG APT_MIRROR=https://deb.debian.org\n"
         "ARG PYPI_MIRROR=https://pypi.org/simple\n"
         "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1\n"
@@ -195,16 +285,16 @@ def _render_local_dockerfiles(wheel_name: str) -> dict[str, str]:
         "WORKDIR /app\n"
         + common_app_install
         + "USER sciauto\n"
-        "EXPOSE 8766\n"
+        + paper_check
+        + "EXPOSE 8766\n"
         'CMD ["python3","-B","-m","workbench.research_mcp_server","--bind","0.0.0.0","--http-port","8766"]\n'
     )
 
     science_df = (
-        "ARG PYTHON_BASE=python:3.12-slim\n"
-        "FROM ${PYTHON_BASE} AS science\n"
+        base + "FROM ${PYTHON_BASE} AS science\n"
         "ARG APT_MIRROR=https://deb.debian.org\n"
         "ARG PYPI_MIRROR=https://pypi.org/simple\n"
-        'ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 NO_PROXY="*"\n'
+        "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1\n"
         f"RUN {apt_rewrite} \\\n"
         "    && apt-get -o Acquire::Retries=2 update \\\n"
         "    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \\\n"
@@ -219,17 +309,17 @@ def _render_local_dockerfiles(wheel_name: str) -> dict[str, str]:
         "    && chown sciauto:sciauto /workspace /run/sciauto-ipc\n"
         "WORKDIR /app\n"
         + common_app_install
+        + science_check
         + "WORKDIR /workspace\n"
         "EXPOSE 8765\n"
         'CMD ["python3","-B","/app/docker/sandbox_runner.py","--role","science","--port","8765","--workspace","/workspace"]\n'
     )
 
     typesetter_df = (
-        "ARG PYTHON_BASE=python:3.12-slim\n"
-        "FROM ${PYTHON_BASE} AS typesetter\n"
+        base + "FROM ${PYTHON_BASE} AS typesetter\n"
         "ARG APT_MIRROR=https://deb.debian.org\n"
         "ARG PYPI_MIRROR=https://pypi.org/simple\n"
-        'ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 NO_PROXY="*"\n'
+        "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1\n"
         f"RUN {apt_rewrite} \\\n"
         "    && apt-get -o Acquire::Retries=2 update \\\n"
         "    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \\\n"
@@ -248,20 +338,22 @@ def _render_local_dockerfiles(wheel_name: str) -> dict[str, str]:
         "    'aarch64': ('aarch64', 'b10954a95404f3ab2328d2fa59a5ebab8e657f893fab096f98be8db7c0c979b8'),\n"
         "    'arm64': ('aarch64', 'b10954a95404f3ab2328d2fa59a5ebab8e657f893fab096f98be8db7c0c979b8'),\n"
         "}\n"
-        "if machine in mapping:\n"
-        "    target, expected = mapping[machine]\n"
-        "    url = f'https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%400.17.0/tectonic-0.17.0-{target}-unknown-linux-musl.tar.gz'\n"
-        "    try:\n"
-        "        with urlopen(url, timeout=60) as r:\n"
-        "            archive = r.read()\n"
-        "        if hashlib.sha256(archive).hexdigest() == expected:\n"
-        "            with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as pkg:\n"
-        "                dst = Path('/usr/local/bin/tectonic')\n"
-        "                with pkg.extractfile(pkg.getmember('tectonic')) as s, dst.open('wb') as d:\n"
-        "                    shutil.copyfileobj(s, d)\n"
-        "                dst.chmod(0o755)\n"
-        "    except Exception:\n"
-        "        pass\n"
+        "if machine not in mapping:\n"
+        "    raise ValueError(f'Unsupported Tectonic architecture: {machine}')\n"
+        "target, expected = mapping[machine]\n"
+        "url = f'https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%400.17.0/tectonic-0.17.0-{target}-unknown-linux-musl.tar.gz'\n"
+        "with urlopen(url, timeout=90) as r:\n"
+        "    archive = r.read(64 * 1024 * 1024)\n"
+        "if hashlib.sha256(archive).hexdigest() != expected:\n"
+        "    raise ValueError('Tectonic archive checksum mismatch')\n"
+        "with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as pkg:\n"
+        "    member = pkg.getmember('tectonic')\n"
+        "    if not member.isfile() or not member.mode & 0o111:\n"
+        "        raise ValueError('Missing Tectonic executable')\n"
+        "    dst = Path('/usr/local/bin/tectonic')\n"
+        "    with pkg.extractfile(member) as s, dst.open('xb') as d:\n"
+        "        shutil.copyfileobj(s, d)\n"
+        "    dst.chmod(0o755)\n"
         "PY\n"
         "RUN groupadd -g 10001 sandbox-exec \\\n"
         "    && useradd -m -u 10001 -g 10001 -s /usr/sbin/nologin sandbox-exec \\\n"
@@ -270,6 +362,7 @@ def _render_local_dockerfiles(wheel_name: str) -> dict[str, str]:
         "    && chown sciauto:sciauto /workspace /run/sciauto-ipc\n"
         "WORKDIR /app\n"
         + common_app_install
+        + typesetter_check
         + "WORKDIR /workspace\n"
         "EXPOSE 8767\n"
         'CMD ["python3","-B","/app/docker/sandbox_runner.py","--role","typesetter","--port","8767","--workspace","/workspace"]\n'
@@ -332,6 +425,7 @@ def populate_slim_runtime_dir(
     wheel_sha = sanitize_runtime_wheel(raw_wheel, clean_wheel, extra=extras)
 
     shutil.copyfile(HERE / "local_setup.py", out_dir / "local_setup.py")
+    shutil.copyfile(HERE / "environment_bundle.py", out_dir / "environment_bundle.py")
     # Freeze both halves of the POSIX CLI contract before packaging on another host.
     (out_dir / "launch.sh").write_bytes((HERE / "launch.sh").read_bytes().replace(b"\r\n", b"\n"))
     shutil.copyfile(HERE / "install_runtime.py", out_dir / "install_runtime.py")
@@ -390,6 +484,7 @@ def populate_slim_runtime_dir(
         "wheelBytes": clean_wheel.stat().st_size,
         "desktopTools": dict(DESKTOP_TOOLS) if extras else {},
         "localSetupSHA256": sha256_file(out_dir / "local_setup.py"),
+        "environmentBundleSHA256": sha256_file(out_dir / "environment_bundle.py"),
         "unixLauncherSHA256": sha256_file(out_dir / "launch.sh"),
         "installRuntimeSHA256": sha256_file(out_dir / "install_runtime.py"),
         "dockerignoreSHA256": sha256_file(out_dir / ".dockerignore"),
@@ -423,7 +518,7 @@ def populate_slim_runtime_dir(
             },
             "typesetter": {
                 "required": False,
-                "defaultSelected": False,
+                "defaultSelected": True,
                 "localTag": local_image_tag("typesetter", version),
                 "dockerfile": ROLE_DOCKERFILE["typesetter"],
                 "dockerfileSHA256": dockerfile_shas[ROLE_DOCKERFILE["typesetter"]],

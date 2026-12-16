@@ -266,6 +266,7 @@ def _build_snapshot(args, runtime: Path, raw: dict) -> None:
         runtime / "THIRD_PARTY_NOTICES.md",
         runtime / raw["wheel"],
         runtime / "local_setup.py",
+        *([runtime / "environment_bundle.py"] if "environmentBundleSHA256" in raw else []),
         runtime / "install_runtime.py",
         runtime / ".dockerignore",
         *python_files,

@@ -179,6 +179,20 @@ class LocalSetupInstallerTest(unittest.TestCase):
             wheel_data = (out_dir / published["wheel"]).read_bytes()
             self.assertEqual(published["wheelSHA256"], hashlib.sha256(wheel_data).hexdigest())
             self.assertEqual(published["wheelBytes"], len(wheel_data))
+            from release.desktop import local_setup, runtime_payload
+            self.assertEqual(local_setup.normalize_roles(None), list(local_setup.CANONICAL_ROLES))
+            self.assertEqual(local_setup.normalize_roles("paper"), ["workbench", "paper"])
+            self.assertTrue(all(spec["defaultSelected"] for spec in published["roles"].values()))
+            helper = out_dir / "environment_bundle.py"
+            self.assertEqual(published["environmentBundleSHA256"], hashlib.sha256(helper.read_bytes()).hexdigest())
+            for windows in (True, False):
+                snapshot = runtime_payload.slim_payload(out_dir, published, windows=windows)
+                self.assertEqual(snapshot["environment_bundle.py"], helper.read_bytes())
+            original = helper.read_bytes()
+            helper.write_bytes(original + b"# drift\n")
+            with self.assertRaisesRegex(ValueError, "environment_bundle"):
+                runtime_payload.slim_payload(out_dir, published, windows=True)
+            helper.write_bytes(original)
             self.assertFalse(manifest["cloudRegistryDependency"])
             self.assertEqual(manifest["trayIcon"], "SCIAutoTray.ico")
             self.assertEqual(len(manifest["trayIconSHA256"]), 64)
@@ -745,7 +759,7 @@ class LocalSetupInstallerTest(unittest.TestCase):
             exe = out_dir / "SCIAuto-1.0.0-windows-x64.exe"
             with zipfile.ZipFile(out_dir / "SCIAuto-1.0.0-windows-x64-quick.zip") as quick:
                 for relative in ("SCIAuto.exe", "SCIAutoAskPass.exe", "WebView2Loader.dll", "SCIAutoTray.ico", "components.json",
-                                 "local_setup.py", "install_runtime.py", "third_party/webview2/LICENSE.txt"):
+                                 "local_setup.py", "environment_bundle.py", "install_runtime.py", "third_party/webview2/LICENSE.txt"):
                     self.assertIn("SCIAuto/" + relative, quick.namelist())
                 self.assertEqual(quick.read("SCIAuto/SCIAuto.exe"), (work_dir / "SCIAuto.exe").read_bytes())
                 self.assertFalse(any(p.endswith(".msi") or p.endswith("Bootstrap.exe") for p in quick.namelist()))
@@ -806,6 +820,7 @@ class LocalSetupInstallerTest(unittest.TestCase):
                     self.assertIn(wv_dll, msi_files)
                     self.assertTrue((work_dir / wv_dll).is_file(), f"Missing {wv_dll} in work_dir")
 
+                self.assertIn("environment_bundle.py", msi_files)
                 view_sc = db.OpenView("SELECT Shortcut, Directory_ FROM Shortcut")
                 view_sc.Execute(None)
                 shortcut_dirs = {}

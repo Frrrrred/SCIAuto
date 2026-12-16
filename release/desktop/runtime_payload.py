@@ -37,6 +37,10 @@ def _digests(manifest, windows):
               "local_setup.py": manifest.get("localSetupSHA256"),
               "install_runtime.py": manifest.get("installRuntimeSHA256"),
               **dict(_recipe_files(manifest, strict))}
+    if "environmentBundleSHA256" in manifest:
+        checks["environment_bundle.py"] = manifest["environmentBundleSHA256"]
+        if not checks["environment_bundle.py"]:
+            raise ValueError("Missing environment_bundle.py digest")
     if windows:
         if manifest.get("trayIcon", "SCIAutoTray.ico") != "SCIAutoTray.ico":
             raise ValueError("Invalid SCIAutoTray.ico mapping")
