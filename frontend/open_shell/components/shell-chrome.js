@@ -302,13 +302,14 @@ export function WorkbenchNotices({store, request, onOpenChat, storageView, jumpS
   const pending = activeProject?.pendingHome;
   const item = pending?.find(p => p.id === session?.id) || pending?.[0];
   const selected = item && item.id === session?.id;
+  const unresolved = session?.active === "unknown";
   return h(React.Fragment, null,
     (stopping === "requested" || stopping === "unconfirmed") && banner("warn",
       stopping === "requested" ? "已请求停止，任务尚未确认结束。" : "任务尚未确认结束，已保留草稿，请刷新后核对。", "刷新任务状态",
       () => loadSession(activeProject.id, session.id)),
-    session?.pendingTurn && !sending && banner("warn", "上次发送的消息尚未确认，请核对原任务，避免重复发送。",
+    !unresolved && session?.pendingTurn && !sending && banner("warn", "上次发送的消息尚未确认，请核对原任务，避免重复发送。",
       "核对发送状态", () => checkPendingTurn(store, request, session.pendingTurn, draftStore, loadSession)),
-    item && banner("warn", `有 ${pending.length} 条首发回执待核对，请先查看原任务，避免重复发送。`,
+    item && !(unresolved && selected) && banner("warn", `有 ${pending.length} 条首发回执待核对，请先查看原任务，避免重复发送。`,
       selected ? "核对首发状态" : "查看原任务",
       selected ? () => checkPendingHome(store, request, item) : () => onOpenChat(item.id)),
     storageView && h(StorageNotice,{request,view:storageView,jumpSurface}),
@@ -2038,7 +2039,8 @@ export function ResearchComposerDock({
             }
           }
         },
-        placeholder: stopping === "unconfirmed" ? "等待状态确认，可继续编辑草稿…" :
+        placeholder: stopping === "unknown" ? "请先核对上次请求，可继续编辑草稿…" :
+          stopping === "unconfirmed" ? "等待状态确认，可继续编辑草稿…" :
           stopping ? "等待任务停止，可继续编辑草稿…" : sending ? "正在处理，可先写下一条指令…" : sessionActive ? "输入补充要求，回车发送…" : "输入研究问题，/ 调用命令，@ 引用上下文…",
         className: "sciauto-composer-textarea",
       }),
@@ -2414,7 +2416,7 @@ export function ResearchComposerDock({
             {
               type: "button",
               "data-composer-send": "true",
-              "aria-label": sending ? "提交中" : sessionActive ? "发送补充" : "发送研究指令",
+              "aria-label": stopping === "unknown" ? "待核对上次请求" : sending ? "提交中" : sessionActive ? "发送补充" : "发送研究指令",
               "data-sciauto-tip": "发送 (Enter，换行 Shift+Enter)",
               disabled: sending || !draft.trim() || !writable || submitBlocked,
               onClick: () => onSubmitPrompt?.(),

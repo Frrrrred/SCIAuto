@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { dispatchWorkbenchPrompt, checkPendingHome, checkPendingTurn } from "./open_shell/api/turn-submit.js";
+import { dispatchWorkbenchPrompt, checkPendingHome, checkPendingTurn, releaseUnconfirmedTurn } from "./open_shell/api/turn-submit.js";
 import { createWorkbenchLoader } from "./open_shell/api/workbench-loader.js";
 import { createScopedRpcClient } from "./open_shell/api/rpc-client.js";
 import { createDraftStore, draftKey } from "./open_shell/store/draft-store.js";
@@ -360,6 +360,42 @@ function conversation() {
   input.store.patch({session:input.session, activeProject:input.activeProject});
   return fixture;
 }
+
+test("a verified unknown receipt opens the blocked turn without losing drafts or attachments",async()=>{
+  for(const home of [true,false])for(const mode of ["current","other","invalid"]){
+    const {input,send,draft,opened,calls}=home?editor():conversation();
+    const original=draft();
+    input.ownsSelection=()=>mode!=="other";
+    await send((op,body)=>({...receipt,status:"unknown",intent:mode==="invalid"?"bad":body.intent}));
+    assert.deepEqual(opened,mode==="current"?[["p","new"]]:[]);
+    assert.equal(draft(),original);
+    assert.equal(input.stagedFiles.length,1);
+    assert.equal(calls.length,1);
+    if(mode==="current")assert.equal(input.store.getSnapshot().errorBanner,"");
+  }
+});
+
+test("release retires the matching intent alone even when the final SSE arrives first",async()=>{
+  for (const home of [true,false]) {
+    const {input} = conversation();
+    const {store,draftStore}=input, current=home?"":"new",other=home?"new":"";
+    const session={...input.session,active:"unknown",unconfirmedJob:"job"};
+    store.patch({session,activeProject:{...input.activeProject,role:"owner"}});
+    const original="a".repeat(32),next="b".repeat(32);
+    const intent=chat=>draftStore.intentFor("p",chat,"same message",()=>next);
+    for (const chat of [current,other]) draftStore.intentFor("p",chat,"same message",()=>original);
+    let refreshed=false;
+    await releaseUnconfirmedTurn({store,draftStore,session,ownsSelection:()=>true,refresh:()=>{refreshed=true;},
+      req:async(op,body)=>{
+        assert.equal(op,"release-unconfirmed-turn");
+        store.patch({session:input.session});
+        return {...body,released:true,[home?"homeIntent":"turnIntent"]:original};
+      }});
+    assert.equal(intent(current),next);
+    assert.equal(intent(other),original);
+    assert.ok(refreshed,"the project contains first-turn reminders not included in SSE");
+  }
+});
 
 test("a new draft with the same text survives completion, unrelated edits do not retain a sent draft",async()=>{
   for(const same of [true,false]){

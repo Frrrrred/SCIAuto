@@ -43,12 +43,15 @@ export function createDraftStore(initial = {}) {
       setDraft(projectId, chatId, "");
     },
     // The first session can appear over SSE before its send receipt arrives.
-    claimHomeDraft(sourceProject, project, chat) {
+    claimHomeDraft(sourceProject, project, chat, intent) {
       const from = draftKey(sourceProject, ""), to = draftKey(project, chat);
-      if (!map[from] || map[to] || pending.has(from)) return;
+      if (pending.get(from)?.id !== intent || map[to]) return false;
+      // A user can clear just the text while the matching attachment is still staged.
+      if (!map[from]) return Boolean(intent);
       map = { ...map, [to]: map[from] };
       delete map[from];
       emit();
+      return true;
     },
     getSnapshot() {
       return map;

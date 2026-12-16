@@ -826,6 +826,22 @@ function TeamResults({goal,...access}) {
     opinions.map(opinion=>h(Opinion,{key:JSON.stringify([opinion.role,opinion.model]),opinion,goal,access})));
 }
 
+function UnconfirmedTurn({sending,onRefresh,onRelease}) {
+  const [confirm,setConfirm] = React.useState(false);
+  return h("section",{role:"status",className:"sciauto-rail-card space-y-2 text-sm"},
+    h("strong",null,"上次请求没有收到完整回复"),
+    h("p",null,"远端可能已执行请求或计费。请先核对供应商记录和工具执行结果，以免重复操作。"),
+    confirm && h("p",null,"只解除当前对话的本地占用，不会重新发送请求或取消远端操作。草稿和附件会保留。"),
+    h("div",{className:"flex flex-wrap gap-2"},
+      confirm && onRelease
+        ? h(React.Fragment,null,
+            h(Button,{size:"sm",disabled:sending,onClick:()=>{setConfirm(false);onRelease();}},"确认解除"),
+            h(Button,{size:"sm",variant:"ghost",onClick:()=>setConfirm(false)},"取消"))
+        : h(React.Fragment,null,
+            h(Button,{size:"sm",variant:"outline",disabled:sending,onClick:onRefresh},"刷新任务状态"),
+            onRelease && h(Button,{size:"sm",disabled:sending,onClick:()=>setConfirm(true)},"解除本地占用"))));
+}
+
 export function ConversationWorkspace({
   downloads,
   activeProject,
@@ -855,6 +871,7 @@ export function ConversationWorkspace({
   onRewindTurn,
   onAnswerTool,
   onRefreshSession,
+  onReleaseUnconfirmed,
   onApprovePlan,
   onOpenDeliverable,
   onOpenArtifact,
@@ -933,7 +950,7 @@ export function ConversationWorkspace({
     h(ModelComparison,{key:JSON.stringify([activeProject?.id,session?.id]),goals}),
     goals.filter(goal=>goal.status!=="running").map(goalCard),
 
-    messages.length === 0 && goals.length === 0 && !livePreview && !pending
+    messages.length === 0 && goals.length === 0 && !session?.active && !livePreview && !pending
       ? h(
           "section",
           { "data-hero-greeting": "true", className: "space-y-3 py-1" },
@@ -1257,6 +1274,10 @@ export function ConversationWorkspace({
         }),
 
     goals.filter(goal=>goal.status==="running").map(goalCard),
+    session?.active === "unknown" && h(UnconfirmedTurn,{
+      key:JSON.stringify([activeProject?.id,session.id,session.unconfirmedJob]),
+      sending,onRefresh:onRefreshSession,onRelease:onReleaseUnconfirmed,
+    }),
     h(LiveTurn,{pending,preview:livePreview,echoed,planSteps,onOpenLiveChat}),
     h(SpecialTurnEcho,{outgoing,session,project:activeProject?.id}),
     h(ToolPermissionGateCard, { key:JSON.stringify([activeProject?.id,session?.id]), pendingTools,

@@ -13,7 +13,7 @@ import { bootstrapWindowAuth, rpcRequest, createScopedRpcClient } from "./api/rp
 import { createWorkbenchLoader, loadInitialSelection, projectActions } from "./api/workbench-loader.js";
 import { agentControls, chooseComposerModel, createConversation, changePermissionPreset, dispatchWorkbenchPrompt, openRewind, requiresModelCatalog, readOnlyPrompt, sendModel, stageDraftFiles, changeComposerEffort, composerEffort, stopPhase, stopTurn } from "./api/turn-submit.js";
 import { subscribeSession } from "./api/sse-sync.js";
-import { revealPendingDraft } from "./api/turn-submit.js";
+import { canReleaseTurn, releaseUnconfirmedTurn, revealPendingDraft } from "./api/turn-submit.js";
 import { useConversationScroll } from "./components/live-turn.js";
 import { createWorkbenchStore, computeContextBreakdown } from "./store/workbench-store.js";
 import { createDraftStore, draftKey } from "./store/draft-store.js";
@@ -51,6 +51,22 @@ function useComposerDraft(loader, draftStore, store, state) {
   const editorPid = loader.draftProjectId, editorCid = loader.draftChatId;
   const attachmentKey = draftKey(editorPid, editorCid);
   const { files: stagedFiles = [], folder: stagedFolder = null } = attachmentsByChat[attachmentKey] || {};
+  // A verified interrupted first turn has its own chat now. Move the editor with it, never another draft.
+  const homeKey = draftKey(editorPid,"");
+  const pendingHome = state.session?.active === "unknown" && state.session.project === editorPid &&
+    state.session.id === editorCid && state.activeProject?.id === editorPid &&
+    state.activeProject.pendingHome?.find(item=>item.id===editorCid);
+  const stagingHome = state.stagingBatches.some(batch=>batch.key===homeKey);
+  React.useEffect(()=>{
+    if (!pendingHome?.intent || stagingHome || attachmentsByChat[attachmentKey]) return;
+    if (!draftStore.claimHomeDraft(editorPid,editorPid,editorCid,pendingHome.intent)) return;
+    setAttachmentsByChat(prev=>{
+      if (!prev[homeKey] || prev[attachmentKey]) return prev;
+      const next = {...prev,[attachmentKey]:prev[homeKey]};
+      delete next[homeKey];
+      return next;
+    });
+  },[pendingHome,stagingHome,editorPid,editorCid,draftStore,attachmentKey,attachmentsByChat,homeKey]);
   function setStagedFiles(update, folder) {
     setAttachmentsByChat((prev) => {
       const entry = prev[attachmentKey], files = update(entry?.files || []), next = { ...prev };
@@ -191,6 +207,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
 
   const { loadSession, loadRail, loadOverview, current: view } = loader;
   const ownsSelection = () => loader.current === view && (!view || loader.matches(curPid, curCid));
+  const refreshUnconfirmed = () => ownsSelection() && loader.open(curPid, curCid);
   const canUseCatalog = () => ownsSelection() && Boolean(catalog?.version) && store.getSnapshot().catalog === catalog;
   const canSendModel = () => !store.getSnapshot().switchingModel && canUseCatalog() && Boolean(sendModel(session, catalog, homeModel));
   function navigateProject(pid, cid = "", sessionOnly = false) {
@@ -402,7 +419,9 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
                           onRewindTurn: turn => openRewind({ store, curPid, curCid }, turn),
                           onForkTurn: turn => followBranch(() => rpcClient.fork(curPid,curCid,turn)),
                           onAnswerTool: writable ? toolAnswer({store,request:req,ownsSelection,loadSession,project:curPid,chat:curCid}) : null,
-                          onRefreshSession: () => curCid && loadSession(curPid, curCid),
+                          onRefreshSession: session?.active === "unknown" ? refreshUnconfirmed : () => curCid && loadSession(curPid, curCid),
+                          onReleaseUnconfirmed: writable && canReleaseTurn(state)
+                            ? () => releaseUnconfirmedTurn({store,req,session,draftStore,ownsSelection,refresh:refreshUnconfirmed}) : null,
                           onApprovePlan: (extraNote, decision) => isPlanReady && decision?.kind === "proceed" &&
                             handleSubmitPrompt(`批准上述研究方案${extraNote ? `（补充约束：${extraNote}）` : ""}，请按阶段顺序执行并汇报核验结果。`, decision),
                           onOpenDeliverable: (item) => { setActiveArtifact(item); openRightDock(item?.kind || "latex"); },

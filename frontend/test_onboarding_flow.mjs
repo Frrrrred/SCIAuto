@@ -1255,6 +1255,130 @@ test("a draft typed during project loading stays with that project through navig
   await t.waitFor(() => assert.equal(input().value, "private draft B"));
 });
 
+for (const nextDraft of ["保留已编辑的下一条", ""]) test("an interrupted first send keeps the attachment with " +
+  (nextDraft ? "an edited draft" : "a cleared draft"),async t=>{
+  const ui=await liveWorkbench(t),calls=[],response=Promise.withResolvers();
+  let intent, released=false;
+  ui.render(async (op,body)=>{
+    const {project,chat}=body;
+    if(op==="projects")return [{id:"a"}];
+    if(op==="open")return {id:project,role:"owner",chats:intent?[{id:"one"}]:[],
+      pendingHome:intent&&!released?[{id:"one",intent}]:[]};
+    if(op==="conversation")return {project,id:chat,messages:[],model:"m",active:released?null:"unknown",
+      unconfirmedJob:released?null:"job",pendingTurn:null};
+    if(op==="stage-attachment")return {attachment:{stagedReceipt:"file"}};
+    if(op==="start-home-turn"){
+      calls.push(op); intent=body.intent;
+      await response.promise;
+      return {project,id:"one",status:"unknown",intent};
+    }
+    if(op==="release-unconfirmed-turn"){
+      calls.push(op);released=true;
+      return {...body,released:true,homeIntent:intent};
+    }
+    return {version:"v",recommended:"m",items:[{id:"m"}]};
+  });
+  const button=name=>ui.box.all().find(el=>el.tagName==="BUTTON" && el.textContent===name);
+  await t.waitFor(()=>assert.ok(ui.find("data-tour-anchor","composer")));
+  await tick();
+  const file={name:"trial.txt",arrayBuffer:async()=>new Uint8Array([1]).buffer};
+  ui.find("data-tour-anchor","composer").fire("drop",{dataTransfer:{files:[file]}});
+  await t.waitFor(()=>assert.ok(ui.find("aria-label","移除附件 trial.txt")));
+  ui.input().value="首发";ui.input().fire("input");await tick();
+  ui.input().fire("keydown",{key:"Enter"});await tick();
+  assert.ok(intent);
+  ui.input().value=nextDraft;ui.input().fire("input");await tick();
+  response.resolve();
+  await t.waitFor(()=>assert.ok(button("解除本地占用")));
+  assert.equal(ui.input().value,nextDraft);
+  assert.ok(ui.find("aria-label","移除附件 trial.txt"));
+  button("解除本地占用").fire("click");await tick();
+  button("确认解除").fire("click");
+  await t.waitFor(()=>assert.ok(ui.find("aria-label","发送研究指令")));
+  assert.equal(ui.input().value,nextDraft);
+  assert.ok(ui.find("aria-label","移除附件 trial.txt"));
+  assert.deepEqual(calls,["start-home-turn","release-unconfirmed-turn"]);
+});
+
+async function unresolvedDesk(t,{role="owner",job="job",home=false}={}){
+  const ui=await liveWorkbench(t), calls=[], reply=Promise.withResolvers();
+  const item={id:"one",intent:"a".repeat(32)};
+  let released=false;
+  ui.render(async (op,body)=>{
+    const {project,chat}=body;
+    if(op==="projects")return [{id:"a"},{id:"b"}];
+    if(op==="open")return {id:project,role,chats:[{id:"one",active:released?null:"unknown"}],
+      pendingHome:home&&!released?[item]:[]};
+    if(op==="conversation")return {project,id:chat,messages:[],active:released?null:"unknown",
+      unconfirmedJob:released?null:job,pendingTurn:released||home?null:item};
+    if(op==="release-unconfirmed-turn"){
+      calls.push(body);
+      const result=await reply.promise;
+      if(result===true){
+        released=true;
+        return {...body,released:true,[home?"homeIntent":"turnIntent"]:item.intent};
+      }
+      return result;
+    }
+    if(["send-turn","start-home-turn","add-supplement","ack-turn","ack-home-turn"].includes(op))calls.push(op);
+    return {version:"v",items:[]};
+  });
+  const button=name=>ui.box.all().find(el=>el.tagName==="BUTTON" && el.textContent===name);
+  await t.waitFor(()=>assert.ok(ui.find("data-session-popover-host","one")));
+  await tick();
+  ui.input().value="保留我的草稿";ui.input().fire("input");await tick();
+  return {...ui,button,calls,reply};
+}
+
+for(const home of [true,false])test("an unknown "+(home?"first":"ordinary")+" turn offers a scoped manual release without replay",async t=>{
+  const ui=await unresolvedDesk(t,{home});
+  assert.ok(!ui.find("data-hero-greeting","true"));
+  assert.doesNotMatch(ui.box.textContent,/核对首发状态|核对发送状态|任务尚未确认结束|运行中/);
+  assert.match(ui.box.textContent,/可能已执行.*计费/);
+  ui.input().fire("keydown",{key:"Enter"});
+  ui.button("解除本地占用").fire("click");await tick();
+  assert.match(ui.box.textContent,/不会重新发送/);
+  ui.button("取消").fire("click");await tick();
+  assert.deepEqual(ui.calls,[]);
+  ui.button("解除本地占用").fire("click");await tick();
+  const confirm=ui.button("确认解除");
+  confirm.fire("click");confirm.fire("click");await tick();
+  assert.deepEqual(ui.calls,[{project:"a",chat:"one",job:"job"}]);
+  ui.reply.resolve(true);
+  await t.waitFor(()=>assert.ok(ui.find("data-hero-greeting","true")));
+  assert.equal(ui.input().value,"保留我的草稿");
+  assert.doesNotMatch(ui.box.textContent,/待核对|核对首发状态|核对发送状态|状态待确认|解除本地占用/);
+  assert.equal(ui.calls.length,1);
+});
+
+for(const options of [{role:"reader"},{job:null}])test("unknown turns need write permission and job binding "+JSON.stringify(options),async t=>{
+  const ui=await unresolvedDesk(t,options);
+  assert.ok(ui.button("刷新任务状态"));
+  assert.ok(!ui.button("解除本地占用"));
+  assert.ok(!ui.find("data-hero-greeting","true"));
+});
+
+test("a release cannot apply a mismatched receipt to the current chat",async t=>{
+  const ui=await unresolvedDesk(t);
+  ui.button("解除本地占用").fire("click");await tick();
+  ui.button("确认解除").fire("click");
+  ui.reply.resolve({project:"a",chat:"one",job:"other",released:true});await tick();
+  assert.match(ui.box.textContent,/未确认解除/);
+  assert.ok(ui.button("解除本地占用"));
+  assert.equal(ui.input().value,"保留我的草稿");
+});
+
+test("a late release failure cannot affect another project with the same chat and job",async t=>{
+  const ui=await unresolvedDesk(t);
+  ui.button("解除本地占用").fire("click");await tick();
+  ui.button("确认解除").fire("click");
+  await ui.go("/project/b/chat/one");
+  ui.reply.reject(Error("former project"));await tick();
+  assert.doesNotMatch(ui.box.textContent,/former project|未确认解除/);
+  assert.equal(ui.input().value,"");
+  assert.ok(ui.button("解除本地占用"));
+});
+
 async function activeTurnDesk(t,stop,role="owner"){
   const ui=await liveWorkbench(t),stops=[],reads=[];
   const projects=["a","b"].map(id=>({id,title:id,role,chats:[{id:"one",title:"Task",active:true}]}));

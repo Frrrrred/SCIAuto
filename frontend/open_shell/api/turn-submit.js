@@ -208,12 +208,58 @@ function sameTurn(state, target) {
 }
 
 export function stopPhase(state) {
+  if (state.session?.active === "unknown") return "unknown";
   // A stop can retire the job token while the backend still reports an active
   // job. Without that token a supplement would become a new prompt.
   if (typeof state.session?.active === "string" && state.session.active && !state.session.stopId &&
       state.activeProject?.role !== "reader") return "unconfirmed";
   const turn = state.stoppingTurns?.find(item => sameTurn(state, item));
   return turn?.requested ? "requested" : turn ? "pending" : "";
+}
+
+export function canReleaseTurn({activeProject,session}) {
+  if (!session?.id || !activeProject?.id || session.project !== activeProject.id) return false;
+  return session.active === "unknown" && !session.stopId && ["owner","editor"].includes(activeProject.role) &&
+    hasId(session.unconfirmedJob);
+}
+
+function acceptRelease(reply, target, drafts) {
+  if (reply?.released !== true || reply.ok === false || Object.keys(target).some(k => reply[k] !== target[k]))
+    throw Error("未确认解除本地占用，请刷新任务状态。");
+  // Only the server knows which reservation belonged to this job. Never clear a newer draft.
+  if (reply.homeIntent) drafts.finishIntent(target.project,"",reply.homeIntent);
+  if (reply.turnIntent) drafts.finishIntent(target.project,target.chat,reply.turnIntent);
+}
+
+function canRefreshRelease(live, target) {
+  // A turn event can have retired the session before the response.
+  return live?.project === target.project && live.id === target.chat &&
+    (!live.active || live.unconfirmedJob === target.job);
+}
+
+function reportReleaseError(store, target, error) {
+  const {session} = store.getSnapshot();
+  if (!canRefreshRelease(session, target) || session.unconfirmedJob !== target.job) return;
+  store.patch({errorBanner:error?.message || "未确认解除本地占用，请刷新任务状态。"});
+}
+
+export async function releaseUnconfirmedTurn({store,req,session,draftStore,ownsSelection,refresh}) {
+  const state = store.getSnapshot();
+  if (!ownsSelection() || state.session !== session || !canReleaseTurn(state)) return;
+  const {project,id:chat,unconfirmedJob:job} = session;
+  const target = {project,chat,job};
+  const key = draftKey(project,chat);
+  if (state.sendingKeys.includes(key)) return;
+  store.patch({sendingKeys:[...state.sendingKeys,key],errorBanner:""});
+  try {
+    const reply = await req("release-unconfirmed-turn",target);
+    acceptRelease(reply, target, draftStore);
+    if (ownsSelection() && canRefreshRelease(store.getSnapshot().session, target)) await refresh();
+  } catch (error) {
+    if (ownsSelection()) reportReleaseError(store, target, error);
+  } finally {
+    store.patch(({sendingKeys}) => ({sendingKeys:sendingKeys.filter(k=>k!==key)}));
+  }
 }
 
 export async function stopTurn({ store, req, ownsSelection, writable, session, curPid, curCid, loadSession }) {
@@ -283,7 +329,8 @@ function removeSubmittedFiles({ setStagedFiles, stagedFiles }) {
   setStagedFiles(files => files.filter(file => !stagedFiles.includes(file)));
 }
 
-const hasReceiptId = result => typeof result?.id === "string" && result.id.trim() !== "";
+const hasId = id => typeof id === "string" && id.trim() !== "";
+const hasReceiptId = result => hasId(result?.id);
 
 function confirmsSupplement(result, { job, intent, text }) {
   return Array.isArray(result?.supplements) && result.supplements.some(note =>
@@ -540,6 +587,15 @@ async function submit(input, action, body, accepted) {
   else verifyEcho(result, request);
   const ok = accepted(result, request);
   confirmEcho(result, ok);
+  if (type && result?.status === "unknown" && result.intent === request.intent &&
+      !(type === homeReceipt && request.prompt.startsWith("/goal "))) {
+    // Show the verified reservation, without acknowledging it or consuming the user's input.
+    if (input.ownsSelection()) {
+      const open = type === homeReceipt ? input.followProject : input.loadSession;
+      await open(result.project, result.id);
+    }
+    return null;
+  }
   if (ok || ["failed", "stopped"].includes(result?.status)) {
     finish();
     await confirmSubmission(input, type, request, result);
@@ -693,13 +749,14 @@ async function sendPrompt(input, raw, model) {
   const options = turnOptions(input, model, mode === "plan");
   if (chat) {
     const track = !decision && input.session.pendingTurn === null;
-    await submit(input, "send-turn", { ...common, chat, options, decision, ...(track && {trackReceipt:true}) },
+    const receipt = await submit(input, "send-turn", { ...common, chat, options, decision, ...(track && {trackReceipt:true}) },
       result => result?.status === "done");
-    return chat;
+    return receipt && chat;
   }
   const receipt = await submit(input, "start-home-turn", {
     ...common, prompt: isGoal ? "/goal " + prompt : prompt, folder, options, stage: "locked", trackReceipt:true,
   }, confirmsFirstTurn);
+  if (!receipt) return;
   const key=common.reviewer?.mode==="team" ? "teamSelection" : "reviewerSelection";
   if (common.reviewer && input[key] && input.ownsSelection() && input.store.getSnapshot()[key]===input[key]) {
     input.store.patch({[key]:{...input[key],chat:receipt.id}});
@@ -742,6 +799,7 @@ async function dispatch(input, raw, clearSubmittedDraft) {
   const model = catalog?.version && sendModel(session, catalog, input.homeModel);
   if (!model) return;
   const chat = await sendPrompt(input, raw, model);
+  if (!chat) return;
   clearSubmittedDraft();
   return followSubmittedChat(input, chat);
 }
