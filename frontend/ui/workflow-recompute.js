@@ -2,6 +2,7 @@ import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { decode, digest } from "./figure-package.js";
 import { SemanticComparison } from "./semantic-comparison.js";
+import { ExecutionDetails, validExecution } from "./program-review.js";
 import { Publication } from "./workflow-publication.js";
 import { validSource, fromVersion, viewAction, historyAction, backupAction, reviewAction, applyAction, versionView, versionPanel } from "./workflow-versions.js";
 
@@ -24,7 +25,7 @@ function validStep(node,tools) {
       node.packageProofs.length!==17*node.packages.length || !/^(?:[vm][a-f0-9]{16})+$/.test(node.packageProofs))) return false;
   if (node.downstream!==undefined && (!node.packageRevision || !names(node.downstream) ||
       new Set(node.downstream).size!==node.downstream.length)) return false;
-  return node.tool==="sciauto_run_python" && typeof node.code==="string" && node.code.trim();
+  return node.tool==="sciauto_run_python" && validExecution(node) && typeof node.code==="string" && node.code.trim();
 }
 
 const all=(array,test)=>Array.isArray(array) && array.every(test);
@@ -39,9 +40,12 @@ function validScope(plan,tools,changedNodes) {
 
 function validImpact(plan) {
   if (!plan.impact) return true;
-  const {outputs,papers}=plan.impact;
+  const {outputs,papers,attachmentScan:scan}=plan.impact;
+  if (scan && (![scan.checked,scan.total,scan.batches].every(n=>Number.isSafeInteger(n) && n>=0)
+    || scan.checked>scan.total)) return false;
   return names(outputs) && sameSet(outputs,plan.nodes.flatMap(step=>step.outputs)) &&
-    all(papers,p=>["typ","tex"].includes(p?.kind) && Number.isSafeInteger(p.rev) && p.rev>0 && names(p.attachments));
+    all(papers,p=>["typ","tex"].includes(p?.kind) && Number.isSafeInteger(p.rev) && p.rev>0 && names(p.attachments) &&
+      (p.ambiguous===undefined || all(p.ambiguous,name=>p.attachments.includes(name))));
 }
 
 function validBaselines({outputBaselines:rows,modifiedOutputs,verifiedOutputs,nodes}) {
@@ -123,10 +127,15 @@ function PackageEvidence({node}) {
 }
 
 function Impact({info}) {
+  const scan=info.attachmentScan;
   return h("section",{className:"space-y-1 rounded-lg border p-2 break-words"},
     h("strong",null,"影响范围"),
     h("p",null,"输出文件　"+info.outputs.join("、")),
-    info.papers.map(p=>h("p",{key:p.kind},(p.kind==="typ"?"Typst":"LaTeX")+" v"+p.rev+"　"+p.attachments.join("、"))),
+    scan && h("p",null,"已核对图件版本 "+scan.checked+" / "+scan.total+"，共 "+scan.batches+" 批"),
+    info.papers.map(p=>h("div",{key:p.kind},
+      h("p",null,(p.kind==="typ"?"Typst":"LaTeX")+" v"+p.rev+"　"+p.attachments.join("、")),
+      !!p.ambiguous?.length && h("p",{role:"status"},"来源不唯一，请人工核对　"+p.ambiguous.join("、")))),
+    !info.partial && !info.papers.length && h("p",null,"未发现匹配的已保存稿件附件。"),
     h("p",{className:"text-muted-foreground"},"按已保存的附件内容追踪，重算不会改写稿件。"),
     info.partial && h("p",{role:"status"},"部分关联未能核对，请另查原稿和图件。"));
 }
@@ -157,6 +166,7 @@ function Review({plan,run,cancel}) {
     plan.nodes.map(node=>h("article",{key:node.id,className:"space-y-1 border-t pt-2"},
       h("strong",null,node.id+" · "+(node.code?"本机 Python":"本机读取文件")),
       h("p",null,"输入　"+(node.inputs.join("、")||"无")+"　输出　"+(node.outputs.join("、")||"无")),
+      node.code && h(ExecutionDetails,{node,recompute:true}),
       node.code && node.packages && h(PackageEvidence,{node}),
       node.code && h("pre",{tabIndex:0,"aria-label":node.id+" 脚本原文",
         className:"max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-background p-2"},node.code))),
@@ -195,7 +205,7 @@ function TableDiff({table}) {
       h("p",null,"已逐行核对全表，"+table.changedRows.toLocaleString("zh-CN")+" 行、"+
         table.changedCells.toLocaleString("zh-CN")+" 个单元格有差异。"),
     table.notice && h("p",null,table.notice),
-    table.changes.length>0 && h("p",{className:"text-muted-foreground"},
+    table.changes.some(item=>item.delta!=null) && h("p",{className:"text-muted-foreground"},
       (table.notice?"":"按数据行位置比较，未按样本编号对齐。")+"差值为新值减旧值。"),
     h("div",{className:"max-h-48 overflow-auto"},table.changes.map((item,i)=>
       h(Change,{key:i,item,title:"第 "+item.row+" 行 · "+item.column}))),
@@ -300,6 +310,58 @@ function Output({row}) {
     before && original && original!==before && h(BaselineNotice,{path}));
 }
 
+function validPage(page,stamps,offset) {
+  if (!page || page.offset!==offset || page.total!==stamps.length ||
+      !page.figures?.length || typeof page.partial!=="boolean") return false;
+  const end=offset+page.figures.length;
+  return page.nextOffset===(end<stamps.length?end:null);
+}
+
+function checkedFigures(reply,result,offset) {
+  const page=reply?.figurePage, stamps=result.comparison.deferredFigures;
+  const sameScope=reply && reply.resultId===result.id &&
+    ["workflowId","workflowRevision","archiveSha256"].every(k=>reply[k]===result[k]);
+  const linked=(item,i)=>Array.isArray(item?.stats) && stamps[offset+i] &&
+    ["id","version","path","figureSha256"].every(k=>item[k]===stamps[offset+i][k]);
+  if (!sameScope || !validPage(page,stamps,offset) || !all(page.figures,linked))
+    throw Error("图件与所选重算记录不符，请重新打开。");
+  return page;
+}
+
+function useFigurePage(result,query,source) {
+  const [page,setPage]=React.useState(null), [loading,setLoading]=React.useState(false);
+  const [error,setError]=React.useState("");
+  const offset=page?page.nextOffset:0;
+  async function next() {
+    setLoading(true);setError("");
+    try {
+      const reply=await query("result",{resultId:result.id,figureOffset:offset,
+        ...(source?{versionId:source.versionId}:{})});
+      setPage(checkedFigures(reply,result,offset));
+    } catch(err) {setError(err.message || "读取图件失败，请重试。");}
+    finally {setLoading(false);}
+  }
+  function reset() {setPage(null);setError("");}
+  return {page,loading,error,offset,next,reset};
+}
+
+function FigurePages({result,query,busy,source}) {
+  const {figures,deferredFigures}=result.comparison;
+  const {page,loading,error,offset,next,reset}=useFigurePage(result,query,source);
+  const shown=page?page.figures:figures;
+  const start=page?figures.length+page.offset:0;
+  const disabled=busy||loading;
+  return h("div",{className:"space-y-2"},
+    h("p",{role:"status"},"图件 "+(start+1)+"–"+(start+shown.length)+" / "+(figures.length+deferredFigures.length)+
+      "。首批以外的图件按归档数据只读重绘，仅供复核，不写入对比包或替换原件。"),
+    h("div",{className:"flex flex-wrap gap-2"},
+      page && h(Button,{size:"sm",disabled,onClick:reset},"返回首批图件"),
+      offset!==null && h(Button,{size:"sm",disabled,onClick:next},loading?"核对图件中…":"查看下一批图件")),
+    error && h("p",{role:"alert"},error),
+    page?.partial && h("p",{role:"status"},"本批有图件未能核对，请检查版本和绘图条件。"),
+    shown.map(figure=>h(FigureDiff,{key:figure.id,figure})));
+}
+
 function Comparison({result,download,adopt,close,busy,query,source,backLabel,writable}) {
   const {comparison}=result;
   const panel=usePanelPosition("start",result.id);
@@ -316,7 +378,9 @@ function Comparison({result,download,adopt,close,busy,query,source,backLabel,wri
           query:(...args)=>semantic(result,query,table.path,...args),
           manage:writable && !source ? params=>checkpoint(result,query,table.path,params) : undefined,
           control:(id,intent)=>semanticControl(result,query,table.path,id,intent)}))),
-    comparison.figures.map(figure=>h(FigureDiff,{key:figure.id,figure})),
+    comparison.deferredFigures?.length ?
+      h(FigurePages,{key:result.archiveSha256,result,query,busy,source}) :
+      comparison.figures.map(figure=>h(FigureDiff,{key:figure.id,figure})),
     comparison.partial && h("p",{role:"status"},"部分明细或图件未展示。已逐行核对的表格以全表计数为准。"),
     h("p",{className:"text-muted-foreground"},packageNotice),
     h("div",{className:"flex flex-wrap gap-2"},
@@ -520,7 +584,7 @@ async function semantic(result,query,path,keys,temporary,requestId,point,restart
 
 function requestReview({request,project,scope,writable,revision,stamp,setTopology}) {
   return async (op,params)=>{
-    if (stamp!==revision.current || (!writable && op!=="semantic" && op!=="semantic-control"))
+    if (stamp!==revision.current || (!writable && !["semantic","semantic-control","result"].includes(op)))
       throw Error("会话或权限已变化。");
     const args=op==="page" ? {...params,action:"render-pdf-pages"} :
       {...scope,...params,action:"workflow-recompute-"+op};

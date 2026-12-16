@@ -192,6 +192,21 @@ async function click(ui,name) {
   target.fire("click");await settle();
 }
 
+test("the recompute confirmation shows original Python and refuses a changed route",async t=>{
+  const execution={transport:"host",identity:"b".repeat(64),requestedSec:25,timeoutSec:25};
+  const script={...plan.nodes[0],originalVersion:"3.12.4",execution,launcherStamp:execution.identity};
+  const ui=await runUI(t,()=>({plan:{...plan,nodes:[script,plan.nodes[1]]}}));
+  await click(ui,preview);
+  assert.match(ui.box.textContent,/3\.12\.4/);
+  assert.match(ui.box.textContent,/25 秒/);
+  assert.match(ui.box.textContent,/bbbbbbbb/);
+  await click(ui,"取消");
+  execution.transport="project_rpc";
+  await click(ui,preview);
+  assert.ok(!ui.action(confirmRun));
+  assert.equal(ui.calls.filter(a=>a.action==="workflow-recompute").length,0);
+});
+
 test("package versions are reviewable before recomputation and missing baselines are explicit",async t=>{
   const script={...plan.nodes[0],packages:["numpy","pandas"],packageRevision:"c".repeat(64),downstream:["verify"]};
   const ui=await runUI(t,()=>({plan:{...plan,nodes:[script,...plan.nodes.slice(1)]}}));
@@ -260,10 +275,13 @@ test("manual correction is opt-in per review and visible again before replacemen
 });
 
 test("the confirmation identifies affected outputs and saved attachments before dispatch",async t=>{
-  const impact={outputs:["means.csv"],papers:[{kind:"typ",rev:4,attachments:["panel.svg"]}],partial:true};
+  const impact={outputs:["means.csv"],papers:[{kind:"typ",rev:4,attachments:["panel.svg"],ambiguous:["panel.svg"]}],
+    partial:true,attachmentScan:{checked:513,total:513,batches:2}};
   const ui=await runUI(t,()=>({plan:{...plan,impact}}));
   await click(ui,preview);
   assert.match(ui.box.textContent,/影响范围.*means.csv.*Typst v4.*panel.svg/);
+  assert.match(ui.box.textContent,/来源不唯一.*panel.svg/);
+  assert.match(ui.box.textContent,/513.*513.*2 批/);
   assert.match(ui.box.textContent,/部分关联未能核对/);
   assert.equal(ui.calls.filter(a=>a.action==="workflow-recompute").length,0);
 });

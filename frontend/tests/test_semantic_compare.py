@@ -14,6 +14,25 @@ NEW = b"y,sample,visit,arm,note\n5,001,0,B,x\n6,001,1,A,x\n2,001,0,A,x\n7,1,2,A,
 
 
 class Aligned(TestCase):
+    def test_unit_change_blocks_numeric_inference_in_both_views(self):
+        from local_recompute_compare import _table
+        for label in ("unit", "单位", "mass_unit"):
+            header = ("sample,mass,"+label+"\n").encode()
+            old = header + b"A,1000,mg\nB,12,g\n"
+            new = header + b"A,1,g\nB,13,g\n"
+            aligned = compare.inspect(old,new,CSV,{"id":"sample"})
+            self.assertEqual(aligned["status"], "blocked")
+            self.assertIn("单位", aligned["notice"])
+            self.assertNotIn("changes", aligned)
+            reordered = header+b"B,13,g\nA,999,mg\n"
+            stable = compare.inspect(old,reordered,CSV,{"id":"sample"})
+            self.assertEqual([item["delta"] for item in stable["changes"]], ["1","-1"])
+            raw = _table(CSV, old, new)
+            self.assertIn("单位",raw["notice"])
+            self.assertFalse(any(c.get("delta") for c in raw["changes"]))
+            no_units = b"sample,mass\nA,1\nB,13\n"
+            self.assertEqual(compare.inspect(old,no_units,CSV,{"id":"sample"})["status"], "blocked")
+
     def test_small_table_does_not_pin_unrelated_archive_contents_while_paused(self):
         import gc, io, zipfile
         import local_workflow_recompute as workflow

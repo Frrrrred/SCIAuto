@@ -1,7 +1,9 @@
 """Adopt an independent chart and compile the entire candidate before changing a saved manuscript."""
 import base64
 import hashlib
+import importlib.util
 import os
+import shutil
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
@@ -57,6 +59,49 @@ class Publication(TestCase):
 
     def desk(self):
         return self.lib.research_desk(self.pid,self.chat,"typ")
+
+    @skipUnless(shutil.which("typst") and importlib.util.find_spec("pypdf"), "offline Typst and PDF reader required")
+    def test_synthetic_series_through_full_typst_and_reopen(self):
+        """Only the known, package-free test document is compiled by the local test adapter."""
+        from workbench import manuscript_driver as driver
+        self.create()
+        original = self.desk()
+        self.assertEqual(self.result["kept"], ["keep"])
+        self.assertEqual(self.output.read_bytes(), flow.NEW)
+        self.assertEqual(self.src.read_bytes(), flow.UPDATED)
+        chart = self.accept(self.chart())
+        self.assertNotEqual(chart["version"], self.image["version"])
+        expected = self.result["comparison"]["figures"][0]["newSvg"]
+        self.assertNotEqual(expected, original["package"]["files"]["chart.svg"])
+        build = self.home/"synthetic-typeset"
+        build.mkdir()
+
+        def compile_fixture(method, args):
+            self.assertEqual(method, "compile")
+            self.assertEqual(args["source"], flow.impact.BODY)
+            self.assertEqual(args["package"]["files"], {"chart.svg":expected,"references.bib":flow.impact.BIB})
+            with patch.object(driver, "WORK", build):
+                return driver.compile_source(args)
+
+        with patch("local_research.engine", side_effect=compile_fixture) as engine:
+            proof = self.paper()
+            self.assertEqual(self.desk()["rev"],1)
+            self.assertEqual(self.desk()["package"],original["package"])
+            self.assertEqual(self.publish(proof)["rev"],2)
+            engine.assert_called_once()
+        rendered = driver.pages({"data":proof["pdf"]})["pages"]
+        text = " ".join(rendered)
+        self.assertIn("Study", text)
+        self.assertIn("Local study", text)
+        self.assertNotIn("@sample", text)
+        self.lib = Library(self.home/"projects",[])
+        self.assertEqual(self.desk()["package"]["files"]["chart.svg"], expected)
+        self.assertEqual(self.lib.saved_build(self.pid,self.chat,"typ",2)["pdf"],proof["pdf"])
+        self.assertEqual(hashlib.sha256((build/"main.pdf").read_bytes()).hexdigest(),proof["pdfSha256"])
+        self.apply(self.review(self.version,"restore"))
+        self.assertEqual(self.output.read_bytes(), flow.OLD)
+        self.assertEqual(self.src.read_bytes(), flow.UPDATED)
+        self.assertEqual(self.checkpoint.read_bytes(), self.original)
 
     def test_workflow_edit_during_chart_preview_prevents_review_ticket(self):
         import local_workflow_publication as publication
@@ -344,6 +389,15 @@ class Publication(TestCase):
             self.publish(self.release("paper-preview",**args)["preview"])
         self.assertEqual(self.desk()["source"],f'#image("{target}")')
         self.assertEqual(list(self.desk()["package"]["files"]),[target])
+
+    def test_ambiguous_attachment_in_recompute_review_is_not_a_unique_source(self):
+        self.prepare()
+        image = self.plot()
+        self.save(image)
+        self.assertEqual(self.plot(intent="c")["svg"], image["svg"])
+        impact = self.preview()["impact"]
+        self.assertEqual(impact["papers"][0]["ambiguous"], ["chart.svg"])
+        self.assertEqual(impact["attachmentScan"], {"batches":1,"checked":2,"total":2})
 
     def test_review_includes_affected_saved_attachment_and_expires_on_manuscript_change(self):
         self.prepare()

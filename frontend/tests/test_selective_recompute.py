@@ -197,6 +197,43 @@ class Selective(TestCase):
     plot = impact.Impact.plot
     save = impact.Impact.save
 
+    def test_same_environment_preflight_and_receipt_even_without_scientific_imports(self):
+        self.prepare()
+        with patch.object(agent_tools, "_host_python", side_effect=AssertionError("preview ran code")):
+            plan = self.preview()
+        node = plan["nodes"][0]
+        self.assertEqual(node["execution"]["transport"], "host")
+        self.assertEqual(node["execution"]["timeoutSec"], 30)
+        self.assertTrue(node["originalVersion"])
+        self.assertEqual(node["launcherStamp"], node["execution"]["identity"])
+        result = self.approve(plan)
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(self.retrieve(result["id"],True)["base64"]))) as z:
+            manifest = json.loads(z.read("manifest.json"))
+        self.assertEqual(manifest["executions"][0]["timeoutSec"], 30)
+        self.assertEqual(manifest["executions"][0]["version"], node["originalVersion"])
+        self.unchanged()
+
+    def test_before_first_script_version_drift_blocks_even_without_package_imports(self):
+        from workbench import workflow_recompute as runs
+        self.prepare()
+        plan = self.preview()
+        with patch.object(runs, "_probe_batch", return_value=("0.0.1", {})), \
+                patch.object(agent_tools, "execute_tool", side_effect=AssertionError("executed unverified script")):
+            with self.assertRaisesRegex(DomainError, "版本"):
+                self.approve(plan)
+        self.unchanged()
+
+    def test_recompute_preflight_blocks_replaced_launcher_and_sandbox_policy_before_review(self):
+        self.prepare()
+        with patch.object(agent_tools,"execute_tool",side_effect=AssertionError("unexpected run")):
+            with patch("workbench.runtime_paths.python_launcher_stamp", return_value="f"*64):
+                with self.assertRaisesRegex(DomainError, "解释器文件"):
+                    self.preview()
+            with patch("workbench.tool_permissions.sandbox_required", return_value=True):
+                with self.assertRaisesRegex(DomainError, "沙箱"):
+                    self.preview()
+        self.unchanged()
+
     def prepare(self, code=base.CODE):
         (self.root / "unrelated.csv").write_bytes(b"a,b\n1,1\n")
         nodes = [

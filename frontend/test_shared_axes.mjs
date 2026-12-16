@@ -10,7 +10,7 @@ const axes={x:{label:"x (s)",ticks:["1","3"]},y:{label:"y (m)",ticks:["3","9"]},
 const chart={id,method:"ols",path:"result.csv",edited:false,status:"changed",stats:[],
   oldSvg:btoa("<svg/>"),newSvg:btoa("<svg />"),sharedAxes:axes};
 
-async function show(t,figure=chart) {
+async function show(t,figure=chart,deferredFigures=[],page) {
   const ui=mount(t),calls=[];
   const scope={workflowId:"test",workflowRevision:revision};
   const request=async(op,{args})=>{
@@ -18,8 +18,9 @@ async function show(t,figure=chart) {
     if(args.action==="workflows-list")return {workflows:[{id:"test",status:"complete",workflowRevision:revision}]};
     if(args.action==="workflow-topology")return {...scope,status:"complete",edges:[],nodes:[],lastRecompute:{id}};
     assert.equal(args.action,"workflow-recompute-result");
+    if ("figureOffset" in args) return page(args,scope);
     return {result:{...scope,id,nodes:["fit"],kept:[],outputs:[],archiveSha256:revision,
-      comparison:{tables:[],figures:[figure]}}};
+      comparison:{tables:[],figures:[figure],deferredFigures}}};
   };
   ui.root.render(h(InlineWorkflowsPanel,{project:{id:"p"},session:{id:"c"},request}));
   await tick();await tick();
@@ -28,6 +29,27 @@ async function show(t,figure=chart) {
   await click("查看上次重算");
   return {...ui,calls,button,click,images:()=>ui.box.all().filter(el=>el.tagName==="IMG").map(el=>el.attrs.src)};
 }
+
+test("additional figures use a read-only result request and reject another archive",async t=>{
+  const extra={...chart,id:"2".repeat(32),version:"3".repeat(32),figureSha256:revision};
+  let count=0;
+  const ui=await show(t,chart,[extra],(args,scope)=>{
+    assert.equal(args.figureOffset,0);
+    assert.equal(args.resultId,id);
+    return {...scope,resultId:id,archiveSha256:count++===0?"0".repeat(64):revision,
+      figurePage:{figures:[extra],offset:0,nextOffset:null,total:1,partial:false}};
+  });
+  assert.equal(count,0);
+  await ui.click("查看下一批图件");
+  assert.match(ui.box.textContent,/与所选重算记录不符/);
+  assert.equal(ui.images().length,2);
+  await ui.click("查看下一批图件");
+  assert.match(ui.box.textContent,/22222222/);
+  assert.equal(ui.images().length,2);
+  assert.ok(!ui.button("查看下一批图件"));
+  await ui.click("返回首批图件");
+  assert.doesNotMatch(ui.box.textContent,/22222222/);
+});
 
 test("only an explicit click projects both panels on one scale, originals stay downloadable",async t=>{
   const ui=await show(t);

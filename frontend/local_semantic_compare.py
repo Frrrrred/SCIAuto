@@ -13,7 +13,7 @@ import struct
 import sys
 import zipfile
 
-from local_recompute_compare import MAX_TABLE_BYTES, _records, _stream, _difference
+from local_recompute_compare import MAX_TABLE_BYTES, _records, _stream, _difference, unit_columns
 
 
 SAMPLES = 40
@@ -233,7 +233,7 @@ def _removed(db, private, seen, count):
     return [dict(row=pos,key=_unpack(key)) for pos,key in rows]
 
 
-def _cells(out, columns, key, left, right):
+def _cells(out, columns, key, left, right, units):
     old, previous = left
     pos, values = right
     changes = out["changes"]
@@ -242,7 +242,10 @@ def _cells(out, columns, key, left, right):
     if previous == values:
         return
     out["changedRows"] += 1
-    for name, a, b in zip(columns, _unpack(previous), _unpack(values), strict=True):
+    before, after = _unpack(previous), _unpack(values)
+    if any(before[i] != after[i] for i in units):
+        raise Incomplete(f"旧表第 {old} 条和新表第 {pos} 条记录的单位不同，请人工核对后再比较。")
+    for name, a, b in zip(columns, before, after, strict=True):
         if a != b:
             out["changedCells"] += 1
             if len(changes) < SAMPLES and max(len(a), len(b)) <= 256:
@@ -251,6 +254,7 @@ def _cells(out, columns, key, left, right):
 
 
 def _paired(db, first, second, columns, private=None, cursor=None):
+    units = unit_columns(columns)
     count = yield from _index(db, first, private)
     out = dict(beforeRows=count, afterRows=0, matchedRows=0, movedRows=0, comparedColumns=len(columns),
                changedCells=0, changedRows=0, changes=[], added=[])
@@ -268,7 +272,7 @@ def _paired(db, first, second, columns, private=None, cursor=None):
         if pair is None:
             pair = _match(db, key, pos, index)
         if pair:
-            _cells(out, columns, key, pair, (pos, values))
+            _cells(out, columns, key, pair, (pos, values), units)
         elif len(out["added"]) < SAMPLES:
             out["added"].append(dict(row=pos, key=_unpack(key)))
         if pos % BATCH_ROWS == 0:
@@ -291,6 +295,8 @@ def _compare(before, after, keys, temporary, preview, cursor):
     if keys is None:
         return dict(status="fields", keys=None, **fields)
     selected = _roles(canonical(keys), fields["columns"])
+    if unit_columns(fields["addedColumns"] + fields["removedColumns"]):
+        raise Incomplete("单位字段发生变化，请先核对两份表格的计量单位。")
     columns = [c for c in fields["columns"] if c not in selected.values()]
     first = _indexed(before, left, selected, columns, "旧表")
     second = _indexed(after, right, selected, columns, "新表")

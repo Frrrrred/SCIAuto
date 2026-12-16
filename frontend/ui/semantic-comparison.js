@@ -447,7 +447,8 @@ function Panel({path,view,fields,choose,locked,selection,run,close,clear,control
   return h("section",{className:"min-w-0 space-y-2 rounded-lg border p-2","aria-label":"按样本对齐"},
     h("strong",null,"按样本对齐 · "+path),
     h("p",{className:"text-muted-foreground"},"按原文精确匹配，保留前导零、空格和大小写。所选字段组合必须唯一。"+
-      "键值改变计为移除与新增。只比较其余同名字段，差值为新值减旧值。"),
+      "键值改变计为移除与新增。只比较其余同名字段，差值为新值减旧值。"+
+      "请核对计量单位。识别到 unit、单位、mass_unit 等明确单位列发生变化时会暂停比较，不自动换算。"),
     fields && h(Schema,{fields}),
     available && h(FieldChoices,{fields,selection,choose,locked}),
     available && h(IndexChoice,{temporary,locked,change:()=>{clear();setTemporary(!temporary);}}),

@@ -120,6 +120,13 @@ def _saved(project, lease, jobs, state, revision, args):
         if "versionId" in args:
             version = adoption._id(args["versionId"])
             reply["source"] = _version_source(db, _scope(state, revision), version, result, manifest)
+        if "figureOffset" in args:
+            import local_recompute_compare as compare
+            if args.get("download") is True:
+                raise runs.conflict("请分别请求图件复核和归档下载。")
+            page = compare.figure_page(db, state["chatId"], result, row["bundle"], args["figureOffset"])
+            reply = dict(workflowId=state["id"], workflowRevision=revision, resultId=key,
+                         archiveSha256=row["sha"], figurePage=page)
     check.finish()
     project.check(lease, "read")
     if args.get("download") is True:
@@ -140,10 +147,12 @@ def _read_history(project, lease, jobs, state, revision, args):
 
 def _impact(db, chat, figures, origins, partial):
     import local_research_impact as impact
-    documents, omitted = impact._manuscripts(db,chat,figures)
+    progress = {}
+    documents, omitted = impact._manuscripts(db, chat, figures, progress)
     papers = [dict(kind=doc["kind"],rev=doc["rev"],
+                   ambiguous=sorted({item["name"] for item in doc["attachments"] if item.get("ambiguous")}),
                    attachments=sorted({item["name"] for item in doc["attachments"]})) for doc in documents]
-    return dict(outputs=sorted(origins),papers=papers,partial=partial or omitted)
+    return dict(outputs=sorted(origins),papers=papers,partial=partial or omitted,attachmentScan=progress or None)
 
 
 def _verify_adoption(db, chat, prepared, record):
@@ -201,13 +210,15 @@ def _output_baselines(prepared):
 
 
 def _review(project, lease, jobs, state, revision):
-    from workbench import program_recovery
+    from workbench import program_recovery, tool_permissions
     generation = program_recovery.stop_generation()
     prepared = runs.prepare(project, state, revision)
     prepared["stopGeneration"] = generation
     with project.transaction() as db:
         project.authorize(db, lease, "write")
         jobs._chat(db, lease, state["chatId"])
+        if tool_permissions.sandbox_required(db, tool_permissions.scope(state["chatId"], lease)):
+            raise runs.conflict("当前会话仅允许沙箱执行，不能在本机副本重算。请在原环境核对。")
         snapshot, info = _figures(db, state["chatId"], prepared)
     prepared["plan"].update(info)
     if prepared["plan"]["modifiedOutputs"]:
