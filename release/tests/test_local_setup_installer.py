@@ -197,6 +197,7 @@ class LocalSetupInstallerTest(unittest.TestCase):
             self.assertEqual(manifest["trayIcon"], "SCIAutoTray.ico")
             self.assertEqual(len(manifest["trayIconSHA256"]), 64)
             self.assertEqual(list(out_dir.rglob("*.oci.tar")), [])
+            self.assertNotIn(b"\r", (out_dir / "docker-recipe/Dockerfile.hindsight").read_bytes())
             for req in (
                 "components.json",
                 "SCIAutoTray.ico",

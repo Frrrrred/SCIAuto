@@ -470,7 +470,11 @@ def populate_slim_runtime_dir(
     for rel_path, content in dockerfiles.items():
         df_path = out_dir / rel_path
         df_path.parent.mkdir(parents=True, exist_ok=True)
-        df_path.write_text(content, encoding="utf-8")
+        # Preserve literal shell and Python heredocs on Windows build hosts.
+        if rel_path == "docker-recipe/Dockerfile.hindsight":
+            df_path.write_bytes(content.encode("utf-8"))
+        else:
+            df_path.write_text(content, encoding="utf-8")
         dockerfile_shas[rel_path] = sha256_file(df_path)
 
     manifest = {
