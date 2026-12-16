@@ -144,27 +144,9 @@ internal static partial class Desktop {
             return BitConverter.ToString(hash.ComputeHash(Encoding.ASCII.GetBytes(key))).Replace("-", "").ToLowerInvariant();
     }
 
-    // A listening port can belong to a restarted service. Do not send a token on this probe.
-    static string ProbeInstance(int port) {
-        var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/local/instance");
-        request.Proxy = null;
-        request.AllowAutoRedirect = request.KeepAlive = false;
-        request.Timeout = request.ReadWriteTimeout = 1600;
-        using (var response = (HttpWebResponse)request.GetResponse()) {
-            if (response.StatusCode != HttpStatusCode.OK || response.ContentLength <= 0 || response.ContentLength > 256 ||
-                !String.Equals((response.ContentType ?? "").Split(';')[0].Trim(), "application/json", StringComparison.OrdinalIgnoreCase))
-                return null;
-            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8)) {
-                string body = reader.ReadToEnd();
-                var match = Regex.Match(body, "\\A\\{\\s*\"instance\"\\s*:\\s*\"([a-f0-9]{64})\"\\s*\\}\\z");
-                return match.Success ? match.Groups[1].Value : null;
-            }
-        }
-    }
-
     static Uri RunningSession(Uri previous, Func<string> readLauncher) {
         try {
-            string digest = ProbeInstance(previous.Port);
+            string digest = LoopbackDocker.ProbeInstance(previous.Port);
             if (digest == null) return null;
             if (previous.Fragment.Length > 1 && SessionDigest(previous.Fragment.Substring(1)) == digest) return previous;
             string raw = readLauncher();

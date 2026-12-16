@@ -40,7 +40,7 @@ internal sealed class LoopbackDialog : Form {
         FormBorderStyle = FormBorderStyle.FixedDialog;
         var header = new Label { Text = "本机连接诊断", Font = new Font(Font.FontFamily, 15, FontStyle.Bold) };
         Add(header, 24, 18, 400, 36);
-        Add(new Label { Text = "只测试 127.0.0.1 上的 TCP 连接。不会读取密钥、请求模型或更改代理设置。", ForeColor = Muted },
+        Add(new Label { Text = "检查本机回环连接和 Docker 工作台映射。不会读取密钥、请求模型或更改代理设置。", ForeColor = Muted },
             26, 60, 660, 28);
         items.View = View.Details;
         items.MultiSelect = items.HideSelection = false;
@@ -168,7 +168,7 @@ internal sealed class LoopbackDialog : Form {
             foreach (var endpoint in endpoints) {
                 var plan = LoopbackRepair.Plan(endpoint);
                 bool reachable = await Task.Run(() => LoopbackProbe.Connect(endpoint.Port));
-                if (plan == null || !LoopbackProbe.StillOwns(endpoint)) continue;
+                if (plan == null || !await Task.Run(() => LoopbackProbe.StillOwns(endpoint))) continue;
                 bool synthetic = probe != null && endpoint == probe.Endpoint;
                 Row(synthetic ? "配对自检" : plan.Label, reachable ? "连接正常" : "有监听，连接失败",
                     plan, reachable ? "ok" : "failed", reachable ? Green : Amber);

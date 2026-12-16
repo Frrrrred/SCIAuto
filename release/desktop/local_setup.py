@@ -1131,11 +1131,13 @@ def _unix_start(pid: int) -> str | None:
     return result.stdout.strip() or None
 
 
-def _record_process(path: Path, pid: int, **fields) -> None:
+def _record_process(path: Path, pid: int, **fields) -> dict:
     with _process_instance(pid) as started:
         if not started:
             raise RuntimeError("服务进程已退出，请查看工作台日志。")
-        path.write_text(json.dumps(dict(pid=pid, started=started, **fields), indent=2) + "\n", "utf8")
+        info = dict(pid=pid, started=started, **fields)
+        path.write_text(json.dumps(info, indent=2) + "\n", "utf8")
+        return info
 
 
 def _live_record(path: Path) -> dict | None:
@@ -1533,6 +1535,27 @@ def _pair_mount_path(state: Path) -> Path:
     return folder
 
 
+def _needs_bridge_port(expected: dict, port: int) -> bool:
+    if sys.platform != "win32" or type(port) is not int or not 1 <= port <= 65535:
+        return False
+    return isinstance(expected, dict) and (type(expected.get("port")) is not int or expected["port"] != port)
+
+
+def _publish_bridge_port(path: Path, expected: dict, port: int) -> None:
+    """Record only the ready bridge port. The same Python process can also host a gateway."""
+    if not _needs_bridge_port(expected, port):
+        return
+    try:
+        with _process_instance(expected["pid"]) as started:
+            if not started or started != expected["started"]:
+                return
+            if _local_entry(path) and json.loads(path.read_bytes()) == expected:
+                _replace_content(path, (json.dumps(expected | {"port": port}, indent=2) + "\n").encode())
+    except (OSError, ValueError, KeyError, RuntimeError):
+        # Optional diagnostics must never cause a running bridge to be restarted.
+        return
+
+
 def ensure_host_pair_daemon(
     *,
     runtime_dir: Path | None = None,
@@ -1558,6 +1581,7 @@ def ensure_host_pair_daemon(
             p_port = int(pair_cfg.get("port") or 0)
             p_exp = int(pair_cfg.get("expires") or 0)
             if p_port > 0 and p_exp > time.time() + 600 and _is_port_reachable(p_port):
+                _publish_bridge_port(pid_file, live, pair_cfg["port"])
                 return pair_dir
         except (OSError, ValueError, KeyError):
             pass
@@ -1599,7 +1623,7 @@ def ensure_host_pair_daemon(
         log_handle.close()
         return None
     log_handle.close()
-    _record_process(pid_file, proc.pid, pairDir=str(pair_dir), wheelSHA256=digest)
+    created = _record_process(pid_file, proc.pid, pairDir=str(pair_dir), wheelSHA256=digest)
 
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
@@ -1610,6 +1634,7 @@ def ensure_host_pair_daemon(
                 cfg = json.loads(pair_json.read_text("utf-8"))
                 p_port = int(cfg.get("port") or 0)
                 if p_port > 0 and _is_port_reachable(p_port):
+                    _publish_bridge_port(pid_file, created, cfg["port"])
                     return pair_dir
             except (OSError, ValueError):
                 pass

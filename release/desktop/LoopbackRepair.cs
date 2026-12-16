@@ -14,14 +14,15 @@ using System.Web.Script.Serialization;
 internal sealed class LoopbackRequest {
     public string action, kind, program, scope, started, sid, ticket;
     public string name { get; set; }
-    public int port, pid;
+    public int port, pid, recordedPort;
     internal LoopbackEndpoint original;
     internal LoopbackEndpoint Endpoint() {
         return original ?? new LoopbackEndpoint { Kind = kind, Program = program, Port = port, Pid = pid,
                                       Started = Int64.Parse(started, CultureInfo.InvariantCulture) };
     }
     internal string Label {
-        get { return kind == "cc" ? "CC Switch" : kind == "bridge" ? "SCIAuto 配对" : "本地工作台"; }
+        get { return kind == "cc" ? "CC Switch" : kind == "bridge" ? "SCIAuto 配对" :
+                     kind == "docker" ? "Docker 工作台" : "本地工作台"; }
     }
     internal string Preview(bool undo) {
         var msg = (undo ? "撤销已保存的入站规则？" : "为这一项添加 Windows 防火墙入站规则？") +
@@ -29,6 +30,7 @@ internal sealed class LoopbackRequest {
             "\n\n来源和目标均限定为 127.0.0.1，适用于所有网络配置文件。\n";
         if (undo) return msg + "撤销可能中断本机连接。不会删除其他程序或手工添加的规则。";
         if (kind == "bridge") msg += "保存这个配对端口供下次启动优先使用。端口被占用时需要重新检测。\n";
+        if (kind == "docker") msg += "此规则适用于 Docker 后端。若将来其他容器复用这个端口，也会受到同一规则影响。停用后请撤销。\n";
         return msg + "同机其他进程也能访问此端口，局域网无法通过这条规则访问。" +
             "\n规则将保留至撤销。写入后立即验证，连接失败会尝试自动回退。";
     }
@@ -54,10 +56,11 @@ internal sealed class LoopbackRepair {
     internal static LoopbackRequest Plan(LoopbackEndpoint e, string scope = null) {
         if (e == null || e.Port < 1 || e.Port > 65535 || e.Pid <= 0 || e.Started <= 0 ||
             (e.Kind == "bridge" && e.Port < 1024) ||
-            (e.Kind != "cc" && e.Kind != "bridge" && e.Kind != "local")) return null;
+            (e.Kind == "docker" && (e.Port < 1024 || String.IsNullOrEmpty(e.ContainerId))) ||
+            (e.Kind != "cc" && e.Kind != "bridge" && e.Kind != "local" && e.Kind != "docker")) return null;
         var port = e.Port.ToString(CultureInfo.InvariantCulture);
         if (scope != null && scope != port) return null;
-        return new LoopbackRequest { original = e, program = e.Program, kind = e.Kind, scope = port,
+        return new LoopbackRequest { original = e, program = e.Program, kind = e.Kind, scope = port, recordedPort = e.RecordedBridgePort,
             port = e.Port, pid = e.Pid, started = e.Started.ToString(CultureInfo.InvariantCulture) };
     }
 
@@ -153,7 +156,8 @@ internal static class LoopbackPolicy {
                 while (!p.WaitForExit(100)) {
                     if (timer.ElapsedMilliseconds > 90000) return 14;
                     if (ready.WaitOne(0) && LoopbackProbe.StillOwns(endpoint) &&
-                        LoopbackProbe.Connect(r.port) && LoopbackProbe.StillOwns(endpoint))
+                        LoopbackProbe.Connect(r.port) && (r.kind != "docker" || LoopbackDocker.Ready(r.port)) &&
+                        LoopbackProbe.StillOwns(endpoint))
                         accepted = verified.Set();
                 }
                 return p.ExitCode == 0 && !accepted ? 14 : p.ExitCode;

@@ -1,4 +1,5 @@
 """Local synthetic inputs only. No real firewall, credentials or provider traffic."""
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import socket
@@ -68,6 +69,85 @@ class BridgePort(TestCase):
                 self.assertEqual(open_pair.call_args.kwargs.get("preferred_port", 0), expected)
                 if expected:
                     self.file.unlink()
+
+
+class BridgeRecord(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.pair = self.root / "host-pair"
+        self.pair.mkdir()
+        (self.pair / "host.pem").touch()
+        self.pid_file = self.root / "host-pair-daemon.json"
+        self.record = dict(pid=456, started="128991", wheelSHA256="synthetic", pairDir=str(self.pair))
+        self.enterContext(mock.patch.object(setup.sys, "platform", "win32"))
+        self.enterContext(mock.patch.object(setup, "_host_pair_runtime", return_value=(self.root, "synthetic")))
+        self.instance = self.enterContext(mock.patch.object(setup, "_process_instance", side_effect=lambda pid: nullcontext("128991")))
+        self.probe = self.enterContext(mock.patch.object(setup, "_is_port_reachable", return_value=True))
+        self.spawn = self.enterContext(mock.patch.object(setup.subprocess, "Popen"))
+        self.enterContext(mock.patch.object(setup, "stop_host_pair_daemon"))
+
+    def ready(self):
+        (self.pair / "pair.json").write_text(json.dumps(dict(port=33455, token="private", expires=4102444800)))
+
+    def test_new_ready_process_publishes_only_the_verified_port(self):
+        self.spawn.return_value.pid = 456
+        self.spawn.return_value.poll.side_effect = self.ready
+        self.assertEqual(setup.ensure_host_pair_daemon(state_dir=self.root), self.pair)
+        self.assertEqual(json.loads(self.pid_file.read_bytes()), self.record | {"port": 33455})
+        self.probe.assert_called_once_with(33455)
+
+    def test_live_upgrade_is_atomic_and_idempotent(self):
+        self.ready()
+        original = self.record | {"extra": "keep"}
+        self.pid_file.write_text(json.dumps(original))
+        with mock.patch.object(setup, "_replace_content", wraps=setup._replace_content) as replace:
+            for _ in range(2):
+                self.assertEqual(setup.ensure_host_pair_daemon(state_dir=self.root), self.pair)
+                self.assertEqual(json.loads(self.pid_file.read_bytes()), original | {"port": 33455})
+            replace.assert_called_once()
+        self.spawn.assert_not_called()
+
+    def test_replacement_during_probe_is_not_overwritten(self):
+        self.ready()
+        self.pid_file.write_text(json.dumps(self.record))
+        newer = self.record | {"pid": 910}
+        def changed(port):
+            self.pid_file.write_text(json.dumps(newer))
+            return True
+        self.probe.side_effect = changed
+        self.assertEqual(setup.ensure_host_pair_daemon(state_dir=self.root), self.pair)
+        self.assertEqual(json.loads(self.pid_file.read_bytes()), newer)
+        self.spawn.assert_not_called()
+
+    def test_port_metadata_failure_cannot_restart_running_bridge(self):
+        self.ready()
+        self.pid_file.write_text(json.dumps(self.record))
+        with mock.patch.object(setup, "_replace_content", side_effect=PermissionError) as replace:
+            self.assertEqual(setup.ensure_host_pair_daemon(state_dir=self.root), self.pair)
+            replace.assert_called_once()
+        self.assertEqual(json.loads(self.pid_file.read_bytes()), self.record)
+        self.spawn.assert_not_called()
+
+    def test_no_downgrade_for_wrong_process_invalid_grant_or_other_platform(self):
+        original = json.dumps(self.record | {"port": 11233}).encode()
+        self.pid_file.write_bytes(original)
+        expected = json.loads(original)
+        for value in (False, -1, 0, 65536, "33455", None, 33455.0):
+            setup._publish_bridge_port(self.pid_file, expected, value)
+            self.assertEqual(self.pid_file.read_bytes(), original)
+        with mock.patch.object(setup.sys, "platform", "darwin"):
+            setup._publish_bridge_port(self.pid_file, expected, 33455)
+        self.instance.side_effect = lambda pid: nullcontext("changed")
+        setup._publish_bridge_port(self.pid_file, expected, 33455)
+        self.assertEqual(self.pid_file.read_bytes(), original)
+
+    def test_unreachable_grant_does_not_publish_a_port(self):
+        self.ready()
+        self.pid_file.write_text(json.dumps(self.record))
+        self.probe.return_value = False
+        with mock.patch.object(setup, "_pair_python", return_value=None):
+            self.assertIsNone(setup.ensure_host_pair_daemon(state_dir=self.root))
+        self.assertEqual(json.loads(self.pid_file.read_bytes()), self.record)
 
 
 @skipUnless(sys.platform == "win32", "Windows socket sharing semantics")

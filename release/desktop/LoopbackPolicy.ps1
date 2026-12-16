@@ -15,6 +15,7 @@ function Test-Target($kind, $program, $scope) {
         [IO.Path]::GetFullPath($program) -ne $program) { return $false }
     $file = [IO.Path]::GetFileName($program)
     if ($kind -eq 'cc') { return $file -in 'cc-switch.exe','cc_switch.exe' }
+    if ($kind -eq 'docker') { return ($file -eq 'com.docker.backend.exe' -and [int]$scope -ge 1024) }
     return ($kind -in 'bridge','local' -and $file -eq 'python.exe' -and ($kind -ne 'bridge' -or [int]$scope -ge 1024))
 }
 
@@ -27,7 +28,7 @@ function Test-Listener {
         if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { return $false }
         $path = [IO.Path]::GetDirectoryName($path)
     }
-    if ($request.kind -eq 'bridge') {
+    if ($request.kind -eq 'bridge' -and $request.recordedPort -ne $request.port) {
         $ports = @(Get-NetTCPConnection -State Listen -OwningProcess $p.Id -LocalAddress '127.0.0.1' -ErrorAction SilentlyContinue)
         if ($ports.Count -ne 1) { return $false }
     }
@@ -59,7 +60,7 @@ function Test-Client {
 }
 
 function Get-Owned($rule) {
-    if (!$rule -or $rule.Group -ne 'SCIAuto.Loopback.v1' -or $rule.Description -notmatch '^SCIAuto\.Loopback\.v1\.(cc|bridge|local)$' -or
+    if (!$rule -or $rule.Group -ne 'SCIAuto.Loopback.v1' -or $rule.Description -notmatch '^SCIAuto\.Loopback\.v1\.(cc|bridge|local|docker)$' -or
         $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow' -or $rule.Enabled -ne 'True' -or
         $rule.Profile -ne 'Any' -or $rule.EdgeTraversalPolicy -ne 'Block') { return }
     $kind = $Matches[1]

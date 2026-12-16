@@ -161,10 +161,10 @@ foreach ($property in @('Group','Name','DisplayName','Description','Enabled','Di
 }
 Assert-Result 0 'Expected rollback with no active process'
 Assert-Policy ($state.removed -eq 1 -and -not $state.rule) 'Exact rule was not removed'
-foreach ($kind in @('cc','bridge','local')) {
+foreach ($kind in @('cc','bridge','local','docker')) {
     Reset-Fixture
     $request.kind = $kind
-    $file = if ($kind -eq 'cc') { 'cc_switch.exe' } else { 'python.exe' }
+    $file = if ($kind -eq 'cc') { 'cc_switch.exe' } elseif ($kind -eq 'docker') { 'com.docker.backend.exe' } else { 'python.exe' }
     $request.program = "D:\研究组 O'Brien\$file"
     Assert-Result 0 "Apply for $kind"
     $state.listening = $false

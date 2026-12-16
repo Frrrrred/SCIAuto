@@ -39,7 +39,23 @@ internal static class LoopbackProbeTests {
         Check(scan().Count(e => e.Kind == "cc" && e.Program == cc) == 2, "hyphenated CC Switch name");
         owners[37607] = 51;
         Check(!scan().Any(e => e.Kind == "bridge"), "multiple bridge ports are ambiguous");
+        Check(!LoopbackProbe.StillOwns(found.Single(e => e.Kind == "bridge"), owners, identity), "legacy ports changed");
+        Action<string> writePort = port => File.WriteAllText(bridge, "{\"pid\":51,\"started\":\"1234\",\"port\":" + port + "}");
+        writePort("37607");
+        var recorded = scan().Single(e => e.Kind == "bridge");
+        Check(recorded.Port == 37607 && LoopbackProbe.StillOwns(recorded, owners, identity), "match recorded bridge, ignore gateway");
+        writePort("37601");
+        Check(!LoopbackProbe.StillOwns(recorded, owners, identity), "changed recorded port");
+        File.WriteAllText(bridge, "{\"pid\":51,\"started\":\"1235\",\"port\":37607}");
+        Check(!LoopbackProbe.StillOwns(recorded, owners, identity), "changed recorded process");
         owners.Remove(37601);
+        foreach (string invalid in new[] { "null", "false", "\"37607\"", "37607.0", "-1", "0", "65536", "37601", "37602" }) {
+            writePort(invalid);
+            Check(!scan().Any(e => e.Kind == "bridge"), "invalid or mismatched bridge port " + invalid);
+            Check(!LoopbackProbe.StillOwns(recorded, owners, identity), "lost exact port proof");
+        }
+        File.WriteAllText(bridge, "{\"pid\":51,\"started\":\"1234\"}");
+        Check(!LoopbackProbe.StillOwns(recorded, owners, identity), "never downgrade from recorded to inferred");
         Check(scan().Single(e => e.Kind == "bridge").Port == 37607, "rebound bridge");
         File.WriteAllText(bridge, "{\"pid\":51,\"started\":\"1233\"}");
         File.WriteAllText(local, "{\"pid\":52,\"started\":\"1234\",\"port\":37604}");
@@ -94,11 +110,14 @@ internal static class LoopbackProbeTests {
         Check(scan().Count == 0, "ambiguous venv home");
     }
 
-    internal static void Run() {
+    internal static void CheckRecords() {
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "SCIAuto test " + Guid.NewGuid().ToString("N")));
         try { CheckSelection(dir.FullName); CheckRedirect(dir.FullName); }
         finally { dir.Delete(true); }
+    }
 
+    internal static void Run() {
+        CheckRecords();
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         try {

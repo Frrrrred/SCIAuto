@@ -72,7 +72,7 @@ const OFFLINE_FALLBACK_PAYLOAD = {
         title: "SCIAuto v1.0.0-r9 — 检查和修复 Windows 回环连接",
         tagline: "工作台打不开或聚合模型目录为空时，在下载助手或环境管理中打开「本机连接诊断」。",
         highlights: [
-          "按实际进程和端口分别检查本机聚合代理、宿主配对服务和本地工作台。配对服务已退出时，可确认使用专用 Python 进行临时自检。",
+          "按实际进程和端口检查本机聚合代理、宿主配对服务、Python 工作台和 Docker 工作台映射。配对服务已退出时，可确认使用专用 Python 进行临时自检。",
           "仅为连接失败且身份可核验的服务提供修复。每次确认后只允许一个程序的一个 TCP 端口，源地址和目标地址都限定为 127.0.0.1。",
           "写入后从管理员辅助进程和桌面程序复测。验证失败时尝试自动回退，服务停止后也可在原窗口撤销已保存规则。",
           "Docker 宿主配对服务优先复用已确认端口。若端口被占用，系统会分配新端口，原规则范围保持不变。",
@@ -82,7 +82,7 @@ const OFFLINE_FALLBACK_PAYLOAD = {
         title: "SCIAuto v1.0.0-r9 — Diagnose and repair Windows loopback connections",
         tagline: "If the workbench fails to open or the model catalog is empty, open Local connection diagnostics in Setup or Environment management.",
         highlights: [
-          "Check the actual processes and ports for the local aggregation proxy, the pairing bridge and the local workbench. If pairing has stopped, you can approve a temporary test with the dedicated Python runtime.",
+          "Check the actual processes and ports for the local aggregation proxy, the pairing bridge, the Python workbench and the Docker workbench mapping. If pairing has stopped, you can approve a temporary test with the dedicated Python runtime.",
           "For each failed connection with a verified listener, review and approve one executable and one TCP port. Both addresses are restricted to 127.0.0.1.",
           "The elevated helper and desktop app retest the connection. Failed verification triggers a rollback attempt. You can also remove a saved rule after the service stops.",
           "The Docker pairing bridge tries to reuse the approved port. If it is busy, Windows assigns another port and the existing rule stays unchanged.",

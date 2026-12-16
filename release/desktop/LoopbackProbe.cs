@@ -17,6 +17,8 @@ internal sealed class LoopbackEndpoint {
     internal long Started;
     internal int ParentPid;
     internal string StateDir;
+    internal int RecordedBridgePort;
+    internal string ContainerId;
     internal LoopbackEndpoint Launcher;
 }
 
@@ -80,18 +82,23 @@ internal static class LoopbackProbe {
             if (!SafeFile(file) || new FileInfo(file).Length > 16384) return null;
             var json = new JavaScriptSerializer { MaxJsonLength = 16384, RecursionLimit = 4 };
             var record = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(file));
-            object pid, started, port = 0;
+            object pid, started, port;
             long time;
             if (record == null || !record.TryGetValue("pid", out pid) || !(pid is int) || (int)pid <= 0 ||
                 !record.TryGetValue("started", out started) ||
                 !Int64.TryParse(started as string, NumberStyles.None, CultureInfo.InvariantCulture, out time) || time <= 0 ||
                 time.ToString(CultureInfo.InvariantCulture) != (string)started)
                 return null;
-            if (kind == "local" && (!record.TryGetValue("port", out port) || !(port is int) ||
-                (int)port < 1 || (int)port > 65535)) return null;
+            if (record.TryGetValue("port", out port)) {
+                if (!(port is int) || (int)port < 1 || (int)port > 65535) return null;
+            } else {
+                if (kind != "bridge") return null;
+                port = 0; // Legacy bridge records can only identify a unique listener.
+            }
             object launcher;
             record.TryGetValue("venvPython", out launcher);
             return new LoopbackEndpoint { Kind = kind, Pid = (int)pid, Started = time, Port = (int)port,
+                                          RecordedBridgePort = kind == "bridge" ? (int)port : 0,
                                           Program = launcher as string, StateDir = dir };
         } catch (IOException) { return null; }
           catch (UnauthorizedAccessException) { return null; }
@@ -156,7 +163,11 @@ internal static class LoopbackProbe {
         foreach (var name in new[] { "cc-switch", "cc_switch" })
             foreach (var process in Process.GetProcessesByName(name))
                 using (process) ccProcesses.Add(process.Id);
-        return SelectTargets(stateDir, Owners(), ccProcesses, Identity);
+        var owners = Owners();
+        var found = SelectTargets(stateDir, owners, ccProcesses, Identity);
+        var docker = LoopbackDocker.Detect(stateDir, owners);
+        if (docker != null) found.Add(docker);
+        return found;
     }
 
     static bool SameProcess(LoopbackEndpoint a, LoopbackEndpoint b) {
@@ -217,7 +228,7 @@ internal static class LoopbackProbe {
             var registered = records.Where(r => r != null && r.Pid == actual.Pid && r.Started == actual.Started).ToArray();
             if (registered.Length != 1 || !ValidName(registered[0].Kind, actual.Program)) continue;
             var entry = registered[0];
-            if (entry.Kind == "bridge") {
+            if (entry.Kind == "bridge" && entry.RecordedBridgePort == 0) {
                 if (group.Count() != 1) continue;
                 entry.Port = group.Single().Key;
             } else if (!group.Any(pair => pair.Key == entry.Port)) continue;
@@ -237,12 +248,24 @@ internal static class LoopbackProbe {
         int pid;
         if (e == null || e.Pid <= 0) return false;
         if (!owners.TryGetValue(e.Port, out pid) || pid != e.Pid) return false;
+        if (e.Kind == "docker") {
+            var current = LoopbackDocker.Detect(e.StateDir, owners);
+            return SameProcess(e, current) && e.Port == current.Port && e.ContainerId == current.ContainerId;
+        }
         if (e.Launcher != null) {
             var current = SelectTargets(e.Launcher.StateDir, owners, new HashSet<int>(), identify);
             return current.Any(t => t.Kind == "local" && t.Port == e.Port &&
                                SameProcess(e, t) && SameProcess(e.Launcher, t.Launcher));
         }
-        if (e.Kind == "bridge" && owners.Values.Count(owner => owner == pid) != 1) return false;
+        if (e.Kind == "bridge") {
+            if (e.RecordedBridgePort == 0 && owners.Values.Count(owner => owner == pid) != 1) return false;
+            if (e.StateDir != null || e.RecordedBridgePort != 0) {
+                var record = Record(e.StateDir, "bridge", "host-pair-daemon.json");
+                if (record == null || record.Pid != pid || record.Started != e.Started ||
+                    record.RecordedBridgePort != e.RecordedBridgePort ||
+                    (e.RecordedBridgePort != 0 && e.RecordedBridgePort != e.Port)) return false;
+            }
+        }
         var actual = identify(pid);
         return SameProcess(e, actual) && ValidName(e.Kind, actual.Program);
     }

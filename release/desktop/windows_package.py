@@ -34,7 +34,7 @@ def loopback_dependencies() -> list[str]:
     return [
         "/resource:" + str(HERE / "python-windows-x64.json") + ",SCIAuto.Python",
         "/resource:" + str(HERE / "LoopbackPolicy.ps1") + ",SCIAuto.Loopback.ps1",
-        *(str(HERE / f"Loopback{part}.cs") for part in ("Probe", "Repair", "Runtime", "Dialog")),
+        *(str(HERE / f"Loopback{part}.cs") for part in ("Probe", "Docker", "Repair", "Runtime", "Dialog")),
     ]
 
 

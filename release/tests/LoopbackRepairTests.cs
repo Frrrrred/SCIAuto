@@ -11,6 +11,7 @@ internal static class LoopbackRepairTests {
     [STAThread]
     static void Main() {
         LoopbackProbeTests.Run();
+        CheckDocker();
         var cc = new LoopbackEndpoint { Kind = "cc", Port = 39123, Pid = 123, Started = 456,
                                        Program = @"D:\应用\team's (lab)\cc-switch.exe" };
         int prompts = 0, writes = 0;
@@ -79,5 +80,24 @@ internal static class LoopbackRepairTests {
         bridge.name = bridge.Fingerprint();
         LoopbackRuntime.SavePort(dir, bridge);
         Check(!File.Exists(path), "clear only the matching preference");
+    }
+
+    static void CheckDocker() {
+        string id = new string('b', 64);
+        const string project = "sciauto-desktop-test", image = "local/sciauto-workbench:1.0.0";
+        string body = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(new[] {
+            new { Id = id, State = "running", Image = image, Labels = new System.Collections.Generic.Dictionary<string,string> {
+                {"com.docker.compose.project",project}, {"com.docker.compose.service","sciauto-web"}
+            }, Ports = new[] { new { IP = "127.0.0.1", Type = "tcp", PrivatePort = 43216, PublicPort = 43216 } } }
+        });
+        Func<string,string> match = input => LoopbackDocker.Match(input, project, image, 43216);
+        Check(match(body) == id, "workbench mapping");
+        foreach (string bad in new[] {"127.0.0.1", "sciauto-web", image, project, "tcp", "running", "43216"})
+            Check(match(body.Replace(bad,"0")) == null, "refuse unrelated mapping " + bad);
+        Check(match(body.Replace("127.0.0.1","0.0.0.0")) == null, "no wider Docker interface");
+        Check(match("["+body.Trim('[',']')+","+body.Trim('[',']')+"]") == null, "ambiguous mapping");
+        var entry = LoopbackRepair.Plan(new LoopbackEndpoint { Kind="docker", Program=@"D:\Apps\com.docker.backend.exe",
+            Port=43216, Pid=117, Started=3456, ContainerId=id });
+        Check(entry != null && entry.scope=="43216" && entry.Preview(false).Contains("Docker"), "Docker preview");
     }
 }
