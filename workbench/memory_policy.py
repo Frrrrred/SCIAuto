@@ -148,13 +148,29 @@ def record(db,job,sources):
         db.execute("INSERT INTO turn_memory_sources VALUES(?,?)",(job,json.dumps(sources,ensure_ascii=False)))
 
 
-def decorate(db,chat,messages):
+def _source_status(source, version, settings):
+    status = "unavailable" if version is None else "current" if version==source["version"] else "superseded"
+    explicit = source.get("mode") == "explicit"
+    selection = "explicit" if explicit else source.get("ranking","local")
+    consent = "explicit" if explicit else "unknown"
+    if not explicit and settings is not None:
+        consent = "active" if status=="current" and valid(settings,source) else "inactive"
+    label = {"explicit":"本轮点名","title":"本地标题匹配","hindsight":"Hindsight 排序"}.get(selection,"本地检索")
+    if status != "current":
+        label += " · 版本已更新" if status=="superseded" else " · 来源已不可用"
+    elif consent=="inactive":
+        label += " · 自动授权已失效"
+    return dict(filename=source["filename"],injectedVersion=source["version"],status=status,
+                selection=selection,consent=consent,label=label)
+
+
+def decorate(db,chat,messages,*,lease=None):
     if turns.exists(db,"turn_experience_sources"):
         path=next((r[2] for r in db.execute("PRAGMA database_list") if r[1]=="main"),"")
         if path:
             from .experience_evolver import RepoMicroSkillStore,_rule_sha
-            state=RepoMicroSkillStore(Path(path).parent.parent)._load_state()
-            current_rules={v["id"]:v for v in state.get("active",[])}
+            experience=RepoMicroSkillStore(Path(path).parent.parent)._load_state()
+            current_rules={v["id"]:v for v in experience.get("active",[])}
             for msg in messages:
                 if msg.get("role")!="assistant":continue
                 row=db.execute("SELECT sources FROM turn_experience_sources WHERE job=?",(msg.get("turn"),)).fetchone()
@@ -167,12 +183,16 @@ def decorate(db,chat,messages):
     rows=db.execute(f"""SELECT s.job,s.sources FROM turn_memory_sources s JOIN {turns.history_jobs(db)} j
                          ON j.id=s.job WHERE j.chat=?""",(chat,))
     sources={job:json.loads(data) for job,data in rows}
+    settings = state(db,lease) if lease is not None else None
+    versions = {}
     for msg in messages:
         if msg.get("role")=="assistant" and msg.get("turn") in sources:
             msg["memorySources"]=sources[msg["turn"]]
             statuses=[]
             for source in msg["memorySources"]:
-                row=current(db,source["filename"])
-                status="unavailable" if not row else "current" if row["version"]==source["version"] else "superseded"
-                statuses.append(dict(filename=source["filename"],injectedVersion=source["version"],status=status))
+                key = source["filename"]
+                if key not in versions:
+                    row = current(db,key)
+                    versions[key] = row["version"] if row else None
+                statuses.append(_source_status(source,versions[key],settings))
             msg["memorySourceStatus"]=statuses

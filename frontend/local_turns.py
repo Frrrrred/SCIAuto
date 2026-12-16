@@ -265,7 +265,7 @@ def view(db, jobs, lease, chat, model, preferences):
     from workbench import skill_sources
     skill_sources.decorate(db,chat,result["messages"])
     from workbench import memory_policy
-    memory_policy.decorate(db,chat,result["messages"])
+    memory_policy.decorate(db,chat,result["messages"],lease=lease)
     result["compaction"] = compaction.current(db, lease, chat)
     result["agentMessages"]=agent_exchange.history(db,lease,chat)
     result["fileChanges"]=local_file_changes.history(db,lease,chat)

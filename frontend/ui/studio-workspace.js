@@ -220,7 +220,7 @@ export function formatShortDigest(sha) {
   return trimmed.length > 8 ? trimmed.slice(0, 8) : trimmed;
 }
 
-export function CompactSources({ instructionSources, skillSources, memorySources, toolLoad }) {
+export function CompactSources({ instructionSources, skillSources, memorySources, memorySourceStatus, toolLoad }) {
   const inst = instructionSources || [];
   const skills = skillSources || [];
   const mems = memorySources || [];
@@ -270,7 +270,7 @@ export function CompactSources({ instructionSources, skillSources, memorySources
           h("code", { className: "font-mono tabular-nums text-foreground/80" }, formatShortDigest(s.source)),
         ),
       ),
-      mems.map((m) =>
+      mems.map((m,index) =>
         h(
           "span",
           {
@@ -281,6 +281,9 @@ export function CompactSources({ instructionSources, skillSources, memorySources
           },
           h("span", null, "记忆 · " + m.title),
           h("code", { className: "font-mono tabular-nums text-foreground/80" }, formatShortDigest(m.version)),
+          memorySourceStatus?.[index]?.filename === m.filename &&
+            memorySourceStatus?.[index]?.injectedVersion === m.version &&
+            h("span", null, memorySourceStatus?.[index]?.label),
         ),
       ),
     ),

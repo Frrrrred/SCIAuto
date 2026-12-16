@@ -17,17 +17,65 @@ _CREDENTIAL_HINT = re.compile(
     re.I,
 )
 _REFERENCE = re.compile(r"@\[[^\]\n]*\]?|@(?:file|folder|skill|agent|memory|turn|task):\S+")
+_NEGATED = re.compile(r"不要|不用|无需|不使用|不参考|不引用|忽略|排除|禁用|别用|勿用|\b(?:not|never|ignore|exclude|without|don't)\b")
+_SKIP_AUTO = re.compile(
+    r"(?:不要|不允许|不用|不要再|无需|不|忽略|排除|禁用|别|勿|禁止|避免)\s*"
+    r"(?:(?:自动|使用|访问|调用|搜索|检索|读取|参考|引用|加载|召回|用|查阅|项目|历史|长期|任何|本地|已有)\s*){0,5}"
+    r"(?:记忆|Hindsight)"
+    r"|\b(?:never|not|ignore|exclude|without|don['’]t|no)\s+"
+    r"(?:(?:use|using|query|recall|recalling|read|access|any|the|project|saved|long-term)\s+){0,5}"
+    r"(?:memor(?:y|ies)|hindsight)\b", re.I)
 
 
-def candidates(db,settings,text):
+def candidates(db,settings):
     for name,consent in settings["notes"].items():
         if not consent["enabled"]:
             continue
         row=policy.current(db,name)
         if row and row["version"]==consent["version"]:
-            note=local_memory.record(row)
-            if note["title"].casefold() not in text.casefold():
-                yield note
+            yield local_memory.record(row)
+
+
+def _title_match(title, plain):
+    # A Latin identifier may be adjacent to Chinese prose, but not embedded in another identifier.
+    if len(title)==1 and title!=plain:
+        return None
+    left = r"(?<![a-z0-9_])" if re.match(r"[a-z0-9_]", title) else ""
+    right = r"(?![a-z0-9_])" if re.search(r"[a-z0-9_]$", title) else ""
+    return re.search(left + re.escape(title) + right, plain)
+
+
+def _mentions(named, plain, exclude):
+    spans = []
+    for title in named:
+        match = _title_match(title, plain)
+        if match:
+            spans.append((match.start(), -match.end(), title))
+    end = 0
+    for start, stop, title in sorted(spans):
+        if start < end:
+            continue
+        end = -stop
+        note = named[title]
+        if note and note["filename"] not in exclude:
+            yield note
+
+
+def _partition(notes, text, exclude):
+    """Separate deliberate title matches from search, without mistaking reference labels for consent."""
+    folded = text.casefold()
+    plain = _REFERENCE.sub(" ", text).strip().casefold()
+    named, other = {}, []
+    for note in notes:
+        title = note["title"].casefold()
+        if title in folded:
+            # Count collisions before size filtering or excluding a note already named with @memory.
+            named[title] = None if title in named else note
+        elif note["filename"] not in exclude:
+            other.append(note)
+    if _NEGATED.search(plain):
+        return [], other
+    return list(_mentions(named, plain, exclude)), other
 
 
 def bounded(hits,settings,room,ranked=()):
@@ -84,15 +132,20 @@ def _current(project, lease, sources):
 
 def select(project,lease,text,room,*,library=None,exclude=()):
     room = min(room, 8192)
-    if not text.strip() or room <= 0:
+    if not text.strip() or room <= 0 or _SKIP_AUTO.search(text):
         return []
     with get_workspace_guard_lock(project.path), project.transaction() as db:
         project.authorize(db,lease)
         settings=policy.state(db,lease)
         if not settings["project"]["enabled"]:
             return []
-        notes=[r for r in candidates(db,settings,text)
-               if r["filename"] not in exclude and len(policy.block(r).encode()) <= room]
+        named, notes = _partition(candidates(db,settings), text, exclude)
+        notes = [r for r in notes if len(policy.block(r).encode()) <= room]
+    if named:
+        selected = bounded(named, settings, room)
+        for source in selected:
+            source["ranking"] = "title"
+        return _current(project, lease, selected)
     if not notes:
         return []
     ranked = _remote(library, project, lease, text)

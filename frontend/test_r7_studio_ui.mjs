@@ -136,8 +136,11 @@ test("studio-workspace module provides 4 BaseUI tabs, monotonic deep-link routin
   const badge = studio.CompactSources({
     instructionSources: [{ scope: "project", sha256: sha }],
     skillSources: [{ slug: "nature-writing", scope: "host", version: "local", source: sha }],
+    memorySources: [{ filename:"sample",title:"仪器标定规则",version:sha }],
+    memorySourceStatus: [{ filename:"sample",injectedVersion:sha,label:"本地标题匹配 · 版本已更新" }],
   });
   const visible = collectVisibleText(badge);
+  assert.match(visible,/本地标题匹配 · 版本已更新/);
   assert.equal(visible.includes(sha), false, "64-char SHA-256 must not leak into visible text");
   assert.equal(visible.includes("a1b2c3d4"), true, "8-char short digest badge should be shown");
 });

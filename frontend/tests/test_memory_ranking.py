@@ -59,6 +59,83 @@ class Ranking(TestCase):
         self.assertIn("Calibration-rule", str(self.fx.answer.call_args.args[1]["messages"][-1]))
         self.assertNotIn("Calibration-rule", str(self.lib.conversation(self.pid, chat)))
 
+    def test_named_rule_and_explicit_reference_reach_the_model_exactly_once(self):
+        row = self.note("仪器标定规则")
+        self.rank.return_value = [identity(row)]
+        options = {"mode":"research", "effort":"default"}
+        result = self.lib.start_home_turn(self.pid, self.lib.draft_models()["version"], fixture.OFFICIAL,
+                                          "a"*32, "请按仪器标定规则复算", None, [], options)
+        self.assertEqual(result["status"], "done")
+        chat = result["id"]
+        def check(mode, route):
+            messages = self.fx.answer.call_args.args[1]["messages"]
+            self.assertEqual(str(messages).count("仪器标定规则-rule"), 1)
+            saved = self.lib.conversation(self.pid, chat)
+            self.assertNotIn("仪器标定规则-rule", str(saved))
+            reply = saved["messages"][-1]
+            source, = reply["memorySources"]
+            self.assertEqual(identity(source), identity(row))
+            self.assertEqual(source.get("mode","auto"), mode)
+            self.assertEqual(reply["memorySourceStatus"][0]["selection"], route)
+        check("auto","title")
+        self.rank.assert_not_called()
+        self.local.assert_not_called()
+        for intent, draft, mode, route in [
+            ("b","请复算","auto","hindsight"),
+            ("c","请按仪器标定规则复算 @memory:仪器标定规则 @memory:仪器标定规则","explicit","explicit")]:
+            version = self.lib.models(self.pid, chat)["version"]
+            self.lib.send_turn(self.pid, chat, version, fixture.OFFICIAL, intent*32, draft, options, [])
+            check(mode, route)
+        self.rank.assert_called_once()
+        self.flag(row, False)
+        replies = [m for m in self.lib.conversation(self.pid,chat)["messages"] if m["role"]=="assistant"]
+        self.assertEqual([m["memorySourceStatus"][0]["consent"] for m in replies], ["inactive","inactive","explicit"])
+        self.assertFalse(self.select("请按仪器标定规则复算"))
+
+    def test_ordinary_text_never_grants_access_or_resolves_ambiguous_titles(self):
+        row = self.note("仪器标定规则", False)
+        self.assertFalse(self.select("请按仪器标定规则复算"))
+        self.flag(row, True)
+        self.assertFalse(self.select("不要使用仪器标定规则复算"))
+        self.assertFalse(self.select("@file:仪器标定规则"))
+        self.note("仪器标定规则")
+        self.assertFalse(self.select("请按仪器标定规则复算"))
+        self.rank.assert_not_called()
+
+    def test_turn_opt_out_precedes_both_local_matches_and_remote_ranking(self):
+        one = self.note("仪器标定规则")
+        other = self.note("空白样本")
+        self.rank.return_value = [identity(other)]
+        self.local.return_value = ([one],"")
+        for prompt in ("本轮不要使用记忆，复算仪器标定规则。", "请不要调用 Hindsight，检查实验。",
+                       "Do not use memory for this request.", "Recompute without recalling memories."):
+            self.assertEqual(self.select(prompt), [], prompt)
+        self.rank.assert_not_called()
+        self.local.assert_not_called()
+
+    def test_named_rule_priority_is_still_bounded_and_revision_specific(self):
+        row = self.note("仪器标定规则")
+        self.assertFalse(self.select("请按仪器标定规则复算",prompt="x"*65530))
+        claims = self.select("请按仪器标定规则复算")
+        self.assertEqual([identity(item) for item in claims],[identity(row)])
+        self.flag(row, False)
+        self.flag(row, True)
+        from workbench.project import AccessDenied
+        with self.lib.selected(self.pid) as (project,lease,_), project.transaction() as db:
+            with self.assertRaises(AccessDenied):
+                policy.context(db,lease,claims)
+        self.rank.assert_not_called()
+
+    def test_title_matches_follow_text_order_and_exclude_partial_identifiers(self):
+        self.note("RNA")
+        self.note("标定规则")
+        full = self.note("仪器标定规则")
+        qc = self.note("QC")
+        claims = self.select("先检查 QC，再按仪器标定规则复算 mRNA 和 RNA_2")
+        self.assertEqual([identity(item) for item in claims], [identity(qc),identity(full)])
+        self.rank.assert_not_called()
+        self.local.assert_not_called()
+
     def test_current_authorized_references_only_and_no_remote_body(self):
         denied = self.note("Denied", False)
         allowed = self.note("Allowed")
@@ -96,7 +173,7 @@ class Ranking(TestCase):
         self.assertFalse(self.select())
         self.flag(row, True)
         self.assertFalse(self.select(prompt="x"*65535))
-        self.assertFalse(self.select("Native"))
+        self.assertEqual([identity(s) for s in self.select("Native")], [identity(row)])
         explicit = dict(row, mode="explicit")
         self.assertEqual(self.select(explicit=[explicit]), [explicit])
         self.flag(None, False)

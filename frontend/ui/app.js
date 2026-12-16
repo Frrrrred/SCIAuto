@@ -567,7 +567,8 @@ function MessageRow({msg,project,chat,session,open,openStudio,last,partial,posit
           if(/\.ipynb$/i.test(file.name||"")&&openStudio){openStudio({kind:"attachment",name:file.name});return;}
           open({...file,project,path:file.stagedPath||file.path||file.name,id:position+"-"+i,label:file.name,icon:FileIcon});
         }},h(AttachmentFormatIcon,{name:file.name}),h("span",null,file.name)))),
-    h(CompactSources,{instructionSources:msg.instructionSources,skillSources:msg.skillSources,toolLoad:msg.toolLoad,memorySources:msg.memorySources}),
+    h(CompactSources,{instructionSources:msg.instructionSources,skillSources:msg.skillSources,toolLoad:msg.toolLoad,
+      memorySources:msg.memorySources,memorySourceStatus:msg.memorySourceStatus}),
     msg.tool && h(MemoTurnTool,{toolDescriptors:session?.toolDescriptors,tool:msg.tool,project,open,openStudio,onInsertPrompt}),
     msg.tools?.map((tool,index)=>h(MemoTurnTool,{key:index,toolDescriptors:session?.toolDescriptors,tool,project,chat,job:msg.turn,open,openStudio,onInsertPrompt})),
     h(MessageActions,{partial,last,role:msg.role,content:msg.content,createdAt:msg.createdAt,branch}));

@@ -24,6 +24,19 @@ import { CircuitBreakerGateCard } from "../gates/circuit-breaker-gate.js";
 const React = react(),
   h = React.createElement;
 
+function MemorySources({message}) {
+  const {memorySources:items, memorySourceStatus:status}=message;
+  if (!Array.isArray(items) || !items.length) return null;
+  return h("details", {"data-memory-sources":"true",className:"text-xs text-muted-foreground"},
+    h("summary", {className:"cursor-pointer"}, "工程记忆 · "+items.length+" 项"),
+    items.map((note,i)=>{
+      const source=status?.[i];
+      const label=source?.filename===note.filename && source?.injectedVersion===note.version && source?.label;
+      return h("p",{key:note.filename,className:"break-words py-1"},
+        note.title," · ",h("code",{title:note.version},note.version?.slice(0,8)),label && " · "+label);
+    }));
+}
+
 function studioTimeGreeting() {
   const hr = new Date().getHours();
   if (hr >= 5 && hr < 12) return "早上好";
@@ -1077,6 +1090,7 @@ export function ConversationWorkspace({
                   ),
               ),
             ),
+            h(MemorySources,{message:msg}),
             Array.isArray(msg.toolLoad?.names) && msg.toolLoad.names.length > 0 &&
               h("details", {className:"text-xs text-muted-foreground", "data-loaded-tools":"true"},
                 h("summary", {className:"cursor-pointer"}, "主模型首批可用工具 " + msg.toolLoad.names.length +
