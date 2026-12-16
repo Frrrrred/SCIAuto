@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -222,8 +223,26 @@ class R22EngineReachabilityTests(unittest.TestCase):
         desc = toolpack_router.ACTIVATE_TOOL_SCHEMA["description"]
         for pack in toolpack_router.OPTIONAL_PACKS:
             self.assertIn(pack["id"], desc)
-        self.assertNotIn("14-source", skill_router.FIND_TOOLS_SCHEMA["description"])
-        self.assertIn("20-source", skill_router.FIND_TOOLS_SCHEMA["description"])
+        # The compact discovery prompt must not freeze a changing source count.
+        self.assertNotRegex(skill_router.FIND_TOOLS_SCHEMA["description"], r"\b\d+-source\b")
+
+    def test_live_search_discovery_describes_the_registered_sources(self):
+        from workbench import research_mcp_server as mcp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = agent_tools.ToolContext(Path(tmp), "discovery", "b" * 32)
+            result = json.loads(agent_tools.execute_tool(
+                ctx, "sciauto_find_tools", {"query": "paper_search", "limit": 1}
+            ))
+        self.assertTrue(result["ok"])
+        match, = result["matches"]
+        self.assertEqual((match["kind"], match["name"]), ("research_mcp", "paper_search"))
+        self.assertIn("sources", match["inputSchema"]["properties"])
+        sources = mcp._parse_sources("all")
+        self.assertTrue(sources)
+        self.assertCountEqual(sources, mcp.SUPPORTED_ACADEMIC_SOURCES)
+        for source in sources:
+            self.assertRegex(match["description"], rf"(?<!\w){re.escape(source)}(?!\w)")
 
     def test_05_five_new_agent_tools_execute_through_real_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:
