@@ -16,7 +16,7 @@ import { subscribeSession } from "./api/sse-sync.js";
 import { canReleaseTurn, releaseUnconfirmedTurn, revealPendingDraft } from "./api/turn-submit.js";
 import { useConversationScroll } from "./components/live-turn.js";
 import { createWorkbenchStore, computeContextBreakdown } from "./store/workbench-store.js";
-import { createDraftStore, draftKey } from "./store/draft-store.js";
+import { createDraftStore, draftKey, recoverHomeDraft } from "./store/draft-store.js";
 import { PRIMARY_WORKSPACES, RIGHT_TABS, parseRoute, currentRoute, navigateTo, navigateWorkspace } from "./router/spa-router.js";
 import { AccessibleTabs } from "./components/tabs.js";
 import { SplitResizer } from "./components/split-resizer.js";
@@ -51,22 +51,10 @@ function useComposerDraft(loader, draftStore, store, state) {
   const editorPid = loader.draftProjectId, editorCid = loader.draftChatId;
   const attachmentKey = draftKey(editorPid, editorCid);
   const { files: stagedFiles = [], folder: stagedFolder = null } = attachmentsByChat[attachmentKey] || {};
-  // A verified interrupted first turn has its own chat now. Move the editor with it, never another draft.
-  const homeKey = draftKey(editorPid,"");
-  const pendingHome = state.session?.active === "unknown" && state.session.project === editorPid &&
-    state.session.id === editorCid && state.activeProject?.id === editorPid &&
-    state.activeProject.pendingHome?.find(item=>item.id===editorCid);
-  const stagingHome = state.stagingBatches.some(batch=>batch.key===homeKey);
+  const {session,activeProject,stagingBatches}=state;
   React.useEffect(()=>{
-    if (!pendingHome?.intent || stagingHome || attachmentsByChat[attachmentKey]) return;
-    if (!draftStore.claimHomeDraft(editorPid,editorPid,editorCid,pendingHome.intent)) return;
-    setAttachmentsByChat(prev=>{
-      if (!prev[homeKey] || prev[attachmentKey]) return prev;
-      const next = {...prev,[attachmentKey]:prev[homeKey]};
-      delete next[homeKey];
-      return next;
-    });
-  },[pendingHome,stagingHome,editorPid,editorCid,draftStore,attachmentKey,attachmentsByChat,homeKey]);
+    recoverHomeDraft(draftStore,{session,activeProject,stagingBatches},editorPid,editorCid,attachmentsByChat,setAttachmentsByChat);
+  },[session,activeProject,stagingBatches,editorPid,editorCid,draftStore,attachmentsByChat]);
   function setStagedFiles(update, folder) {
     setAttachmentsByChat((prev) => {
       const entry = prev[attachmentKey], files = update(entry?.files || []), next = { ...prev };

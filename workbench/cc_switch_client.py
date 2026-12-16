@@ -243,8 +243,11 @@ def _proxy_endpoints(home: Path, active: dict) -> list[tuple[str, int]] | None:
 def _listener_ports(rows, active):
     # CC Switch 4 reads the global listener from the Claude row. Per-app
     # enabled flags can lag live-state, and Desktop can share the port.
+    shared_ports = {int(r["listen_port"]) for r in rows if r["shared"] == 1}
     global_port = next((int(r["listen_port"]) for r in rows
                         if r["app_type"] == "claude" and r["shared"] == 1), None)
+    if global_port is None and len(shared_ports) == 1:
+        global_port = next(iter(shared_ports))
     if active and global_port:
         return [(app, global_port) for app in cc_profiles.LABELS if app in active]
     ports = {r["app_type"]: int(r["listen_port"]) for r in rows if r["active"] == 1}
@@ -387,10 +390,9 @@ def _target_profiles(discovered, custom_url):
     if matched:
         return matched
     parsed = urlsplit(custom_url)
-    if discovered.stack_enabled:
-        # A different endpoint has no right to the discovered key or stack status.
-        return tuple(CCSwitchConnection(parsed.hostname, parsed.port, app_type=c.profile) for c in sources)
-    return (CCSwitchConnection(parsed.hostname, parsed.port, unknown_profiles=True),)
+    # A different endpoint inherits neither credentials nor the previous app set.
+    preferred = discovered.profile if discovered.stack_enabled else "claude"
+    return (CCSwitchConnection(parsed.hostname, parsed.port, app_type=preferred, unknown_profiles=True),)
 
 
 def proxy_bindings(home, address):
@@ -410,11 +412,9 @@ def _apply_proxy_override(discovered: CCSwitchConnection, override: dict) -> CCS
     supplied_key = _proxy_key(override, target, custom_url, supplied_url)
     source = "custom" if custom_url or supplied_key else "auto"
     if first.unknown_profiles:
-        # The shared listener serves two different lists, selected by headers.
-        extra = ["codex"]
-        if supplied_key and primary in ("agy", "claude-desktop"):
-            extra.append(primary)
-        sources += tuple(replace(first, app_type=p, unknown_profiles=False) for p in extra)
+        # An address does not identify the active application(s). Preserve the
+        # legacy primary credential scope even when another app answers first.
+        sources = (first, *(replace(first, app_type=p) for p in cc_profiles.PROFILES if p != first.profile))
     resolved = []
     for conn in sources:
         key = _contract_for_endpoint(conn, conn.base_url, supplied_key if primary == conn.profile else "")
@@ -489,19 +489,13 @@ def probe_health(conn_info: CCSwitchConnection | None, *, timeout: float = 2.0) 
     finally:
         conn.close()
 
-    conn2 = http.client.HTTPConnection(conn_info.host, conn_info.port, timeout=timeout)
     try:
-        hdrs = {"Accept": "application/json", "anthropic-version": "2023-06-01", "Connection": "close"}
-        if conn_info.api_key:
-            hdrs["x-api-key"] = conn_info.api_key
-        conn2.request("GET", "/v1/models", headers=hdrs)
-        resp2 = conn2.getresponse()
-        resp2.read(4096)
-        return resp2.status == 200
-    except (OSError, http.client.HTTPException, ValueError):
+        # Legacy listeners may omit /health. Never send credentials to check liveness.
+        directory = cc_profiles.PROFILES[conn_info.profile].directories[0]
+        _http_get_models_page(replace(conn_info, api_key=""), directory.path, timeout=timeout)
+        return True
+    except (OSError, http.client.HTTPException, ValueError, KeyError):
         return False
-    finally:
-        conn2.close()
 
 
 class _ProxyResponseError(CatalogError):
@@ -544,20 +538,12 @@ def _adapt_catalogue_rows(rows: list, descriptions: dict[str, str]) -> None:
 
 
 def _http_get_models_page(conn_info: CCSwitchConnection, path: str, *, timeout: float = 8.0) -> bytes:
-    headers = {
-        "Accept": "application/json",
-        "anthropic-version": "2023-06-01",
-        "Connection": "close",
-    }
-    if conn_info.profile not in ("claude", "claude-desktop"):
-        headers.pop("anthropic-version")
-    if conn_info.api_key:
-        if (conn_info.profile == "codex" and conn_info.explicit_key) or path.startswith("/agy/v1/"):
-            headers["Authorization"] = "Bearer " + conn_info.api_key
-        elif conn_info.profile == "agy":
-            headers["x-goog-api-key"] = conn_info.api_key
-        else:
-            headers["x-api-key"] = conn_info.api_key
+    directory = next((d for d in cc_profiles.PROFILES[conn_info.profile].directories
+                      if d.path == path.partition("?")[0]), None)
+    if directory is None:
+        raise CatalogError("Unexpected catalogue path for this application")
+    headers = {"Accept": "application/json", "Connection": "close"}
+    headers.update(directory.headers(conn_info.api_key, conn_info.explicit_key))
     conn = http.client.HTTPConnection(conn_info.host, conn_info.port, timeout=timeout)
     try:
         conn.request("GET", path, headers=headers)
@@ -610,10 +596,11 @@ def open_upstream_messages_socket(
     timeout: float = 10.0,
 ) -> socket.socket:
     """Connect directly to CC Switch `/v1/messages` with `x-api-key` and zero internal header leakage."""
+    path = cc_profiles.route_directory(conn_info.profile, "messages").post
     up = socket.create_connection((conn_info.host, conn_info.port), timeout=timeout)
     try:
         lines = [
-            "POST " + ("/claude-desktop" if conn_info.profile == "claude-desktop" else "") + "/v1/messages HTTP/1.1",
+            f"POST {path} HTTP/1.1",
             f"Host: {conn_info.host}:{conn_info.port}",
             "Accept: text/event-stream",
             "Connection: close",

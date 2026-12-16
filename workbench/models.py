@@ -555,16 +555,55 @@ class _BodyTooLargeError(ValueError):
     pass
 
 
+def _mounted_pair(folder):
+    from .host_pair import HostPair
+
+    try:
+        if not folder.is_absolute() or folder.is_symlink():
+            return None
+        for path in (folder / "pair.json", folder / "host.pem"):
+            if path.is_symlink() or not path.is_file():
+                return None
+        return HostPair(folder)
+    except (OSError, ValueError, KeyError):
+        # The desktop may still be publishing the pair files on the mounted volume.
+        return None
+
+
+def resolve_host_pair(server, override=None):
+    """Return one client snapshot and whether its configured mount is still pending."""
+    pair = override if override is not None else getattr(server, "host_pair", None)
+    return pair, pair is None and getattr(server, "host_pair_configured", False) is True
+
+
 class _ThreadingTCPServer(SlotLimited, socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, host_pair=None, host_pair_dir=None, **kwargs):
         self.accepted = {}
+        self._pair_lock = Lock()
+        self._pair_folder = Path(host_pair_dir) if host_pair_dir else None
+        self._host_pair = host_pair
+        if self._pair_folder is not None and host_pair is None:
+            self._host_pair = _mounted_pair(self._pair_folder)
         from .official_session import Pool
         self.official_sessions = Pool()
         self.connections = Condition()
         super().__init__(*args, **kwargs)
+
+    @property
+    def host_pair_configured(self):
+        return self._pair_folder is not None
+
+    @property
+    def host_pair(self):
+        # Retry only the original mount, only until first load. HostPair retains
+        # responsibility for the established client's TLS pin and lease.
+        with self._pair_lock:
+            if self._host_pair is None and self.host_pair_configured:
+                self._host_pair = _mounted_pair(self._pair_folder)
+            return self._host_pair
 
     def get_request(self):
         sock, peer = super().get_request()
@@ -763,14 +802,16 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
         hub = getattr(self.server, "provider_hub", None)
         hub_rows = hub.catalog_rows() if hub is not None else []
 
-        if getattr(self.server, "host_pair", None):
+        pair, pending = resolve_host_pair(self.server)
+        if pair is not None or pending:
             try:
-                rows = list(self.server.host_pair.catalog())
+                rows = list(pair.catalog()) if pair is not None else None
             except (OSError, ValueError, HTTPException):
-                if not hub_rows:
-                    self._send_json(503, {"error": {"message": "受信宿主目录不可用，请核对配对配置"}})
-                    return
-                rows = []
+                rows = None
+            if rows is None and not hub_rows:
+                self._send_json(503, {"error": {"message": "受信宿主目录不可用，请核对配对配置"}})
+                return
+            rows = rows or []
             cc_ids = [r["id"] for r in rows if isinstance(r.get("id"), str) and not r["id"].startswith("hub-")]
             route_policy.register_ccswitch_models(cc_ids)
             seen_paired = {r["id"] for r in rows}
@@ -958,7 +999,11 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
 
         hub = getattr(self.server, "provider_hub", None)
         route = getattr(self, "provider_route", "")
-        pair = getattr(self.server, "host_pair", None)
+        pair, pending = resolve_host_pair(self.server)
+        if pending and not (route and model_id.startswith("hub-")):
+            self._send_json(503, {"type":"error", "error":{"type":"api_error",
+                "message":"宿主配对目录未就绪，请在宿主机启动后重新检测。"}})
+            return
         try:
             if _use_local_provider(hub, pair, model_id, route):
                 if hub is None:
@@ -1101,6 +1146,7 @@ def start_gateway(
     cc_resolver=_SENTINEL,
     route_authority=None,
     host_pair=None,
+    host_pair_dir=None,
     provider_hub=None,
     **_unused_legacy_kwargs,
 ):
@@ -1114,7 +1160,7 @@ def start_gateway(
 
     exe_path = Path(sys.executable).resolve(strict=True)
     digest = route_policy.verified_binary_sha256(exe_path)
-    srv = _ThreadingTCPServer(("127.0.0.1", 0), _GatewayHandler)
+    srv = _ThreadingTCPServer(("127.0.0.1", 0), _GatewayHandler, host_pair=host_pair, host_pair_dir=host_pair_dir)
     srv._client_capability = secrets.token_urlsafe(32).encode("ascii")
     srv._explicit_cc_resolver = explicit_cc
     srv._use_cc_switch_client = not explicit_cc
@@ -1122,7 +1168,6 @@ def start_gateway(
     srv.unverified_routes = ()
     srv.route_authority = _default_cc_route_authority if (route_authority is None and not explicit_cc) else route_authority
     srv.endpoint = Endpoint(str(exe_path), digest, srv.server_address[1])
-    srv.host_pair = host_pair
     srv.provider_hub = provider_hub
     route_policy.register_gateway(srv)
     thread = Thread(target=srv.serve_forever, name="sciauto-ccswitch-gateway", daemon=True)
@@ -1139,18 +1184,11 @@ def ensure_agy_gateway():
     global _SHARED_GATEWAY
     with _GATEWAY_LOCK:
         if _SHARED_GATEWAY is None:
-            from .host_pair import HostPair
             from .provider_hub import default_hub
 
             pair_dir = os.environ.get("SCIAUTO_HOST_PAIR") if os.environ.get("SCIAUTO_CONTAINER_MODE") == "1" else None
-            pair = None
-            if pair_dir and (Path(pair_dir) / "pair.json").is_file() and (Path(pair_dir) / "host.pem").is_file():
-                try:
-                    pair = HostPair(Path(pair_dir))
-                except (OSError, ValueError, KeyError):
-                    pair = None
             _SHARED_GATEWAY = start_gateway(
-                host_pair=pair,
+                host_pair_dir=pair_dir,
                 provider_hub=default_hub(),
             )
         return _SHARED_GATEWAY[1]

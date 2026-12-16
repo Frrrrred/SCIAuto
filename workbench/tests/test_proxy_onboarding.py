@@ -83,16 +83,18 @@ class GatewayAccess(unittest.TestCase):
         self.assertEqual(self.proxy()["localProxyStatus"], "inactive")
         self.http.assert_not_called()
 
-    def test_no_live_state_checks_both_profiles_and_requires_aggregation_evidence(self):
+    def test_no_live_state_checks_all_profiles_and_requires_aggregation_evidence(self):
         self.hub = ProviderHub(credentials_dir=self.hub.credentials_dir)
         cc.detect_cc_switch_binary.return_value = "cc-switch.exe"
-        self.reply.read.side_effect = [b'{"data":[]}', b'{"models":[{"slug":"ccs-lab/demo"}]}']
+        self.reply.read.side_effect = [b'{"data":[]}', b'{"models":[{"slug":"ccs-lab/demo"}]}',
+                                       b'{"data":[]}', b'{"models":[]}', b'{"data":[]}']
         gateway = self.proxy()
         self.assertEqual(gateway["localProxyStatus"], "ready")
         self.assertEqual([m["id"] for m in gateway["localProxyModels"]], ["ccs-via-responses--ccs-lab/demo"])
         self.assertEqual(gateway["localProxyUrl"], "http://127.0.0.1:15721")
-        self.assertEqual(self.http.call_count,2)
-        self.assertEqual(self.http.return_value.request.call_args.args, ("GET","/v1/models"))
+        self.assertEqual([call.args for call in self.http.return_value.request.call_args_list], [
+            ("GET","/v1/models"), ("GET","/v1/models"), ("GET","/claude-desktop/v1/models"),
+            ("GET","/agy/v1beta/models"), ("GET","/agy/v1/models")])
 
     def test_absent_direct_and_disabled_are_distinct(self):
         self.assertEqual(self.proxy()["localProxyStatus"], "not_found")
@@ -295,11 +297,13 @@ class GatewayAccess(unittest.TestCase):
         view=self.hub.configure_ccswitch({"baseUrl":"127.0.0.1:19999"})["gateway"]
         self.assertEqual(view["localProxyUrl"],"http://host.docker.internal:19999")
         self.assertEqual(self.http.call_args.args[:2],("host.docker.internal",19999))
+        self.assertEqual(self.http.call_count,5)
+        self.http.reset_mock()
         self.hub._save_store([],{"baseUrl":"http://private:secret@bad.invalid:5000"})
         view=self.proxy()
         self.assertEqual(view["localProxyStatus"],"invalid_url")
         self.assertNotIn("secret",json.dumps(view))
-        self.assertEqual(self.http.call_count,2)
+        self.http.assert_not_called()
 
     def test_catalogue_failures_are_actionable_without_echoing_gateway_errors(self):
         self.hub._save_store([],{"baseUrl":"127.0.0.1:18888","enabled":True})

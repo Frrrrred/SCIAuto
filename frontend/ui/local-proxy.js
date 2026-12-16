@@ -12,19 +12,25 @@ const messages = {
   disabled: ["已停用", "确认代理地址后保存，即可重新启用本机代理。"],
   not_found: ["未检测到", "请在 CC Switch 开启聚合模式并启动本地代理。端口可在「连接设置」中填写。"],
   unreachable: ["无法连接", "请检查聚合模式的本地代理是否已启动，端口是否一致。"],
-  auth_required: ["需要密钥", "请核对聚合模式的本地代理访问密钥，保存后重新检测。"],
-  empty: ["目录为空", "请在 CC Switch 的聚合模式下配置渠道和模型，再点「检测并同步」。"],
+  auth_required: ["代理授权未通过", "请核对聚合模式的本地代理访问密钥，保存后重新检测。"],
+  empty: ["目录为空", "未检测到已发布的模型。请在 CC Switch 的聚合模式下配置渠道和模型，再点「检测并同步」。"],
+  unsupported: ["未提供模型目录", "请检查该聚合渠道是否支持模型目录接口。"],
   invalid_catalog: ["目录格式异常", "请核对聚合模式的端口及模型目录接口，再点「检测并同步」。"],
   invalid_url: ["地址无效", "请在连接设置中填写本机 HTTP 地址或端口。"],
   not_checked: ["尚未检测", "检测后可查看 CC Switch 聚合模式发布的模型。"],
   host_error: ["宿主机连接中断", "请检查宿主机配对连接后重新检测。"],
+  pair_pending: ["配对目录未就绪", "请等待宿主机工作台启动并完成配对，再重新检测。"],
   ready: ["已读取目录", ""],
 };
 
-// Older snapshots only distinguished a running local listener by its port.
+// A listener alone cannot substantiate a model catalogue, including on older hosts.
 export function proxyReady(snap) {
-  if (snap?.localProxyStatus) return snap.localProxyStatus === "ready";
-  return Boolean(snap?.localProxyRunning ?? (snap?.running && snap.listenPort && snap.mode !== "standalone"));
+  if (!snap) return false;
+  const published=Array.isArray(snap.localProxyModels) ? snap.localProxyModels.some(row=>row?.id && !row.manual)
+    : snap.localProxyModelCount==null ? null : snap.localProxyModelCount>0;
+  if (snap.localProxyStatus) return snap.localProxyStatus==="ready" && published!==false;
+  const running=snap.localProxyRunning ?? (snap.running && snap.listenPort && snap.mode!=="standalone");
+  return Boolean(running && (published ?? (snap.stackEnabled===true && snap.modelCount>0)));
 }
 export function proxyView(data) {
   if (!data) return null;
@@ -34,10 +40,15 @@ export function proxyView(data) {
   return data.gateway || data.ccSwitch || null;
 }
 
-// Older paired hosts may still report non-aggregate modes.
+// Older paired hosts supplied a per-app mode instead of a list of proxy capabilities.
+function legacyModes(snap) {
+  return Array.isArray(snap.localProxyProfiles) && snap.localProxyProfiles.some(row=>row?.mode && !row.id);
+}
+
 function proxyStatus(snap) {
   const status=snap?.localProxyStatus;
-  if (status==="inactive" && snap.localProxyDetected && !snap.localProxyProfiles) return "inactive";
+  if (status==="ready" && !proxyReady(snap)) return "empty";
+  if (status==="inactive" && snap.localProxyDetected && !legacyModes(snap)) return "inactive";
   return ["direct","inactive","manual"].includes(status) ? "aggregation_required" : status;
 }
 
@@ -73,9 +84,18 @@ async function readGateway(request,project,live) {
   return data;
 }
 
+function displayText(value) {
+  if (typeof value!=="string" || /[\r\n]|\bbearer\s|\bsk-[\w-]{10,}|(?:api[-_ ]?key|authorization|token|password)\s*[:=]/i.test(value)) return "";
+  return value.trim();
+}
+
+function proxyIssues(snap) {
+  return Array.isArray(snap.localProxyIssues) ? snap.localProxyIssues.map(displayText).filter(Boolean) : [];
+}
+
 export function emptyCatalogReason(snap) {
-  if (snap?.catalogOnly || snap?.localProxyStatus!=="empty" || !Array.isArray(snap.localProxyIssues)) return "";
-  return snap.localProxyIssues.filter(issue=>typeof issue==="string" && issue.trim()).join(" ");
+  if (snap?.catalogOnly || snap?.localProxyStatus!=="empty") return "";
+  return proxyIssues(snap).join(" ");
 }
 
 export const OFFICIAL_LABEL="Codex 默认 · ChatGPT Official";
@@ -159,11 +179,28 @@ export function usePickerGateway(props) {
   return {...state,refresh:()=>read(true)};
 }
 
-const keyProfiles = {
+const legacyProfiles = {
   claude:"Claude Code","claude-desktop":"Claude Desktop",codex:"Codex",agy:"Antigravity",
 };
 
-function ProxyEditor({snap, busy, save}) {
+function keyProfiles(snap) {
+  const declared=Array.isArray(snap.localProxyProfiles) && !legacyModes(snap);
+  const rows=declared ? snap.localProxyProfiles : snap.localProxyChannels;
+  const profiles=new Map();
+  if (Array.isArray(rows)) for (const row of rows) {
+    const id=declared ? row?.id : row?.profile;
+    if (!displayText(id) || !/^[\w.-]{1,64}$/.test(id) || profiles.has(id)) continue;
+    profiles.set(id,displayText(row.label) || id);
+  }
+  return declared || profiles.size ? profiles : new Map(Object.entries(legacyProfiles));
+}
+
+function portHint(port) {
+  return Number.isInteger(port) && port>0 && port<=65535
+    ? port+" 或 http://127.0.0.1:"+port : "请输入本机端口或 HTTP 地址";
+}
+
+function ProxyEditor({snap, profiles, busy, save}) {
   const [address,setAddress] = React.useState(snap.customBaseUrl || "");
   const [key,setKey] = React.useState("");
   const [profile,setProfile] = React.useState("");
@@ -174,7 +211,7 @@ function ProxyEditor({snap, busy, save}) {
   const changed = address.trim() !== (snap.customBaseUrl || "");
   async function apply(reset=false) {
     const args={enabled:true,baseUrl:address.trim(),apiKey:key.trim()};
-    if (args.apiKey && profile) args.apiKeyProfile=profile;
+    if (args.apiKey && profiles.has(profile)) args.apiKeyProfile=profile;
     if (!await save(reset ? {reset:true} : args)) return;
     changeKey("");
     if (reset) setAddress("");
@@ -188,16 +225,16 @@ function ProxyEditor({snap, busy, save}) {
       h("label",{className:"sciauto-provider-field"},
         h("span",null,"代理端口或地址（留空自动检测）"),
         h("input",{type:"text",autoComplete:"off","data-ccswitch-input":"baseUrl",disabled:busy,
-          value:address,placeholder:"15721 或 http://127.0.0.1:15721",onInput:changeAddress,onChange:changeAddress})),
+          value:address,placeholder:portHint(snap.localProxyDefaultPort),onInput:changeAddress,onChange:changeAddress})),
       h("label",{className:"sciauto-provider-field"},
         h("span",null,"本地代理访问密钥",snap.customKeyMasked && !changed ? "（留空沿用）" : "（可选）"),
         h("input",{type:"password",autoComplete:"off","data-ccswitch-input":"apiKey",disabled:busy,
           value:key,placeholder:"仅在本地代理要求验证时填写",onInput:e=>changeKey(e.target.value),onChange:e=>changeKey(e.target.value)}))),
-    key.trim() && h("div",{className:"sciauto-provider-field"},
+    key.trim() && profiles.size>0 && h("div",{className:"sciauto-provider-field"},
       h("span",null,"密钥所属渠道"),
       h(StudioSelect,{"aria-label":"密钥所属渠道",disabled:busy,value:profile,onChange:e=>setProfile(e.target.value)},
-        h("option",{value:""},"默认 · 首个启用的渠道"),
-        Object.entries(keyProfiles).map(([value,label])=>h("option",{key:value,value},label)))),
+        h("option",{value:""},"自动 · 首个启用的渠道"),
+        Array.from(profiles,([value,label])=>h("option",{key:value,value},label)))),
     changed && snap.customKeyMasked && h("div",{className:"sciauto-provider-subline"},"切换端口后需重新填写密钥。"),
     h("div",{className:"sciauto-provider-subline"},"手填地址时只检测该端口的渠道。不要填写上游服务商的 API 密钥。"),
     h(EditorActions,{snap,busy,apply}));
@@ -274,14 +311,15 @@ function ProxyHeader({live,label,count,matched,canEdit,editing,toggle,busy,refre
         loading?"检测中…":writable?"检测并同步":"重新检测")));
 }
 
-function ProxyAddress({snap,host}) {
-  if (!isManual(snap) && ["aggregation_required","inactive","not_found"].includes(proxyStatus(snap))) return null;
+function ProxyAddress({snap,host,profiles,status}) {
+  if (!isManual(snap) && ["aggregation_required","inactive","not_found","not_checked"].includes(status)) return null;
   const endpoint = snap.localProxyUrl || snap.customBaseUrl || (snap.listenPort ? "127.0.0.1:"+snap.listenPort : "");
   if (!endpoint) return null;
+  const label=profiles.get(snap.apiKeyProfile);
   return h("div",{className:"sciauto-provider-subline"},
     host?"宿主机":"本机",isManual(snap)?" · 自定义连接 ":" · 自动检测 ",endpoint,
     snap.customKeyMasked && h("code",{"data-ccswitch-masked-key":"true",className:"sciauto-provider-mono-tag"},
-      keyProfiles[snap.apiKeyProfile] ? keyProfiles[snap.apiKeyProfile]+" · " : "",snap.customKeyMasked));
+      label ? label+" · " : "",/^.{0,3}•{3,8}.{0,4}$/.test(snap.customKeyMasked)?snap.customKeyMasked:"密钥已配置"));
 }
 
 function ProxySetup({snap,status,busy,refresh,hint}) {
@@ -298,7 +336,7 @@ function ProxySetup({snap,status,busy,refresh,hint}) {
       href:"https://github.com/farion1231/cc-switch/releases/latest",target:"_blank",rel:"noopener noreferrer"},
       "官方下载 CC Switch ↗"),
     h("span",{className:"sciauto-provider-subline"},
-      ["empty","inactive"].includes(status) ? hint :
+      ["empty","inactive","unreachable"].includes(status) ? hint :
         "在 CC Switch 开启聚合模式并启动本地代理，返回此页会自动检测。也可点「检测并同步」。"));
 }
 
@@ -306,23 +344,31 @@ function isManual(snap) {
   return snap.localProxySource==="custom" || snap.customBaseUrl || snap.customKeyMasked;
 }
 
-function channelText({label,status,count}) {
-  const text=status==="ready" ? count+" 个模型" :
-    status==="auth_required" ? "请检查代理授权" : messages[status]?.[0] || "状态未知";
+function channelReady({status,count}) {
+  return status==="ready" && Number.isSafeInteger(count) && count>0;
+}
+
+function channelText(row) {
+  const {label,status,count}=row;
+  const text=channelReady(row) ? count+" 个模型" :
+    status==="auth_required" ? "请检查代理授权" :
+    status==="empty" || status==="ready" ? "目录为空，未发布可用模型" : messages[status]?.[0] || "状态未知";
   return label+" · "+text;
 }
 
-function ChannelSummary({snap}) {
+function ChannelSummary({snap,profiles}) {
   const official=codexOfficial(snap);
-  const channels=!aggregationRequired(snap) && Array.isArray(snap.localProxyChannels)
-    ? snap.localProxyChannels.filter(row=>!official || row.profile!=="codex" || row.count!==official.count) : [];
+  const channels=Array.isArray(snap.localProxyChannels) ? snap.localProxyChannels
+    .filter(row=>row?.profile && (!aggregationRequired(snap) || row.status==="aggregation_required") &&
+      (!official || row.profile!=="codex" || row.count!==official.count))
+    .map(row=>({...row,label:profiles.get(row.profile) || displayText(row.label) || "聚合渠道"})) : [];
   const manual=snap.customBaseUrl || snap.customKeyMasked;
   const details=new Set(channels.map(channelText));
   const reason=emptyCatalogReason(snap);
-  const issues=Array.isArray(snap.localProxyIssues) ? snap.localProxyIssues.filter(issue=>!details.has(issue)) : [];
+  const issues=proxyIssues(snap).filter(issue=>!details.has(issue));
   return h(React.Fragment,null,
     channels.length>0 && h("div",{className:"flex flex-wrap items-center gap-2"},
-      channels.map(row=>h("span",{key:row.profile,className:"sciauto-provider-chip"+(row.status==="ready"?" is-ok":"")},
+      channels.map(row=>h("span",{key:row.profile,className:"sciauto-provider-chip"+(channelReady(row)?" is-ok":"")},
         channelText(row)))),
     h(OfficialStatus,{official}),
     reason ? h("div",{role:"alert",className:"sciauto-provider-banner is-error"},reason)
@@ -347,18 +393,19 @@ function ProxyHint({data,canEdit,editing,hint,...setup}) {
 }
 
 function ProxyConnection({data,canEdit,editing,hint,status,snap,busy,refresh,save,failed}) {
+  const profiles=keyProfiles(snap);
   return h(React.Fragment,null,
-    !snap.catalogOnly && !data?.hostPairReadOnly && h(ProxyAddress,{snap,host:data?.hostPairActive}),
-    canEdit && h(ChannelSummary,{snap}),
+    !snap.catalogOnly && !data?.hostPairReadOnly && h(ProxyAddress,{snap,host:data?.hostPairActive,profiles,status}),
+    canEdit && h(ChannelSummary,{snap,profiles}),
     h(ProxyHint,{data,canEdit,editing,hint,snap,status,busy,refresh}),
-    canEdit && editing && h(ProxyEditor,{key:snap.customBaseUrl || "auto",snap,busy:busy || !!failed,save}));
+    canEdit && editing && h(ProxyEditor,{key:JSON.stringify([snap.customBaseUrl,...profiles.keys()]),profiles,snap,busy:busy || !!failed,save}));
 }
 
 function proxyOptions(data,items,writable,failed,choose) {
   const snap = proxyView(data) || {};
   const [status,label,hint] = statusOf(data,snap,failed);
   const live = status==="ready";
-  const canEdit = writable && data && !data.hostPairReadOnly && !snap.catalogOnly && status!=="host_error";
+  const canEdit = writable && data && !data.hostPairReadOnly && !snap.catalogOnly && !["host_error","pair_pending"].includes(status);
   const catalog = snap.catalogOnly ? snap.models : snap.localProxyModels?.filter(row=>!row.manual);
   const ids = new Set((catalog || []).map(m=>m.id));
   const models = live && writable && choose && Array.isArray(catalog)

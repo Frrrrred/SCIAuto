@@ -372,15 +372,15 @@ class PublishedChannels(AggregationFixture):
         selected = next(m for m in self.choices() if "fresh" in m.id)
         self.assertEqual(self.send(selected)[0],"/agy/v1/chat/completions")
 
-    def test_no_metadata_reads_both_official_list_shapes_without_blending_keys(self):
+    def test_no_metadata_reads_all_official_list_shapes_without_blending_keys(self):
         self.proxy.catalogues["claude"]["has_more"] = False
         self.hub._cc_home = self.home/"missing"
         view = self.hub.configure_ccswitch({"baseUrl":str(self.proxy.server_port), "apiKey":"manual-demo"})["gateway"]
-        self.assertEqual(view["localProxyModelCount"],2)
-        self.assertEqual({a for a,_,_ in self.proxy.reads},{"claude","codex"})
-        self.assertTrue(all("manual-demo" not in str(h) for a,_,h in self.proxy.reads if a=="codex"))
+        self.assertEqual(view["localProxyModelCount"],4)
+        self.assertEqual({a for a,_,_ in self.proxy.reads},{"claude","codex","agy","claude-desktop"})
+        self.assertTrue(all("manual-demo" not in str(h) for a,_,h in self.proxy.reads if a!="claude"))
         self.proxy.catalogues["claude"] = {"data":[]}
-        self.assertEqual(self.hub.gateway_status()["localProxyModelCount"], 1)
+        self.assertEqual(self.hub.gateway_status()["localProxyModelCount"], 3)
 
     def test_mismatched_catalogue_never_changes_the_key_protocol(self):
         self.apps = {"claude":self.apps["claude"]}

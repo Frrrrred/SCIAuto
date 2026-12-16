@@ -33,16 +33,6 @@ _LABELS = cc_profiles.LABELS
 _PROBLEMS = {"auth_required": "请检查代理授权", "unreachable": "代理未响应", "invalid_catalog": "目录格式异常"}
 
 
-def _page_path(profile, path):
-    if profile == "claude-desktop":
-        return "/claude-desktop" + path
-    if profile == "agy":
-        return path.replace("/v1/models", f"/{profile}/v1beta/models", 1).replace("?after_id=", "?pageToken=", 1)
-    if profile == "agy-chat":
-        return "/agy" + path
-    return path
-
-
 def _routed_id(profile, protocol, upstream):
     via = profile if protocol == "messages" else protocol
     if profile != "codex" and protocol != "messages":
@@ -60,7 +50,7 @@ def _route(conn, model, protocol, description):
     profile = conn.profile
     # Keep existing IDs. Additional profiles must keep their own identity even
     # when an identically named model disappears from a different catalogue.
-    if profile == "claude-desktop" or protocol != "messages" or model.id.startswith(("hub-", "ccs-via-")):
+    if profile != "claude" or protocol != "messages" or model.id.startswith(("hub-", "ccs-via-")):
         row["id"] = _routed_id(profile, protocol, model.id)
         label = _LABELS[profile]
         row["display_name"] = f"{model.display_name[:475]} · {label}"
@@ -75,7 +65,7 @@ def _route(conn, model, protocol, description):
     return Route(conn, protocol, model.id, row)
 
 
-def _read_routes(conn, timeout, warnings, profile):
+def _read_routes(conn, timeout, warnings, directory, projection=None):
     descriptions, protocols = {}, {}
     cursor_page = False
 
@@ -83,8 +73,9 @@ def _read_routes(conn, timeout, warnings, profile):
         nonlocal cursor_page
         if cursor_page:
             path = path.replace("?after_id=", "?cursor=", 1)
-        raw = cc._http_get_models_page(conn, _page_path(profile, path), timeout=timeout)
-        page = cc_linked.catalogue_page(raw, profile, protocols, warnings)
+        raw = projection if projection is not None else cc._http_get_models_page(
+            conn, directory.page(path), timeout=timeout)
+        page = cc_linked.catalogue_page(raw, directory.name, protocols, warnings)
         cursor_page = page.pop("cursor_page", False)
         return cc._catalogue_page(page, descriptions)
 
@@ -94,11 +85,13 @@ def _read_routes(conn, timeout, warnings, profile):
             yield _route(conn, model, protocol, descriptions.get(model.id, ""))
 
 
-def _read_one(conn, timeout, warnings, profile):
+def _read_one(conn, timeout, warnings, directory, projection=None):
     try:
-        routes = list(_read_routes(conn, timeout, warnings, profile))
-        if routes and not conn.stack_enabled and not cc_profiles.published_stack(conn.profile, routes):
-            return "aggregation_required", []
+        routes = list(_read_routes(conn, timeout, warnings, directory, projection))
+        if routes and not conn.stack_enabled:
+            routes = [r for r in routes if cc_profiles.stack_id(conn.profile, r.upstream)]
+            if not routes:
+                return "aggregation_required", []
         return ("ready" if routes else "empty"), routes
     except cc._ProxyResponseError as exc:
         if exc.status in (404, 405):
@@ -110,13 +103,40 @@ def _read_one(conn, timeout, warnings, profile):
         return "invalid_catalog", []
 
 
-def _channel(conn, timeout, warnings):
+def _channel(conn, timeout, warnings, selected=None):
     if conn.profile not in _LABELS or conn.mode != "proxy":
         return "aggregation_required", []
-    status, routes = _read_one(conn, timeout, warnings, conn.profile)
-    if conn.profile == "agy" and status in ("empty", "unsupported", "invalid_catalog"):
-        status, routes = _read_one(conn, timeout, warnings, "agy-chat")
-    return ("unreachable" if status == "unsupported" else status), routes
+    directories = cc_profiles.PROFILES[conn.profile].directories
+    projection = None
+    if conn.profile == "agy" and conn.stack_enabled:
+        from . import cc_agy
+        try:
+            declared = cc_agy.projection(conn)
+        except ValueError:
+            warnings.add("当前网关与指定的 Antigravity 目录不匹配，请核对协议、端口和成员")
+            return "invalid_catalog", []
+        if declared is not None:
+            wire, projection = declared
+            directories = (cc_profiles.route_directory(conn.profile, "chat" if wire == "openai" else "gemini"),)
+    # An attached gateway has one wire contract. Detached discovery can find
+    # multiple verified catalogues. Recheck only the selected wire before POST.
+    detached = not conn.stack_enabled
+    routes, statuses = [], []
+    for directory in directories:
+        if detached and selected and len(directories) > 1:
+            if not selected.startswith(_routed_id(conn.profile, directory.wire, "")):
+                continue
+        status, found = _read_one(conn, timeout, warnings, directory, projection)
+        statuses.append(status)
+        routes.extend(found)
+        if not detached and status not in ("empty", "unsupported", "invalid_catalog"):
+            break
+    if routes:
+        return "ready", routes
+    for status in ("auth_required", "aggregation_required", "invalid_catalog", "empty", "unreachable"):
+        if status in statuses:
+            return status, []
+    return "unreachable", []
 
 
 def _selected_profile(model_id):
@@ -128,19 +148,17 @@ def _selected_profile(model_id):
     return name.removesuffix("-responses").removesuffix("-chat").removesuffix("-gemini")
 
 
-def _collect(result, conn, timeout, refresh):
+def _collect(result, conn, timeout, refresh, selected):
     warnings = set()
-    status, routes = _channel(conn, timeout, warnings)
+    status, routes = _channel(conn, timeout, warnings, selected)
     label = _LABELS.get(conn.profile, conn.profile)
     channel = dict(profile=conn.profile, label=label)
     if conn.official_home and conn.stack_enabled and conn.profile == "codex" and not conn.explicit_key:
         status, routes = _with_official(conn, status, routes, channel, refresh)
     result.channels.append(dict(channel, status=status, count=len(routes)))
-    if status in _PROBLEMS:
+    if status in _PROBLEMS and not (conn.unknown_profiles and status == "unreachable"):
         result.issues.append(f"{label} · {_PROBLEMS[status]}")
     result.issues.extend(f"{label} · {w}" for w in sorted(warnings))
-    if result.status in ("not_found", "empty"):
-        result.status = status
     _merge(result, routes)
 
 
@@ -165,9 +183,13 @@ def discover(connection, *, timeout=3.0, selected=None, refresh=False):
     wanted = _selected_profile(selected) if selected else None
     for conn in (connection, *connection.peers):
         if wanted is None or conn.profile == wanted:
-            _collect(result, conn, timeout, refresh)
+            _collect(result, conn, timeout, refresh, selected)
     if result.routes:
         result.status = "ready"
+    elif result.channels:
+        states = {c["status"] for c in result.channels}
+        result.status = next(s for s in ("auth_required", "aggregation_required", "invalid_catalog",
+                                        "empty", "unreachable") if s in states)
     return result
 
 
@@ -183,14 +205,14 @@ def _request(route, body):
     from . import cc_responses, provider_hub
 
     key = route.connection.api_key
+    directory = cc_profiles.route_directory(route.connection.profile, route.protocol)
+    path = directory.endpoint(route.protocol, route.upstream)
     if route.protocol == "gemini":
-        path = "/" + route.connection.profile + "/v1beta/" + route.upstream + ":streamGenerateContent?alt=sse"
         return path, {"x-goog-api-key": key} if key else {}, provider_hub._build_gemini_payload(body)
     headers = {"Authorization": "Bearer " + key} if key else {}
     if route.protocol == "responses":
-        return "/v1/responses", headers, cc_responses.build_payload(route.upstream, body)
-    prefix = "/agy" if route.connection.profile == "agy" else ""
-    return prefix + "/v1/chat/completions", headers, provider_hub._build_openai_chat_payload(route.upstream, body)
+        return path, headers, cc_responses.build_payload(route.upstream, body)
+    return path, headers, provider_hub._build_openai_chat_payload(route.upstream, body)
 
 
 def _convert(route, response, send, cancelled):

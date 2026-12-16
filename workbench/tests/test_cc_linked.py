@@ -85,6 +85,7 @@ class AggregateOnly(fixture.AggregationFixture):
         home = self.home / "isolated"
         from workbench.provider_hub import ProviderHub
         hub = ProviderHub(cc_home=home, credentials_dir=home / "creds")
+        self.proxy.no_listing = {"agy", "claude-desktop"}
         self.proxy.catalogues["claude"] = {"data":[{"id":"plain-only"}],"has_more":False}
         view = hub.configure_ccswitch({"baseUrl":str(self.proxy.server_port)})["gateway"]
         self.assertEqual([r["id"] for r in view["localProxyModels"]], ["ccs-via-responses--"+self.codex])

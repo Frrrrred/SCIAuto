@@ -13,7 +13,10 @@ test("an absent status and stale listeners never count as ready before a success
   assert.equal(proxyView(null),null);
   assert.equal(proxyReady({running:true,listenPort:15721,mode:"standalone"}),false);
   assert.equal(proxyReady({running:true,listenPort:15721,localProxyStatus:"empty"}),false);
-  assert.equal(proxyReady({running:true,listenPort:15721}),true);
+  assert.equal(proxyReady({running:true,listenPort:15721}),false);
+  assert.equal(proxyReady({running:true,stackEnabled:true,modelCount:2,listenPort:18021}),true);
+  assert.equal(proxyReady({localProxyStatus:"ready",localProxyModels:[]}),false);
+  assert.equal(proxyReady({running:true,listenPort:17000,stackEnabled:true,localProxyModelCount:0,modelCount:9}),false);
 });
 async function click(el) { assert.ok(el,"missing control"); el.fire("click"); await tick();await tick(); }
 
@@ -205,6 +208,11 @@ test("a saved independent provider can retry a rejected catalog sync without res
 });
 
 test("older missing snapshots suppress placeholder ports while explicit endpoints remain visible",async t=>{
+  const listener=await panel(t,status({running:true,listenPort:15721}));
+  assert.match(listener.card().textContent,/尚未检测/);
+  assert.doesNotMatch(listener.card().textContent,/已读取目录|15721/);
+  const down=await panel(t,status({localProxyDetected:true,localProxyStatus:"unreachable"}));
+  assert.match(down.card().textContent,/无法连接.*端口/);
   const old=await panel(t,status({localProxyStatus:"not_found",listenPort:15721,localProxyUrl:ready.localProxyUrl}));
   assert.doesNotMatch(old.card().textContent,/15721/);
   const disabled=await panel(t,status({...directConfig,localProxyStatus:"disabled",customBaseUrl:"http://127.0.0.1:18888",localProxyUrl:""}));
@@ -462,6 +470,77 @@ test("per-channel results explain partial failures and preserve working choices"
   assert.match(empty.card().textContent,/聚合模式/);
   assert.doesNotMatch(empty.card().textContent,/手动补充/);
   assert.ok(!empty.find("data-ccswitch-use","true"));
+});
+
+test("the paired host supplies key scopes, names and example port without choosing a key owner",async t=>{
+  const backend={localProxyDefaultPort:27128,localProxyStatus:"auth_required",customKeyMasked:"abc•••xyz",
+    localProxyUrl:"http://127.0.0.1:27128",apiKeyProfile:"lab",
+    localProxyProfiles:[{id:"lab",label:"Lab client"},{id:"cloud-ai",label:"Cloud AI"},{id:"lab",label:"Duplicate"}],
+    localProxyChannels:[{profile:"lab",status:"auth_required",count:0,error:"secret-reply"}]};
+  for(const explicit of [true,false]){
+    const ui=await panel(t,{...status(ready),hostGateway:backend,hostPairActive:true});
+    assert.match(ui.card().textContent,/Lab client · abc•••xyz/);
+    assert.match(ui.card().textContent,/Lab client · 请检查代理授权/);
+    assert.match(ui.find("data-ccswitch-input","baseUrl").attrs.placeholder,/27128/);
+    await setText(ui.find("data-ccswitch-input","apiKey"),"test-api-key");
+    await click(ui.find("aria-label","密钥所属渠道"));
+    assert.ok(ui.find("data-option-value","lab"));
+    assert.equal(ui.find("data-option-value","cloud-ai")?.textContent,"Cloud AI");
+    assert.ok(!ui.find("data-option-value","claude"));
+    assert.doesNotMatch(ui.card().textContent,/Duplicate|undefined|secret-reply|test-api-key|15721/);
+    await click(ui.find("data-option-value",explicit?"cloud-ai":""));
+    await click(ui.find("data-ccswitch-action","save"));
+    assert.deepEqual(ui.events.find(([,op])=>op==="configure_ccswitch")[2],
+      {enabled:true,baseUrl:"",apiKey:"test-api-key",...(explicit&&{apiKeyProfile:"cloud-ai"})});
+  }
+});
+
+test("legacy channel names still work without inventing a default listener or exposing response data",async t=>{
+  const ui=await panel(t,status({localProxyStatus:"auth_required",localProxyDefaultPort:80000,
+    localProxyChannels:[{profile:"lab",label:"Lab client",status:"empty",count:0,apiKey:"test-secret"},
+      {profile:"r2",label:"Research",status:"unreachable",count:0}]}));
+  assert.doesNotMatch(ui.find("data-ccswitch-input","baseUrl").attrs.placeholder,/80000|15721/);
+  await setText(ui.find("data-ccswitch-input","apiKey"),"local-secret");
+  await click(ui.find("aria-label","密钥所属渠道"));
+  assert.equal(ui.find("data-option-value","lab")?.textContent,"Lab client");
+  assert.match(ui.card().textContent,/Lab client · 目录为空.*未发布/);
+  assert.match(ui.card().textContent,/Research · 无法连接/);
+  assert.doesNotMatch(ui.card().textContent,/test-secret|local-secret/);
+});
+
+test("an invalid or empty scope list cannot publish secrets, default channels or guesses",async t=>{
+  const ui=await panel(t,status({localProxyStatus:"auth_required",localProxyDetected:true,
+    localProxyProfiles:[null,{id:"x/y",label:"Bad scope"},{id:"lab",label:"Bearer private-text"}],
+    localProxyUrl:"http://127.0.0.1:18818",customKeyMasked:"unmasked-value",apiKeyProfile:"lab",
+    localProxyIssues:[null,"Authorization: Bearer private-text","apiKey=private-reply"]}));
+  await setText(ui.find("data-ccswitch-input","apiKey"),"local-secret");
+  await click(ui.find("aria-label","密钥所属渠道"));
+  assert.equal(ui.find("data-option-value","lab")?.textContent,"lab");
+  assert.doesNotMatch(ui.card().textContent,/private-text|private-reply|unmasked-value|Bad scope|Claude Code|local-secret/);
+  const empty=await panel(t,status({localProxyStatus:"auth_required",localProxyProfiles:[]}));
+  await setText(empty.find("data-ccswitch-input","apiKey"),"local-secret");
+  assert.ok(!empty.find("aria-label","密钥所属渠道"));
+});
+
+test("a pending host pair waits for the desktop instead of configuring the container's own listener",async t=>{
+  const ui=await panel(t,{...status(ready),hostPairPending:true,hostPairReadOnly:true,
+    hostGateway:{localProxyStatus:"pair_pending",localProxyModels:[],localProxyModelCount:0}});
+  assert.match(ui.card().textContent,/配对.*未就绪.*宿主机/);
+  assert.doesNotMatch(ui.card().textContent,/15721|开启聚合模式|需开启聚合模式/);
+  assert.ok(ui.find("data-provider-refresh-live","true"));
+  assert.ok(!ui.find("data-toggle-ccswitch-override","true"));
+  assert.ok(!ui.find("data-ccswitch-use","true"));
+});
+
+test("declared capabilities do not turn missing listeners into non-aggregate profiles",async t=>{
+  const profiles={localProxyProfiles:[{id:"next",label:"New Client"}],localProxyDetected:true};
+  const ui=await panel(t,status({...profiles,localProxyStatus:"inactive"}));
+  assert.match(ui.card().textContent,/未找到代理端口/);
+  assert.doesNotMatch(ui.card().textContent,/需开启聚合模式/);
+  const other=await panel(t,status({...profiles,localProxyStatus:"aggregation_required",
+    localProxyChannels:[{profile:"next",status:"aggregation_required",count:0}]}));
+  assert.match(other.card().textContent,/New Client · 需开启聚合模式/);
+  assert.ok(!other.find("data-ccswitch-use","true"));
 });
 
 test("a new local key can be scoped to exactly one app and is cleared on endpoint change",async t=>{

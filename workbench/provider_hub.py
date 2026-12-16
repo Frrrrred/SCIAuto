@@ -1553,15 +1553,20 @@ class ProviderHub:
             running=status in {"ready", "empty"}, customBaseUrl=url,
             customKeyMasked=mask_api_key(custom_key) if not enabled or bound else "",
             apiKeyProfile=profile or "", localProxyChannels=channels,
+            localProxyDefaultPort=cc_switch_client.DEFAULT_CC_SWITCH_PORT,
+            localProxyProfiles=[{"id": k, "label": v.label} for k, v in cc_profiles.PROFILES.items()],
             localProxyStatus=status, localProxyEnabled=enabled,
             localProxySource=snapshot["source"], localProxyUrl=url if not enabled else snapshot["baseUrl"],
             localProxyModelCount=len(models), localProxyModels=models, localProxyIssues=issues,
         )
         return snapshot, [dict(model, description=row["description"]) for model, row in zip(models, rows)]
 
-    def gateway_status(self, *, live_probe: bool = False) -> dict[str, Any]:
-        override = self.cc_switch_override()
-        proxy_snap, proxy_models = self._proxy_status(override, live_probe=live_probe)
+    def gateway_status(self, *, live_probe: bool = False, include_proxy: bool = True) -> dict[str, Any]:
+        if include_proxy:
+            proxy_snap, proxy_models = self._proxy_status(self.cc_switch_override(), live_probe=live_probe)
+        else:
+            # A paired desktop can still have independent providers inside the container.
+            proxy_snap, proxy_models = {"localProxySource": "none", "listenPort": 0}, []
 
         with self._lock:
             direct_provs = [dict(p) for p in self._load_store()["providers"] if isinstance(p, dict)]
@@ -1911,7 +1916,7 @@ class ProviderHub:
             self._save_store(providers)
             return {"ok": True, "deleted": pid}
 
-    def status(self, *, live_probe: bool = False) -> dict[str, Any]:
+    def status(self, *, live_probe: bool = False, include_proxy: bool = True) -> dict[str, Any]:
         native_roll = self._query_native_rollups()["byProvider"]
         with self._lock:
             store = self._load_store()
@@ -1920,7 +1925,7 @@ class ProviderHub:
                 for p in store["providers"]
                 if isinstance(p, dict)
             ]
-        gw_st = self.gateway_status(live_probe=live_probe)
+        gw_st = self.gateway_status(live_probe=live_probe, include_proxy=include_proxy)
         native_entry = {
             "host": "unified-gateway",
             "label": "本机代理网关" if gw_st.get("localProxyRunning") else "内置统一模型网关",
