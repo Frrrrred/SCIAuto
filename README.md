@@ -152,6 +152,10 @@ Docker 桌面版通过已获管理权限的宿主机配对连接本机服务。�
 2. 打开 SCIAuto「设置 → 模型服务 · 套餐 → CC Switch」，点「检测并同步」。Claude Code、Claude Desktop、Codex 和 Antigravity 各自显示目录状态。若端口不同，在「连接设置」中填入本机端口并点「保存并检测」。仅在代理要求认证时填写对应应用的本地代理访问密钥。
 3. 选择模型，点「在对话中使用」。实际发送会将请求交给所选模型，可能计费。发送前会再次检查目录。变更配置后请重新检测并选择模型。
 
+**新版下载助手与模型发现（r7 之后的本地构建）**　[新主机安装与同版环境复现](docs/docker-reproduction.md)。端口可访问只说明代理在监听。SCIAuto 根据宿主的活动聚合和监听配置选择应用。在没有宿主元数据时，可在「连接设置」填实际回环端口。此时会分别检测已支持的应用目录，只接纳能逐条核对聚合标识的模型。若默认模型没有聚合前缀，请恢复宿主配对并重试。密钥只发给所选应用。模型目录查询可能由 CC Switch 继续转发给上游。
+
+Antigravity 的 [GenAI 和 OpenAI 目录来源不同](https://github.com/farion1231/cc-switch/blob/v4.0.56/src-tauri/src/live/project/agy.rs#L152-L195)。若 OpenAI 兼容端点只返回默认供应商，可选择在**运行宿主桥的电脑**上设置环境变量 `SCIAUTO_AGY_CONFIG`，指向该用户信任的、由当前 CC Switch 管理的 Antigravity `config.json` 本机绝对路径，再重启宿主桥。该选项默认关闭，启用后会在本机解析此文件，仅使用网关状态、地址、协议和已发布模型信息。请勿上传该文件。地址须为当前回环端口的 `/agy`，成员须与活动聚合匹配。若校验失败，请核对配置或取消该变量并重启。无需复制他人的目录、密钥或登录状态。
+
 **Codex 默认使用 ChatGPT Official 时**，可以不添加其他供应商。在运行 CC Switch 的电脑上用 ChatGPT 登录 Codex，确认 Codex 聚合已生效，使用自动检测。即使普通代理目录为空，SCIAuto 也会向本机 Codex 请求可见模型。打开「Codex 默认 · ChatGPT Official」即可选择。Docker 通过配对宿主完成此操作。目录来自 Codex，实际可用性取决于账号权限和服务状态。
 
 官方渠道使用 Codex 临时会话，沿用全局指令，发送前核对登录、模型与聚合路由。SCIAuto 不导入已有 Codex 对话。普通回复支持流式显示，结构化计划只采用最终输出。
@@ -253,7 +257,7 @@ sciauto
 
 在 Windows 或 Apple Silicon Mac 的本机工作台中，打开「设置 → 环境管理」。点开缺失的 R 或排版工具，选择「安装」。完成后工作台会自动复检。
 
-要隔离计算环境，选择「安装 Docker Desktop」，按提示处理许可和 WSL 2 设置。引擎就绪后，在「配置 SCIAuto 环境」中选择「Docker 容器」。首次构建需要联网。
+要隔离计算环境，选择「安装 Docker Desktop」，按提示处理许可和 WSL 2 设置。引擎就绪后，在「配置 SCIAuto 环境」中选择「Docker 容器」。首次构建需要联网。含「导入环境包」的新版助手也可使用[同版离线镜像](docs/docker-reproduction.md)。
 
 </details>
 

@@ -357,7 +357,7 @@ def discover_python_interpreters() -> list[dict[str, str]]:
         if local_py.is_dir():
             for sub in sorted(local_py.glob("Python31*/python.exe"), reverse=True):
                 candidates.append(sub)
-        for drive_envs in (Path.home() / "miniconda3", Path.home() / "anaconda3", Path("E:/envs")):
+        for drive_envs in (Path.home() / "miniconda3", Path.home() / "anaconda3", Path.home() / ".conda" / "envs"):
             if drive_envs.is_dir():
                 for sub in sorted(drive_envs.glob("*/python.exe")):
                     candidates.append(sub)
@@ -1438,6 +1438,14 @@ def run_host_pair_daemon_loop(pair_dir: Path) -> int:
     return 0
 
 
+def _pair_python(runtime_dir: Path | None) -> Path | None:
+    # Desktop already launched this helper with the selected interpreter.
+    # A second search may run unrelated environments and override that choice.
+    if sys.platform == "win32" and sys.version_info >= (3, 11):
+        return Path(sys.executable)
+    return _desktop_python(runtime_dir)
+
+
 def ensure_host_pair_daemon(
     *,
     runtime_dir: Path | None = None,
@@ -1467,7 +1475,7 @@ def ensure_host_pair_daemon(
         except (OSError, ValueError, KeyError):
             pass
 
-    py_exe = _desktop_python(runtime_dir)
+    py_exe = _pair_python(runtime_dir)
     if py_exe is None:
         return None
     stop_host_pair_daemon(resolved_state)

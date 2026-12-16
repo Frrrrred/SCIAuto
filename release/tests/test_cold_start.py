@@ -13,6 +13,12 @@ from release.desktop import local_setup as setup
 
 
 class ColdStart(TestCase):
+    def test_windows_pair_uses_the_interpreter_chosen_by_the_wizard(self):
+        with mock.patch.object(setup.sys, "platform", "win32"), \
+                mock.patch.object(setup, "discover_python_interpreters", return_value=[]) as discover:
+            self.assertEqual(setup._pair_python(None), Path(sys.executable))
+        discover.assert_not_called()
+
     def test_reconfigure_preserves_roles_unless_explicitly_changed(self):
         self.assertEqual(setup._configured_roles(None), list(setup.CANONICAL_ROLES))
         self.assertEqual(setup._configured_roles({"mode": "local-python"}), list(setup.CANONICAL_ROLES))
