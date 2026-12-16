@@ -270,6 +270,7 @@ def _specialists(modules):
         handlers = getattr(mod, "HANDLERS", {})
         for schema in getattr(mod, "SCHEMAS", ()):
             if callable(handlers.get(schema["name"])):
+                toolpack_router.check_native_names((schema["name"],))
                 yield schema, None
 
 
@@ -278,6 +279,8 @@ def _searchable_tools(ctx, query):
 
     if process_monitor.project_safe_mode(getattr(ctx, "project_path", None)):
         return
+    toolpack_router.check_native_names(s["name"] for s in research_mcp_server.MCP_TOOLS)
+    toolpack_router.check_native_names(research_mcp_server._TOOL_ALIASES)
     matched = toolpack_router.match_intent_packs(query)
     for schema, pack_id in _specialists(toolpack_router.iter_loaded_optional_modules()):
         if getattr(ctx, "plan_mode", False) and not models.is_plan_mode_safe_tool(schema["name"]):
@@ -291,6 +294,19 @@ def _search_score(name, description, tokens):
     if not tokens:
         return 1
     return sum(3 if t in name else int(t in description) for t in tokens)
+
+
+def _search_result(ctx, item):
+    """Discovery reports prerequisites without starting a runtime or opening credentials."""
+    from copy import deepcopy
+    from .tools_pkg import GLOBAL_TOOL_REGISTRY
+    item["inputSchema"] = deepcopy(item["inputSchema"])
+    spec = GLOBAL_TOOL_REGISTRY.get(item["name"])
+    if spec and spec.requirements:
+        status = "unverified" if getattr(ctx, "project_path", None) else "project_required"
+        item.update(label=spec.label, packId=spec.pack_id,
+                    runtime={"status": status, "requires": spec.requirements})
+    return item
 
 
 def find_tools(ctx, args: dict | None) -> dict:
@@ -309,7 +325,7 @@ def find_tools(ctx, args: dict | None) -> dict:
             candidates.append((matched, score, item))
 
     candidates.sort(key=lambda row: (not row[0], -row[1], row[2]["name"]))
-    return {"ok": True, "query": q, "matches": [item for _, _, item in candidates[:limit]]}
+    return {"ok": True, "query": q, "matches": [_search_result(ctx, item) for _, _, item in candidates[:limit]]}
 
 
 def _call_specialist(ctx, name, arguments):
@@ -333,7 +349,7 @@ def _call_bound_cli(ctx, arguments):
 
 
 def call_discovered_tool(ctx, args: dict | None) -> dict:
-    from . import research_mcp_server
+    from . import research_mcp_server, toolpack_router
 
     payload = args if isinstance(args, dict) else {}
     tname = str(payload.get("tool_name") or "").strip()
@@ -343,6 +359,7 @@ def call_discovered_tool(ctx, args: dict | None) -> dict:
 
     mcp_names = {t["name"] for t in research_mcp_server.MCP_TOOLS} | set(research_mcp_server._TOOL_ALIASES.keys())
     if tname in mcp_names:
+        toolpack_router.check_native_names((tname,))
         eff_targs = dict(targs)
         if getattr(ctx, "project_path", None) is not None and "project_path" not in eff_targs:
             eff_targs["project_path"] = str(ctx.project_path)

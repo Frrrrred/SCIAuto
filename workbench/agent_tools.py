@@ -4,6 +4,7 @@ import base64
 from collections import OrderedDict
 import csv
 from dataclasses import dataclass, field
+from functools import lru_cache
 import hashlib
 import io
 import ipaddress
@@ -28,7 +29,7 @@ from . import docx_preview, member_io
 
 from . import figure_store, research_engine
 from .identity import attach_win_job_kill_on_close, is_reparse_or_link, terminate_process_tree
-from .tools_pkg.registry import RUN_R
+from .tools_pkg.registry import NATIVE_SPECIALISTS, program_options as _program_options
 
 REPARSE_ATTR = 0x400
 MAX_READ_BYTES = 8 * 1024 * 1024
@@ -47,7 +48,7 @@ LABELS = {
     "sciauto_write_file": "创建或覆写工程文件",
     "sciauto_edit_file": "精确编辑工程文件",
     "sciauto_run_python": "运行工程 Python 分析脚本",
-    RUN_R: "运行工程 R 统计脚本",
+    **{spec.name: spec.label for spec in NATIVE_SPECIALISTS},
     "sciauto_run_command": "运行受控工程命令",
     "sciauto_notebook_cell": "执行可复跑 Notebook 单元",
     "sciauto_literature_search": "多源公开文献检索",
@@ -65,7 +66,7 @@ LABELS = {
 
 def ensure_registered():
     from . import tool_capabilities, tool_permissions, toolpack_router
-    from .tools_pkg import fast_tools, registry
+    from .tools_pkg import fast_tools
 
     if hasattr(tool_permissions, "TOOLS"):
         tool_permissions.TOOLS.update(LABELS)
@@ -102,35 +103,32 @@ def ensure_registered():
         )
         tool_capabilities.SCOPED |= extra_scoped
         tool_capabilities.KNOWN |= extra_scoped
-    modules = toolpack_router.ensure_all_registered()
-    if "_HANDLERS" in globals() and "SCHEMAS" in globals():
-        schema_by_name = {s["name"]: s for s in SCHEMAS}
-        for t_name, t_handler in _HANDLERS.items():
-            registry.GLOBAL_TOOL_REGISTRY.register(
-                registry.ToolSpec(
-                    name=t_name,
-                    label=LABELS.get(t_name, t_name),
-                    schema=schema_by_name.get(t_name, {"name": t_name}),
-                    handler=t_handler,
-                    read_only=t_name in getattr(tool_permissions, "READ_ONLY_SAFE_TOOLS", ()),
-                    core=t_name not in toolpack_router.NATIVE_PACK_IDS,
-                    pack_id=toolpack_router.NATIVE_PACK_IDS.get(t_name, "core"),
-                )
-            )
-        for s_ft in fast_tools.SCHEMAS:
-            ft_name = s_ft["name"]
-            registry.GLOBAL_TOOL_REGISTRY.register(
-                registry.ToolSpec(
-                    name=ft_name,
-                    label=fast_tools.LABELS.get(ft_name, ft_name),
-                    schema=s_ft,
-                    handler=fast_tools.HANDLERS[ft_name],
-                    read_only=ft_name != "sciauto_atomic_apply_edits",
-                    core=False,
-                    pack_id="fast_tools",
-                )
-            )
-    return modules
+    if "_HANDLERS" in globals() and hasattr(tool_permissions, "READ_ONLY_SAFE_TOOLS"):
+        _register_static_tools()
+    return toolpack_router.ensure_all_registered()
+
+
+@lru_cache(maxsize=1)
+def _register_static_tools():
+    """Bind built-ins once, after the facade and permission tables finish loading."""
+    from . import tool_permissions, toolpack_router
+    from .tools_pkg import fast_tools, registry
+
+    register = registry.GLOBAL_TOOL_REGISTRY.register
+    for spec in NATIVE_SPECIALISTS:
+        register(spec)
+    schema_by_name = {s["name"]: s for s in (*SCHEMAS, DAG_WORKFLOW_SCHEMA)}
+    for name, handler in _HANDLERS.items():
+        if name in _NATIVE_HANDLERS:
+            continue
+        pack = toolpack_router.NATIVE_PACK_IDS.get(name, "core")
+        register(registry.ToolSpec(name, LABELS[name], schema_by_name[name], handler,
+                                   read_only=name in tool_permissions.READ_ONLY_SAFE_TOOLS,
+                                   core=pack == "core", pack_id=pack))
+    for schema in fast_tools.SCHEMAS:
+        name = schema["name"]
+        register(registry.ToolSpec(name, fast_tools.LABELS[name], schema, fast_tools.HANDLERS[name],
+                                   read_only=name in tool_permissions.READ_ONLY_SAFE_TOOLS, pack_id="fast_tools"))
 
 
 ensure_registered()
@@ -154,14 +152,6 @@ def _b(desc="", **kw):
 
 def _arr(items, desc="", **kw):
     return {"type": "array", "items": items, **({"description": desc} if desc else {}), **kw}
-
-
-def _program_options():
-    return {
-        "checkpoint_id": _s("Stable run name for cooperative recovery. Prefer sci_run_batches(total, initial, step), where step(state, index) returns the next state and index starts at 1. Or call sci_load(default) once and sci_save(state, completed=n, total=N). Python uses JSON data, R uses serializable data. Keep name, code and inputs unchanged to resume."),
-        "checkpoint_inputs": _arr(_s(), "Every project input or sourced script affecting this checkpoint. Changed inputs require a new checkpoint_id."),
-        "checkpoint_retries": _i("Optional user-approved restart budget for pure sci_run_batches jobs explicitly exiting with code 75. Default 0. Arguments alone never authorize a restart.", enum=[0, 1, 2]),
-    }
 
 
 def _sub_obj(properties, required=()):
@@ -196,8 +186,7 @@ SCHEMAS = [
     _obj_schema("sciauto_run_python", "Execute a Python analysis, data-processing, or scientific plotting script in the project workspace (or isolated Docker image). Newly written SVG figures are registered automatically.",
                 {"code": _s("Python source code to execute."), "use_docker": _b("Run inside isolated local scientific Docker container."), "timeout_sec": _i("Timeout in seconds (1..90)."), **_program_options()},
                 required=("code",)),
-    _obj_schema(RUN_R, "Execute an R statistical or ggplot2/SVG script in the project workspace via Rscript / scientific R Docker image.",
-                {"code": _s("R script source code."), "timeout_sec": _i("Timeout in seconds (1..90)."), **_program_options()}, required=("code",)),
+    *(spec.schema for spec in NATIVE_SPECIALISTS),
     _obj_schema("sciauto_run_command", "Run a bounded, non-destructive scientific CLI command (python, Rscript, git, tectonic, typst, node) inside the project workspace.",
                 {"argv": _arr(_s(), "Command and arguments."), "timeout_sec": _i("Timeout in seconds (1..60).")}, required=("argv",)),
     _obj_schema("sciauto_notebook_cell", "Append and execute a reproducible Python cell (and optional Markdown header) in a workspace .ipynb Jupyter notebook.",
@@ -451,9 +440,10 @@ _bind_modules(
 )
 del _bind_modules
 
+_NATIVE_HANDLERS = {spec.name: spec.handler for spec in NATIVE_SPECIALISTS}
 _HANDLERS = {
     _tool_name: globals().get(getattr(_fn_ref, "__name__", ""), _fn_ref)
     for _tool_name, _fn_ref in _HANDLERS.items()
-}
+} | _NATIVE_HANDLERS
 
 ensure_registered()

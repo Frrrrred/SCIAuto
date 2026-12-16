@@ -1,24 +1,16 @@
 """Progressive toolpack router: keeps core tools lean while dynamically mounting downstream specialist packs without modifying core files."""
 import logging
 import importlib
+from copy import deepcopy
 from pathlib import Path
 import re
 from threading import RLock
 
 from sciauto import contracts as _contracts, fs_atomic as _fs_atomic
-from .tools_pkg.registry import RUN_R
+from .tools_pkg.registry import NATIVE_SPECIALISTS
 
 OPTIONAL_PACKS = (
-    {
-        "id": "r_analysis",
-        "summary": "R 统计分析与 ggplot2 绘图",
-        "modules": (),
-        "native": (RUN_R,),
-        "extensions": (".r", ".rmd"),
-        "keywords": ("rscript", "renv", "ggplot", "bioconductor", "tidyverse", "dplyr", RUN_R),
-        # ASCII boundaries accept 用R做回归 and analysis.Rmd without matching "review".
-        "pattern": re.compile(r"(?<![a-z0-9_\\])r(?:md)?(?![a-z0-9_²&]|\s*[=<>≈^])"),
-    },
+    *(spec.as_native_pack() for spec in NATIVE_SPECIALISTS),
     {
         "id": "parallel_agents",
         "summary": "并行委派多名子智能体独立分析",
@@ -405,6 +397,31 @@ def load_mcp_bridge():
     return _contracts.get_mcp_bridge_provider()
 
 
+class ToolNameConflict(ValueError):
+    """A tool source tried to claim a name owned by another source."""
+
+
+def check_native_names(names):
+    for name in names:
+        if name in NATIVE_PACK_IDS:
+            raise ToolNameConflict(f"工具 ID 与内置工具冲突: {name}")
+
+
+def _add_connector_tools(bridge, connector, tools, existing):
+    from . import tool_permissions
+    schemas = list(bridge.offered_mcp_schemas(connector))
+    labels = bridge.registered_labels()
+    selected = {}
+    for schema in schemas:
+        name = schema["name"]
+        if not name.startswith("mcp__") or name in existing or name in selected:
+            raise ToolNameConflict(f"MCP 工具 ID 冲突或缺少来源: {name}")
+        selected[name] = labels[name]
+    # Validate the entire response before making any of its tools available.
+    tool_permissions.TOOLS.update(selected)
+    tools.extend(schemas)
+
+
 def ensure_all_registered():
     from . import skill_router, tool_permissions
     if not hasattr(tool_permissions, "TOOLS"):
@@ -415,14 +432,17 @@ def ensure_all_registered():
     tool_permissions.TOOLS[skill_router.CALL_TOOL_NAME] = skill_router.CALL_TOOL_LABEL
     modules = {}
     for name, mod in _optional_modules():
+        check_native_names(getattr(mod, "HANDLERS", ()))
+        check_native_names(s["name"] for s in getattr(mod, "SCHEMAS", ()))
         modules[name] = mod
         labels = getattr(mod, "LABELS", None)
         if isinstance(labels, dict):
+            check_native_names(labels)
             tool_permissions.TOOLS.update(labels)
     bridge = load_mcp_bridge()
     if bridge is not None and hasattr(bridge, "registered_labels"):
         try:
-            tool_permissions.TOOLS.update(bridge.registered_labels())
+            tool_permissions.TOOLS.update({k: v for k, v in bridge.registered_labels().items() if k.startswith("mcp__")})
         except Exception as _exc:
             logging.getLogger(__name__).debug("optional bridge label registration skipped: %s", _exc)
     return modules
@@ -544,7 +564,7 @@ def _pack_schemas(modules, active_ids):
             continue
         if native := pack.get("native"):
             from . import agent_tools
-            yield from (spec.schema for spec in agent_tools.native_pack_specs(native))
+            yield from (deepcopy(spec.schema) for spec in agent_tools.native_pack_specs(native))
         for mod_name in pack["modules"]:
             yield from getattr(modules.get(mod_name), "SCHEMAS", ())
 
@@ -552,6 +572,7 @@ def _pack_schemas(modules, active_ids):
 def _local_menu(modules, prompt, files, options, extra_schemas):
     tools = list(extra_schemas)
     existing = {t["name"] for t in tools}
+    check_native_names(existing)
     def add(schemas):
         for schema in schemas:
             if schema["name"] not in existing:
@@ -590,14 +611,9 @@ def assemble_tools(*, prompt="", files=(), options=None, connector=None, extra_s
         bridge = load_mcp_bridge()
         if bridge is not None and hasattr(bridge, "offered_mcp_schemas"):
             try:
-                from . import tool_permissions
-                schemas = bridge.offered_mcp_schemas(connector)
-                labels = bridge.registered_labels()
-                for s in schemas:
-                    tool_permissions.TOOLS[s["name"]] = labels[s["name"]]
-                    if s["name"] not in existing:
-                        existing.add(s["name"])
-                        tools.append(s)
+                _add_connector_tools(bridge, connector, tools, existing)
+            except ToolNameConflict:
+                raise
             except Exception:
                 if isinstance(connector, ProjectConnector):
                     raise

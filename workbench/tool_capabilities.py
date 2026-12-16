@@ -1,6 +1,7 @@
 """Host-owned capability classification used before executing an Agent tool."""
 from pathlib import Path
 from types import MappingProxyType
+from .tools_pkg.registry import RUN_R
 
 # These tools resolve paths through the host or use the offline read-only container.
 SCOPED = frozenset(("sciauto_project_info","sciauto_read_file","sciauto_write_file","sciauto_edit_file"))
@@ -8,7 +9,7 @@ SCOPED = frozenset(("sciauto_project_info","sciauto_read_file","sciauto_write_fi
 # The same declaration identifies operations needing protected-byte rollback.
 BLIND_EXECUTION = MappingProxyType({
     "sciauto_run_python": "isolate",
-    "sciauto_run_r": "isolate",
+    RUN_R: "isolate",
     "sciauto_run_command": "isolate",
     "sciauto_notebook_cell": "isolate",
     "sciauto_persistent_notebook_cell": "isolate",

@@ -14,7 +14,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from workbench import member_io, research_engine
 
 from .workspace_fs import _tool_edit_file, _tool_list_files, _tool_read_file, _tool_write_file
-from .compute_and_http import _tool_literature_read, _tool_literature_search, _tool_notebook_cell, _tool_run_command, _tool_run_python, _tool_run_r
+from .compute_and_http import _tool_literature_read, _tool_literature_search, _tool_notebook_cell, _tool_run_command, _tool_run_python
 
 
 def _manuscript_members(root, main_rel):
@@ -314,7 +314,6 @@ _HANDLERS = {
     "sciauto_write_file": _tool_write_file,
     "sciauto_edit_file": _tool_edit_file,
     "sciauto_run_python": _tool_run_python,
-    "sciauto_run_r": _tool_run_r,
     "sciauto_run_command": _tool_run_command,
     "sciauto_notebook_cell": _tool_notebook_cell,
     "sciauto_literature_search": _tool_literature_search,
