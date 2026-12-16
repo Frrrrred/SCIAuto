@@ -10,6 +10,14 @@ RECIPE = Path(__file__).resolve().parents[1] / "desktop" / "Dockerfile.hindsight
 
 
 class HindsightRecipe(unittest.TestCase):
+    def test_memory_distribution_uses_clean_context_and_identifies_custom_build(self):
+        recipe = RECIPE.read_text("utf-8")
+        self.assertIn('org.opencontainers.image.title="SCIAutoMemory"', recipe)
+        self.assertIn("SCIAutoMemory Control Plane", recipe)
+        self.assertIn("Vectorize AI, Inc.", recipe)
+        self.assertTrue(all(line.startswith("COPY <<") for line in recipe.splitlines()
+                            if line.startswith("COPY")))
+
     def test_local_install_sources(self):
         recipe = RECIPE.read_text("utf-8")
         self.assertRegex(recipe, r"^ARG PYTHON_BASE=python:3\.12-slim@sha256:[a-f0-9]{64}\n")

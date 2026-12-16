@@ -1,5 +1,35 @@
 ARG PYTHON_BASE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
-FROM ${PYTHON_BASE} AS hindsight
+FROM ${PYTHON_BASE} AS sciautomemory
+LABEL org.opencontainers.image.title="SCIAutoMemory" org.opencontainers.image.source="https://github.com/Frrrrred/SCIAuto"
+COPY <<'NOTICES' /usr/share/doc/sciautomemory/NOTICE
+SCIAutoMemory. Local packaging and console branding modified by SCIAuto.
+Upstream API and UI: https://github.com/vectorize-io/hindsight/tree/v1.1.0
+Bundled BGE Small (BAAI, MIT) and MiniLM (cross-encoder, Apache-2.0).
+See /opt/embed/README.md, /opt/rank/README.md, /usr/share/common-licenses/Apache-2.0
+and /usr/share/doc/*/copyright for component licenses.
+
+MIT License
+
+Copyright (c) 2025 Vectorize AI, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+NOTICES
 ARG APT_MIRROR=https://deb.debian.org
 ARG PYPI_MIRROR=https://pypi.org/simple
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -28,6 +58,20 @@ rm /tmp/cp.tgz
 cd /opt/control
 test -f server.js
 node -e 'require.resolve("next")'
+# Replace display strings only. Do not rewrite upstream APIs, paths or identifiers.
+python3 - <<'PY'
+from pathlib import Path
+for folder in (Path('.next/server'), Path('.next/static')):
+    for file in folder.rglob('*'):
+        if file.suffix not in {'.js', '.html', '.rsc'} or file.is_symlink():
+            continue
+        data = file.read_bytes()
+        changed = data.replace(b'Hindsight Control Plane', b'SCIAutoMemory Control Plane')
+        for token in (b'"Hindsight"', b"'Hindsight'", b'>Hindsight<'):
+            changed = changed.replace(token, token.replace(b'Hindsight', b'SCIAutoMemory'))
+        if data != changed:
+            file.write_bytes(changed)
+PY
 CONTROL
 
 # Hashes from PyPI 1.1.0 and pg0-embedded 0.18.1, Linux amd64 and arm64.
@@ -61,6 +105,8 @@ fetch_model() {
 }
 fetch_model embed "$embed" 828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35
 fetch_model rank "$rank" 5d3e70fd0c9ff14b9b5169a51e957b7a9c74897afd0a35ce4bd318150c1d4d4a
+curl -fsSL --proto '=https' --retry 3 -o /opt/embed/README.md "$embed/README.md"
+curl -fsSL --proto '=https' --retry 3 -o /opt/rank/README.md "$rank/README.md"
 MODELS
 
 # pg0 checks its postmaster by running ps. Without procps a listening
@@ -116,9 +162,9 @@ for port, path in ((8888, "/health/ready"), (9999, "/")):
         reply = conn.getresponse()
         if port == 8888:
             if reply.status != 200 or json.loads(reply.read(65536)).get("status") != "healthy":
-                raise SystemExit("Hindsight database unavailable")
+                raise SystemExit("SCIAutoMemory database unavailable")
         elif reply.status not in (200, 307, 308):
-            raise SystemExit("Hindsight control plane unavailable")
+            raise SystemExit("SCIAutoMemory control plane unavailable")
     finally:
         conn.close()
 PROBE

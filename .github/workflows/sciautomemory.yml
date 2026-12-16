@@ -1,0 +1,92 @@
+name: SCIAutoMemory clean distribution
+on:
+  push:
+    branches: [codex/sciautomemory-r1]
+    paths:
+      - release/desktop/Dockerfile.hindsight
+      - .github/workflows/sciautomemory.yml
+      - release/tests/memory_archive.py
+permissions:
+  contents: read
+env:
+  IMAGE: local/sciautomemory:1.1.0-r1
+  FILE: SCIAutoMemory-1.1.0-r1-linux-amd64.tar.gz
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build only from the public recipe on an empty context
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest release.tests.test_hindsight_recipe
+          mkdir dist-memory
+          docker build --no-cache --provenance=false --build-arg SOURCE_COMMIT="$GITHUB_SHA" -t "$IMAGE" - < release/desktop/Dockerfile.hindsight
+          docker image inspect "$IMAGE" --format '{{.Id}}' > dist-memory/IMAGE-ID.txt
+          docker run --rm --network none --entrypoint sh "$IMAGE" -ec '
+            test "$(id -u)" = 10001
+            test "$HINDSIGHT_API_LLM_PROVIDER" = none
+            test -z "$(ls -A "$HOME/.pg0")"
+            test ! -e "$HOME/.codex"
+            test ! -e "$HOME/.cc-switch"
+            test ! -e "$HOME/.env"
+            python3 -m pip check'
+          docker run --rm --network none --entrypoint python3 "$IMAGE" -m pip freeze > dist-memory/python-versions.txt
+          docker run --rm --network none --entrypoint dpkg-query "$IMAGE" -W > dist-memory/system-versions.txt
+          cp release/desktop/Dockerfile.hindsight dist-memory/Dockerfile
+          cd dist-memory
+          docker image save "$(cat IMAGE-ID.txt)" | gzip -1n > "$FILE"
+          python3 ../release/tests/memory_archive.py "$FILE" | tee archive.json
+          sha256sum "$FILE" IMAGE-ID.txt archive.json Dockerfile *-versions.txt > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clean-memory
+          path: dist-memory/
+          compression-level: 0
+          retention-days: 2
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: clean-memory
+      - name: Import on another runner and verify both services offline
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          docker load -i "$FILE"
+          id=$(cat IMAGE-ID.txt)
+          docker image inspect "$id" --format '{{.Id}} {{.Os}} {{.Architecture}}'
+          docker tag "$id" "$IMAGE"
+          cid=$(docker run --network none --shm-size=1g --detach "$IMAGE")
+          for attempt in $(seq 1 48); do
+            if docker exec "$cid" python3 -IB /opt/health.py 2>/dev/null; then break; fi
+            sleep 5
+          done
+          docker exec "$cid" python3 -IB /opt/health.py || { docker logs --tail 50 "$cid"; exit 1; }
+          docker exec "$cid" curl -fsSL http://127.0.0.1:9999/ > home.html
+          grep -oE '<title>[^<]*</title>' home.html
+          grep -q 'SCIAutoMemory' home.html
+          docker stop -t 40 "$cid"
+  draft:
+    needs: verify
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: clean-memory
+      - name: Create an independent draft without changing Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          gh release create sciautomemory-v1.1.0-r1 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "SCIAutoMemory 1.1.0-r1 · Linux amd64" --notes "Clean local memory service. Independent of the Windows installer." --draft --latest=false "$FILE" IMAGE-ID.txt archive.json Dockerfile SHA256SUMS *-versions.txt
