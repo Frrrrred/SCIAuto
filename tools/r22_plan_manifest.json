@@ -33,7 +33,7 @@
       "id": "S2.1",
       "stage": "阶段2 · 深度调研",
       "title": "跨独立来源核验（corroborated/contradicted/single_source）+ 可选逐句撰写核验",
-      "symbol": "workbench.integrity_gates:assess_independent_corroboration",
+      "symbol": "workbench.integrity_gates:assess_claims",
       "caller": "workbench/deep_research_pipeline.py:run_deep_research_synthesis",
       "agentTools": ["sciauto_deep_research"]
     },
@@ -73,7 +73,12 @@
       "stage": "阶段4 · PDF1 论文重编译",
       "title": "arXiv 术语锁定翻译经 sciauto-typesetter 编译 PDF（不可达时显式报错）",
       "symbol": "workbench.mcp_providers.arxiv_tex_translator:_compile_translated_pdf",
-      "caller": "workbench/research_mcp_server.py:dispatch_research_mcp_tool"
+      "caller": "workbench/research_mcp_server.py:dispatch_research_mcp_tool",
+      "registry": {"name": "_TOOL_HANDLERS", "entry": "paper_translate_arxiv_tex"},
+      "via": [
+        "workbench.research_mcp_server:_ResearchTools.paper_translate_arxiv_tex",
+        "workbench.mcp_providers.arxiv_tex_translator:translate_arxiv_tex_source"
+      ]
     },
     {
       "id": "S4.05",
@@ -81,6 +86,12 @@
       "title": "双视角 <60% 置信度接入实时熔断器与前端切换备选方案止损卡",
       "symbol": "workbench.integrity_review_pack:_h_dual_view",
       "caller": "workbench/research_turn.py:run",
+      "resultFlow": {
+        "tool": "sciauto_dual_view_diagnosis",
+        "field": "reply.dual_confidence_scores",
+        "consumer": "workbench.experience_evolver:evaluate_circuit_breaker",
+        "argument": "confidence_scores"
+      },
       "frontendCheck": {
         "file": "frontend/open_shell/gates/circuit-breaker-gate.js",
         "token": "data-dual-view-stoploss"
@@ -131,7 +142,8 @@
       "stage": "阶段4 · TokenEconomizer",
       "title": "跨 3 会话窗口重复失败签名自动提纯与反例消退机制",
       "symbol": "workbench.experience_evolver:RepoMicroSkillStore._observe_session_failures",
-      "caller": "workbench/research_turn.py:Reply.apply"
+      "caller": "workbench/research_turn.py:Reply.apply",
+      "via": ["workbench.experience_evolver:RepoMicroSkillStore.observe_turn_trajectory"]
     },
     {
       "id": "S4.12",
@@ -170,6 +182,7 @@
       "title": "按轮输入/缓存 Token 时间线、上下文事件标注与主/子代理家族汇总前端面板",
       "symbol": "workbench.telemetry:record_context_event",
       "caller": "workbench/research_turn.py:_execute_one_call",
+      "via": ["workbench.research_turn:_record_observation"],
       "frontendCheck": {
         "file": "frontend/open_shell/workspaces/settings-workspace.js",
         "token": "data-timeline-rounds"

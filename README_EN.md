@@ -195,6 +195,14 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 **Figures and papers.** Compare additional figures in batches against verified archived data while their original versions still match. These extra previews are read-only. Multiple sources for an attachment require manual review. Sample matching preserves original identifiers and stops when a recognized unit column changes. File adoption, figure updates and saving a compiled manuscript each require separate confirmation.
 
+**Local development build · Long conversations.** Opening a chat loads its history. Running goals and tool approvals can refresh independently. List or authorization changes trigger a fresh snapshot of the affected state. ChatGPT Official can reuse identical attachment passages with an unambiguous source. Changed, failed or uncertain reads keep the original output.
+
+**Reading skills on demand.** Call `sciauto_activate_skill` with `slug` and `outline=true` to list headings. Select a unique heading by title, or send its number (e.g. `section="#2"`) with the outline's `sourceSha256`. A missing or ambiguous heading returns an error and the outline. Send only `slug` for the full instructions. Reading instructions grants no MCP or other tool permissions.
+
+**Memory sources.** With project auto-recall enabled, a unique title can match an authorized note version. The conversation shows the selection method and current consent status. “Do not use memory” skips automatic retrieval and Hindsight ranking for that turn. Remove any explicit `@memory:` references separately. Hindsight stays off by default.
+
+**Research teams.** A request to review statistics and literature can suggest a division of work. A suggestion alone does not start subagents. Select assignments or explicitly request parallel work, subject to permissions. Usage per delivery includes metered failed attempts. A delivered result still needs scientific review. Check for missing usage or prices before comparing costs.
+
 </details>
 
 ## Installation
