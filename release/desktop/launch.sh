@@ -29,7 +29,7 @@ action=""
 quiet=0
 open_browser=0
 cfg_mode=""
-cfg_roles="workbench,paper,science"
+cfg_roles="workbench,paper,science,typesetter"
 cfg_mirror="official"
 cfg_port="${SCIAUTO_WEB_PORT:-}"
 cfg_library=""
@@ -140,7 +140,7 @@ interactive_wizard() {
         --column="启用" --column="角色" --column="说明" \
         TRUE "paper" "文献检索与引文审计边车" \
         TRUE "science" "断网科学计算沙箱 (NumPy/SciPy/R)" \
-        FALSE "typesetter" "重型学术排版沙箱 (XeLaTeX/LuaLaTeX/Tectonic)" --separator="," --width=680 --height=300 || :)
+        TRUE "typesetter" "学术排版沙箱 (XeLaTeX/LuaLaTeX/Tectonic)" --separator="," --width=680 --height=300 || :)
       cfg_roles="workbench${roles_sel:+,$roles_sel}"
       mir_sel=$(zenity --list --radiolist --title="选择本地构建软件源" \
         --column="选择" --column="源" --column="说明" \
@@ -158,7 +158,7 @@ interactive_wizard() {
     case "${ans:-1}" in
       2|local-docker)
         cfg_mode="local-docker"
-        printf '请输入要启用的本地容器角色（逗号分隔，workbench 必选）[默认 workbench,paper,science；如需 LaTeX 请加 typesetter]: '
+        printf '首次构建缺失的镜像需要联网。选择角色（逗号分隔，workbench 必选）[默认 workbench,paper,science,typesetter]：'
         read -r r_ans || r_ans=""
         [ -z "$r_ans" ] || cfg_roles="$r_ans"
         printf '请选择本地构建基础源 [official/tuna/ustc，默认 official]: '

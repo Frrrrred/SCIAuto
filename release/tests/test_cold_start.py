@@ -104,6 +104,27 @@ esac
             self.assertEqual(web["SCIAUTO_DIST_DIR"], "")
             self.assertEqual(json.loads(compose.read_bytes()), old)
 
+    def test_isolated_interpreter_loads_verified_bridge_without_pythonpath(self):
+        with TemporaryDirectory() as tmp:
+            runtime = Path(tmp).resolve() / "isolated" / "app"
+            runtime.mkdir(parents=True)
+            script = runtime / "local_setup.py"
+            script.write_bytes(Path(setup.__file__).read_bytes())
+            wheel = runtime / "sciauto-1.0.0-py3-none-any.whl"
+            with zipfile.ZipFile(wheel, "w") as package:
+                for name in ("workbench/__init__.py", "sciauto/__init__.py", "sciauto/route_policy.py"):
+                    package.writestr(name, "")
+                package.writestr("workbench/host_pair.py", "origin = 'verified-test-bridge'")
+            manifest = {"wheel": wheel.name, "wheelSHA256": setup.sha256_file(wheel)}
+            (runtime / "components.json").write_text(json.dumps(manifest), "utf-8")
+            code = ("import sys,runpy; f=runpy.run_path(sys.argv[1]); "
+                    "f['_load_host_pair_runtime'](f['Path'](sys.argv[1]).parent,sys.argv[2]); "
+                    "from workbench.host_pair import origin; assert origin=='verified-test-bridge'")
+            cmd = [sys.executable, "-I", "-S", "-B", "-c", code, str(script), manifest["wheelSHA256"]]
+            subprocess.run(cmd, check=True, timeout=10)
+            wheel.write_bytes(b"changed")
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True, timeout=10).returncode, 0)
+
     def test_host_pair_uses_verified_wheel_without_unpacking_frontend(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()

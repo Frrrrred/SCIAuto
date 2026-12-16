@@ -61,9 +61,57 @@ def _locate_openssl(explicit=None):
     return None
 
 
-def _generate_self_signed_cert(openssl_bin: str, out_dir: Path, *, days: int = CERT_VALIDITY_DAYS) -> tuple[Path, Path, str]:
-    cert, key = out_dir / "host.pem", out_dir / "key.pem"
-    config = out_dir / "openssl.cnf"
+# Windows PowerShell 5.1 with .NET Framework 4.7.2+. CNG creates an ephemeral
+# key. No certificate store or profile is involved, including during renewal.
+_WINDOWS_CERTIFICATE = r"""
+using namespace System.Security.Cryptography
+using namespace System.Security.Cryptography.X509Certificates
+$ErrorActionPreference = 'Stop'
+function Write-PairPem([string]$name, [string]$kind, [byte[]]$bytes) {
+    $data = [Convert]::ToBase64String($bytes, [Base64FormattingOptions]::InsertLineBreaks)
+    $pem = "-----BEGIN $kind-----`n$data`n-----END $kind-----`n"
+    [IO.File]::WriteAllText($name, $pem, [Text.Encoding]::ASCII)
+}
+$rsa = [RSACng]::new(3072)
+try {
+    $req = [CertificateRequest]::new("CN=$env:PAIR_HOST", $rsa, [HashAlgorithmName]::SHA256, [RSASignaturePadding]::Pkcs1)
+    $san = [SubjectAlternativeNameBuilder]::new()
+    $san.AddDnsName($env:PAIR_HOST)
+    $san.AddDnsName('localhost')
+    $san.AddIpAddress([Net.IPAddress]::Loopback)
+    $req.CertificateExtensions.Add($san.Build())
+    $now = [DateTimeOffset]::UtcNow
+    $cert = $req.CreateSelfSigned($now, $now.AddDays([int]$env:PAIR_DAYS))
+    try {
+        Write-PairPem 'host.pem' 'CERTIFICATE' $cert.RawData
+        Write-PairPem 'key.pem' 'PRIVATE KEY' ($rsa.Key.Export([CngKeyBlobFormat]::Pkcs8PrivateBlob))
+    } finally { $cert.Dispose() }
+} finally { $rsa.Dispose() }
+"""
+
+
+def _windows_certificate(directory: Path, days: int) -> None:
+    import ctypes
+
+    # Locate the system executable independently of PATH and the working directory.
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf))
+    if not 0 < n < len(buf):
+        raise OSError("无法定位 Windows 系统目录")
+    system = Path(buf.value)
+    shell = system / "WindowsPowerShell/v1.0/powershell.exe"
+    env = {"SystemRoot": str(system.parent), "WINDIR": str(system.parent),
+           "TEMP": str(directory), "TMP": str(directory), "PAIR_HOST": HOST, "PAIR_DAYS": str(int(days))}
+    try:
+        subprocess.run([str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _WINDOWS_CERTIFICATE],
+                       cwd=directory, env=env, check=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError("Windows 无法生成配对证书，请检查系统 PowerShell、.NET 或可用的 OpenSSL。") from exc
+
+
+def _openssl_certificate(openssl_bin, cert, key, days):
+    config = cert.with_name("openssl.cnf")
     config.write_text("[req]\ndistinguished_name=dn\n[dn]\n", encoding="ascii")
     san = f"DNS:{HOST},DNS:localhost,IP:127.0.0.1"
     subprocess.run(
@@ -92,8 +140,28 @@ def _generate_self_signed_cert(openssl_bin: str, out_dir: Path, *, days: int = C
         capture_output=True,
         timeout=30,
     )
-    fingerprint = sha256(ssl.PEM_cert_to_DER_cert(cert.read_text("ascii"))).hexdigest()
-    return cert, key, fingerprint
+
+
+def _server_identity(openssl_bin, days):
+    """Load the TLS key only in a private staging directory, never in the shared mount."""
+    from .identity import private_directory
+
+    with tempfile.TemporaryDirectory(prefix="sciauto-host-identity-") as tmp:
+        directory = Path(tmp) / "private"
+        private_directory(directory)
+        cert, key = directory / "host.pem", directory / "key.pem"
+        if openssl_bin:
+            _openssl_certificate(openssl_bin, cert, key, days)
+        elif sys.platform == "win32":
+            _windows_certificate(directory, days)
+        else:
+            raise FileNotFoundError("生成临时证书需要已有 OpenSSL")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
+        pem = cert.read_bytes()
+        fingerprint = sha256(ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))).hexdigest()
+        return context, pem, fingerprint
 
 
 def _paired_route(item, authorization):
@@ -775,38 +843,32 @@ def rotate_pair_certificate(
     """Hot-rotate the server's X.509 certificate and atomically publish `host.pem` + `pair.json`."""
     directory = Path(directory).resolve()
     openssl_bin = _locate_openssl(openssl or getattr(server, "_openssl_bin", None))
-    if not openssl_bin:
-        raise FileNotFoundError("轮换临时证书需要已有 OpenSSL")
-    with tempfile.TemporaryDirectory(prefix="sciauto-rotate-host-pair-") as tmp:
-        cert, key, fingerprint = _generate_self_signed_cert(openssl_bin, Path(tmp), days=days)
-        new_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        new_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        new_ctx.load_cert_chain(cert, key)
-        now_int = int(time.time())
-        server.context = new_ctx
-        server.cert_expires_at = now_int + int(days) * 86400
-        if lease_seconds is not None:
-            server.expires = now_int + int(lease_seconds)
+    new_ctx, pem, fingerprint = _server_identity(openssl_bin, days)
+    now_int = int(time.time())
+    server.context = new_ctx
+    server.cert_expires_at = now_int + int(days) * 86400
+    if lease_seconds is not None:
+        server.expires = now_int + int(lease_seconds)
 
-        tmp_pem = directory / ".host.pem.tmp"
-        shutil.copyfile(cert, tmp_pem)
-        tmp_pem.replace(directory / "host.pem")
+    tmp_pem = directory / ".host.pem.tmp"
+    tmp_pem.write_bytes(pem)
+    tmp_pem.replace(directory / "host.pem")
 
-        pair_payload = {
-            "models": sorted(server.allowed),
-            "sha256": fingerprint,
-            "token": server._raw_token,
-            "expires": server.expires,
-            "port": server.server_port,
-        }
-        tmp_pair = directory / ".pair.json.tmp"
-        tmp_pair.write_text(json.dumps(pair_payload, indent=2) + "\n", encoding="utf8")
-        tmp_pair.replace(directory / "pair.json")
-        return {
-            "sha256": fingerprint,
-            "expires": int(server.expires),
-            "certExpiresAt": int(server.cert_expires_at),
-        }
+    pair_payload = {
+        "models": sorted(server.allowed),
+        "sha256": fingerprint,
+        "token": server._raw_token,
+        "expires": server.expires,
+        "port": server.server_port,
+    }
+    tmp_pair = directory / ".pair.json.tmp"
+    tmp_pair.write_text(json.dumps(pair_payload, indent=2) + "\n", encoding="utf8")
+    tmp_pair.replace(directory / "pair.json")
+    return {
+        "sha256": fingerprint,
+        "expires": int(server.expires),
+        "certExpiresAt": int(server.cert_expires_at),
+    }
 
 
 @contextmanager
@@ -820,38 +882,32 @@ def paired_server(endpoint, directory, models, *, port=0, openssl=None):
     if directory.exists():
         raise FileExistsError("配对目录已存在，请提供本次配对的新目录")
     openssl_bin = _locate_openssl(openssl)
-    if not openssl_bin:
-        raise FileNotFoundError("生成临时证书需要已有 OpenSSL")
-    with tempfile.TemporaryDirectory(prefix="sciauto-host-identity-") as tmp:
-        cert, key, fingerprint = _generate_self_signed_cert(openssl_bin, Path(tmp), days=1)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(cert, key)
-        with _PairServer(("127.0.0.1", port), _PairHandler) as server:
-            server.context = context
-            server._openssl_bin = openssl_bin
-            server.cert_expires_at = int(time.time()) + 86400
-            server.endpoint, server.allowed = endpoint, frozenset(models)
-            server.provider_hub = None
-            token = secrets.token_hex(32)
-            server._raw_token = token
-            server.authorization = ("Bearer " + token).encode("ascii")
-            server.expires = int(time.time()) + 4 * 3600
-            private_directory(directory)
-            shutil.copyfile(cert, directory / "host.pem")
-            (directory / "pair.json").write_text(
-                json.dumps(
-                    {
-                        "models": sorted(server.allowed),
-                        "sha256": fingerprint,
-                        "token": token,
-                        "expires": server.expires,
-                        "port": server.server_port,
-                    }
-                ),
-                encoding="utf8",
-            )
-            yield server
+    context, pem, fingerprint = _server_identity(openssl_bin, 1)
+    with _PairServer(("127.0.0.1", port), _PairHandler) as server:
+        server.context = context
+        server._openssl_bin = openssl_bin
+        server.cert_expires_at = int(time.time()) + 86400
+        server.endpoint, server.allowed = endpoint, frozenset(models)
+        server.provider_hub = None
+        token = secrets.token_hex(32)
+        server._raw_token = token
+        server.authorization = ("Bearer " + token).encode("ascii")
+        server.expires = int(time.time()) + 4 * 3600
+        private_directory(directory)
+        (directory / "host.pem").write_bytes(pem)
+        (directory / "pair.json").write_text(
+            json.dumps(
+                {
+                    "models": sorted(server.allowed),
+                    "sha256": fingerprint,
+                    "token": token,
+                    "expires": server.expires,
+                    "port": server.server_port,
+                }
+            ),
+            encoding="utf8",
+        )
+        yield server
 
 
 @contextmanager
@@ -861,38 +917,32 @@ def managed_pair_server(endpoint, directory, *, provider_hub=None, port=0, lease
 
     directory = Path(directory).resolve()
     openssl_bin = _locate_openssl(openssl)
-    if not openssl_bin:
-        raise FileNotFoundError("生成临时证书需要已有 OpenSSL")
-    with tempfile.TemporaryDirectory(prefix="sciauto-managed-host-pair-") as tmp:
-        cert, key, fingerprint = _generate_self_signed_cert(openssl_bin, Path(tmp), days=CERT_VALIDITY_DAYS)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(cert, key)
-        with _PairServer(("127.0.0.1", port), _PairHandler) as server:
-            server.context = context
-            server._openssl_bin = openssl_bin
-            server.cert_expires_at = int(time.time()) + CERT_VALIDITY_DAYS * 86400
-            server.endpoint = endpoint
-            server.allowed = frozenset({"*"})
-            server.provider_hub = provider_hub
-            token = secrets.token_hex(32)
-            server._raw_token = token
-            server.authorization = ("Bearer " + token).encode("ascii")
-            server.expires = int(time.time()) + int(lease_seconds)
-            if not directory.exists():
-                private_directory(directory)
-            shutil.copyfile(cert, directory / "host.pem")
-            pair_payload = {
-                "models": ["*"],
-                "sha256": fingerprint,
-                "token": token,
-                "expires": server.expires,
-                "port": server.server_port,
-            }
-            tmp_pair = directory / ".pair.json.tmp"
-            tmp_pair.write_text(json.dumps(pair_payload, indent=2) + "\n", encoding="utf8")
-            tmp_pair.replace(directory / "pair.json")
-            yield server
+    context, pem, fingerprint = _server_identity(openssl_bin, CERT_VALIDITY_DAYS)
+    with _PairServer(("127.0.0.1", port), _PairHandler) as server:
+        server.context = context
+        server._openssl_bin = openssl_bin
+        server.cert_expires_at = int(time.time()) + CERT_VALIDITY_DAYS * 86400
+        server.endpoint = endpoint
+        server.allowed = frozenset({"*"})
+        server.provider_hub = provider_hub
+        token = secrets.token_hex(32)
+        server._raw_token = token
+        server.authorization = ("Bearer " + token).encode("ascii")
+        server.expires = int(time.time()) + int(lease_seconds)
+        if not directory.exists():
+            private_directory(directory)
+        (directory / "host.pem").write_bytes(pem)
+        pair_payload = {
+            "models": ["*"],
+            "sha256": fingerprint,
+            "token": token,
+            "expires": server.expires,
+            "port": server.server_port,
+        }
+        tmp_pair = directory / ".pair.json.tmp"
+        tmp_pair.write_text(json.dumps(pair_payload, indent=2) + "\n", encoding="utf8")
+        tmp_pair.replace(directory / "pair.json")
+        yield server
 
 
 if __name__ == "__main__":

@@ -68,7 +68,7 @@ def resolve_mirror_args(mirror: str) -> dict[str, str]:
 
 def normalize_roles(roles: list[str] | tuple[str, ...] | str | None) -> list[str]:
     if roles is None:
-        raw = ["workbench", "paper", "science"]
+        raw = CANONICAL_ROLES
     elif isinstance(roles, str):
         raw = [part.strip().lower() for part in roles.split(",") if part.strip()]
     else:
@@ -1364,6 +1364,14 @@ def _host_pair_runtime(runtime_dir: Path | None) -> tuple[Path, str | None] | No
         return None
 
 
+def _load_host_pair_runtime(runtime_dir: Path | None, expected: str | None):
+    """Embedded Python ignores PYTHONPATH. Recheck the parent's wheel before importing."""
+    runtime = _host_pair_runtime(runtime_dir)
+    if runtime is None or runtime[1] != expected:
+        raise RuntimeError("Host bridge runtime changed during startup")
+    sys.path.insert(0, str(runtime[0]))
+
+
 def renew_host_pair_lease_and_cert(
     srv,
     pair_dir: Path,
@@ -1427,7 +1435,7 @@ def ensure_host_pair_daemon(
     *,
     runtime_dir: Path | None = None,
     state_dir: Path | None = None,
-    timeout_sec: float = 15.0,
+    timeout_sec: float = 30.0 if os.name == "nt" else 15.0,
 ) -> Path | None:
     """Ensure a loopback TLS HostPair daemon is running on the host and return the mountable pair_dir."""
     resolved_state = (state_dir or default_state_dir()).resolve()
@@ -1459,8 +1467,7 @@ def ensure_host_pair_daemon(
     pair_json.unlink(missing_ok=True)
 
     env = dict(os.environ)
-    existing_pp = env.get("PYTHONPATH", "").strip()
-    env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else str(pkg_root)
+    env.pop("PYTHONPATH", None)
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("SCIAUTO_CONTAINER_MODE", None)
@@ -1478,7 +1485,8 @@ def ensure_host_pair_daemon(
     log_handle = log_path.open("ab")
     try:
         proc = subprocess.Popen(
-            [str(py_exe), "-B", str(Path(__file__).resolve()), "run-host-pair-daemon", "--pair-dir", str(pair_dir)],
+            [str(py_exe), "-I", "-B", str(Path(__file__).resolve()), "run-host-pair-daemon", "--pair-dir", str(pair_dir),
+             *(["--runtime", str(pkg_root.parent), "--wheel-sha256", digest] if digest else [])],
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
@@ -1616,7 +1624,7 @@ def _cli() -> int:
     p_cfg.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, required=True)
     p_cfg.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
     p_cfg.add_argument("--mode", choices=("local-python", "local-docker"), required=True)
-    p_cfg.add_argument("--roles", default="workbench,paper,science")
+    p_cfg.add_argument("--roles", default=",".join(CANONICAL_ROLES))
     p_cfg.add_argument("--mirror", default="official")
     p_cfg.add_argument("--port", type=int, default=56543)
     p_cfg.add_argument("--projects-dir", type=Path, default=None)
@@ -1659,12 +1667,15 @@ def _cli() -> int:
 
     p_run_hp = sub.add_parser("run-host-pair-daemon")
     p_run_hp.add_argument("--pair-dir", type=Path, required=True)
+    p_run_hp.add_argument("--runtime", type=Path)
+    p_run_hp.add_argument("--wheel-sha256")
 
     args = parser.parse_args()
     if args.cmd == "discover-python":
         args.func(args)
         return 0
     if args.cmd == "run-host-pair-daemon":
+        _load_host_pair_runtime(args.runtime, args.wheel_sha256)
         return run_host_pair_daemon_loop(args.pair_dir.resolve())
     state_dir = (args.state or default_state_dir()).resolve()
     if args.cmd == "launch-profile":
