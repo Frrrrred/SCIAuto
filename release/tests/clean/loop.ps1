@@ -138,7 +138,12 @@ function Test-ControlledListener([bool]$resume) {
         $endpoint.GetType().GetField('Port',$instance).SetValue($endpoint,$port)
         $plan=$planner.Invoke($null,@($endpoint,$null))
         if(!$plan -or $plan.program -ne $python -or $port -lt 1024 -or (Test-TestListener)){throw 'controlled listener precondition failed'}
-        if($resume){$p.StandardInput.WriteLine('after-rule')}
+        if($resume){
+            $plan.sid=$identity.User.Value
+            $marker=$plan.GetType().GetMethod('Fingerprint',$instance).Invoke($plan,$null)
+            $p.StandardInput.WriteLine($marker)
+            $p.StandardInput.Flush()
+        }
         $plan.action='apply'
         $result=$execute.Invoke($null,@($plan))
         Write-Output "Controlled listener resume=$resume native repair code=$result"
