@@ -52,7 +52,13 @@ function Test-Desktop {
  if($client.DownloadString("http://127.0.0.1:$port/") -notmatch 'sciauto-boot'){throw 'home'}
  Write-Proof 'workbench home passed'
  Assert-Guest $app @('--tray-self-test')
- Assert-Guest $app @('--window-self-test')
+ $window = & $app --window-self-test | Out-String
+ $windowCode=$LASTEXITCODE
+ if($windowCode -ne 0 -or !($window|ConvertFrom-Json).ok){
+  Write-Proof "window diagnostic exit=$windowCode detail=$($window.Substring(0,[Math]::Min(300,$window.Length)))"
+  throw 'window self test'
+ }
+ Write-Proof 'desktop window self test passed'
  Assert-Guest $app @('--stop')
  $tcp=[Net.Sockets.TcpClient]::new()
  try{$t=$tcp.ConnectAsync('127.0.0.1',$port);try{$null=$t.Wait(1800)}catch{};if($tcp.Connected){throw 'still listening'}}finally{$tcp.Dispose()}

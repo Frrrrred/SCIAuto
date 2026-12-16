@@ -110,13 +110,27 @@ class Upstream(BaseHTTPRequestHandler):
             self.wfile.flush()
 
 
-def seed(home, port):
+def seed(home, port, listen=None):
     # v4.0.56 database/schema.rs:58, mode/state.rs:120, mode/controller.rs:1964.
     # CC Switch creates the remaining tables and supplies the real proxy contract.
     home.mkdir()
     env = dict(ANTHROPIC_BASE_URL=f"http://{LOOP}:{port}", ANTHROPIC_MODEL=MODEL,
                ANTHROPIC_API_KEY="local-fixture-no-credential")
     with closing(sqlite3.connect(home/"cc-switch.db")) as db, db:
+        if listen is not None:
+            # New synthetic v4.0.56 profile. No CC Switch install or user database is reused.
+            db.execute("""CREATE TABLE proxy_config(
+                app_type TEXT PRIMARY KEY, listen_address TEXT DEFAULT '127.0.0.1',
+                listen_port INTEGER DEFAULT 15721, proxy_enabled INTEGER DEFAULT 0,
+                enable_logging INTEGER DEFAULT 1, enabled INTEGER DEFAULT 0,
+                auto_failover_enabled INTEGER DEFAULT 0, max_retries INTEGER DEFAULT 0,
+                streaming_first_byte_timeout INTEGER DEFAULT 60, streaming_idle_timeout INTEGER DEFAULT 120,
+                non_streaming_timeout INTEGER DEFAULT 600, circuit_failure_threshold INTEGER DEFAULT 4,
+                circuit_success_threshold INTEGER DEFAULT 2, circuit_timeout_seconds INTEGER DEFAULT 60,
+                circuit_error_rate_threshold REAL DEFAULT 0.6, circuit_min_requests INTEGER DEFAULT 10,
+                default_cost_multiplier TEXT DEFAULT '1', pricing_model_source TEXT DEFAULT 'response',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+            db.execute("INSERT INTO proxy_config(app_type, listen_port) VALUES ('claude',?)",(listen,))
         db.execute("""CREATE TABLE providers(
             id TEXT NOT NULL, app_type TEXT NOT NULL, name TEXT NOT NULL,
             settings_config TEXT NOT NULL, website_url TEXT, category TEXT, created_at INTEGER,
@@ -207,20 +221,24 @@ def main():
         service.posts = []
         process = None
         if not prior:
-            seed(home, service.server_port)
+            with socket.socket() as candidate:
+                candidate.bind((LOOP, 0))
+                listen = candidate.getsockname()[1]
+            seed(home, service.server_port, listen)
             info = subprocess.STARTUPINFO()
             info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             info.wShowWindow = subprocess.SW_HIDE
             process = subprocess.Popen([str(cc)], cwd=cc.parent, startupinfo=info,
                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             pid = process.pid
-            marker.write_text(json.dumps(dict(exe=str(cc), test=LABEL, port=service.server_port, pid=pid)), "utf8")
+            marker.write_text(json.dumps(dict(exe=str(cc), test=LABEL, port=service.server_port, pid=pid, listen=listen)), "utf8")
         else:
             pid = prior["pid"]
         report("cc-start", pid=pid, upstream=service.server_port, resume=bool(prior))
         Thread(target=service.serve_forever, daemon=True).start()
         try:
             service.cc_port = wait_for_cc(home, pid, process)
+            check(service.cc_port == (prior["listen"] if prior else listen), "non-default proxy port")
             check_pair(app, state, service)
         finally:
             service.shutdown()
