@@ -1457,6 +1457,32 @@ def renew_host_pair_lease_and_cert(
     return {"rotatedCert": False, "expires": new_exp, "certExpiresAt": int(cert_exp)}
 
 
+def _matching_bridge_port(hint: object) -> int:
+    match hint:
+        case {"program": str(program), "port": int(port), "rule": str(rule)} if len(hint) == 3:
+            if (os.path.normcase(program) == os.path.normcase(sys.executable)
+                    and re.fullmatch(r"[A-Z]:\\(?:[^\\:]+\\)*python\.exe", program, re.ASCII | re.I)
+                    and 1024 <= port <= 65535 and re.fullmatch(r"SCIAuto\.Loopback\.v1\.[0-9a-f]{64}", rule)):
+                return port
+    return 0
+
+
+def _bridge_preferred_port(pair_dir: Path) -> int:
+    """Reuse only the confirmed Windows bridge port. Keep this hint outside the Docker mount."""
+    if sys.platform != "win32" or pair_dir.name != "host-pair":
+        return 0
+    from sciauto.json_codec import strict_loads
+
+    path = pair_dir.parent / "loopback-bridge.json"
+    try:
+        info = _local_entry(path)
+        if not info or not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            return 0
+        return _matching_bridge_port(strict_loads(path.read_bytes()))
+    except (OSError, ValueError):
+        return 0
+
+
 def run_host_pair_daemon_loop(pair_dir: Path) -> int:
     """Foreground daemon entrypoint serving TLS HostPair for local Docker desktop stacks."""
     import threading
@@ -1467,6 +1493,7 @@ def run_host_pair_daemon_loop(pair_dir: Path) -> int:
     hub = provider_hub.default_hub()
     lease_sec = 7 * 24 * 3600
     with host_pair.managed_pair_server(ep, pair_dir, provider_hub=hub, lease_seconds=lease_sec,
+                                      preferred_port=_bridge_preferred_port(pair_dir),
                                       native_linux=sys.platform == "linux") as srv:
         stop_ev = threading.Event()
 

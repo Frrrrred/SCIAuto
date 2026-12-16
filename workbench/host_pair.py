@@ -563,6 +563,22 @@ class _PairServer(SlotLimited, ThreadingHTTPServer):
             return
 
 
+class _WindowsBridgeServer(_PairServer):
+    # HTTPServer enables SO_REUSEADDR, which permits a shared listener on Windows.
+    allow_reuse_address = False
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            super().server_bind()
+        except OSError as exc:
+            # WSAEACCES for exclusive/reserved ports, WSAEADDRINUSE for busy ports.
+            if exc.winerror not in (10013, 10048):
+                raise
+            self.server_address = (self.server_address[0], 0)
+            super().server_bind()
+
+
 class _PairHandler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
@@ -952,7 +968,7 @@ def paired_server(endpoint, directory, models, *, port=0, openssl=None):
 
 @contextmanager
 def managed_pair_server(endpoint, directory, *, provider_hub=None, port=0, lease_seconds=7 * 24 * 3600,
-                        openssl=None, native_linux=False):
+                        openssl=None, native_linux=False, preferred_port=0):
     """Long-lived loopback TLS pairing server for local Docker desktop stacks, dynamically reflecting CC Switch models & quota."""
     from .identity import private_directory
 
@@ -961,7 +977,10 @@ def managed_pair_server(endpoint, directory, *, provider_hub=None, port=0, lease
         raise PermissionError("宿主配对目录包含重定向")
     openssl_bin = _locate_openssl(openssl)
     context, pem, fingerprint = _server_identity(openssl_bin, CERT_VALIDITY_DAYS)
-    with _PairServer(("127.0.0.1", port), _PairHandler) as server:
+    server_type = _PairServer
+    if sys.platform == "win32" and not port and preferred_port:
+        server_type, port = _WindowsBridgeServer, preferred_port
+    with server_type(("127.0.0.1", port), _PairHandler) as server:
         server.context = context
         server._openssl_bin = openssl_bin
         server.cert_expires_at = int(time.time()) + CERT_VALIDITY_DAYS * 86400
