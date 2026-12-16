@@ -27,7 +27,14 @@ class Deadline:
         def stop_read():
             with suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-        timer = Timer(self.remaining(), stop_read)
+        budget = self.remaining()
+        previous = sock.gettimeout()
+        # Winsock can leave an already blocked recv asleep after shutdown.
+        # Bound the read itself as well, preserving a shorter caller timeout.
+        shorten = previous is None or previous > budget
+        if shorten:
+            sock.settimeout(budget)
+        timer = Timer(budget, stop_read)
         timer.daemon = True
         timer.start()
         try:
@@ -35,6 +42,9 @@ class Deadline:
         finally:
             timer.cancel()
             timer.join()
+            if shorten:
+                with suppress(OSError):
+                    sock.settimeout(previous)
             self.remaining()
 
 

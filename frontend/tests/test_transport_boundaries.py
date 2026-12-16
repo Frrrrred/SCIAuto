@@ -120,9 +120,19 @@ class TransportBoundaries(unittest.TestCase):
         left, right = socket.socketpair()
         with left, right, left.makefile("rb") as stream:
             deadline = wire.Deadline(0.08)
-            with self.assertRaises(TimeoutError):
-                with deadline.interrupt(left):
-                    stream.readline()
+            # Windows shutdown() may leave an outstanding recv asleep.
+            guard = threading.Timer(1.5,right.close)
+            started = time.monotonic()
+            guard.start()
+            try:
+                with self.assertRaises(TimeoutError):
+                    with deadline.interrupt(left):
+                        stream.readline()
+            finally:
+                guard.cancel()
+                guard.join()
+            self.assertLess(time.monotonic()-started,1.25)
+            self.assertIsNone(left.gettimeout())
             self.assertFalse(left._closed)
 
     def test_ssh_stream_limits_and_reap(self):
