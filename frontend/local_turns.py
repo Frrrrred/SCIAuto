@@ -67,7 +67,7 @@ def options(library, key, chat, version, model, values):
             row = jobs._chat(db, lease, chat)
             if (row["model"],row["label"]) != (chosen.id,chosen.display_name):
                 raise ChoiceError("当前模型已改变")
-            turns.save(db, chat, model, values)
+            turns.save(db, chat, model, values, published=chosen)
     return {"options":values}
 
 

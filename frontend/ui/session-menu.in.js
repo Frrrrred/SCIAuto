@@ -5,6 +5,7 @@ import {useRead} from "./sciauto-use-read.js";
 import {t as Menu,h as On,r as Content,f as Sub,m as SubTrigger,a as Item,p as SubContent,c as Group,l as Radio} from "./dropdown-menu-Dargi7P8.js";
 import {PROSE_FONTS, RESPONSE_STYLES, readProseCraft, writeProseCraft, syncProseCraftDom} from "./sciauto-prose-craft.js";
 import {resolveEffectivePreset} from "./sciauto-tool-permissions.js";
+import {catalogModel,effortForModel} from "./chat-state.mjs";
 
 const R=react(), O=jsx(), h=R.createElement;
 
@@ -66,12 +67,9 @@ function windowDescription(items,id,telemetry){
   return used>0?`${base} · 已用 ${used.toLocaleString()} tok`:base;
 }
 
-function effortChoices(items,modelId){
-  const info=items.find(item=>item.id===modelId);
-  if(info&&info.supportsEffort===false){
-    return [["default","服务默认（当前模型固定）"]];
-  }
-  return UNIFIED_EFFORT_TIERS;
+function effortChoices(levels){
+  if(!levels.length)return [["default","服务默认（当前模型固定）"]];
+  return UNIFIED_EFFORT_TIERS.filter(([level])=>level==="default"||levels.includes(level));
 }
 
 function useCraft(){
@@ -181,16 +179,20 @@ function SessionOptions({chat,onInstructions,onCompact,permissionControl}){
   const items=chat.catalog?.items||[], id=chat.session.model;
   const [craft,saveCraft]=useCraft();
   const change=useConfigure(chat,options);
-  const efforts=effortChoices(items,id);
+  const info=catalogModel(chat.catalog,id);
+  const legacy=info&&!Object.hasOwn(info,"effortLevels")&&!Object.hasOwn(info,"supportsEffort");
+  const effort=effortForModel(legacy?{...info,supportsEffort:true}:info,options.effort);
+  const efforts=effortChoices(effort.levels);
   return h(Menu,{onOpenChange:open=>{if(open)chat.models();}},
-    sessionTrigger(chat,mode,options.effort,reviewer,items.find(m=>m.id===id)),
+    sessionTrigger(chat,mode,effort.value,reviewer,info),
     h(Content,{align:"start",side:"top",className:"w-auto min-w-56"},
       h(Submenu,{label:"模式",value:mode,choices:SESSION_MODES,change:id=>change("mode",id)}),
       h(Submenu,{label:"评审配对",value:reviewer,choices:reviewerChoices(chat,items),change:id=>{
         applySetting(chat,"reviewerMode",id==="inherit"?null:id);
         chat.notify?.();
       }}),
-      h(Submenu,{label:"推理强度",value:efforts.length===1?"default":options.effort,choices:efforts,change:id=>change("effort",id)}),
+      h(Submenu,{label:"推理强度",value:effort.value,choices:efforts,change:id=>change("effort",id)}),
+      effort.reason&&h("p",{className:"max-w-64 px-2 text-xs text-muted-foreground"},effort.reason),
       permissionControl&&h(PermissionMenu,{control:permissionControl}),
       h(Submenu,{label:"阅读字体",value:craft.font,choices:PROSE_FONTS.map(([id,label])=>[id,label]),change:font=>saveCraft({font})}),
       h(Submenu,{label:"回复风格",value:craft.style,choices:[["","默认均衡"],...RESPONSE_STYLES.map(([id,label])=>[id,label])],change:style=>saveCraft({style})}),

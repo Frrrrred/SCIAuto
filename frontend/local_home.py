@@ -590,7 +590,7 @@ def reserve(db, lease, intent, digest, choice, chat, options, stage="locked", tr
             raise Busy("同一内容已提交。请重新打开工程核对原任务。如任务已归档，请先恢复。")
     db.execute("INSERT INTO chats(id,actor,model,label) VALUES(?,?,?,?)",(chat,lease.sid,choice.id,choice.display_name))
     if options is not None:
-        turns.save(db,chat,choice.id,options)
+        turns.save(db,chat,choice.id,options,published=choice)
     turns.save_routing_stage(db, chat, stage)
     db.execute("INSERT INTO home_submissions VALUES(?,?,?,?,?)",(lease.sid,intent,lease.generation,digest,chat))
     if track:

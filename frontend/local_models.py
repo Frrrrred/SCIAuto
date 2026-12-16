@@ -23,6 +23,12 @@ def version(catalogue):
     routes = [(m.id, m.route_sha256) for m in catalogue.items if getattr(m, "route_sha256", "")]
     if routes:
         identity.append(routes)
+    # A provider can narrow its choices without renaming the model or the route.
+    contracts = [(m.id, getattr(m, "protocol", ""), getattr(m, "effort_levels", None))
+                 for m in catalogue.items
+                 if getattr(m, "protocol", "") or getattr(m, "effort_levels", None) is not None]
+    if contracts:
+        identity.append(contracts)
     return sha256(json.dumps(identity).encode()).hexdigest()
 
 

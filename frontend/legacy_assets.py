@@ -271,6 +271,8 @@ def product_files(home):
     generated["sciauto-math-plugin.js"] = math_plugin_module(view)
     generated["sciauto-conversation.js"] = conversation_module(view)
     generated["sciauto-chat-state.js"] = (HERE / "ui/chat-state.mjs").read_text(encoding="utf8")
+    for name in ("sciauto-model-picker.js", "sciauto-session-menu.js"):
+        generated[name] = generated[name].replace('"./chat-state.mjs"', '"./sciauto-chat-state.js"')
     generated = {key: re.sub(r"(?:SCIAuto|ClawsGO)\s+Science", "SCIAuto", code, flags=re.I) for key, code in generated.items()}
     generated = {key:local_desktop_view.localize(code) for key,code in generated.items()}
     for name in ("terminal","migration","preferences","completion","downloads"):

@@ -3,6 +3,8 @@
 import * as jsxRt from "./sciauto-jsx-runtime.js";
 import * as iconsMod from "./sciauto-icons.js";
 import {StudioSelect} from "./studio-primitives.js";
+import {effortForModel} from "./chat-state.mjs";
+export {reconcileEffortForModel} from "./chat-state.mjs";
 import {
   LocalProxyCard, PROXY_NAME, PROXY_KEYWORDS, HOST_CATALOG_NAME, compactModelId, proxyProblem, proxyReady,
   proxyView, usePickerGateway, aggregationRequired, sessionModels, emptyCatalogReason, missingAggregate,
@@ -25,7 +27,6 @@ const CloseXSvg = iconsMod.CloseXSvg || NullSvg;
 const ServerNodeSvg = iconsMod.ServerNodeSvg || NullSvg;
 const GaugeMeterSvg = iconsMod.GaugeMeterSvg || SparklesSvg;
 
-const VALID_EFFORTS = new Set(["default", "low", "medium", "high", "xhigh", "max"]);
 
 // New direct connections choose a wire protocol. Existing host-only records stay editable.
 export const PROVIDER_PROTOCOLS = [
@@ -45,30 +46,6 @@ const STAGE_LABELS = {
   manuscript_drafting: "学术论文撰写与精修",
   final_review: "终稿交叉审校与证据核验",
 };
-
-export function reconcileEffortForModel(modelObj, currentOptions) {
-  const base =
-    currentOptions && typeof currentOptions === "object"
-      ? { ...currentOptions }
-      : { mode: "research", effort: "default" };
-  if (!base.mode) base.mode = "research";
-  if (!modelObj || typeof modelObj !== "object") {
-    if (!VALID_EFFORTS.has(String(base.effort || ""))) base.effort = "default";
-    return base;
-  }
-  if (modelObj.supportsEffort === false) {
-    return { ...(modelObj.defaults || {}), ...base, effort: "default" };
-  }
-  const curEff = String(base.effort || "");
-  const fallbackEff = VALID_EFFORTS.has(String(modelObj.defaults?.effort || ""))
-    ? String(modelObj.defaults.effort)
-    : "high";
-  return {
-    ...(modelObj.defaults || {}),
-    ...base,
-    effort: VALID_EFFORTS.has(curEff) ? curEff : fallbackEff,
-  };
-}
 
 function aggregateSource(id, item) {
   // Route labels are supplied by the aggregate. A member's model can itself
@@ -146,11 +123,44 @@ export function formatTokenCount(win) {
   return String(n);
 }
 
+const UNKNOWN_COST = "费用未知";
 export function formatUsd(val) {
   const n = Number(val);
-  if (!Number.isFinite(n) || n <= 0) return "$0.00";
+  if (val == null || String(val).trim()==="" || typeof val === "boolean" || !Number.isFinite(n) || n < 0) return UNKNOWN_COST;
+  if (n === 0) return "$0.00";
+  if (n < 0.0001) return "<$0.0001";
   if (n < 0.01) return `$${n.toFixed(4)}`;
   return `$${n.toFixed(2)}`;
+}
+
+function subtotal(total, requests, unknown) {
+  if (!unknown) return formatUsd(total);
+  if (!(requests > unknown || total > 0)) return UNKNOWN_COST;
+  const amount = formatUsd(total);
+  return amount === UNKNOWN_COST ? amount : "小计 " + amount;
+}
+
+// Period totals use unprefixed keys. Provider and model rows use today*/month*.
+function costView(row, period = "") {
+  const read = key => row[period ? period + key[0].toUpperCase() + key.slice(1) : key];
+  const unknown = Number(read("unknownCostRequests")) || 0;
+  const estimated = read("estimatedCostRequests");
+  const reserved = read("reservedUsd");
+  const value = subtotal(read("costUsd"), read("requests"), unknown);
+  const notes = [
+    unknown > 0 && `${unknown} 次费用未知`,
+    estimated > 0 && `${estimated} 次估算`,
+    reserved > 0 && "在途预留 " + formatUsd(reserved),
+  ].filter(Boolean).join(" · ");
+  return {value, notes, detail:[value, notes].filter(Boolean).join(" · ")};
+}
+
+function costWithLimit(row, compact = false) {
+  const view = costView(row);
+  const limit = row.limitUsd > 0 ? " / " + formatUsd(row.limitUsd) : "";
+  if (!compact) return [view.value + limit, view.notes].filter(Boolean).join(" · ");
+  return [view.value + limit, row.unknownCostRequests > 0 && view.value !== UNKNOWN_COST && "部分未知",
+    row.estimatedCostRequests > 0 && "含估算", row.reservedUsd > 0 && "有预留"].filter(Boolean).join(" · ");
 }
 
 export function formatResetCountdown(isoStr, nowMs = Date.now()) {
@@ -214,6 +224,10 @@ export function GatewayComposerSummaryBar({ gateway, ccSwitch, hostPairActive = 
   const port = snap.listenPort || 15721;
   const today = snap.today || {};
   const month = snap.month || {};
+  const summary = compact => [
+    snap.today && "今日 " + costWithLimit(today, compact),
+    snap.month && "本月 " + costWithLimit(month, compact),
+  ].filter(Boolean).join(" · ");
   const tiers = Array.isArray(snap.quotaTiers) ? snap.quotaTiers : [];
 
   const problem = proxyProblem(snap,modelCount);
@@ -265,10 +279,11 @@ export function GatewayComposerSummaryBar({ gateway, ccSwitch, hostPairActive = 
           "span",
           {
             "data-ccswitch-spend-pill": "true",
-            "data-sciauto-tip": `今日 ${Number(today.requests || 0)} 次请求 · ${formatTokenCount(today.totalTokens) || "0"} tok · 本月累计 ${formatUsd(month.costUsd)}`,
+            "data-sciauto-tip": (snap.today ? `今日 ${Number(today.requests || 0)} 次请求 · ${formatTokenCount(today.totalTokens) || "0"} tok · ` : "") + summary(false),
             className: "sciauto-ccs-spend-pill tabular-nums",
+            style: {whiteSpace:"normal"},
           },
-          `今日 ${formatUsd(today.costUsd)}${today.limitUsd ? ` / ${formatUsd(today.limitUsd)}` : ""} · 本月 ${formatUsd(month.costUsd)}`,
+          summary(true),
         ),
     ),
     activeLimitPct !== null &&
@@ -377,6 +392,53 @@ function proxySaveError(code) {
   }
 }
 
+// Reject malformed entries before saving. A blank field is an explicit reset.
+function usdInput(raw, fallback = null, allowZero = false) {
+  const value = raw?.trim() ?? "";
+  if (!value) return fallback;
+  if (!/^(?:\d+\.?\d{0,4}|\.\d{1,4})$/.test(value)) return NaN;
+  const n = Number(value);
+  return Number.isFinite(n) && (allowZero || n > 0) ? n : NaN;
+}
+
+function budgetFields(daily, monthly, multiplier) {
+  const limitDailyUsd = usdInput(daily);
+  const limitMonthlyUsd = usdInput(monthly);
+  const costMultiplier = usdInput(multiplier, 1, true);
+  if (Number.isNaN(limitDailyUsd) || Number.isNaN(limitMonthlyUsd))
+    return {error:"日、月预算须为正数，最多四位小数。留空可取消对应上限。"};
+  if (Number.isNaN(costMultiplier))
+    return {error:"计费倍率须为零或正数，最多四位小数。"};
+  return {limitDailyUsd,limitMonthlyUsd,costMultiplier};
+}
+
+function providerPrices(draft) {
+  // Omit untouched fields so a legacy provider or older host does not lose its rates.
+  if (!draft.edited) return {};
+  const inputPricePerM = usdInput(draft.inputPricePerM);
+  const outputPricePerM = usdInput(draft.outputPricePerM);
+  if (inputPricePerM === null && outputPricePerM === null) return {inputPricePerM,outputPricePerM};
+  return inputPricePerM && outputPricePerM ? {inputPricePerM,outputPricePerM} : null;
+}
+
+function PriceEditor({draft, setDraft, disabled}) {
+  function field(key, label) {
+    const change = e => {
+      const value = e.target.value;
+      setDraft(previous=>({...previous, [key]:value, edited:true}));
+    };
+    return h("label", {className:"sciauto-provider-field"},
+      h("span", null, label+"（USD / 百万 Token）"),
+      h("input", {type:"text", inputMode:"decimal", className:"font-mono tabular-nums",
+        "data-provider-input":key, value:draft[key] ?? "", disabled, onInput:change, onChange:change}));
+  }
+  return h("details", {className:"sciauto-disclosure"},
+    h("summary", {className:"cursor-pointer font-medium"}, "高级计价（可选）"),
+    h("div", {className:"sciauto-provider-form-grid"},
+      field("inputPricePerM","输入单价"), field("outputPricePerM","输出单价")),
+    h("p", {className:"sciauto-provider-subline"}, "单价适用于此渠道的全部模型。清空两项可移除自定义单价。"));
+}
+
 export function GatewayAndQuotaSettingsPanel(props) {
   return h(ProviderSettings,{...props,key:props.projectId || ""});
 }
@@ -414,6 +476,9 @@ function ProviderSettings({
   const [limitDailyUsd, setLimitDailyUsd] = React.useState("");
   const [limitMonthlyUsd, setLimitMonthlyUsd] = React.useState("");
   const [costMultiplier, setCostMultiplier] = React.useState("1.0");
+  const budget = budgetFields(limitDailyUsd,limitMonthlyUsd,costMultiplier);
+  const [priceDraft, setPriceDraft] = React.useState({});
+  const prices = providerPrices(priceDraft);
   const [priority, setPriority] = React.useState("100");
   const [inFailoverQueue, setInFailoverQueue] = React.useState(true);
   const [probedModels, setProbedModels] = React.useState([]);
@@ -509,6 +574,7 @@ function ProviderSettings({
     setLimitDailyUsd("");
     setLimitMonthlyUsd("");
     setCostMultiplier("1.0");
+    setPriceDraft({});
     setPriority("100");
     setInFailoverQueue(true);
     setShowChannelForm(false);
@@ -531,6 +597,7 @@ function ProviderSettings({
     setLimitDailyUsd(prov.limitDailyUsd != null ? String(prov.limitDailyUsd) : "");
     setLimitMonthlyUsd(prov.limitMonthlyUsd != null ? String(prov.limitMonthlyUsd) : "");
     setCostMultiplier(prov.costMultiplier != null ? String(prov.costMultiplier) : "1.0");
+    setPriceDraft({inputPricePerM:String(prov.inputPricePerM ?? ""), outputPricePerM:String(prov.outputPricePerM ?? "")});
     setPriority(prov.priority != null ? String(prov.priority) : "100");
     setInFailoverQueue(prov.inFailoverQueue !== false);
     const list = Array.isArray(prov.models) ? prov.models : [];
@@ -707,13 +774,10 @@ function ProviderSettings({
   }
 
   const handleSaveProvider = async () => {
-    if (formProblem || !beginOperation("save")) return;
+    if (formProblem || !prices || budget.error || !beginOperation("save")) return;
     try {
       const modelsPayload = buildCandidateModels();
       if (probedModels.length && !modelsPayload.length) throw Error("请至少勾选一个模型。");
-      const parsedDaily = limitDailyUsd.trim() ? Number(limitDailyUsd) : null;
-      const parsedMonthly = limitMonthlyUsd.trim() ? Number(limitMonthlyUsd) : null;
-      const parsedMult = costMultiplier.trim() ? Number(costMultiplier) : 1.0;
       const parsedPrio = priority.trim() ? Number(priority) : 100;
       const res = await request("model-providers", {
         project: projectId || "",
@@ -725,9 +789,8 @@ function ProviderSettings({
           baseUrl: baseUrl.trim(),
           apiKey: apiKey.trim(),
           enabled: true,
-          limitDailyUsd: Number.isFinite(parsedDaily) && parsedDaily > 0 ? parsedDaily : null,
-          limitMonthlyUsd: Number.isFinite(parsedMonthly) && parsedMonthly > 0 ? parsedMonthly : null,
-          costMultiplier: Number.isFinite(parsedMult) && parsedMult >= 0 ? parsedMult : 1.0,
+          ...budget,
+          ...prices,
           priority: Number.isFinite(parsedPrio) ? Math.round(parsedPrio) : 100,
           inFailoverQueue: !harness && Boolean(inFailoverQueue),
           models: modelsPayload,
@@ -890,7 +953,7 @@ function ProviderSettings({
             h(
               "strong",
               { className: "sciauto-ccs-kpi-value tabular-nums" },
-              `${formatUsd(gwToday.costUsd)}${gwToday.limitUsd ? ` / ${formatUsd(gwToday.limitUsd)}` : ""}`,
+              costWithLimit(gwToday),
             ),
             h(
               "span",
@@ -905,7 +968,7 @@ function ProviderSettings({
             h(
               "strong",
               { className: "sciauto-ccs-kpi-value tabular-nums" },
-              `${formatUsd(gwMonth.costUsd)}${gwMonth.limitUsd ? ` / ${formatUsd(gwMonth.limitUsd)}` : ""}`,
+              costWithLimit(gwMonth),
             ),
             h(
               "span",
@@ -986,7 +1049,8 @@ function ProviderSettings({
             "div",
             { "data-ccswitch-providers-table": "true", className: "sciauto-ccs-prov-list" },
             gwProviders
-              .filter((p) => p.isCurrent || p.inActiveStack || p.inFailoverQueue || p.todayRequests > 0 || p.monthRequests > 0)
+              .filter((p) => p.isCurrent || p.inActiveStack || p.inFailoverQueue || p.todayRequests > 0 || p.monthRequests > 0 ||
+                p.todayReservedUsd > 0 || p.monthReservedUsd > 0)
               .slice(0, 12)
               .map((p) => {
                 const utilPct =
@@ -1026,7 +1090,7 @@ function ProviderSettings({
                     h(
                       "div",
                       { className: "sciauto-provider-subline tabular-nums" },
-                      `今日 ${formatUsd(p.todayCostUsd)}${p.limitDailyUsd ? ` / 日限 ${formatUsd(p.limitDailyUsd)}` : ""} (${Number(p.todayRequests || 0)} 次) · 本月 ${formatUsd(p.monthCostUsd)}${p.limitMonthlyUsd ? ` / 月限 ${formatUsd(p.limitMonthlyUsd)}` : ""}`,
+                      `今日 ${costView(p,"today").detail}${p.limitDailyUsd ? ` / 日限 ${formatUsd(p.limitDailyUsd)}` : ""} (${Number(p.todayRequests || 0)} 次) · 本月 ${costView(p,"month").detail}${p.limitMonthlyUsd ? ` / 月限 ${formatUsd(p.limitMonthlyUsd)}` : ""}`,
                     ),
                   ),
                   utilPct !== null &&
@@ -1062,7 +1126,8 @@ function ProviderSettings({
             gwByModel.slice(0, 10).map((row) =>
               h(
                 "div",
-                { key: `${row.providerId}-${row.model}`, "data-ccswitch-model-usage": row.model, className: "sciauto-ccs-model-usage-row" },
+                { key: JSON.stringify([row.appType,row.providerId,row.model]), "data-ccswitch-model-usage": row.model,
+                  className: "sciauto-ccs-model-usage-row", style:{flexWrap:"wrap"} },
                 h(
                   "div",
                   { className: "min-w-0 flex-1 truncate" },
@@ -1072,8 +1137,8 @@ function ProviderSettings({
                 ),
                 h(
                   "code",
-                  { className: "shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums" },
-                  `今日 ${formatUsd(row.todayCostUsd)} (${formatTokenCount(row.todayTokens) || "0"}) · 本月 ${formatUsd(row.monthCostUsd)} (${formatTokenCount(row.monthTokens) || "0"})`,
+                  { className: "font-mono text-[11px] text-muted-foreground tabular-nums", style:{whiteSpace:"normal"} },
+                  `今日 ${costView(row,"today").detail} (${formatTokenCount(row.todayTokens) || "0"}) · 本月 ${costView(row,"month").detail} (${formatTokenCount(row.monthTokens) || "0"})`,
                 ),
               ),
             ),
@@ -1306,9 +1371,8 @@ function ProviderSettings({
               { className: "sciauto-provider-field" },
               h("span", null, "日预算上限 USD（可选）"),
               h("input", {
-                type: "number",
-                step: "0.01",
-                min: "0",
+                type: "text",
+                inputMode: "decimal",
                 "data-provider-input": "limitDailyUsd",
                 disabled: editorLocked,
                 value: limitDailyUsd,
@@ -1323,9 +1387,8 @@ function ProviderSettings({
               { className: "sciauto-provider-field" },
               h("span", null, "月预算上限 USD（可选）"),
               h("input", {
-                type: "number",
-                step: "0.1",
-                min: "0",
+                type: "text",
+                inputMode: "decimal",
                 "data-provider-input": "limitMonthlyUsd",
                 disabled: editorLocked,
                 value: limitMonthlyUsd,
@@ -1343,9 +1406,8 @@ function ProviderSettings({
                 "div",
                 { className: "flex items-center gap-2" },
                 h("input", {
-                  type: "number",
-                  step: "0.1",
-                  min: "0",
+                  type: "text",
+                  inputMode: "decimal",
                   "aria-label": "渠道计费倍率",
                   "data-provider-input": "costMultiplier",
                   disabled: editorLocked,
@@ -1386,6 +1448,12 @@ function ProviderSettings({
               ),
             ),
           ),
+          budget.error && h("p", {role:"alert", className:"sciauto-provider-subline"}, budget.error),
+          h(PriceEditor, {draft:priceDraft, setDraft:setPriceDraft, disabled:editorLocked}),
+          !prices && h("p", {role:"alert", className:"sciauto-provider-subline"},
+            "输入和输出单价须同时填写正数，最多四位小数。也可同时留空。"),
+          h("p", {className:"sciauto-provider-subline"},
+            "启用本地预算后，价格未知、费用无法估算或扣除在途预留后余额不足时，会暂停此渠道的请求。实际费用以服务商账单为准。"),
           probedModels.length > 0 &&
             h(
               "div",
@@ -1453,7 +1521,7 @@ function ProviderSettings({
               {
                 type: "button",
                 "data-provider-action": "save",
-                disabled: !writable || !protocol || !baseUrl.trim() || !!formProblem || !!busyKey ||
+                disabled: !writable || !protocol || !baseUrl.trim() || !!formProblem || !prices || !!budget.error || !!busyKey ||
                   (probedModels.length>0 && !buildCandidateModels().length),
                 onClick: handleSaveProvider,
                 className: "sciauto-provider-primary-btn",
@@ -1837,7 +1905,7 @@ export function StudioModelPicker({
                 grp.rows.map((m) => {
                   const isSelected = m.id === activeModelId;
                   const cap = capabilities?.[m.id];
-                  const supportsEff = (m.supportsEffort ?? cap?.supportsEffort) !== false;
+                  const supportsEff = effortForModel({...m, ...cap}).levels.length > 0;
                   const winBadge = formatTokenCount(m.window || m.contextWindow);
                   const provMeta = matchProviderMeta(m, gwProviders);
                   const multText =

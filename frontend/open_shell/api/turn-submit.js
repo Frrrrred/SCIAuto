@@ -3,7 +3,7 @@ import { initializeResearchFiles, makeIntent, stageAttachments } from "./rpc-cli
 import { teamDraft,teamPayload } from "./team-options.js";
 import { draftKey } from "../store/draft-store.js";
 import { navigateWorkspace } from "../router/spa-router.js";
-import { reconcileEffortForModel } from "../../ui/chat-state.mjs";
+import { catalogModel, effortForModel, reconcileEffortForModel } from "../../ui/chat-state.mjs";
 
 const RESPONSE_STYLE_ALIASES = {
   concise: "concise",
@@ -80,15 +80,18 @@ export function sendModel(session, catalog, homeModel = "") {
   return id && catalog?.items?.some((item) => item.id === id) ? id : "";
 }
 
-async function confirmChoice(ctx,model,fixed) {
+async function confirmChoice(ctx,model) {
   const {curPid:project,curCid:chat,catalog,req,ownsSelection}=ctx;
   const selection={project,chat,model,version:catalog.version};
   const saved=await req("choose",selection);
   if (saved?.model!==model) throw Error("未确认切换到所选模型，请刷新模型列表。");
   const options=saved.options || ctx.session.options || {};
-  if (fixed && options.effort && options.effort!=="default" && ownsSelection()) {
-    const updated=await req("options",{...selection,options:{...options,effort:"default"}});
-    if (updated?.options?.effort!=="default") throw Error("模型已变更，请重新核对推理强度。");
+  const {value}=effortForModel(catalogModel(catalog,model),options.effort);
+  if (options.effort && options.effort!==value && ownsSelection()) {
+    const updated=await req("options",{...selection,options:{...options,effort:value}});
+    if (updated?.options?.effort!==value || (updated.model && updated.model!==model))
+      throw Error("模型已变更，请重新核对推理强度。");
+    return {...saved,options:updated.options};
   }
   return saved;
 }
@@ -97,7 +100,6 @@ function publishChoice(ctx,saved,choice) {
   const current=ctx.store.getSnapshot().session;
   if (current?.id!==ctx.curCid) return;
   const session={...current,model:saved.model,options:saved.options || current.options,routingStage:saved.routingStage};
-  if (choice.effortLevel) session.options={...session.options,effort:choice.effortLevel};
   const noticeBanner=current.messages?.length ? {tone:"ok",text:"已切换模型，后续回复将使用新模型。"} : null;
   ctx.store.patch({...choice,session,noticeBanner});
 }
@@ -105,14 +107,13 @@ function publishChoice(ctx,saved,choice) {
 export async function chooseComposerModel(ctx,model) {
   const {writable,ownsSelection,canUseCatalog,lock,store,curPid,curCid}=ctx;
   if (!writable || lock.current || !canUseCatalog() || !ctx.catalog?.items?.some(item=>item.id===model)) return false;
-  const fixed=!supportsModelEffort(ctx.catalog,model);
-  const choice=fixed ? {homeModel:model,effortLevel:"default"} : {homeModel:model};
+  const choice={homeModel:model,effortSelection:null};
   if (!curCid) { store.patch(choice); return true; }
   let confirmed=false;
   lock.current=true;
   store.patch({switchingModel:lock,errorBanner:"",noticeBanner:null});
   try {
-    const saved=await confirmChoice(ctx,model,fixed);
+    const saved=await confirmChoice(ctx,model);
     if (ownsSelection()) { publishChoice(ctx,saved,choice); confirmed=true; }
   } catch (error) {
     if (ownsSelection()) store.patch({errorBanner:error?.message || "切换模型失败"});
@@ -148,8 +149,22 @@ export async function saveSessionOptions(ctx,change,local){
 }
 
 export function supportsModelEffort(catalog,id){
-  const capabilities=catalog?.capabilities?.[id];
-  return (capabilities?.supportsEffort??catalog?.items?.find(item=>item.id===id)?.supportsEffort)!==false;
+  return effortForModel(catalogModel(catalog,id)).levels.length>0;
+}
+
+export function composerEffort({session,catalog,homeModel,effortSelection:choice,activeProject}){
+  if(session?.model)return session.options?.effort;
+  if(choice && choice.version===catalog?.version && choice.model===sendModel(session,catalog,homeModel)
+      && choice.project===(activeProject?.id||"") && choice.chat===(session?.id||""))return choice.value;
+}
+
+export function changeComposerEffort(ctx,homeModel,value){
+  if(!ctx.canUseCatalog())return;
+  const model=sendModel(ctx.session,ctx.catalog,homeModel);
+  const {levels}=effortForModel(catalogModel(ctx.catalog,model));
+  if(!levels.length || (value!=="default" && !levels.includes(value)))return;
+  const effortSelection={project:ctx.curPid,chat:ctx.curCid,version:ctx.catalog.version,model,value};
+  return saveSessionOptions(ctx,{effort:value},{effortSelection});
 }
 
 export const REVIEWER_UNAVAILABLE = "指定审校模型不可用或目录已改变，请重新选择。";
@@ -539,21 +554,15 @@ async function confirmSubmission({store,req,ownsSelection}, type, request, resul
     await acknowledge(store, req, result, type).catch(() => {});
 }
 
-function chatOptions(session, defaults, effort) {
-  if (session?.model) return { ...defaults, ...session.options };
-  return !defaults?.effort && effort ? { ...defaults, effort } : { ...defaults };
-}
-
 function turnOptions({ catalog, curCid, session, effortLevel }, model, isPlan) {
-  const capabilities = catalog.capabilities?.[model];
-  const supportsEffort = supportsModelEffort(catalog, model);
-  const effort = ["default", "low", "medium", "high", "xhigh", "max"].includes(effortLevel) ? effortLevel : "high";
-  const options = curCid
-    ? chatOptions(session, capabilities?.defaults, effortLevel)
-    : { mode: "research", effort: supportsEffort ? effort : "default" };
+  const info = catalogModel(catalog,model);
+  const options = curCid ? {...info?.defaults} : {mode:"research"};
+  if (session?.model) Object.assign(options,session.options);
+  else if (effortLevel) options.effort=effortLevel;
+  else if (!curCid && !Object.hasOwn(info,"effortLevels")) options.effort="high";
   const responseStyle = resolveActiveResponseStyle();
   return {
-    ...reconcileEffortForModel({ ...capabilities, id: model, supportsEffort }, options),
+    ...reconcileEffortForModel(info, options),
     ...(isPlan && { mode: "plan" }),
     ...(responseStyle && { responseStyle }),
   };

@@ -2,7 +2,8 @@
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { ProcessMonitorTrigger } from "./sciauto-process-monitor.js";
-import { checkPendingHome, checkPendingTurn, supportsModelEffort, resolveReviewerModel, REVIEWER_UNAVAILABLE,
+import { catalogModel, effortForModel } from "../../ui/chat-state.mjs";
+import { checkPendingHome, checkPendingTurn, resolveReviewerModel, REVIEWER_UNAVAILABLE,
   taskStatusLabel, promptMode, adaptiveWarning, ADAPTIVE_LIMITS, MAX_EXTRA_MODELS } from "../api/turn-submit.js";
 import { makeIntent } from "../api/rpc-client.js";
 import { DEFAULT_ROLE_TOKENS, MIN_ROLE_TOKENS, changeTeamOption, changeTeamPrice, teamOptionError } from "../api/team-options.js";
@@ -1786,7 +1787,7 @@ export function ResearchComposerDock({
   mentionPopoverSlot = null,
   contextBreakdown = null,
   permPreset,
-  effortLevel = "high",
+  effortLevel,
   agentMode = "single",
   reviewDisabled = false,
   reviewerModel = "",
@@ -1892,8 +1893,9 @@ export function ResearchComposerDock({
   const activeModelId = sessionModel || catalog?.recommended || "";
   const activeModelObj = allModels.find((m) => m.id === activeModelId) || null;
   const modelDisplay = shortModelDisplay(activeModelId, allModels);
-  const supportsEffort = supportsModelEffort(catalog||{items:allModels},activeModelId);
-  const normEffort = !supportsEffort?"default":EFFORT_TIERS.some(([k]) => k === effortLevel) ? effortLevel : "high";
+  const effortInfo = catalogModel(catalog,activeModelId) || activeModelObj;
+  const {levels, value:normEffort, reason:effortReason} = effortForModel(effortInfo,effortLevel);
+  const supportsEffort = levels.length > 0;
   const effortRow = EFFORT_TIERS.find(([k]) => k === normEffort) || EFFORT_TIERS[3];
   const effortLabel = supportsEffort ? effortRow[1] : "默认";
 
@@ -2154,7 +2156,7 @@ export function ResearchComposerDock({
                 h(
                   "div",
                   { className: "sciauto-composer-menu-section" },
-                  supportsEffort ? "推理强度（6 档）" : "推理强度（当前模型固定默认）",
+                  supportsEffort ? `推理强度（${levels.length+1} 档）` : "推理强度（当前模型固定默认）",
                 ),
                 h(
                   "div",
@@ -2168,8 +2170,8 @@ export function ResearchComposerDock({
                         "data-session-opt-effort": val,
                         "data-active": String(normEffort === val),
                         "aria-pressed": normEffort === val,
-                        disabled: !writable || !supportsEffort,
-                        "data-sciauto-tip": desc,
+                        disabled: !writable || !supportsEffort || (val !== "default" && !levels.includes(val)),
+                        "data-sciauto-tip": val === "default" || levels.includes(val) ? desc : effortReason || "当前模型不支持此档位",
                         onClick: () => onChangeEffort?.(val),
                         className: "sciauto-session-opt-chip",
                       },
@@ -2177,6 +2179,7 @@ export function ResearchComposerDock({
                     ),
                   ),
                 ),
+                effortReason && h("p",{className:"text-xs text-muted-foreground"},effortReason),
                 h("div", { className: "sciauto-composer-menu-section" }, "工具执行权限"),
                 h(
                   "div",

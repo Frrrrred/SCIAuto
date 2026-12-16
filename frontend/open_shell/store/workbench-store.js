@@ -99,7 +99,7 @@ export function createWorkbenchStore(initialSnapshot = null, initialRoute = null
     permPreset: initialSnapshot?.session?.toolPermissions?.preset || "inherit",
     inboxCount: 0,
     homeModel: initialSnapshot?.session?.model || "",
-    effortLevel: initialSnapshot?.session?.options?.effort || "high",
+    effortSelection: null,
     agentMode: initialSnapshot?.session?.options?.mode === "plan" ? "plan" : "single",
     reviewerSelection: null,
     teamSelection: null,

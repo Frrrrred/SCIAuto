@@ -51,21 +51,35 @@ export function reviewerFingerprintToken(reviewer, sessionReviewerPolicy) {
   return reviewer ? reviewer : { mode: "inherit", saved: sessionReviewerPolicy || null };
 }
 
-const VALID_EFFORTS = new Set(["default", "low", "medium", "high", "xhigh", "max"]);
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
+export function catalogModel(catalog, id) {
+  const row = catalog?.items?.find(item => item.id === id);
+  return row && { ...row, ...catalog.capabilities?.[id] };
+}
+
+function effortLevels(model) {
+  if (!model || model.supportsEffort === false) return [];
+  // Pre-contract catalogues only supplied the supportsEffort flag.
+  if (!Object.hasOwn(model, "effortLevels")) return model.supportsEffort === true ? EFFORTS : [];
+  if (!Array.isArray(model.effortLevels)) return [];
+  return EFFORTS.filter(level => model.effortLevels.includes(level));
+}
+
+export function effortForModel(model, requested) {
+  const levels = effortLevels(model);
+  const preferred = model?.defaults?.effort ?? "high";
+  const candidate = requested || preferred;
+  const value = levels.includes(candidate) ? candidate : "default";
+  const reason = typeof model?.effortReason === "string" ? model.effortReason.trim() : "";
+  return {levels, value, reason: reason || (!levels.length ? "当前连接未提供可调档位，使用服务默认值。" : "")};
+}
 
 export function reconcileEffortForModel(modelObj, currentOptions) {
   const base = currentOptions && typeof currentOptions === "object" ? { ...currentOptions } : { mode: "research", effort: "default" };
   if (!base.mode) base.mode = "research";
-  if (!modelObj || typeof modelObj !== "object") {
-    if (!VALID_EFFORTS.has(String(base.effort || ""))) base.effort = "default";
-    return base;
-  }
-  if (modelObj.supportsEffort === false) {
-    return { ...(modelObj.defaults || {}), ...base, effort: "default" };
-  }
-  const curEff = String(base.effort || "");
-  const fallbackEff = VALID_EFFORTS.has(String(modelObj.defaults?.effort || "")) ? String(modelObj.defaults.effort) : "high";
-  return { ...(modelObj.defaults || {}), ...base, effort: VALID_EFFORTS.has(curEff) ? curEff : fallbackEff };
+  const {value} = effortForModel(modelObj, base.effort);
+  return { ...modelObj?.defaults, ...base, effort: value };
 }
 
 export class ChatState {
@@ -210,13 +224,14 @@ export class ChatState {
     await this.act("正在选择模型…", async () => {
       const result = await this.request("choose", {...this.scope, version: this.catalog.version, model});
       if (result?.model !== model) throw Error("服务端未确认所选模型，请重试。");
-      const modelObj = this.catalog.items.find(m => m.id === model);
+      const modelObj = catalogModel(this.catalog, model);
       let merged = {...this.session, ...result};
       if (merged.options && modelObj) {
         const safeOpts = reconcileEffortForModel(modelObj, merged.options);
         if (safeOpts.effort !== merged.options.effort) {
           const saved = await this.request("options", {...this.scope, version: this.catalog.version, model, options: safeOpts});
-          merged = {...merged, ...(saved || {}), options: saved?.options || safeOpts};
+          if (saved?.options?.effort !== safeOpts.effort) throw Error("未确认新的推理强度，请刷新会话。");
+          merged = {...merged,...saved};
         }
       }
       if (merged.model !== model) throw Error("保存选项时模型已变更，请重新选择。");
@@ -395,7 +410,7 @@ export class ChatState {
         if(["concise","rigorous","reviewer","feynman"].includes(st))activeStyle=st;
       }
     }catch{}
-    const activeModelObj=this.catalog.items.find(m=>m.id===this.session.model);
+    const activeModelObj=catalogModel(this.catalog,this.session.model);
     const safeBaseOpts=options?reconcileEffortForModel(activeModelObj,options):options;
     const sendOpts=safeBaseOpts?(activeStyle?{...safeBaseOpts,responseStyle:activeStyle}:safeBaseOpts):safeBaseOpts;
     const rawReviewer=resolveGoalReviewer(this.reviewerMode);

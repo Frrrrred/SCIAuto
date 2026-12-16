@@ -11,7 +11,7 @@ import * as eventStreamMod from "./sciauto-event-stream.js";
 import { useProjectDownloads } from "./components/project-downloads.js";
 import { bootstrapWindowAuth, rpcRequest, createScopedRpcClient } from "./api/rpc-client.js";
 import { createWorkbenchLoader, loadInitialSelection, projectActions } from "./api/workbench-loader.js";
-import { agentControls, chooseComposerModel, createConversation, changePermissionPreset, dispatchWorkbenchPrompt, openRewind, requiresModelCatalog, readOnlyPrompt, sendModel, stageDraftFiles, supportsModelEffort, saveSessionOptions, stopPhase, stopTurn } from "./api/turn-submit.js";
+import { agentControls, chooseComposerModel, createConversation, changePermissionPreset, dispatchWorkbenchPrompt, openRewind, requiresModelCatalog, readOnlyPrompt, sendModel, stageDraftFiles, changeComposerEffort, composerEffort, stopPhase, stopTurn } from "./api/turn-submit.js";
 import { subscribeSession } from "./api/sse-sync.js";
 import { revealPendingDraft } from "./api/turn-submit.js";
 import { useConversationScroll } from "./components/live-turn.js";
@@ -158,7 +158,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
   const { inboxCount } = state;
   const {
     theme, themeVer, routeState, projects, activeProject, session, railSnap, attentionQueue, catalog, watermarks,
-    sealedPaths, rightTab, rightWidthPx, leftCollapsed, rightCollapsed, chatFilter, chatSearch, permPreset, homeModel, effortLevel, agentMode,
+    sealedPaths, rightTab, rightWidthPx, leftCollapsed, rightCollapsed, chatFilter, chatSearch, permPreset, homeModel, agentMode,
     sideChatOpen, sideChatSeed, sideChatContextFile, procModalOpen, procSummary, cmdPaletteOpen,
     manuscriptVerified, termOpen, termHeight, tourOpen, tourStep, tourSpotlight,
   } = state;
@@ -166,6 +166,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
 
   const loader = React.useMemo(() => createWorkbenchLoader(rpcClient, store, draftStore), [rpcClient, store, draftStore]);
   const curPid = activeProject?.id || "", curCid = session?.id || "";
+  const effortLevel = composerEffort(state);
   const downloads=useProjectDownloads(curPid,req,null,store,activeProject?.role);
   const hideDownloads=["/manuscript","/images"].includes(routeState.surface)
     || (routeState.surface==="/hosts" && routeState.subSection!=="ssh");
@@ -301,11 +302,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
       return selected;
     },
   };
-  const handleChangeEffort = nextEffort => {
-    const model = session?.model || homeModel || catalog?.recommended;
-    const effort = supportsModelEffort(catalog,model) ? nextEffort : "default";
-    return saveSessionOptions(settings,{effort},{effortLevel:effort});
-  };
+  const handleChangeEffort = nextEffort => changeComposerEffort(settings,homeModel,nextEffort);
   const jumpWithPrompt = (txt) => { jumpSurface("/"); setDraft((d) => (d ? `${d}\n${txt}` : txt)); };
 
   const WIDE_TABS = ["artifact", "latex", "figure", "notebook", "terminal"], isWideSplit = WIDE_TABS.includes(rightTab), effectiveRightWidthPx = isWideSplit ? Math.max(rightWidthPx, 680) : rightWidthPx;
@@ -420,7 +417,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
         switchingModel: Boolean(state.switchingModel),
         draft, stagedFiles, contextBreakdown, permPreset,
         mentionOwner: view, mentionClient: !initialSnapshot && view?.verified && ownsSelection() ? rpcClient : null,
-        effortLevel: session?.options?.effort || effortLevel,
+        effortLevel,
         agentMode: session?.options?.mode === "plan" ? "plan" : agentMode,
         reviewDisabled: session?.reviewerPolicy?.mode === "off",
         ...agents,

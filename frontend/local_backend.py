@@ -844,13 +844,12 @@ class Library(DesktopApi):
         return recommend_reviewer_model(Catalogue(self.endpoint, (), items), path)
 
     def _routing_catalogue(self, path, *, draft=True):
-        turns = _ensure_turns()
-        from workbench.models import routing_recommendations, supports_effort
+        from workbench.models import effort_capabilities, routing_recommendations
 
         lm = _mod("local_models")
         catalog = self.manager.catalogue(self.endpoint)
         items = lm.items(catalog)
-        caps = {row["id"]: {"defaults": turns.defaults(row["id"]), "supportsEffort": supports_effort(row["id"])} for row in items}
+        caps = {model.id: effort_capabilities(model.id, model) for model in catalog.items}
         if draft:
             items = [row | caps[row["id"]] for row in items]
         choices = routing_recommendations(catalog, workspace_path=path)

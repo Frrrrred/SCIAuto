@@ -46,6 +46,16 @@ async function restored(t, request, settings={}) {
   return {chat,draw,box,choice:id=>find("data-value",id)};
 }
 
+test("restored menu honors the active route's declared effort levels",async t=>{
+  const ui=await restored(t,async()=>({}));
+  ui.chat.catalog.capabilities={a:{supportsEffort:true,effortLevels:["low"],effortReason:"仅有低档"}};
+  await ui.draw();
+  assert.ok(ui.choice("low"));
+  assert.equal(ui.choice("high"),undefined);
+  assert.equal(ui.choice("max"),undefined);
+  assert.match(ui.box.textContent,/仅有低档/);
+});
+
 test("a failed mode change preserves the current execution flags and exposes the backend error",async t=>{
   const ui=await restored(t,async op=>{if(op==="options")throw Error("connection lost");return {};});
   assert.equal(ui.choice("cluster"),undefined);
