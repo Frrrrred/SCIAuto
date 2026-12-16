@@ -8,6 +8,7 @@ import { GitForkSvg, SparklesSvg, RefreshSvg, EditPenSvg, RelayWindowSvg, Downlo
 import { triggerBlobDownload } from "../api/rpc-client.js";
 import { ProjectFilesInspector } from "../components/files-workstation.js";
 import { MemberMetrics, TeamFeedback } from "../components/team-performance.js";
+import { ModelComparison } from "../components/model-visual.js";
 import { renderMarkdownBlocks } from "../components/streaming-markdown.js";
 import { CollapsibleThinkingCard } from "../../ui/prose-craft.js";
 import { humanizeToolName, LiveExecutionHud } from "../../ui/live-execution-hud.js";
@@ -886,6 +887,7 @@ export function ConversationWorkspace({
         h(InlineWorkflowsPanel, { downloads, project: activeProject, session, request, writable }),
       ),
 
+    h(ModelComparison,{key:JSON.stringify([activeProject?.id,session?.id]),goals}),
     goals.map((goal) =>
       h(
         ErrorBoundary,

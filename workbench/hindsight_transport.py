@@ -6,6 +6,7 @@ import os
 import re
 
 from sciauto.contracts import DomainError
+from sciauto.json_codec import strict_loads
 
 
 class Upstream(DomainError):
@@ -56,7 +57,7 @@ def _read(response, missing_ok, ready, *, history=False):
 
 def _decode(raw, expected):
     try:
-        data = json.loads(raw)
+        data = strict_loads(raw)
     except (ValueError, RecursionError):
         data = None
     if not isinstance(data, expected):
@@ -198,14 +199,16 @@ def _retained(data, bank):
     return {"retained": True}
 
 
-def _exchange(op, path, payload, send_scope):
+def _exchange(op, path, payload, send_scope, *, bound_port=None):
     body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
-    with _connection(port(), op) as conn:
+    with _connection(bound_port or port(), op) as conn:
         with send_scope():
             conn.request("POST" if body else "GET", path, body, _headers())
         conn.sock.settimeout({"retain":60, "recall":15, "auto":3, "reflect":90,
                               "mm_create":15, "mm_refresh":15}.get(op, 5))
         with conn.getresponse() as response:
+            if op == "graph" and response.status in (404, 405, 501):
+                return None
             return _read(response, op in ("stats", "mm_get", "mm_operation"), op == "ready",
                          history=op == "mm_history")
 
@@ -216,6 +219,9 @@ def request(op, bank, data, *, send_scope=nullcontext):
     if op.startswith("mm_"):
         from . import mental_transport
         return mental_transport.dispatch(op, bank, data, send_scope)
+    if op == "graph":
+        from . import hindsight_graph
+        return hindsight_graph.read(bank, data, send_scope)
     payload = _payload(op, data)
     base = "/v1/default/banks/" + bank
     path = {"ready":"/health/ready", "stats":base+"/stats", "retain":base+"/memories",

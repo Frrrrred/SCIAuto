@@ -560,11 +560,12 @@ function useHindsight(pid, request) {
       }
     });
   }
-  return { panel, report, busy, error, call, change, close:()=>reset(null), invalidateReport:()=>setReport(null) };
+  return { panel, report, busy, error, call, change, reset, close:()=>reset(null), invalidateReport:()=>setReport(null) };
 }
 
-function HindsightPanel({ pid, rows, request, onInsertPrompt, onMutated }) {
-  const { panel, report, busy, error, call, change, close, invalidateReport } = useHindsight(pid, request);
+function HindsightPanel({ pid, title, rows, request, onInsertPrompt, onMutated, HindsightWorkspace }) {
+  const { panel, report, busy, error, call, change, reset, close, invalidateReport } = useHindsight(pid, request);
+  const [visual, setVisual] = React.useState(false);
   const [write, markWrite] = React.useState(0);
   function button(action, label, onClick, disabled = false, expanded) {
     return h("button", { type: "button", "data-hindsight": action, disabled: busy || disabled,
@@ -574,7 +575,10 @@ function HindsightPanel({ pid, rows, request, onInsertPrompt, onMutated }) {
     h("div", { className: "flex flex-wrap items-center justify-between gap-1" },
       button("open", panel ? "收起 Hindsight" : "Hindsight · 管理与监控",
         () => panel ? close() : change("status")),
+      HindsightWorkspace && button("visualize", "记忆图谱", () => setVisual(true), false, visual),
       busy && h("span", { role: "status" }, "处理中…")),
+    visual && HindsightWorkspace && h(HindsightWorkspace, { pid, title, request,
+      onStatus: state => { if (panel || state?.enabled) reset(state); }, onClose: () => setVisual(false) }),
     error && h("p", { role: "alert" }, error),
     panel && h("div", { className: "space-y-2" },
       h(HindsightStatus, { panel, report }),
@@ -594,7 +598,7 @@ function HindsightPanel({ pid, rows, request, onInsertPrompt, onMutated }) {
       h(KnowledgeWorkbench,{ online:panel.enabled && panel.connected===true, bank:panel.bank, write, busy, call, button, onInsertPrompt, onMutated })));
 }
 
-export function LiveMemoryCard({ memory, evolution, project, session, request, writable, onMutated, onInsertPrompt }) {
+export function LiveMemoryCard({ memory, evolution, project, session, request, writable, onMutated, onInsertPrompt, HindsightWorkspace }) {
   const [filterCat, setFilterCat] = React.useState("all");
   const [searchText, setSearchText] = React.useState("");
   const [editingProposal, setEditingProposal] = React.useState(null);
@@ -690,7 +694,7 @@ export function LiveMemoryCard({ memory, evolution, project, session, request, w
     }, `偏好自动采用 · ${autoPref ? "开" : "关"}`),
     error && h("p", { role: "alert", className: "mt-2 text-xs" }, error),
     canWriteMem && project?.id && memory?.canManageHindsight &&
-      h(HindsightPanel, { key: JSON.stringify([project.id,session?.id]), pid: project.id, rows: dirEntries, request, onInsertPrompt, onMutated }),
+      h(HindsightPanel, { key: JSON.stringify([project.id,session?.id]), pid: project.id, title: project.name || project.title, HindsightWorkspace, rows: dirEntries, request, onInsertPrompt, onMutated }),
     stale.length > 0 && h("div", { className: "mt-2 space-y-1.5" },
       stale.map((item) => h("div", { key: item.id, role: "alert", className: "space-y-1 text-xs" },
         h("strong", { className: "block font-medium" }, `来源变动待复核 · ${item.title}`),

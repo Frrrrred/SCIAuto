@@ -5,7 +5,8 @@ import { SwimlaneSvg } from "./sciauto-icons.js";
 
 const React = react(), h = React.createElement;
 const labels = {queued:"等待中", running:"运行中", completed:"已完成", interrupted:"已中断",
-  stopped:"已停止", failed:"运行失败"};
+  stopped:"已停止", failed:"运行失败", unknown:"状态未记录"};
+const laneState = lane => Object.hasOwn(labels,lane.status) ? lane.status : "unknown";
 const active = lane => lane.status === "running" || lane.status === "queued";
 const streams = new WeakMap();
 const packet = (project,args) => ({project,op:"r12-subagent-control",args});
@@ -133,7 +134,12 @@ function Consensus({matrix}) {
     h("details",{key:key+i,className:"rounded-lg bg-background/50 px-2 py-1 text-[11px] text-muted-foreground"},
       h("summary",null,title+" · "+(item.roles || [item.role]).join("、")+" · "+item.statement),
       (item.sources || [item]).map((source,j) => h(Source,{key:j,source})))));
-  return rows.length ? h("div",null,h("h4",{className:"pt-1 text-[11px] font-semibold text-muted-foreground"},"共识与分歧矩阵"),rows) : null;
+  if (!rows.length) return null;
+  return h("div",null,h("h4",{className:"pt-1 text-[11px] font-semibold text-muted-foreground"},"共识与分歧矩阵"),
+    h("div",{className:"team-opinions",role:"group","aria-label":"意见分类统计"},
+      groups.filter(([key])=>matrix[key]?.length).map(([key,title])=>
+        h("span",{key,"data-team-opinion":key},title+" ",h("strong",null,matrix[key].length)))),
+    rows);
 }
 
 async function control({request,project,chat,jobId},target,action,instruction) {
@@ -187,29 +193,90 @@ function ReviewRound({round}) {
     h("p",{className:"mt-1 text-[11px] text-muted-foreground"},round.text || "本轮未返回结论"));
 }
 
+function teamStage(counts) {
+  if (counts.running > 1) return ["concurrent","并发执行"];
+  if (counts.running) return ["running","执行中"];
+  if (counts.queued) return ["waiting","等待执行"];
+  return counts.unknown ? ["unknown","状态待核实"] : ["finished","执行结束"];
+}
+
+function TeamFlow({lanes}) {
+  if (!lanes.length) return null;
+  const counts = Object.fromEntries(Object.keys(labels).map(state=>[state,0]));
+  for (const lane of lanes) counts[laneState(lane)]++;
+  const [stage,title] = teamStage(counts);
+  const states = Object.keys(counts).filter(state=>counts[state]);
+  const caption = state => labels[state]+" "+counts[state]+" 路";
+  // This is a distribution of observed states, never a time or token estimate.
+  return h("div",{className:"team-flow","data-team-stage":stage,role:"group","aria-label":"子任务分流与执行状态"},
+    h("div",{className:"team-phases","aria-live":"polite","aria-atomic":"true"},
+      h("span",null,"分派 "+lanes.length+" 路"),h("strong",null,title),
+      h("span",null,"完成 "+counts.completed+" / "+lanes.length)),
+    h("div",{className:"team-strip",role:"img","aria-label":states.map(caption).join("，")},
+      states.map(state=>h("span",{key:state,title:caption(state),"data-team-segment":state,
+        "data-team-state":state,style:{flexGrow:counts[state]}}))),
+    h("div",{className:"team-legend"},states.filter(state=>!["running","completed"].includes(state)).map(state=>
+      h("span",{key:state,"data-team-state":state},caption(state)))));
+}
+
+const recordedRows = value => Array.isArray(value) ? value.filter(row=>row && typeof row==="object") : [];
+
+function recordedWork(lane) {
+  const facts=[];
+  if (Number.isInteger(lane.roundsUsed) && lane.roundsUsed>0) {
+    facts.push("第 "+lane.roundsUsed+" 轮");
+    if (Number.isInteger(lane.maxRounds) && lane.maxRounds>=lane.roundsUsed) facts.push("上限 "+lane.maxRounds);
+  }
+  const tools = recordedRows(lane.toolTrace), checks = recordedRows(lane.requirementChecks);
+  if (tools.length) {
+    facts.push("工具 "+tools.length+" 次");
+    const rejected=tools.filter(tool=>tool.rejected===true).length;
+    if (rejected) facts.push("拒绝 "+rejected+" 次");
+  }
+  if (checks.length) {
+    const verified=checks.filter(check=>check.verified===true).length;
+    facts.push("已核验 "+verified+" / "+checks.length+" 项");
+  }
+  return facts;
+}
+
+function LaneFacts({lane}) {
+  const model = lane.modelLabel || lane.model || "模型未记录";
+  const facts = recordedWork(lane);
+  if (Number.isFinite(lane.durationMs) && lane.durationMs>=0) facts.push(Math.round(lane.durationMs)+" ms");
+  return h("div",{className:"team-facts"},
+    h("span",{className:"team-model",title:lane.model || model},model),
+    facts.length ? h("span",null,facts.join(" · ")) : null);
+}
+
 function LaneProgress({lane,rail}) {
   const text = lane.summary || lane.liveText;
+  const partial = ["failed","interrupted","stopped"].includes(lane.status);
   return h("div",null,
     lane.eventLogError && h("p",{role:"alert",className:"text-destructive"},"进度记录写入失败 · "+lane.eventLogError),
     lane.steerNotice && h("p",{role:"status",className:"text-sky-500"},lane.steerNotice),
     lane.stallDetected && h("p",{role:"status",className:"text-xs text-amber-600"},lane.stallReason),
-    lane.reviewRounds?.map(round=>h(ReviewRound,{key:round.stage,round})),
-    text && h("p",{className:rail?"line-clamp-2 text-[11px] text-muted-foreground":"text-muted-foreground leading-relaxed"},text));
+    recordedRows(lane.reviewRounds).map(round=>h(ReviewRound,{key:round.stage,round})),
+    text && h("p",{className:rail?"line-clamp-2 text-[11px] text-muted-foreground":"text-muted-foreground leading-relaxed"},
+      partial && "未完成的输出 · ",text));
 }
 
-function Lane({lane,options,hidden}) {
+function Lane({lane,options,hidden,number}) {
   const {rail,openTranscript} = options;
   const role = lane.role || lane.childId, admission = lane.admissionLabel || lane.admissionReason;
-  return h("div",{[rail?"data-rail-lane":"data-lane"]:lane.childId,hidden,className:"space-y-1 rounded-xl border border-border/60 bg-background/70 p-2 text-xs"},
-    h("div",{className:"flex items-center justify-between gap-1.5"},
-      h("strong",{className:"truncate font-medium text-foreground"},role),
-      h("div",{className:"flex shrink-0 items-center gap-1"},
-        admission && h("span",{className:"sciauto-chip text-emerald-600"},admission),
-        h("span",{className:"sciauto-chip font-mono"},labels[lane.status] || lane.status),
+  const state = laneState(lane);
+  return h("div",{[rail?"data-rail-lane":"data-lane"]:lane.childId,"data-team-state":state,hidden,className:"team-route"},
+    h("span",{className:"team-route-number","aria-hidden":"true"},String(number).padStart(2,"0")),
+    h("div",{className:"team-route-card space-y-1 rounded-xl border border-border/60 bg-background/70 p-2 text-xs"},
+      h("div",{className:"team-route-heading"},
+        h("strong",{className:"font-medium text-foreground",title:role},role),
+        h("span",{className:"team-state"},labels[state]),
         openTranscript && h("button",{type:"button","aria-label":"查看泳道轨迹 "+role,onClick:()=>openTranscript(lane.childId),
-          className:"rounded-full border px-2 py-0.5 text-[10px] text-foreground hover:bg-muted"},"轨迹"))),
-    h(LaneProgress,{lane,rail}),
-    options.canControl && active(lane) && h(Controls,{lane,options}));
+          className:"rounded-full border px-2 py-0.5 text-[10px] text-foreground hover:bg-muted"},"轨迹")),
+      h(LaneFacts,{lane}),
+      admission && h("div",{className:"team-reason"},admission),
+      h(LaneProgress,{lane,rail}),
+      options.canControl && active(lane) && h(Controls,{lane,options})));
 }
 
 function LaneHeader({rail,lanes,profiles}) {
@@ -225,7 +292,8 @@ function LaneList({lanes,options}) {
   // Delay the overflow rows until first expansion, then keep their drafts mounted.
   const [showAllLanes,expand] = React.useState(null);
   return h(React.Fragment,null,
-    (showAllLanes===null ? lanes.slice(0,8) : lanes).map((lane,i)=>h(Lane,{key:lane.childId,lane,options,hidden:i>=8&&!showAllLanes})),
+    h("div",{className:"team-routes"},
+      (showAllLanes===null ? lanes.slice(0,8) : lanes).map((lane,i)=>h(Lane,{key:lane.childId,number:i+1,lane,options,hidden:i>=8&&!showAllLanes}))),
     lanes.length>8 && h("button",{type:"button","aria-expanded":!!showAllLanes,onClick:()=>expand(v=>!v),
       className:"w-full rounded-lg border border-border/50 py-1 text-center text-[11px] text-muted-foreground hover:bg-muted"},
       showAllLanes?"收起子任务":"展开全部 "+lanes.length+" 项任务"));
@@ -240,6 +308,7 @@ function Activity({options,data}) {
     className:rail?"mt-2.5 space-y-1.5":"space-y-2.5 rounded-2xl border border-border/60 bg-card/50 p-3 text-xs"},
     history ? h("summary",null,"已结束的子任务 · "+lanes.length+" 项") : null,
     h(LaneHeader,{rail,lanes,profiles:data.profiles || []}),
+    h(TeamFlow,{lanes}),
     h(LaneList,{lanes,options}),
     h(Consensus,{matrix:data.matrix}));
 }

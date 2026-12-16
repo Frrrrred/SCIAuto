@@ -191,8 +191,10 @@ def _request(lib, project, lease, session, op, payload=None, *, ticket=None, bef
     try:
         result = _exchange(lib, session, op, bank, data, send_scope)
     except DomainError as exc:
-        session.connected = False
-        session.notice = exc.message
+        # A failed optional visualization does not establish loss of API connectivity.
+        if op != "graph":
+            session.connected = False
+            session.notice = exc.message
         raise
     with get_workspace_guard_lock(project.path):
         _current(lib, project, lease, bank, session)
@@ -231,7 +233,7 @@ _SETTINGS = ("enable", "disable", "status", "auto_on", "auto_off", "share_on", "
 _FIELDS = {
     **local_reflection.FIELDS,
     **local_mental.FIELDS,
-    **{name:set() for name in _SETTINGS}, "monitor":set(),
+    **{name:set() for name in _SETTINGS}, "monitor":set(), "graph":set(),
     "preview":{"filename", "version"}, "retain":{"approval", "confirmed"}, "recall":{"query"},
 }
 
@@ -278,6 +280,9 @@ def _execute(lib, project, lease, session, action, args):
     def request(op, payload=None):
         return _request(lib, project, lease, session, op, payload)
 
+    if action == "graph":
+        from workbench import hindsight_graph
+        return hindsight_graph.checked(request("graph"), bank, session.port)
     if action in ("enable","monitor"):
         try:
             request("ready")

@@ -6,7 +6,7 @@ import { TargetSvg, CitationSealSvg, PeerReviewSvg, ChartSvg, RelayWindowSvg, Co
   SparklesSvg, BrainMemorySvg, EditPenSvg, FlaskMveSvg, ShieldCheckSvg, TerminalSvg, SwimlaneSvg,
   CommentPinSvg, GitBranchSvg, RefreshSvg } from "./sciauto-icons.js";
 import { AccessibleTabs, WorkspaceHeader } from "../components/tabs.js";
-import { RadialContextMeter, DonutScoreRing, TokenCacheSparkline } from "../components/visual-graphics.js";
+import { RadialContextMeter, UsageOverview, TokenCacheSparkline } from "../components/visual-graphics.js";
 import {
   ThreeLayerInstructionsPanel,
   ConnectorsAndRemoteComputePanel,
@@ -532,35 +532,15 @@ export function CapabilitiesAndSettingsWorkspace({
           ),
           ctxTimeline &&
             (() => {
-              const roundRows =
-                Array.isArray(ctxTimeline.chatTimeline) && ctxTimeline.chatTimeline.length
-                  ? ctxTimeline.chatTimeline
-                  : Array.isArray(ctxTimeline.timeline)
-                    ? ctxTimeline.timeline
-                    : [];
+              const current = cid ? ctxTimeline.chatTimeline : ctxTimeline.timeline;
+              const roundRows = Array.isArray(current) ? current : [];
               const evList = Array.isArray(ctxTimeline.events) ? ctxTimeline.events : [];
               const fam = ctxTimeline.family || null;
+              const show = n=>Number.isSafeInteger(n) && n>=0 ? String(n) : "—";
               return h(
                 "section",
                 { "data-context-timeline": "true", className: "sciauto-rail-card space-y-2" },
-                h(
-                  "div",
-                  { className: "flex flex-wrap items-center justify-between gap-2" },
-                  h(DonutScoreRing, {
-                    score: Math.round(Number(ctxTimeline.cacheHitPct || 0)),
-                    label: "缓存命中率",
-                    meta: "",
-                    tone: "emerald",
-                    size: 48,
-                  }),
-                  h(
-                    "span",
-                    { "data-family-tokens": "true", className: "sciauto-chip font-mono tabular-nums" },
-                    fam
-                      ? `会话 ${Number(fam.familyTotalTokens || 0).toLocaleString()} tok · 子任务 ${Array.isArray(fam.children) ? fam.children.length : 0}`
-                      : `总计 ${Number(ctxTimeline.fleetTotalTokens || 0).toLocaleString()} tok`,
-                  ),
-                ),
+                h(UsageOverview, { rows: roundRows, family: fam, session: cid }),
                 roundRows.length > 0 && h(TokenCacheSparkline, { rounds: roundRows }),
                 roundRows.length > 0 &&
                   h(
@@ -576,7 +556,7 @@ export function CapabilitiesAndSettingsWorkspace({
                         h(
                           "span",
                           { className: "tabular-nums text-muted-foreground" },
-                          `in ${Number(r.inputTokens || 0)} · cache ${Number(r.cacheReadTokens || 0)} · out ${Number(r.outputTokens || 0)}${r.usageEstimated ? " (est)" : ""}`,
+                          `in ${show(r.inputTokens)} · cache ${show(r.cacheReadTokens)} · out ${show(r.outputTokens)}${r.usageEstimated ? "（估算）" : ""}`,
                         ),
                       ),
                     ),

@@ -100,8 +100,13 @@ def infer(library, run, body, receipt, *, child=None):
         from workbench import request_scope
         lane=parallel_subagents.current_lane.get()
         with request_scope.scope(run.project,run.lease,run.chat,run.identity,model,child=lane[1] if lane else ""):
-            return wire.streaming(owner,body,model,lambda send:dispatch(run,send,child),receipt,
-                                  parallel_subagents.publish_delta,check)
+            answer = wire.streaming(owner,body,model,lambda send:dispatch(run,send,child),receipt,
+                                    parallel_subagents.publish_delta,check)
+    # Parallel workers already record their own receipt under their child chat.
+    if not child and lane is None:
+        from workbench import telemetry
+        telemetry.record_turn_telemetry(run.chat, run.identity, model=model.id, phase="goal", usage=receipt.usage)
+    return answer
 
 
 def finish(run, state, decision):

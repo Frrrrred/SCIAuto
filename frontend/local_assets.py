@@ -219,7 +219,10 @@ def _brand_icon_assets() -> dict[str, bytes]:
     return files
 
 
-_OPEN_STYLES = ("styles/tokens.css", "styles/open-shell.css")
+_OPEN_STYLES = (
+    "styles/tokens.css", "styles/open-shell.css", "styles/hindsight.css",
+    "styles/team-visual.css", "styles/model-visual.css",
+)
 _OPEN_SUBMODULE_DIRS = ("api", "store", "router", "components", "gates", "workspaces")
 _RELATIVE_JS = re.compile(r"""(\b(?:from\s+|import\s*(?:\(\s*)?))(["'])(\.{1,2}/[\w./-]+\.m?js)\2""")
 

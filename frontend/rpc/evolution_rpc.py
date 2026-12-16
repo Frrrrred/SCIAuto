@@ -218,10 +218,18 @@ def _handle_integrity_audit(lib, key, args: dict) -> dict:
         raise DomainError("unknown_integrity_mode", f"未知的诚信核验模式: {mode}", http_status=400)
 
 
-def _handle_context_timeline(_lib, _key, args: dict) -> dict:
+def _handle_context_timeline(lib, key, args: dict) -> dict:
     from workbench import telemetry
 
-    return telemetry.context_efficiency_snapshot(str(args.get("chat") or "").strip())
+    chat = str(args.get("chat") or "").strip()
+    if not chat:
+        return telemetry.context_efficiency_snapshot()
+    with lib.selected(lib._home_target_key(key)) as (project, lease, jobs):
+        with project.transaction() as db:
+            project.authorize(db, lease)
+            jobs._chat(db, lease, chat)
+            data = telemetry.context_efficiency_snapshot(chat)
+    return {name: data[name] for name in ("ok", "chatTimeline", "events", "family", "activeChat")}
 
 
 def _handle_hypothesis_tree(lib, key, args: dict) -> dict:

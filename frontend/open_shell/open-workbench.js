@@ -3,6 +3,7 @@ import { n as react, createRoot, renderToHtml } from "./sciauto-jsx-runtime.js";
 import { ErrorBoundary } from "./components/error-boundary.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { LiveMemoryCard } from "./sciauto-context-rail-ext.js";
+import { HindsightWorkspace } from "./workspaces/hindsight-workspace.js";
 import { SideChatDrawer } from "./sciauto-side-chat.js";
 import { ProcessMonitorModal } from "./sciauto-process-monitor.js";
 import { TerminalDrawer } from "./sciauto-terminal-drawer.js";
@@ -482,7 +483,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
       }),
       rightTab === "memory" && h(ErrorBoundary, { fallbackTitle: "研究记忆与假设面板加载异常" },
         h(HypothesisThoughtTreeCard, { project: activeProject, request: req }),
-        h(LiveMemoryCard, { memory: railSnap?.memory || {}, evolution: railSnap?.evolution || {}, project: activeProject, session, request: req, writable, onInsertPrompt: jumpWithPrompt, onMutated: () => loadRail(curPid, curCid) }),
+        h(LiveMemoryCard, { HindsightWorkspace, memory: railSnap?.memory || {}, evolution: railSnap?.evolution || {}, project: activeProject, session, request: req, writable, onInsertPrompt: jumpWithPrompt, onMutated: () => loadRail(curPid, curCid) }),
       ),
     ),
     h(SideChatDrawer, { open: sideChatOpen, initialQuestion: sideChatSeed, contextFile: sideChatContextFile, project: activeProject, session, request: req, onClose: () => store.patch({ sideChatOpen: false }), onClearContextFile: () => store.patch({ sideChatContextFile: "" }), onInsertToMain: (txt) => setDraft((d) => (d ? `${d}\n${txt}` : txt)) }),

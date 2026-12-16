@@ -1,0 +1,82 @@
+.sciauto-model-comparison {
+  container: model-comparison / inline-size;
+  color: var(--foreground);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.sciauto-model-comparison > summary {
+  padding: .65rem .85rem;
+  color: var(--muted-foreground);
+}
+.sciauto-model-comparison > summary strong { color: var(--foreground); margin-inline-start: .25rem; }
+.sciauto-model-comparison > summary span { display: inline-block; margin-inline-start: 1rem; }
+.sciauto-model-comparison table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.sciauto-model-comparison :is(th,td) {
+  padding: .62rem .8rem;
+  border-top: 1px solid var(--hairline);
+  text-align: left;
+  vertical-align: top;
+}
+.sciauto-model-comparison thead th {
+  font-size: .7rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  background: var(--muted);
+  padding-block: .35rem;
+}
+.sciauto-model-comparison thead th:nth-child(2) { width: 21%; }
+.sciauto-model-comparison thead th:nth-child(3) { width: 34%; }
+.sciauto-model-comparison thead th:last-child { width: 19%; }
+.sciauto-model-comparison :is(b,tbody th) { font-weight: 600; }
+.sciauto-model-comparison :is(small,td,p) { color: var(--muted-foreground); font-size: .7rem; font-weight: 400; }
+.sciauto-model-comparison td b { color: var(--foreground); font-size: .75rem; }
+.sciauto-model-comparison small { display: block; margin-top: .15rem; }
+.sciauto-model-comparison p { margin: 0; padding: .6rem .8rem; border-top: 1px solid var(--hairline); }
+.sciauto-model-comparison .mv-bar {
+  display: flex;
+  height: .35rem;
+  margin: .35rem 0;
+  overflow: hidden;
+  border-radius: 1rem;
+  background: var(--muted);
+}
+.sciauto-model-comparison .mv-bar span { background: var(--accent-emerald); }
+.sciauto-model-comparison :is(.mv-in,.mv-out) { display: inline-block; margin-right: .65rem; }
+.sciauto-model-comparison :is(.mv-in,.mv-out)::before {
+  content: "";
+  display: inline-block;
+  width: .45rem;
+  height: .45rem;
+  border-radius: 2px;
+  margin-right: .25rem;
+}
+.sciauto-model-comparison .mv-in::before,
+.sciauto-model-comparison [data-model-bar="tokens"] span:first-child { background: var(--accent-sky); }
+.sciauto-model-comparison .mv-out::before,
+.sciauto-model-comparison [data-model-bar="tokens"] span:last-child { background: var(--muted-foreground); }
+
+@container model-comparison (max-width: 34rem) {
+  .sciauto-model-comparison > summary span { margin-inline-start: .5rem; }
+  .sciauto-model-comparison thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .sciauto-model-comparison :is(table,tbody) { display: block; }
+  .sciauto-model-comparison tbody tr {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    padding: .6rem .8rem;
+    gap: .5rem 1rem;
+    border-top: 1px solid var(--border);
+  }
+  .sciauto-model-comparison tbody :is(th,td) { border: 0; padding: 0; }
+  .sciauto-model-comparison tbody th small { display: inline; margin-left: .5rem; }
+  .sciauto-model-comparison tbody :is(th,td:nth-child(3)) { grid-column: 1 / -1; }
+  .sciauto-model-comparison td:last-child { grid-area: 2 / 2; }
+  .sciauto-model-comparison td:nth-child(2)::before { content: "成功返回率 "; }
+  .sciauto-model-comparison td:last-child::before { content: "成本估算 "; }
+}
+@container model-comparison (max-width: 20rem) {
+  .sciauto-model-comparison tbody tr { display: flex; flex-direction: column; }
+}

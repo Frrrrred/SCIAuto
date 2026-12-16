@@ -106,6 +106,14 @@ History shows up to ten prior versions. After a lost receipt, check the Hindsigh
 
 Project owners can enable a running [local Hindsight service](https://github.com/hindsightai/hindsight) under Research memory → Hindsight. This integration is off by default and uses loopback only. The default port is 8888. Set `SCIAUTO_HINDSIGHT_PORT` and optionally `SCIAUTO_HINDSIGHT_API_KEY` before launching SCIAuto. Installation and startup remain under your control.
 
+Open **Memory → Research memory → Memory graph** to load the project's bank statistics and entity co-occurrences on demand. Search and select entities, zoom or pan. The graph shows up to 80 entities and 320 links, with shortened labels. Older records may still be present. Co-occurrence alone cannot establish causation. With the default API port and a detected local Hindsight control plane, you can open the native console at `127.0.0.1:9999` in your browser. It uses its own permissions and can switch banks. SCIAuto passes no API key to the browser.
+
+**Collaboration and usage views**
+
+- Agents and the conversation panel show each branch's status, model, rounds, tools and verification records. The status bar counts branches and does not predict remaining time.
+- With two or more team execution records, expand **Model performance** in the conversation. The table compares the latest record for each role by model. The success rate counts confirmed returns and failures only. It cannot measure scientific quality. Token totals require reported input and output. Cost subtotals include only known amounts.
+- **Settings → Context and diagnostics** shows recorded parent and child usage. The process retains up to 32 recent child references per chat, 48 rounds per chat and usage for 256 chats. Without a selected chat, the panel covers 24 recent gateway rounds. Cache share divides reported cache reads by inclusive input for rounds reporting both. The last 12 rounds are plotted with gaps for missing or estimated values. These diagnostics cannot replace billing records.
+
 Refresh to see readiness, documents, facts, pending operations and failures. Preview and confirm each approved note before indexing it. Re-indexing replaces that document in Hindsight. Recall lists only current, approved local versions. Select a result to add an `@memory` reference to the draft. Blinding and safe mode block requests. Check whether Hindsight calls external models. Disabling it or removing a local memory leaves the service copy intact.
 
 Docker Desktop installations use the paired host with management permission to reach the local service. Two separate opt-ins reset when SCIAuto restarts.

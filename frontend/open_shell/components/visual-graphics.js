@@ -155,32 +155,62 @@ export function DonutScoreRing({ score = 0, label = "", meta = "", tone = "emera
   );
 }
 
-export function TokenCacheSparkline({ rounds = [] }) {
-  const pts = Array.isArray(rounds) ? rounds.slice(-12) : [];
-  if (!pts.length) return null;
-  const W = 280, H = 44;
-  const maxTok = Math.max(1, ...pts.map((r) => Number(r.inputTokens || 0) + Number(r.outputTokens || 0)));
-  const xAt = (i) => (pts.length === 1 ? W / 2 : 8 + (i / (pts.length - 1)) * (W - 16));
-  const yTok = (v) => H - 6 - (Math.min(maxTok, Math.max(0, v)) / maxTok) * (H - 12);
-  const totalCoords = pts.map((r, i) => [xAt(i), yTok(Number(r.inputTokens || 0) + Number(r.outputTokens || 0))]);
-  const cacheCoords = pts.map((r, i) => [xAt(i), yTok(Number(r.cacheReadTokens || 0))]);
-  const lineD = (arr) => arr.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-  const areaD = (arr) => `${lineD(arr)} L${arr.at(-1)[0].toFixed(1)},${H - 4} L${arr[0][0].toFixed(1)},${H - 4} Z`;
+const validCount=value=>Number.isSafeInteger(value) && value>=0;
+const observed=r=>!r.usageEstimated && validCount(r.inputTokens);
+const hasCache=r=>observed(r) && validCount(r.cacheReadTokens) && r.cacheReadTokens<=r.inputTokens;
+const sum=(rows,key)=>rows.reduce((n,r)=>n+r[key],0);
 
-  return h(
-    "div",
-    { "data-token-sparkline": "true", className: "sciauto-sparkline-box", "aria-hidden": "true" },
-    h(
-      "svg",
-      { xmlns: "http://www.w3.org/2000/svg", viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", fill: "none", className: "size-full" },
-      pts.length > 1 && h("path", { d: areaD(totalCoords), fill: "var(--foreground)", fillOpacity: 0.08 }),
-      pts.length > 1 && h("path", { d: areaD(cacheCoords), fill: "var(--foreground)", fillOpacity: 0.16 }),
-      pts.length > 1 && h("path", { d: lineD(totalCoords), stroke: "var(--muted-foreground)", strokeWidth: 1.4, strokeLinecap: "round" }),
-      pts.length > 1 && h("path", { d: lineD(cacheCoords), stroke: "var(--foreground)", strokeWidth: 1.5, strokeLinecap: "round" }),
-      totalCoords.map(([cx, cy], idx) => h("circle", { key: `t-${idx}`, cx, cy, r: 1.8, fill: "var(--muted-foreground)" })),
-      cacheCoords.map(([cx, cy], idx) => h("circle", { key: `c-${idx}`, cx, cy, r: 1.8, fill: "var(--foreground)" })),
-    ),
-  );
+function FamilyUsage({family}) {
+  const {parentTokens,children=[],familyTotalTokens,estimatedTokens,incompleteUsageRounds}=family;
+  if(family.hasUsage===false) return null;
+  const childTokens=sum(children,"totalTokens");
+  if(!validCount(parentTokens)||!validCount(childTokens)||familyTotalTokens!==parentTokens+childTokens) return null;
+  return h("div",{"data-family-tokens":"true",className:"sciauto-family-usage"},
+    h("strong",null,"已记录合计 "+familyTotalTokens.toLocaleString()+" Token"),
+    estimatedTokens>0 && h("span",null," · 含估算 "+estimatedTokens.toLocaleString()),
+    incompleteUsageRounds>0 && h("span",null," · "+incompleteUsageRounds+" 轮不完整"),
+    familyTotalTokens>0 && h("div",{"aria-hidden":"true"},
+      h("span",{style:{width:100*parentTokens/familyTotalTokens+"%"}})),
+    h("p",null,"主会话 "+parentTokens.toLocaleString()+" · 子任务 "+childTokens.toLocaleString()+"（最近 "+children.length+" 路）"));
+}
+
+export function UsageOverview({rows,family,session}) {
+  const covered=rows.filter(hasCache);
+  const input=sum(covered,"inputTokens");
+  const score=input ? sum(covered,"cacheReadTokens")*100/input : null;
+  return h("div",{className:"flex flex-wrap items-center justify-between gap-2"},
+    h(DonutScoreRing,{label:session?"会话缓存占比":"进程缓存占比",score,size:48,
+      meta:"最近窗口 · 缓存实报 "+covered.length+" / "+rows.length+" 轮"}),
+    family && h(FamilyUsage,{family}),
+    !rows.length && h("span",{className:"text-xs text-muted-foreground"},session?"暂无本会话用量记录":"暂无进程用量记录"));
+}
+
+function series(values,xAt,yAt,name,color) {
+  let path="";
+  const dots=values.map((v,i)=>{
+    if(v===null) return null;
+    const cx=xAt(i),cy=yAt(v);
+    path+=(validCount(values[i-1])?"L":"M")+cx.toFixed(1)+","+cy.toFixed(1);
+    return h("circle",{key:i,cx,cy,r:2,fill:color,"data-token-point":name});
+  });
+  return h("g",null,path && h("path",{d:path,stroke:color,strokeWidth:1.5}),dots);
+}
+
+export function TokenCacheSparkline({ rounds = [] }) {
+  const pts=Array.isArray(rounds)?rounds.slice(-12):[];
+  if(!pts.length) return null;
+  const totals=pts.map(r=>observed(r)&&validCount(r.outputTokens)?r.inputTokens+r.outputTokens:null);
+  const cached=pts.map(r=>hasCache(r)?r.cacheReadTokens:null);
+  const peak=Math.max(1,...totals,...cached);
+  const x=i=>pts.length===1?140:8+i*264/(pts.length-1);
+  const y=n=>38-n*32/peak;
+  return h("div",{"data-token-sparkline":"true",className:"space-y-1"},
+    h("div",{className:"sciauto-sparkline-box","aria-hidden":"true"},
+      h("svg",{viewBox:"0 0 280 44",preserveAspectRatio:"none",fill:"none",className:"size-full"},
+        series(totals,x,y,"total","var(--foreground)"),series(cached,x,y,"cache","var(--accent-emerald)"))),
+    h("div",{className:"text-[11px]"},"最近 "+pts.length+" 轮 · 实报输入＋输出",
+      h("span",{style:{color:"var(--accent-emerald)"}},"  /  其中缓存读取"),
+      h("span",{className:"text-muted-foreground"}," · 缺报或估算处断开")));
 }
 
 export function EmptyStateGraphic({ kind = "files", title = "暂无记录", hint = "", action = null }) {
