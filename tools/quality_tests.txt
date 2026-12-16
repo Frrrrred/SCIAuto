@@ -117,6 +117,11 @@ frontend.tests.test_remote_batch
 frontend.tests.test_plugin_safety
 workbench.tests.test_search_aggregation
 workbench.tests.test_r_tool_routing
+workbench.tests.test_native_tool_registry
+workbench.tests.test_provider_budget
+workbench.tests.test_cc_traffic_attribution
+workbench.tests.test_route_effort
+frontend.tests.test_route_effort
 workbench.tests.test_retired_scheduler
 frontend.tests.test_compute_receipts
 frontend.tests.test_http_admission

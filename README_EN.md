@@ -183,6 +183,14 @@ If the service has no catalog, enter a model ID manually. Both Chat and Response
 
 Discovery reads the catalog without sending a test message. SCIAuto does not install CC Switch, change its settings, import provider keys or use login tokens. Failed aggregate requests are never retried on another provider. Existing GitHub r6 installers keep their original setup flow.
 
+**Local development build · reasoning effort.** In the composer, open session options. Available levels depend on the catalog declaration and the request format. Default lets the service decide. Some older models have no declaration and show an unverified compatibility notice. Switching to an incompatible route resets the selection to default. Refresh and choose again if the catalog changes before dispatch.
+
+**Direct budgets and usage.** In model settings, edit a direct provider to set USD prices per million input and output tokens. Rates apply to every model in that provider. Use separate providers for different rates. Built-in estimates are available for some families. CC Switch usage is grouped by application, provider and requested model. Missing amounts appear separately. CC Switch manages its own aggregate budgets.
+
+With a daily or monthly limit, the direct gateway reserves an estimate using serialized text size, output ceiling and rates. Concurrent agents share the ledger. Budget periods use UTC. Requests with unpriced attachments, missing rates or no output ceiling stop before dispatch. Explicit refusals release the hold. Timeouts and missing usage can retain a hold for the rest of the budget period. Check the provider's billing records before retrying. The local estimate can differ from the bill.
+
+**R tools.** Ask for a paired analysis in R or a ggplot2 chart to load `sciauto_run_r` on demand. Discovery reports prerequisites. Execution requires project permission and an available project science sandbox or Docker R image.
+
 </details>
 
 ## Installation
