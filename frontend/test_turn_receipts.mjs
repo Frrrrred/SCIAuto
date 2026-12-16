@@ -176,22 +176,23 @@ test("home preview never follows a later job in the same reserved chat or erases
   assert.equal(v.draft(),"first prompt");
 });
 
+const revision={past:"1".repeat(64),latest:"2".repeat(64),permissions:"3".repeat(64)};
 test("a waiting tool requests its scoped approval panel while send-turn is unresolved",async t=>{
   const project="p",chat="c",calls=[];
   const store=createWorkbenchStore({activeProject:{id:project},session:{project,id:chat,stopId:"j",active:"sent"}});
   let next;
   const request=async(op,args)=>{
     calls.push(op);
-    assert.deepEqual(args,{project,chat});
+    assert.deepEqual(args,op==="turn-preview"?{project,chat}:{project,chat,revision:null});
     if(op==="turn-preview")return {project,id:chat,active:"sent",stopId:"j",preview:{steps:[
       {step:1,tool:"sciauto_read_file",status:"waiting"}]}};
-    if(op==="conversation")return {project,id:chat,stopId:"j",toolPermissions:{calls:[{id:"req",status:"pending",job:"j"}]}};
+    if(op==="conversation-progress")return {project,id:chat,stopId:"j",revision,goals:[],toolPermissions:{calls:[{id:"req",status:"pending",job:"j"}]}};
   };
   t.after(subscribeSession({project,chat,store,request,loader:{matches:()=>true},
     subscribe(_,cb){next=()=>cb({topic:"turn-preview",project,chat});}}));
   await next(); await next();
   assert.equal(store.getSnapshot().session.toolPermissions?.calls?.[0]?.id,"req");
-  assert.deepEqual(calls,["turn-preview","conversation","turn-preview"]);
+  assert.deepEqual(calls,["turn-preview","conversation-progress","turn-preview"]);
 });
 
 test("a live goal advances on a quiet event stream and stops refreshing on completion",async t=>{
@@ -200,15 +201,74 @@ test("a live goal advances on a quiet event stream and stops refreshing on compl
   const goal={id:"g",status:"running",events:[]};
   const store=createWorkbenchStore({activeProject:{id:project},session:{project,id:chat,goals:[goal]}});
   const request=async(op,args)=>{
-    calls.push(op);assert.deepEqual(args,{project,chat});
-    return {project,id:chat,goals:[{...goal,status:"complete",events:[{sequence:1,kind:"完成"}]}]};
+    calls.push(op);assert.deepEqual(args,{project,chat,revision:null});
+    return {project,id:chat,revision,toolPermissions:{calls:[]},goals:[{...goal,status:"complete",events:[{sequence:1,kind:"完成"}]}]};
   };
   t.after(subscribeSession({project,chat,store,request,loader:{matches:()=>true},subscribe(){}}));
   const settle=()=>new Promise(resolve=>setImmediate(resolve));
   t.mock.timers.tick(2500);await settle();
   assert.equal(store.getSnapshot().session.goals[0].status,"complete");
   t.mock.timers.tick(2500);await settle();
-  assert.deepEqual(calls,["conversation"]);
+  assert.deepEqual(calls,["conversation-progress"]);
+});
+
+test("goal events coalesce and quiet polls reuse the version without replacing history",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const project="p",chat="c",calls=[],messages=[{role:"user",content:"long".repeat(20000)}];
+  const goal={id:"g",status:"running",events:[]};
+  const store=createWorkbenchStore({session:{project,id:chat,goals:[goal],messages}});
+  let emit;
+  const request=async(op,args)=>{
+    calls.push([op,args.revision]);
+    const frame={project,id:chat,revision,stopId:null};
+    if(calls.length===1)return {...frame,goals:[goal],toolPermissions:{calls:[]}};
+    if(calls.length===2)return frame;
+    return {...frame,latestGoal:{...goal,status:"complete"},revision:{...revision,latest:"a".repeat(64)}};
+  };
+  t.after(subscribeSession({project,chat,store,request,loader:{matches:()=>true},
+    subscribe(_,cb){emit=cb;}}));
+  const fire=async ms=>{t.mock.timers.tick(ms);await new Promise(resolve=>setImmediate(resolve));};
+  for(let i=0;i<30;i++)emit({project,chat,topic:"goal-progress"});
+  await fire(150);
+  const first=store.getSnapshot().session;
+  assert.equal(calls.length,1);
+  await fire(2000);
+  assert.equal(store.getSnapshot().session,first);
+  await fire(2000);
+  const last=store.getSnapshot().session;
+  assert.equal(last.goals[0].status,"complete");
+  assert.equal(last.messages,messages);
+  assert.deepEqual(calls,[null,revision,revision].map(rev=>["conversation-progress",rev]));
+});
+
+test("mismatched goal delta triggers a clean scoped read, stale responses cannot overwrite another selection",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const project="p",chat="c",calls=[],late=Promise.withResolvers();
+  const goal={id:"g",status:"running"};
+  const store=createWorkbenchStore({session:{project,id:chat,goals:[goal]},permPreset:"ask"});
+  let emit;
+  const request=async(op,args)=>{
+    calls.push([op,args.revision]);
+    const frame={project,id:chat,revision,stopId:null};
+    if(calls.length===2) return {...frame,latestGoal:{id:"other",status:"complete"}};
+    if(calls.length===4) return late.promise;
+    return {...frame,goals:[goal],toolPermissions:{calls:[],preset:"sandbox_auto"}};
+  };
+  t.after(subscribeSession({project,chat,store,request,loader:{matches:()=>true},
+    subscribe(_,cb){emit=cb;}}));
+  const wait=async ms=>{t.mock.timers.tick(ms);await new Promise(resolve=>setImmediate(resolve));};
+  emit({topic:"goal-progress",project,chat:"other"});
+  await wait(150);assert.deepEqual(calls,[]);
+  await wait(2000);await wait(2000);
+  assert.equal(store.getSnapshot().session.goals[0].id,"g");
+  await wait(2000);await wait(2000);
+  assert.deepEqual(calls,[null,revision,null,revision].map(rev=>["conversation-progress",rev]));
+  const changed={project:"other",id:chat,goals:[]};
+  store.patch({session:changed});
+  late.resolve({project,id:chat,revision,goals:[goal],toolPermissions:{calls:[]}});
+  await wait(50);
+  assert.equal(store.getSnapshot().session,changed);
+  assert.equal(store.getSnapshot().permPreset,"sandbox_auto");
 });
 
 test("without a single push event a pending turn still shows the first chunk and more before completion",async t=>{

@@ -64,6 +64,21 @@ class DesktopHTTPTests(unittest.TestCase):
         self.assertNotIn("code", payload)
         self.assertEqual(self.request("GET", "/local/instance", Host="other.invalid")[0], 403)
 
+    def test_progress_requires_authorization_and_never_returns_history(self):
+        lib = self.server.library
+        pid = lib.create("progress")["id"]
+        target = dict(project=pid, chat=lib.new_chat(pid)["id"], revision=None)
+        url = "/local/conversation-progress"
+        self.assertEqual(self.request("POST",url,target,Authorization="")[0],403)
+        code,state = self.request("POST",url,target)
+        self.assertEqual(code,200)
+        self.assertEqual(state["goals"],[])
+        self.assertNotIn("messages",state)
+        code,quiet=self.request("POST",url,dict(target,revision=state["revision"]))
+        self.assertEqual(code,200)
+        self.assertEqual(set(quiet),{"id","project","revision","stopId"})
+        self.assertLess(len(json.dumps(quiet)),512)
+
     def test_home_prompt_and_first_delta_cross_the_live_http_gateway_before_completion(self):
         from concurrent.futures import ThreadPoolExecutor
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

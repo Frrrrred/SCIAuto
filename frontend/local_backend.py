@@ -937,6 +937,16 @@ class Library(DesktopApi):
             lt.pending(db, self.live, lease, row, state)
             return state
 
+    def conversation_progress(self, key, chat, revision):
+        """Read goal and approval changes without opening chat history or recovering jobs."""
+        with self.lane_reader(key) as (project, lease, jobs):
+            with project.transaction() as db:
+                project.authorize(db, lease)
+                jobs._chat(db, lease, chat)
+                result = _mod("local_turns").progress(db, project.id, chat, lease, revision)
+            project.check(lease)
+            return result
+
     def conversation(self, key, chat):
         turns = _ensure_turns()
         from workbench import telemetry

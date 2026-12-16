@@ -55,6 +55,48 @@ class GoalRuntime(unittest.TestCase):
     def accept(self, item):
         return planner.accept(self.run, model_reply(item),{})
 
+    def test_progress_is_scoped_versioned_and_does_not_read_the_transcript(self):
+        full = self.lib.conversation(self.key,self.chat)
+        def poll(revision=None):
+            return self.lib.conversation_progress(self.key,self.chat,revision)
+        with patch("workbench.turns.history",side_effect=AssertionError("read the transcript")), \
+             patch("local_turns.workspace_details",side_effect=AssertionError("opened workspace")):
+            first = poll()
+            self.assertEqual(first["goals"],full["goals"])
+            self.assertEqual(first["toolPermissions"],full["toolPermissions"])
+            unchanged = poll(first["revision"])
+            self.assertEqual(set(unchanged),{"project","id","stopId","revision"})
+            with self.run.edit() as state:
+                state["requests"] += 1  # counters can change without appending an event
+            delta = poll(first["revision"])
+            self.assertNotIn("goals",delta)
+            self.assertNotIn("toolPermissions",delta)
+            self.assertEqual(delta["latestGoal"]["requests"],1)
+            self.assertEqual(poll()["goals"][-1],delta["latestGoal"])
+            with self.assertRaises(ValueError):
+                poll({"latest":"invalid"})
+        other = self.lib.new_chat(self.key)["id"]
+        clean = self.lib.conversation_progress(self.key,other,delta["revision"])
+        self.assertEqual(clean["goals"],[])
+        self.assertIn("toolPermissions",clean)
+        self.assertNotIn("latestGoal",clean)
+
+    def test_progress_notification_follows_commit_not_rollback_or_noop(self):
+        run=store.Run(self.project,self.lease,self.chat,self.run.identity,notify=self.lib._publish_event)
+        bus = self.lib.event_bus
+        start = bus.current_seq
+        with run.edit():
+            pass
+        with self.assertRaises(ValueError), run.edit() as state:
+            store.event(state,"未提交",{"text":"excluded"})
+            raise ValueError
+        with run.edit() as state:
+            store.event(state,"进度",{"text":"not in notification"})
+        _, events = bus.wait_since(start,actor=self.lease.sid,project=self.key,timeout_sec=0)
+        self.assertEqual([(e["topic"],e["chat"]) for e in events],[("goal-progress",self.chat)])
+        self.assertNotIn("payload",events[0])
+        self.assertEqual(self.lib.conversation_progress(self.key,self.chat,None)["goals"][-1]["events"][-1]["kind"],"进度")
+
     def test_actual_fail_replan_verify_checkpoints_and_finalize(self):
         self.accept(decision(["audit"],True))
         self.assertEqual("tool",goals.next_step(self.run))

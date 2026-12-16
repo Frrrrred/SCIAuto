@@ -908,6 +908,7 @@ def _configure_server(server, library):
         "/local/panel-redraw": (library.panel_redraw, ("project", "chat", "image", "version", "target", "box", "note", "intent")),
         "/local/data-figure": (library.data_figure, ("project", "chat", "item", "checksum", "intent", "settings")),
         "/local/conversation": (library.conversation, ("project", "chat")),
+        "/local/conversation-progress": (library.conversation_progress, ("project", "chat", "revision")),
         "/local/turn-preview": (library.turn_preview, ("project", "chat")),
         "/local/models": (library.models, ("project", "chat")),
         "/local/choose-stage": (library.choose_stage, ("project", "chat", "version", "model", "stage", "previous")),

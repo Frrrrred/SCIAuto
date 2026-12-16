@@ -28,7 +28,9 @@ def make(identity, objective, spec, inputs, model, label):
 
 
 def save(db, state):
-    db.execute("UPDATE research_goals SET state=? WHERE id=?", (dump(state), state["id"]))
+    raw = dump(state)
+    db.execute("UPDATE research_goals SET state=? WHERE id=?", (raw, state["id"]))
+    return raw
 
 
 from workbench.goal_plan import goal_rows as rows, load_goal_state as _load
@@ -92,8 +94,9 @@ def validate_lease(lease, row):
 
 
 class Run:
-    def __init__(self, project, lease, chat, identity):
+    def __init__(self, project, lease, chat, identity, *, notify=None):
         self.project, self.lease, self.chat, self.identity = project, lease, chat, identity
+        self.notify = notify
 
     @contextmanager
     def edit(self, *, owned=False):
@@ -111,7 +114,10 @@ class Run:
             if owned and (state["owner"] != list(current_process()) or state["status"] != "running"):
                 raise Busy("目标已停止或执行者已改变")
             yield db,state
-            save(db,state)
+            saved = save(db,state)
+        # Only invalidate after commit. Never expose task inputs or model output on SSE.
+        if self.notify and saved != row["state"]:
+            self.notify("goal-progress", project=self.project.id, chat=self.chat, actor=self.lease.sid)
 
     def claim(self):
         with self.transaction() as (db,state):

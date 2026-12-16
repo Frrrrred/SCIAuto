@@ -69,14 +69,6 @@ function permissionPhase(steps) {
   return steps?.findLast?.(s=>s.status==="waiting" || s.status==="running")?.status;
 }
 
-async function refreshPermissions(scope, session) {
-  const {project,chat,store}=scope;
-  const details=await readPreview(scope,"conversation",{project,chat});
-  if (!scope.selected() || store.getSnapshot().session!==session || details?.id!==chat ||
-      details.project!==project || details.stopId!==session.stopId || !details.toolPermissions) return;
-  store.patch({session:{...session,toolPermissions:details.toolPermissions}});
-}
-
 function showChatPreview(scope, session, sent, data) {
   const {project,chat,store,loader} = scope;
   if (session?.id !== chat || session.project !== project) return;
@@ -93,7 +85,7 @@ function showChatPreview(scope, session, sent, data) {
   store.patch({session:next});
   const waiting=permissionPhase(data.preview.steps)==="waiting";
   const hasRequest=session.toolPermissions?.calls?.some(r=>r.job===data.stopId && r.status==="pending");
-  if (data.stopId && waiting!==Boolean(hasRequest)) return refreshPermissions(scope,next);
+  if (data.stopId && waiting!==Boolean(hasRequest)) return refreshProgress(scope,next);
 }
 
 function ownsPreview(scope, owner, sent, session) {
@@ -102,12 +94,12 @@ function ownsPreview(scope, owner, sent, session) {
 }
 
 // A tick is an invalidation. Fetch the scoped public preview, not the model catalog.
-async function refreshPreview(scope) {
+async function refreshPreview(scope,goalTick) {
   const {store,loader,project,chat,entry} = scope;
   const {session} = store.getSnapshot(), sent = entry(), owner = loader.current;
   if (sent?.retired || sent?.kind==="goal") return;
   const current = () => ownsPreview(scope,owner,sent,session);
-  if (!sent && activeGoal(session)) return refreshGoal(scope,current);
+  if (!sent && (activeGoal(session) || goalTick)) return refreshProgress(scope,session);
   const target = chat || await reservedChat(scope,sent);
   if (!target || !current()) return;
   const data = await readPreview(scope,"turn-preview",{project,chat:target});
@@ -120,13 +112,41 @@ function activeGoal(session) {
   return !session?.stopId && session?.goals?.some(g=>g.status==="running");
 }
 
-async function refreshGoal(scope,current) {
-  const {project,chat,store}=scope;
-  const data=await readPreview(scope,"conversation",{project,chat});
-  if (!current() || data?.project!==project || data.id!==chat || !Array.isArray(data.goals)) return;
-  const session=store.getSnapshot().session;
-  if (session?.project!==project || session?.id!==chat) return;
-  store.patch({session:{...session,goals:data.goals,toolPermissions:data.toolPermissions ?? session.toolPermissions}});
+function progressFields(session,data,base) {
+  const {revision,latestGoal,toolPermissions}=data;
+  if (!["past","latest","permissions"].every(k=>/^[a-f0-9]{64}$/.test(revision?.[k]))) return;
+  let goals = data.goals;
+  if (goals!==undefined && (!Array.isArray(goals) || latestGoal!==undefined)) return;
+  if (goals===undefined) {
+    if (base?.past!==revision.past || !Array.isArray(session.goals)) return;
+    goals=session.goals;
+    if (latestGoal!==undefined) {
+      if (!latestGoal?.id || goals.at(-1)?.id!==latestGoal.id) return;
+      goals=[...goals.slice(0,-1),latestGoal];
+    } else if (base.latest!==revision.latest) return;
+  }
+  if (toolPermissions===undefined && base?.permissions!==revision.permissions) return;
+  if (toolPermissions!==undefined && !Array.isArray(toolPermissions?.calls)) return;
+  return {goals,toolPermissions:toolPermissions??session.toolPermissions};
+}
+
+async function refreshProgress(scope,session) {
+  const {project,chat,store,loader}=scope, owner=loader.current, sent=scope.entry();
+  if (!chat || session?.project!==project || session.id!==chat) return;
+  const previous=scope.progress;
+  const revision=previous && previous.goals===session.goals && previous.toolPermissions===session.toolPermissions
+    ? previous.revision : null;
+  const data=await readPreview(scope,"conversation-progress",{project,chat,revision});
+  if (!ownsPreview(scope,owner,sent,session) || data?.project!==project || data.id!==chat ||
+      (data.stopId??null)!==(session.stopId??null)) return;
+  const fields=progressFields(session,data,revision);
+  // Invalid deltas invalidate only this reader's cursor. The next read requests a scoped snapshot.
+  scope.progress=fields && {...fields,revision:data.revision};
+  if (!fields || (fields.goals===session.goals && fields.toolPermissions===session.toolPermissions)) return;
+  const patch={session:{...session,...fields}};
+  if (fields.toolPermissions!==session.toolPermissions)
+    patch.permPreset=fields.toolPermissions.preset || "inherit";
+  store.patch(patch);
 }
 
 function needsPreview(scope) {
@@ -138,7 +158,7 @@ function needsPreview(scope) {
 
 function previewSchedule(scope) {
   const {selected,store} = scope;
-  let timer, reading = false, dirty = false;
+  let timer, reading = false, dirty = false, goalTick = false;
 
   function schedule() {
     if (!selected() || reading) return;
@@ -151,14 +171,17 @@ function previewSchedule(scope) {
     }
   }
 
-  async function read() {
+  async function read(goal=false) {
     clearTimeout(timer);
     timer = null;
     if (!selected()) return;
+    goalTick ||= goal;
     if (reading) { dirty = true; return; }
     if (globalThis.document?.visibilityState === "hidden") return schedule();
     reading = true;
-    try { await refreshPreview(scope); }
+    const progress=goalTick;
+    goalTick=false;
+    try { await refreshPreview(scope,progress); }
     catch { /* A transient preview failure must not reject or replay a send. */ }
     finally {
       reading = false;
@@ -167,7 +190,7 @@ function previewSchedule(scope) {
     }
   }
   const stop = store.subscribe(schedule);
-  const visible=()=>{if(needsPreview(scope)) void read();};
+  const visible=()=>{if(goalTick || needsPreview(scope)) void read();};
   globalThis.document?.addEventListener?.("visibilitychange",visible);
   schedule();
   return { read, dispose(){
@@ -189,6 +212,7 @@ export function subscribeSession({ project, chat, loader, subscribe, navigatePro
   const preview = store && request && watchPreview({project,chat,loader,store,request});
   const sync = createCoalescedSseSync(({ events, topics }) => {
     if (!loader.matches(project, chat)) return;
+    if (topics.size===1 && topics.has("goal-progress") && preview) return preview.read(true);
     if (!chat && preview?.entry()) return preview.read();
     const handoff = events.findLast(isHandoff);
     const next = handoff && automaticTarget(handoff, project, chat, followSource());
@@ -198,6 +222,7 @@ export function subscribeSession({ project, chat, loader, subscribe, navigatePro
     return Promise.all([loader.loadOverview(project), loader.loadSession(project, chat)]);
   });
   const unsubscribe = subscribe({project, chat}, event => {
+    if (event?.topic==="goal-progress" && (!chat || event.project!==project || event.chat!==chat)) return;
     if (event?.topic !== "turn-preview") return sync.push(event);
     if (event.project === project && (!chat || event.chat === chat)) return preview?.read();
   });

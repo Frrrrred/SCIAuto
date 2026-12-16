@@ -235,7 +235,7 @@ def start(library, key, chat, version, model, intent, prompt, selected, reviewer
 
 def resume(library, key, chat, identity):
     with library.selected(key) as (project,lease,jobs):
-        run = store.Run(project,lease,chat,identity)
+        run = store.Run(project,lease,chat,identity,notify=getattr(library, "_publish_event", None))
         if run.claim():
             Thread(target=worker,args=(library,key,chat,identity),name="SCIAuto project goal").start()
     return {"id":identity,"status":"accepted"}
@@ -261,7 +261,7 @@ def open_report(library,key,chat,identity):
 
 def stop(library, key, chat, identity):
     with library.selected(key) as (project,lease,_):
-        with store.Run(project,lease,chat,identity).transaction() as (db,state):
+        with store.Run(project,lease,chat,identity,notify=getattr(library, "_publish_event", None)).transaction() as (db,state):
             if state["status"] in ("ready","running"):
                 state["status"] = "unknown" if store.outstanding(state) else "stopped"
                 turn_permission.settle(db,identity,"stopped")
@@ -286,7 +286,7 @@ def node_action(library, key: str, chat: str, identity: str, node_id: str, actio
                 out = goal_plan.apply_node_action(state, node_id, "inspect")
                 out["topology"] = graph.dag_topology_view(state)
                 return out
-        with store.Run(project, lease, chat, identity).transaction() as (db, state):
+        with store.Run(project, lease, chat, identity, notify=getattr(library, "_publish_event", None)).transaction() as (db, state):
             res = goal_plan.apply_node_action(state, node_id, action)
             store.event(state, f"节点控制:{action}", {"id": node_id, "action": action})
             res["topology"] = graph.dag_topology_view(state)
@@ -955,7 +955,7 @@ def failure(run, error):
 
 def worker(library, key, chat, identity):
     with library.selected(key) as (project,lease,_):
-        run = store.Run(project,lease,chat,identity)
+        run = store.Run(project,lease,chat,identity,notify=getattr(library, "_publish_event", None))
         try:
             execute(library,run)
         except Exception as error:

@@ -243,10 +243,38 @@ def inbox_summary(db, jobs, lease, chat, preferences):
     return result
 
 
-def view(db, jobs, lease, chat, model, preferences):
+def _progress_fields(db, chat, lease):
     import local_goal_store
-    import local_file_changes
     import local_tool_permissions
+    goals = [local_goal_store.public(s) for s in local_goal_store.rows(db, chat, lease)]
+    return goals, local_tool_permissions.history(db, chat, lease, goals)
+
+
+def progress(db, project, chat, lease, revision):
+    from workbench.dag_receipts import digest
+    if revision is not None and (not isinstance(revision, dict) or set(revision) != {"past","latest","permissions"}
+            or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in revision.values())):
+        raise ValueError("进度版本无效，请重新读取。")
+    goals, permissions = _progress_fields(db, chat, lease)
+    # A changed order, removed goal or new identity requires a fresh goal list.
+    # Recompute public state before hashing: the process owner may have exited.
+    scope = (project, chat, lease.sid, lease.generation, lease.role)
+    latest = goals[-1] if goals else None
+    version = dict(past=digest([scope, goals[:-1], latest and latest["id"]]),
+                   latest=digest([scope, latest]), permissions=digest([scope, permissions]))
+    job = active_job(db, lease, chat)
+    result = dict(project=project, id=chat, stopId=_stop_id(job, lease), revision=version)
+    if not revision or revision["past"] != version["past"] or not latest and revision["latest"] != version["latest"]:
+        result["goals"] = goals
+    elif revision["latest"] != version["latest"]:
+        result["latestGoal"] = latest
+    if not revision or revision["permissions"] != version["permissions"]:
+        result["toolPermissions"] = permissions
+    return result
+
+
+def view(db, jobs, lease, chat, model, preferences):
+    import local_file_changes
     jobs._chat(db, lease, chat)
     result, row, target = _inbox_state(db, lease, chat, model, preferences)
     result.update(stopId=None, messages=turns.history(db,chat,display=True))
@@ -259,7 +287,7 @@ def view(db, jobs, lease, chat, model, preferences):
         result.update(local_relay.public(local_relay.status(db,lease,target[0])))
     pending(db, jobs.live, lease, row, result)
     result["canSupplement"]=bool(row and result["stopId"] and turns.exists(db,"research_runs") and db.execute("SELECT 1 FROM research_runs WHERE job=?",(row["id"],)).fetchone())
-    result["goals"] = [local_goal_store.public(s) for s in local_goal_store.rows(db,chat,lease)]
+    result["goals"], result["toolPermissions"] = _progress_fields(db, chat, lease)
     from workbench import instruction_layers
     instruction_layers.decorate(db,chat,result["messages"])
     from workbench import skill_sources
@@ -269,7 +297,6 @@ def view(db, jobs, lease, chat, model, preferences):
     result["compaction"] = compaction.current(db, lease, chat)
     result["agentMessages"]=agent_exchange.history(db,lease,chat)
     result["fileChanges"]=local_file_changes.history(db,lease,chat)
-    result["toolPermissions"]=local_tool_permissions.history(db,chat,lease,result["goals"])
     result["toolEventStream"]={"head":tool_events.head(db,lease,chat),"generation":lease.generation}
     sample = result.get("contextSample") or {}
     handoff = None
@@ -564,11 +591,18 @@ def change_note(library,key,chat,job,intent,action,*args):
         return {"supplements":supplements.listing(db,lease,chat)}
 
 
+def _live_job(row, lease):
+    return row and not row["stopped"] and row["generation"] == lease.generation and row["status"] != "unknown"
+
+
+def _stop_id(row, lease):
+    return row["id"] if _live_job(row, lease) and lease.role != "reader" else None
+
+
 def pending(db, live, lease, row, result):
-    if not row or row["stopped"] or row["generation"] != lease.generation or row["status"] == "unknown":
+    if not _live_job(row, lease):
         return
-    if lease.role != "reader":
-        result["stopId"] = row["id"]
+    result["stopId"] = _stop_id(row, lease)
     if not turns.exists(db, "conversation_turns"):
         return
     draft = db.execute("SELECT draft FROM conversation_turns WHERE job=?", (row["id"],)).fetchone()
