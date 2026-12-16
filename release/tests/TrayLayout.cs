@@ -417,6 +417,11 @@ internal static partial class Desktop {
                     form.PerformLayout();
                     if (docker.Checked != useDocker || find("pythonSettings").Enabled == useDocker ||
                         find("dockerSettings").Enabled != useDocker) throw new Exception("Mode selection drift");
+                    var diagnostic = find("setupLoopback");
+                    if (!diagnostic.Visible || !diagnostic.Enabled || !diagnostic.Text.Contains("连接诊断") ||
+                        !find("setupActions").ClientRectangle.Contains(diagnostic.Bounds) ||
+                        diagnostic.Parent.Controls.Cast<Control>().Any(c => c != diagnostic && c.Visible &&
+                            c.Bounds.IntersectsWith(diagnostic.Bounds))) throw new Exception("Unreachable connection diagnostics");
                     if (find("projectPath").Text != projects || port.Value != 56632 ||
                         find("pythonPath").Text != @"C:\Python312\python.exe") throw new Exception("Lost settings");
                     if (find("projectPath").Visible == useDocker || find("projectBrowse").Visible == useDocker)

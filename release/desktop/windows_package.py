@@ -29,18 +29,29 @@ def guid(s: str) -> str:
     return "{" + str(uuid.uuid5(FAMILY, s)).upper() + "}"
 
 
+def loopback_dependencies() -> list[str]:
+    """Both native entry points carry the same policy. No script is loaded from disk at runtime."""
+    return [
+        "/resource:" + str(HERE / "python-windows-x64.json") + ",SCIAuto.Python",
+        "/resource:" + str(HERE / "LoopbackPolicy.ps1") + ",SCIAuto.Loopback.ps1",
+        *(str(HERE / f"Loopback{part}.cs") for part in ("Probe", "Repair", "Runtime", "Dialog")),
+    ]
+
+
 def desktop_dependencies() -> list[str]:
     return [
+        *loopback_dependencies(),
         "/reference:System.IO.Compression.dll",
         "/reference:System.IO.Compression.FileSystem.dll",
-        "/resource:" + str(HERE / "python-windows-x64.json") + ",SCIAuto.Python",
         str(HERE / "ManagedPython.cs"),
         str(HERE / "Provision.cs"),
     ]
 
 
 def bootstrap_dependencies() -> list[str]:
-    return [str(HERE / name) for name in ("PortablePayload.cs", "UserInstall.cs", "UserRegistration.cs", "LegacyMigration.cs")]
+    return loopback_dependencies() + [
+        str(HERE / name) for name in ("PortablePayload.cs", "UserInstall.cs", "UserRegistration.cs", "LegacyMigration.cs")
+    ]
 
 
 def portable_index(msi: Path, cabinet, payload: dict[str, Path]) -> Path:

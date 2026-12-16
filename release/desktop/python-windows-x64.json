@@ -3,5 +3,9 @@
   "id": "pythoncore-3.13-64",
   "version": "3.13.17",
   "bytes": 31162518,
+  "diagnosticFiles": {
+    "python.exe": "7c2fc2b303a4ee3cc14cc17b47bc6e8bca98c78792edd123b846a560da44b203",
+    "python313.dll": "26026530507a7389e7892ce130e7c1753b32a2df03ec3721d45ad8c1705d40eb"
+  },
   "sha256": "b26ca4b4ee51e157836049934d2b8eabd55939be296f3130254251b6df96ec2f"
 }

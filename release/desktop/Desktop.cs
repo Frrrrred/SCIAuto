@@ -1366,6 +1366,21 @@ internal static partial class Desktop {
         { "tex_typst", "dockerTypesetter" }, { "container_sidecars", "dockerPaper" }
     };
 
+    const string LoopbackTarget = "loopback";
+
+    // The page may request a native dialog. It cannot supply a path, port, rule or repair action.
+    static bool TryEnvironmentTarget(Dictionary<string, object> message, out string id) {
+        id = null;
+        object target, type, request;
+        if (message.Count != 3 || !message.TryGetValue("type", out type) ||
+            !message.TryGetValue("reqId", out request) || String.IsNullOrWhiteSpace(request as string) ||
+            !message.TryGetValue("id", out target) || !(target is string)) return false;
+        id = (string)target;
+        if ((type as string) == "install-dependency") return Packages.ContainsKey(id);
+        return (type as string) == "configure-environment" &&
+            (id == LoopbackTarget || EnvironmentTargets.ContainsKey(id));
+    }
+
     static Form CreateStudioWizardForm(Action<SetupResult> onConfigured, string target = null) {
         string dockerBin = FindDocker(false);
         uint defaultPort = DefaultUserPort();
@@ -1597,7 +1612,7 @@ internal static partial class Desktop {
             BackColor = field, ForeColor = muted
         };
         body.Controls.Add(logBox);
-        var status = label("", box(26, 7, width - 284, 30), muted);
+        var status = label("", box(26, 7, width - 284, 28), muted);
         status.Name = "setupStatus";
         var elapsed = label("", box(26, 36, width - 284, 26), muted);
         elapsed.Name = "setupElapsed";
@@ -1607,12 +1622,17 @@ internal static partial class Desktop {
         logToggle.BackColor = canvas;
         logToggle.TextAlign = ContentAlignment.MiddleLeft;
         logToggle.ForeColor = muted;
+        var diagnostics = button("setupLoopback", "本机连接诊断", box(114, 36, 112, 28), false);
+        diagnostics.FlatAppearance.BorderSize = 0;
+        diagnostics.BackColor = canvas;
+        diagnostics.ForeColor = muted;
+        tips.SetToolTip(diagnostics, "检查工作台与 CC Switch 的本机连接。修复前会单独确认。");
         var btnApply = button("setupApply", "保存并配置", box(width - 154, 19, 128, 38), true);
         var btnCancel = button("setupCancel", "取消", box(width - 250, 19, 84, 38), false);
         var progressBar = new ProgressBar {
             Name = "setupProgress", Dock = DockStyle.Top, Height = px(3), Visible = false
         };
-        footer.Controls.AddRange(new Control[] { status, elapsed, logToggle, btnCancel, btnApply, progressBar });
+        footer.Controls.AddRange(new Control[] { status, elapsed, logToggle, diagnostics, btnCancel, btnApply, progressBar });
         footer.Paint += (s, e) => { using (var pen = new Pen(line)) e.Graphics.DrawLine(pen, 0, 0, footer.Width, 0); };
         form.CancelButton = btnCancel;
         // Escape also cancels an active transfer. Closing the dialog is handled explicitly below.
@@ -1682,6 +1702,14 @@ internal static partial class Desktop {
             showStatus(zip ? "已选择本地 Python 压缩包" : selected ? "已选择 Python 解释器" : "可直接配置专用 Python", false);
         };
         Func<bool> downloadHost = () => !bundledHost && host.SelectedIndex == 1;
+        Func<string> selectedPython = () => rbPython.Checked ? pyCombo.Text.Trim() :
+            host.SelectedIndex == 0 || downloadHost() ? "" : host.Text;
+        diagnostics.Click += (s, e) => {
+            if (busy) return;
+            var selected = selectedPython();
+            bool present = Regex.IsMatch(selected, @"\A[A-Za-z]:[\\/].*\.exe\z", RegexOptions.IgnoreCase) && File.Exists(selected);
+            LoopbackDialog.Open(form, stateDir, present ? selected : null);
+        };
         Action syncModeUi = () => {
             bool python = rbPython.Checked;
             intro.Text = python ? "选择工作台的运行方式。首次使用推荐本机 Python。" :
@@ -1803,7 +1831,7 @@ internal static partial class Desktop {
         Action<bool> showProgress = running => {
             body.SuspendLayout();
             body.AutoScrollPosition = Point.Empty;
-            modes.Visible = common.Visible = btnCancel.Visible = btnApply.Visible = logToggle.Visible = !running;
+            modes.Visible = common.Visible = btnCancel.Visible = btnApply.Visible = logToggle.Visible = diagnostics.Visible = !running;
             pyPanel.Visible = !running && rbPython.Checked;
             dockerPanel.Visible = !running && rbDocker.Checked;
             elapsed.Visible = motion.Visible = running;
@@ -1864,7 +1892,7 @@ internal static partial class Desktop {
             if (busy) return;
             bool usePy = rbPython.Checked;
             bool fetch = !usePy && downloadHost();
-            string chosenPy = usePy ? pyCombo.Text.Trim() : host.SelectedIndex == 0 || fetch ? "" : host.Text;
+            string chosenPy = selectedPython();
             string archive = ManagedPython.IsArchive(chosenPy) ? chosenPy : null;
             bool prepare = archive != null || (chosenPy.Length == 0 && (usePy || bundledHost || fetch));
             bool localOnly = archive != null || (usePy ? localOffer : !fetch);
@@ -1981,6 +2009,8 @@ internal static partial class Desktop {
     }
 
     static SetupResult ShowSetupWizardDialog(string target = null, IWin32Window owner = null) {
+        if (target == LoopbackTarget)
+            return LoopbackDialog.Open(owner, stateDir, null) ? SetupResult.Configured : SetupResult.Cancelled;
         var result = SetupResult.Cancelled;
         using (var form = CreateStudioWizardForm(value => result = value, target)) {
             form.ShowDialog(owner);
@@ -2279,6 +2309,7 @@ internal static partial class Desktop {
         readonly Label statusLabel;
         readonly ActivityMark loading;
         readonly Button retryButton;
+        readonly Button diagnosticsButton;
         readonly Button browserButton;
         readonly Button runtimeButton;
         readonly string boundsFilePath;
@@ -2386,10 +2417,13 @@ internal static partial class Desktop {
             retryButton.Click += (s, e) => {
                 if (retryCallback != null) retryCallback();
             };
-            browserButton = ExternalAction("在浏览器中打开", () => OpenBrowserRoute(currentBaseUrl, currentRoute));
-            runtimeButton = ExternalAction("获取 WebView2", () => Process.Start(new ProcessStartInfo(
+            diagnosticsButton = StartupAction("本机连接诊断", () => ConfigureEnvironment(LoopbackTarget),
+                "无法打开本机连接诊断。可从下载助手重试。");
+            diagnosticsButton.Name = "startupLoopback";
+            browserButton = StartupAction("在浏览器中打开", () => OpenBrowserRoute(currentBaseUrl, currentRoute));
+            runtimeButton = StartupAction("获取 WebView2", () => Process.Start(new ProcessStartInfo(
                 "https://developer.microsoft.com/microsoft-edge/webview2/#download") { UseShellExecute = true }));
-            actionBar.Controls.AddRange(new Control[] { retryButton, browserButton, runtimeButton });
+            actionBar.Controls.AddRange(new Control[] { retryButton, diagnosticsButton, browserButton, runtimeButton });
             statusOverlay.Controls.Add(statusLabel);
             statusOverlay.Controls.Add(actionBar);
 
@@ -2398,7 +2432,7 @@ internal static partial class Desktop {
             if (!isSelfTest) statusOverlay.BringToFront();
         }
 
-        Button ExternalAction(string text, Action open) {
+        Button StartupAction(string text, Action open, string failure = "无法打开链接，请检查 Windows 默认浏览器设置。") {
             var button = new Button {
                 Text = text, Size = new Size(142, 34), AutoSize = true, FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(38, 38, 42), ForeColor = Color.FromArgb(236, 236, 236),
@@ -2408,7 +2442,7 @@ internal static partial class Desktop {
             button.Click += (s, e) => {
                 try { open(); }
                 catch (System.ComponentModel.Win32Exception) {
-                    MessageBox.Show(this, "无法打开链接，请检查 Windows 默认浏览器设置。", "SCIAuto");
+                    MessageBox.Show(this, failure, "SCIAuto");
                 }
             };
             return button;
@@ -2419,7 +2453,7 @@ internal static partial class Desktop {
             statusLabel.ForeColor = Color.FromArgb(212, 212, 216);
             loading.Visible = true;
             loading.AccessibleName = statusLabel.Text = message;
-            retryButton.Visible = false;
+            retryButton.Visible = diagnosticsButton.Visible = false;
             runtimeButton.Visible = browserButton.Visible = false;
             statusOverlay.Visible = true;
             statusOverlay.BringToFront();
@@ -2438,6 +2472,7 @@ internal static partial class Desktop {
             statusLabel.ForeColor = Color.FromArgb(248, 113, 113);
             statusLabel.Text = "SCIAuto 启动遇到问题：\r\n" + message;
             retryButton.Visible = onRetry != null;
+            diagnosticsButton.Visible = !missingRuntime && ConfigureEnvironment != null;
             runtimeButton.Visible = missingRuntime;
             browserButton.Visible = currentBaseUrl != null;
             statusOverlay.Visible = true;
@@ -2641,6 +2676,7 @@ internal static partial class Desktop {
   const bridge = Object.freeze({
     isDesktopApp: true,
     supportsLocalImageBuild: true,
+    supportsLoopbackDiagnostics: true,
     platform: 'win32',
     refreshSession: function() { return callHost('refresh-session', {}); },
     pickDirectory: function(initialPath) { return callHost('pick-directory', { initialPath: initialPath || '' }); },
@@ -2822,15 +2858,13 @@ internal static partial class Desktop {
                     () => OpenDockerDesktop(this));
                 return;
             }
-            bool installing = type == "install-dependency";
-            object id;
-            var action = installing ? InstallDependency : ConfigureEnvironment;
-            if (msg.Count != 3 || !msg.TryGetValue("id", out id) || !(id is string) ||
-                !(installing ? Packages.ContainsKey((string)id) : EnvironmentTargets.ContainsKey((string)id))) {
+            string id;
+            if (!TryEnvironmentTarget(msg, out id)) {
                 ResolveBridgePromise(reqId, "unavailable");
                 return;
             }
-            QueueNativeAction(reqId,action != null,() => action((string)id));
+            var action = type == "install-dependency" ? InstallDependency : ConfigureEnvironment;
+            QueueNativeAction(reqId, action != null, () => action(id));
         }
 
         void QueueNativeAction(string reqId, bool allowed, Func<SetupResult> action) {
@@ -3342,7 +3376,7 @@ internal static partial class Desktop {
             try {
                 var result = ShowSetupWizardDialog(target, target == null ? null : mainWindow);
                 if (closing) return SetupResult.Unavailable;
-                if (result != SetupResult.Cancelled) {
+                if (target != LoopbackTarget && result != SetupResult.Cancelled) {
                     cachedUrl = null;
                     trayIcon.Text = FormatTrayTooltip();
                 }
@@ -3487,9 +3521,11 @@ internal static partial class Desktop {
                 const install = window.sciautoDesktop?.installDependency;
                 if (typeof configure !== 'function' || typeof install !== 'function') return false;
                 const desktop = window.sciautoDesktop;
-                if (!desktop.dockerFirstRun || !desktop.openDockerDesktop || !desktop.supportsLocalImageBuild) return false;
+                if (!desktop.dockerFirstRun || !desktop.openDockerDesktop || !desktop.supportsLocalImageBuild ||
+                    !desktop.supportsLoopbackDiagnostics) return false;
                 Promise.all([configure('unknown'), configure('r', true), configure('r')])
                   .then(async results => results.concat(await configure('docker-build')))
+                  .then(async results => results.concat(await configure('loopback', true), await configure('loopback')))
                   .then(async results => results.concat(await install('r', 'other'), await install('../r'), await install('typst')))
                   .then(async results => results.concat(await desktop.openDockerDesktop('other'),
                       (await desktop.dockerFirstRun('other'))===null,typeof (await desktop.dockerFirstRun())?.desktop))
@@ -3498,8 +3534,8 @@ internal static partial class Desktop {
             })()");
             if (ready != "true") return false;
             for (int i = 0; i < 40; ++i) {
-                if (await core.ExecuteScriptAsync("window.bridgeChecked === 'unavailable,unavailable,cancelled,cancelled,unavailable,unavailable,installed,unavailable,true,boolean'") == "true")
-                    return opened.SequenceEqual(new[] {"r", "docker-build", "install-typst"});
+                if (await core.ExecuteScriptAsync("window.bridgeChecked === 'unavailable,unavailable,cancelled,cancelled,unavailable,cancelled,unavailable,unavailable,installed,unavailable,true,boolean'") == "true")
+                    return opened.SequenceEqual(new[] {"r", "docker-build", "loopback", "install-typst"});
                 await Task.Delay(25);
             }
             return false;

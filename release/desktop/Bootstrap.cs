@@ -23,6 +23,7 @@ internal sealed class InstallWindow : Form {
     static readonly Color Muted = Color.FromArgb(180, 180, 180);
     static readonly Color Border = Color.FromArgb(56, 56, 56);
     internal readonly Button Primary, Dismiss;
+    readonly Button diagnostics;
     internal Button Quick { get; private set; }
     Func<Action<string>, int> quickAction;
     Func<Action<string>, int> retryAction;
@@ -111,9 +112,14 @@ internal sealed class InstallWindow : Form {
         ClientSize = new Size(548, 324);
         Controls.Add(new PictureBox { Image = Icon.ToBitmap(), SizeMode = PictureBoxSizeMode.Zoom,
             Bounds = new Rectangle(30, 33, 46, 46) });
-        Line("SCIAuto", 90, 19, 410, 42, Paper).Font = new Font("Segoe UI", 22, FontStyle.Bold);
+        Line("SCIAuto", 90, 19, 282, 42, Paper).Font = new Font("Segoe UI", 22, FontStyle.Bold);
         string version = typeof(Setup).Assembly.GetName().Version.ToString(3);
-        Line("Windows x64   ·   " + version, 93, 63, 410, 24, Muted).Font = new Font("Segoe UI", 10);
+        Line("Windows x64   ·   " + version, 93, 63, 279, 24, Muted).Font = new Font("Segoe UI", 10);
+        diagnostics = new ActionButton(false) {
+            Name = "setupLoopback", Text = "本机连接诊断", Bounds = new Rectangle(388, 36, 132, 38), TabIndex = 3
+        };
+        diagnostics.Click += delegate { if (!busy) LoopbackDialog.Open(this, Setup.DesktopStateDirectory, null); };
+        Controls.Add(diagnostics);
         Line("安装位置", 28, 106, 248, 24, Paper);
         Line("仅当前用户", 300, 106, 220, 24, Muted).TextAlign = ContentAlignment.MiddleRight;
         var path = Line(Setup.InstallDirectory, 30, 137, 488, 40, Paper);
@@ -242,12 +248,17 @@ internal sealed class InstallWindow : Form {
     }
 
     internal void FitToWorkArea(Rectangle area) {
-        if (Width <= area.Width && Height <= area.Height) return;
-        // After WinForms DPI scaling, reserve the actual non-client frame and taskbar.
-        float scale = Math.Min((area.Width - Width + ClientSize.Width) / (float)ClientSize.Width,
-                               (area.Height - Height + ClientSize.Height) / (float)ClientSize.Height);
+        // Windows can cap the outer window before OnLoad without resizing the scaled controls.
+        int contentWidth = Math.Max(ClientSize.Width, Math.Max(Primary.Right + 12, activity.Right));
+        int contentHeight = Math.Max(ClientSize.Height, Primary.Bottom + 12);
+        if (Width <= area.Width && Height <= area.Height &&
+            contentWidth == ClientSize.Width && contentHeight == ClientSize.Height) return;
+        float scale = Math.Min(1f, Math.Min((area.Width - Width + ClientSize.Width) / (float)contentWidth,
+                                          (area.Height - Height + ClientSize.Height) / (float)contentHeight));
         if (scale <= 0) return;
         Scale(new SizeF(scale, scale));
+        ClientSize = new Size((int)(contentWidth * scale), (int)(contentHeight * scale));
+        activity.Width = ClientSize.Width;
         foreach (Control c in Controls) {
             if (c is Label || c is Button)
                 c.Font = new Font(c.Font.FontFamily, c.Font.Size * scale, c.Font.Style);
@@ -285,6 +296,7 @@ internal sealed class InstallWindow : Form {
     void FinishInstall(int result, Exception error) {
         StopActivity();
         busy = false;
+        diagnostics.Enabled = true;
         finished = true;
         Result = result;
         if (Result == 3010) {
@@ -341,6 +353,7 @@ internal sealed class InstallWindow : Form {
         }
         resume = null;
         busy = true;
+        diagnostics.Enabled = false;
         finished = deferred = false;
         Result = 1602;
         CancelButton = null;
@@ -445,9 +458,15 @@ internal static class Setup {
         }
     }
 
+    internal static string DesktopStateDirectory {
+        get {
+            return Environment.GetEnvironmentVariable("SCIAUTO_DESKTOP_STATE")
+                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SCIAuto", "state");
+        }
+    }
+
     static void SignalExistingTrayHostExit(string desktopName) {
-        string stateDir = Environment.GetEnvironmentVariable("SCIAUTO_DESKTOP_STATE")
-            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SCIAuto", "state");
+        string stateDir = DesktopStateDirectory;
         string sid = WindowsIdentity.GetCurrent().User.Value;
         string eventName = TrayStopEventName(sid, stateDir, desktopName);
         if (eventName == null) return;

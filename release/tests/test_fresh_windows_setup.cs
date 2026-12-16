@@ -36,6 +36,7 @@ internal static partial class Desktop {
     internal static void TestFreshSetup(string python) {
         root = AppDomain.CurrentDomain.BaseDirectory;
         stateDir = Path.Combine(root, "state");
+        TestLoopbackMessages();
         var manifest = new Dictionary<string, object> { { "version", "1" }, { "roles", CanonicalRoles.ToDictionary(
             name => name, name => (object)new Dictionary<string, object> { { "inputSHA256", new string('a', 64) } }) } };
         var ready = "verified|" + new string('a', 64);
@@ -47,6 +48,8 @@ internal static partial class Desktop {
             .SequenceEqual(new [] {"science"}), "Rebuild touched an unrelated role");
         using (var form = Preview()) {
             Func<string, Control> find = key => form.Controls.Find(key, true).Single();
+            Require(find("setupLoopback").Enabled && find("setupLoopback").Visible,
+                    "Connection diagnostics must be accessible before first setup");
             Require(((CheckBox)find("dockerTypesetter")).Checked, "Fresh Docker omits the typesetter");
             Require(find("dockerPrerequisites").Text.Contains("联网"), "No first-build network warning");
             var host = (ComboBox)find("dockerPython");
@@ -73,6 +76,7 @@ internal static partial class Desktop {
         }
         Require(Digest(profile) == before, "Opening setup edited profile");
         TestSourceWizard(python);
+        TestStartupDiagnostics();
         Require(Digest(profile) == before, "Preview changed the saved roles");
         File.WriteAllText(profile, "{\"composeFile\":\"compose.active.json\"}");
         using (var form = Preview()) {
@@ -97,12 +101,14 @@ internal static partial class Desktop {
             Require(!apply.Text.Contains("下载"), "Bundled install offered a download");
             System.Threading.SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
             apply.PerformClick();
+            Require(!find("setupLoopback").Visible, "Diagnostics can race setup");
             var deadline = DateTime.UtcNow.AddSeconds(8);
             while (!apply.Enabled && DateTime.UtcNow < deadline) {
                 Application.DoEvents();
                 System.Threading.Thread.Sleep(10);
             }
             Require(find("setupLog").Text.Contains("校验失败"), "Tampered offline Python skipped verification");
+            Require(find("setupLoopback").Visible && find("setupLoopback").Enabled, "No diagnostics after a failed setup");
             Require(!File.Exists(Path.Combine(stateDir, "setup-profile.json")), "Saved profile after bad archive");
         }
     }
@@ -290,6 +296,39 @@ assert arg('--roles')=='workbench,paper,science,typesetter' and arg('--port')=='
         Require(!ReadJson(path).ContainsKey("pendingAcceptance"), "Successful verification repeated on reboot");
         File.WriteAllText(checker,"raise Exception('must not execute twice')");
         check();
+    }
+
+    static void TestLoopbackMessages() {
+        var message = new Dictionary<string, object> {
+            {"type", "configure-environment"}, {"reqId", "isolated"}, {"id", "loopback"}
+        };
+        string id;
+        Require(TryEnvironmentTarget(message, out id) && id == "loopback", "No native diagnostic route");
+        foreach (var field in new[] { "program", "port", "apply", "rollback" }) {
+            message[field] = "unexpected";
+            Require(!TryEnvironmentTarget(message, out id), "Untrusted diagnostic parameter " + field);
+            message.Remove(field);
+        }
+        message["type"] = "install-dependency";
+        Require(!TryEnvironmentTarget(message, out id), "Diagnostics cannot install a dependency");
+        message["type"] = "configure-environment";
+        message["reqId"] = 1;
+        Require(!TryEnvironmentTarget(message, out id), "Invalid request id");
+    }
+
+    static void TestStartupDiagnostics() {
+        using (var window = new StudioDesktopWindow(null, true, true) { Opacity = 0, ShowInTaskbar = false }) {
+            var requests = new List<string>();
+            window.ConfigureEnvironment = id => { requests.Add(id); return SetupResult.Configured; };
+            window.ShowStartupError("synthetic service failure", () => requests.Add("restart"));
+            var action = window.Controls.Find("startupLoopback", true).SingleOrDefault() as Button;
+            Require(action != null && action.Visible && action.Enabled, "No diagnostics when the workbench is offline");
+            action.PerformClick();
+            Require(requests.SequenceEqual(new[] { "loopback" }) && !window.CoreWebView2Initialized,
+                    "Startup diagnostics triggered a restart or required the web UI");
+            window.ShowStartupError("missing WebView2", null, true);
+            Require(!action.Visible, "Offered firewall diagnostics for missing WebView2");
+        }
     }
 
     static void TestSourceWizard(string python) {

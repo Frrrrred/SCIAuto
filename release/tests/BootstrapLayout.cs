@@ -169,7 +169,16 @@ internal static class BootstrapLayout {
         return window;
     }
 
+    static void CheckDiagnostics(InstallWindow window, bool enabled) {
+        var button = window.Controls.Find("setupLoopback", true).SingleOrDefault() as Button;
+        Check(button != null && button.Visible && button.Enabled == enabled &&
+              button.Text.Contains("连接诊断") && button != window.AcceptButton && button != window.CancelButton,
+              "Connection diagnostics must be a separate action, available only outside installation");
+        Check(TextRenderer.MeasureText(button.Text, button.Font).Width <= button.Width, "clipped diagnostic action");
+    }
+
     static void CheckLayout(InstallWindow window) {
+        CheckDiagnostics(window, window.Primary.Enabled);
         foreach (Control c in window.Controls) {
             Check(c.Visible && window.ClientRectangle.Contains(c.Bounds), "clipped control " + c.Text + " " + c.Bounds);
             if (c is Label && c.Text != Setup.InstallDirectory)
@@ -442,6 +451,7 @@ internal static class BootstrapLayout {
             return 1618;
         })) {
             window.Primary.PerformClick();
+            CheckDiagnostics(window, false);
             var elapsed = Status(window, "已用时间");
             var hint = Status(window, "安装说明");
             string start = elapsed.Text;
@@ -461,6 +471,7 @@ internal static class BootstrapLayout {
             Capture(window, folder, "long-wait");
             release.Set();
             Wait(() => window.Result == 1618);
+            CheckDiagnostics(window, true);
             Check(hint.Text.Contains("其他安装") && window.Dismiss.Text == "重试", "missing retry guidance");
             Check(window.Primary.Text == "关闭" && window.CancelButton == window.Primary, "Escape should not retry");
             CheckLayout(window);
