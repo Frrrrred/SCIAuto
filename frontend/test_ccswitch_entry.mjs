@@ -39,6 +39,36 @@ function activateWindow(t) {
   return ()=>target.dispatchEvent(new Event("focus"));
 }
 
+test("loopback diagnostics · no server arguments or implicit sync on returning from the dialog",async t=>{
+  const focus=activateWindow(t),job=Promise.withResolvers(),calls=[];
+  const prior=globalThis.sciautoDesktop;
+  globalThis.sciautoDesktop={platform:"win32",supportsLoopbackDiagnostics:true,
+    configureEnvironment(...args){calls.push(args);return job.promise;}};
+  t.after(()=>{if(prior)globalThis.sciautoDesktop=prior;else delete globalThis.sciautoDesktop;});
+  const gateway={localProxyStatus:"unreachable",customBaseUrl:"http://127.0.0.1:19991",listenPort:19991};
+  const v=await panel(t,status(gateway));
+  const open=()=>v.find("data-configure-environment","loopback");
+  assert.deepEqual(calls,[]);
+  await click(open());
+  assert.equal(open().disabled,true);
+  focus();await tick();
+  job.resolve("configured");await tick();focus();await tick();
+  assert.deepEqual(calls,[["loopback"]]);
+  assert.deepEqual(v.events.map(e=>e[1]),["status"]);
+  assert.match(v.card().textContent,/诊断窗口已关闭.*检测并同步/);
+  assert.doesNotMatch(v.card().textContent,/已修复|已连接|自动检测。也可点/);
+  await click(v.find("data-provider-refresh-live","true"));
+  assert.equal(v.events[1][1],"status_live");
+  for(const restricted of [
+    await panel(t,status(gateway),{writable:false}),
+    await panel(t,{...status(gateway),hostPairReadOnly:true,hostGateway:{catalogOnly:true,models:[]}}),
+  ]) assert.ok(!restricted.find("data-configure-environment","loopback"));
+  const failed=await panel(t,{...status(gateway),hostPairReadOnly:true,
+    hostGateway:{localProxyStatus:"host_unreachable"}});
+  assert.ok(!failed.find("data-configure-environment","loopback"));
+  assert.match(failed.card().textContent,/环境管理.*本机连接诊断/);
+});
+
 test("the official installer page leads back to one local discovery without choosing a model",async t=>{
   const focus=activateWindow(t);
   const missing=status({installed:true,localProxyDetected:false,localProxyStatus:"not_found"});

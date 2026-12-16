@@ -1,11 +1,57 @@
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 
-const h=react().createElement;
+const React=react(), h=React.createElement;
 export const imageBuildTarget="docker-build";
 
 export function EnvironmentActivity() {
   return h("span",{className:"sciauto-env-wave","data-environment-loading":"true","aria-hidden":true},h("span"));
+}
+
+export function supportsLoopback(bridge) {
+  return bridge?.platform==="win32" && bridge.supportsLoopbackDiagnostics===true &&
+    typeof bridge.configureEnvironment==="function";
+}
+
+const dialogMessages={
+  configured:"诊断窗口已关闭。",
+  cancelled:"已取消诊断。",
+  busy:"另一项桌面操作正在进行，请稍后重试。",
+  unavailable:"当前窗口无法打开诊断，请使用 Windows 下载助手。",
+  error:"未能确认诊断结果，请重新打开诊断窗口核对。",
+};
+
+// Only the native dialog may discover listeners, request consent or verify a change.
+async function openLoopback(bridge) {
+  try {
+    const code=await bridge.configureEnvironment("loopback");
+    if (typeof code==="string" && Object.hasOwn(dialogMessages,code)) return code;
+  } catch { /* A disconnected bridge cannot certify any outcome. */ }
+  return "error";
+}
+
+export function LoopbackDiagnostics({disabled,compact,onOpen}) {
+  const [result,setResult]=React.useState("");
+  const active=React.useRef(false);
+  const bridge=globalThis.sciautoDesktop;
+  if (!supportsLoopback(bridge)) return null;
+  const pending=result==="pending";
+  async function open() {
+    if (active.current || disabled) return;
+    active.current=true;
+    setResult("pending");
+    onOpen?.();
+    setResult(await openLoopback(bridge));
+    active.current=false;
+  }
+  return h("div",{className:compact?"flex flex-wrap items-center gap-2":"sciauto-env-build"},
+    !compact && h("div",null,h("strong",null,"本机回环通信"),
+      h("p",null,"检查工作台与 CC Switch 的连接。防火墙更改须先确认，可验证和回退。")),
+    h(Button,{type:"button",size:"sm",variant:"outline",disabled:disabled || pending,
+      "aria-busy":pending,"data-configure-environment":"loopback",onClick:open},
+      pending && h(EnvironmentActivity),pending ? "等待诊断窗口…" : "本机连接诊断…"),
+    dialogMessages[result] && h("p",{role:"status",className:"text-xs text-muted-foreground"},
+      dialogMessages[result],compact && result==="configured" && "请点「检测并同步」核对模型目录。"));
 }
 
 function supportsBuild(bridge,doctor) {

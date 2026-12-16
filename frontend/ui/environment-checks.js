@@ -3,7 +3,7 @@ import { t as Button } from "./sciauto-button-primitive.js";
 import * as icons from "./sciauto-icons.js";
 import { desktopVenvName, macTypstCommand, typstVersion } from "./mac-typst.js";
 import { createPackageShelf, SciencePackages } from "./science-packages.js";
-import { EnvironmentActivity, LocalImageBuild, imageBuildTarget } from "./environment-build.js";
+import { EnvironmentActivity, LocalImageBuild, LoopbackDiagnostics, imageBuildTarget } from "./environment-build.js";
 
 const React = react(), h = React.createElement;
 
@@ -974,5 +974,7 @@ export function EnvironmentChecks({environment, writable, onManageModels, taskRe
     checks.length > 0 && h("div", {"data-doctor-matrix":"true", className:"sciauto-env-matrix"},
       checks.map(check=>h(EnvironmentCard, {key:check.id, check, action, select:view.select,image:check.id==="docker" && image,
         selected:current === check, container:doctor.containerMode === true}))),
-    current && h(EnvironmentDetails, {key:current.id, check:current, environment, writable, onManageModels}));
+    current && h(EnvironmentDetails, {key:current.id, check:current, environment, writable, onManageModels}),
+    writable && doctor?.safeMode===false && (doctor.containerMode===true || windowsHost(doctor)) &&
+      h(LoopbackDiagnostics,{disabled:pending || !!problem || actionBusy(action)}));
 }

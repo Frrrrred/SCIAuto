@@ -1,5 +1,6 @@
 import * as jsxRt from "./sciauto-jsx-runtime.js";
 import { StudioSelect } from "./studio-primitives.js";
+import { LoopbackDiagnostics, supportsLoopback } from "./environment-build.js";
 
 const React = jsxRt.n(), h = React.createElement;
 export const PROXY_NAME = "CC Switch";
@@ -418,10 +419,17 @@ function ProxyHint({data,canEdit,editing,hint,...setup}) {
 
 function ProxyConnection({data,canEdit,editing,hint,status,snap,busy,refresh,save,failed}) {
   const profiles=keyProfiles(snap);
+  // Focus can return before or after the host receipt. Wait for a deliberate recheck.
+  const [manualCheck,setManualCheck]=React.useState(false);
+  React.useEffect(()=>{if (busy) setManualCheck(false);},[busy]);
+  const diagnostics=canEdit && (editing || ["not_found","unreachable","inactive","empty","not_checked"].includes(status));
   return h(React.Fragment,null,
     !snap.catalogOnly && !data?.hostPairReadOnly && h(ProxyAddress,{snap,host:data?.hostPairActive,profiles,status}),
     canEdit && h(ChannelSummary,{snap,profiles}),
-    h(ProxyHint,{data,canEdit,editing,hint,snap,status,busy,refresh}),
+    h(ProxyHint,{data,canEdit,editing:editing || manualCheck,hint,snap,status,busy,refresh}),
+    diagnostics && h(LoopbackDiagnostics,{compact:true,disabled:busy || !!failed,onOpen:()=>setManualCheck(true)}),
+    status==="host_unreachable" && supportsLoopback(globalThis.sciautoDesktop) &&
+      h("p",{className:"sciauto-provider-subline"},"可在宿主机「环境管理」中打开「本机连接诊断」。"),
     canEdit && editing && h(ProxyEditor,{key:JSON.stringify([snap.customBaseUrl,...profiles.keys()]),profiles,snap,busy:busy || !!failed,save}));
 }
 
