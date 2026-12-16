@@ -21,8 +21,6 @@ from local_desktop_api import DesktopApi
 from workbench import identity as _identity
 from workbench.project import Busy, Project, SkillUnavailable
 
-_TURNS_CONFIGURED = False
-
 
 def current_sid():
     return _identity.current_sid()
@@ -33,15 +31,10 @@ def _mod(name: str):
 
 
 def _ensure_turns():
-    global _TURNS_CONFIGURED
+    # Keep the lazy import. turns.validate separates stored choices from the
+    # live catalogue check at save and dispatch, including newly listed models.
     from workbench import turns
 
-    if not _TURNS_CONFIGURED:
-        from workbench.models import default_turn_options, validate_turn_options
-
-        turns.defaults = default_turn_options
-        turns.validate = validate_turn_options
-        _TURNS_CONFIGURED = True
     return turns
 
 

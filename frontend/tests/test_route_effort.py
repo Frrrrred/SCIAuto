@@ -16,6 +16,35 @@ def catalog(**properties):
 
 
 class RouteEffort(unittest.TestCase):
+    def test_desktop_can_reopen_a_declared_effort_and_reject_a_stale_one(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+        from workbench.jobs import Jobs
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        lib = local_backend.Library(root, [], models.Endpoint(str(root/"test.exe"), "b"*64, 15721))
+        project = lib.create("合成观测")["id"]
+        lib.manager = Mock()
+        low = dict(mode="research", effort="low")
+        for prefix in ("hub-", "ccs-"):
+            with self.subTest(prefix=prefix), patch.object(Jobs, "_request") as provider:
+                scope = (project, lib.new_chat(project)["id"])
+                model = models.PublishedModel(prefix+"lab--orbit", "Lab", protocol="messages", effort_levels=("low",))
+                lib.manager.catalogue.return_value = models.Catalogue(lib.endpoint, (45,3), (model,))
+                version = lib.models(*scope)["version"]
+                lib.choose(*scope, version, model.id)
+                lib.set_options(*scope, version, model.id, low)
+                self.assertEqual(lib.conversation(*scope)["options"], low)
+                with self.assertRaises(models.ChoiceError):
+                    lib.set_options(*scope, version, model.id, dict(low, effort="high"))
+                updated = models.PublishedModel(model.id, "Lab", protocol="messages", effort_levels=())
+                lib.manager.catalogue.return_value = models.Catalogue(lib.endpoint, (45,3), (updated,))
+                current = lib.models(*scope)["version"]
+                with self.assertRaises(models.ChoiceError):
+                    lib.send_turn(*scope, current, model.id, "d"*32, "合成任务", low, [])
+                provider.assert_not_called()
+
     def test_catalogue_revision_rejects_replaced_protocol_or_effort_contract(self):
         previous = catalog(protocol="openai_responses", effort_levels=("low", "high"))
         revision = local_models.version(previous)
