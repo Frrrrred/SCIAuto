@@ -62,6 +62,7 @@ jobs:
           python -B -m unittest -v workbench.tests.test_provider_probe_contract frontend.tests.test_session_turns.ConversationTurns.test_turn_preview_arrives_while_the_model_is_still_blocked frontend.tests.test_session_turns.ConversationTurns.test_live_metadata_only_publishes_public_tool_progress_and_coalesces_tokens frontend.tests.test_local_http.DesktopHTTPTests.test_home_prompt_and_first_delta_cross_the_live_http_gateway_before_completion
           python -B -m unittest -v workbench.tests.test_v14_stage1_release_catalog_and_whitelist workbench.tests.test_v14_stage2_docs_and_visual_integrity
           python -B -m unittest -v frontend.tests.test_windows_ssh_client.Bundle release.tests.test_windows_python_runtime
+          python -B -m unittest -v workbench.tests.test_memory_service workbench.tests.test_cc_portable.InstallLocations release.tests.test_memory_download release.tests.test_hindsight_recipe
           python -B -m unittest -v workbench.tests.test_study_revisions frontend.tests.test_capability_versions workbench.tests.test_evidence_workflow
           python -B -m unittest -v workbench/tests/test_r18_dag_and_multiagent.py workbench/tests/test_r18_watermark_handoff.py workbench/tests/test_r18_academic_and_mcp.py workbench/tests/test_r18_docker_compose_and_oss.py workbench/tests/test_r16_p5_posix_docker_and_release.py workbench/tests/test_r20_s1_mcp_and_skills.py workbench/tests/test_r20_s2_dynamic_core.py workbench/tests/test_r20_s3_dag_sandbox_handoff.py
           python -B -m unittest -v workbench/tests/test_r22_s2_deep_research.py workbench/tests/test_r22_e2e_live_loop.py workbench/tests/test_r22_s4_mechanisms.py workbench/tests/test_r22_s4b_remaining.py workbench/tests/test_r22_s5_engineering_metrics.py workbench/tests/test_jobs.py workbench/tests/test_agent_exchange.py
@@ -73,6 +74,7 @@ jobs:
         run: |
           node --test frontend/test_v14_stage3_in_app_release_center.mjs
           node --test frontend/test_ccswitch_entry.mjs frontend/test_ccswitch_recovery.mjs
+          node --test frontend/test_loopback_diagnostics.mjs frontend/test_environment_management.mjs frontend/test_hindsight_workspace.mjs frontend/test_memory_sources.mjs
           node --test frontend/test_first_turn_recovery.mjs frontend/test_session_menu_lifecycle.mjs frontend/test_hindsight.mjs
           node --test frontend/test_turn_receipts.mjs frontend/test_onboarding_flow.mjs
           node --test frontend/test_p1_evidence_ui.mjs frontend/test_r12_ui_modules.mjs frontend/test_r14_context_rail_plan_persona.mjs frontend/test_r14_memory_and_agents_rail.mjs frontend/test_r15_dynamic_ui_and_sse.mjs frontend/test_r16_ux_dag_and_controls.mjs frontend/test_r19_frontend_upgrade.mjs frontend/test_r20_ux_and_critical_nodes.mjs frontend/test_r21_s5_modular_frontend_and_vdom.mjs frontend/test_r22_s4_gates_and_timeline.mjs
