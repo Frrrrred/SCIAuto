@@ -43,6 +43,37 @@ test("an unresolved input names only the verified step and line and prevents man
   assert.doesNotMatch(ui.box.textContent,/第 23 行/);
 });
 
+test("unrecognized readers and unsupported programs require review without exposing arguments",async t=>{
+  for(const [reason,message] of [["unsupported_reader",/读取方式/],["unsupported_program",/程序.*输入/]]) {
+    const blocked={...evidence,status:"unverified",dependencyIssues:[{node:"means",reason,path:"private.bin"}]};
+    const ui=await desk(t,blocked,()=>({...base,evidence:blocked}));
+    assert.match(ui.box.textContent,message);
+    assert.doesNotMatch(ui.box.textContent,/private.bin|已核对/);
+    assert.ok(!ui.action("导出运行清单"));
+  }
+});
+
+test("verified Python receipts explain the declared-file scope and preserve bounded package proofs",async t=>{
+  const runtime={transport:"host",language:"python",packageRevision:rev,packageProofs:"v"+"b".repeat(16)};
+  const tool="sciauto_run_python";
+  const topology={...base,nodes:[{...nodes[0],tool},nodes[1]]};
+  const run={...evidence,dependencyCoverage:"declared_files",nodes:[{...evidence.nodes[0],tool,runtime},evidence.nodes[1]]};
+  const ui=await desk(t,run,()=>({...topology,evidence:run}),{topology});
+  assert.match(ui.box.textContent,/仅.*声明.*文件/);
+  ui.action("导出运行清单").fire("click");
+  await settle();
+  assert.deepEqual(JSON.parse(await ui.files[0].blob.text()),run);
+  for(const override of [{packageProofs:"private"},{packageRevision:null},{packageProofs:runtime.packageProofs.repeat(33)},
+                         {transport:"project_rpc"},{language:"r"}]){
+    const invalid={...run,nodes:[{...run.nodes[0],runtime:{...runtime,...override}},run.nodes[1]]};
+    const bad=await desk(t,invalid,()=>({...topology,evidence:invalid}),{topology});
+    assert.ok(!bad.action("导出运行清单"));
+  }
+  const invalid={...run,dependencyCoverage:"private"};
+  const bad=await desk(t,invalid,()=>({...topology,evidence:invalid}),{topology});
+  assert.ok(!bad.action("导出运行清单"));
+});
+
 test("dependency warnings reject foreign steps and stale revisions",async t=>{
   for(const row of [{node:"private.csv",reason:"dynamic_input"},{node:"verify",reason:"private.csv"},
                      {node:"verify",reason:"dynamic_input",line:"private.csv"}]){

@@ -31,6 +31,17 @@ class StaticInputs(TestCase):
             ("open(file='missing.csv', mode='r')", "undeclared_input"),
             ("from pathlib import Path as P\np=P('missing.csv')\np.open()", "undeclared_input"),
             ("import pandas as pd\npd.read_csv('missing.csv')", "undeclared_input"),
+            ("import pandas as pd\npd.read_json(path_or_buf='missing.json')", "undeclared_input"),
+            ("from pandas import read_json as load\nload(source)", "dynamic_input"),
+            ("import numpy as np\nreader=np.fromfile\nreader(file='missing.bin')", "undeclared_input"),
+            ("from numpy import fromfile as binary\nbinary(paths[i])", "dynamic_input"),
+            ("from engine import read_matrix as parse\nparse('missing.xyz')", "unsupported_reader"),
+            ("import engine\nread=engine.load_table\nread('missing.xyz')", "unsupported_reader"),
+            ("import engine\nengine.open_dataset('missing.zarr')", "unsupported_reader"),
+            ("import pandas as pd\ngetattr(pd, reader)('missing.json')", "unsupported_reader"),
+            ("from pathlib import Path\nread=Path('missing.txt').read_text\nread()", "unsupported_reader"),
+            ("import pandas as pd\nread=getattr(pd, 'read_json')\nread('missing.json')", "undeclared_input"),
+            ("import pandas as pd\ngetattr(pd, 'read_json')('missing.json')", "undeclared_input"),
             ("from numpy import load as read\nread('missing.npy')", "undeclared_input"),
             ("import pandas as pd\nreader=pd.read_csv\nreader('missing.csv')", "undeclared_input"),
             ("opener=open\nopener('missing.txt')", "undeclared_input"),
@@ -60,12 +71,27 @@ class StaticInputs(TestCase):
                     self.scan(code)
                 self.assertEqual(issue.exception.issue["reason"], reason)
 
+    def test_unsupported_programs_never_get_full_dependency_credit(self):
+        from workbench import workflow_evidence
+        for tool in ("sciauto_run_r", "sciauto_run_command", "sciauto_notebook_cell",
+                     "sciauto_persistent_notebook_cell"):
+            with self.subTest(tool=tool):
+                step = dict(id="fit", tool=tool, args=dict(code="read.csv('hidden.csv')"))
+                with self.assertRaises(workflow_evidence.DependencyIssue) as issue:
+                    workflow_evidence._check_python_reads(step, {"data/x.csv": "digest"})
+                self.assertEqual(issue.exception.issue, dict(node="fit", reason="unsupported_program"))
+
     def test_non_files_and_known_outputs_do_not_require_more_inputs(self):
         for code in (
             "import io, pandas as pd\nbuf = io.StringIO('not-a-file')\npd.read_csv(buf)",
             "import pandas as pd\nwith open('data/x.csv') as f:\n    pd.read_csv(f)",
             "from pathlib import Path\nimport pandas as pd\npd.read_csv(Path('data/x.csv').open())",
             "import pandas as pd\nreader=pd.read_csv\nframe=reader('data/x.csv')",
+            "import io, pandas as pd\npd.read_json(io.StringIO('[1, 2]'))",
+            "from numpy import fromfile as binary\nbinary(file='data/x.csv')",
+            "import json\nwith open('data/x.csv') as f:\n    json.load(f)",
+            "import pandas as pd\nframe.to_json('fresh.json')\npd.read_json(path_or_buf='fresh.json')",
+            "import pandas as pd\ndef load_table():\n    return pd.read_csv('data/x.csv')\nload_table()",
             "p='data/x.csv'\ndef load(p):\n    p='data/x.csv'\n    return open(p)\nopen(p)",
             "import os\nseed=int(os.getenv('SEED','42'))\nopen('data/x.csv')",
             "import pandas as pd\nframe.to_csv('fresh.csv')\npd.read_csv('fresh.csv')",
@@ -234,6 +260,32 @@ class Selective(TestCase):
                 patch.object(agent_tools,"execute_tool",side_effect=AssertionError("unexpected execution")):
             with self.assertRaisesRegex(DomainError, "解释器"):
                 self.preview()
+        self.unchanged()
+
+    def test_opaque_read_blocks_impact_and_recompute_without_exposing_arguments(self):
+        self.prepare(base.CODE + "if not groups:\n    custom.read_matrix('private.matrix')\n")
+        self.src.write_bytes(base.SOURCE)
+        with patch.object(agent_tools, "execute_tool", side_effect=AssertionError("unexpected replay")):
+            result = self.rpc(verifyFiles=True, includeImpact=True, resultsOnly=True, workflowRevision=self.revision)
+            self.assertEqual(result["evidence"]["status"], "unverified")
+            self.assertEqual(result["evidence"]["dependencyIssues"],
+                             [dict(node="means", reason="unsupported_reader", line=len(base.CODE.splitlines())+2)])
+            self.assertNotIn("impact", result)
+            self.assertNotIn("private.matrix", json.dumps(result))
+            self.src.write_bytes(UPDATED)
+            with self.assertRaisesRegex(DomainError, "读取方式"):
+                self.preview()
+        self.unchanged()
+
+    def test_declared_file_scope_survives_recheck_and_a_changed_input(self):
+        self.prepare()
+        changed = self.rpc(verifyFiles=True)["evidence"]
+        self.assertEqual(changed["status"], "changed")
+        self.assertEqual(changed["dependencyCoverage"], "declared_files")
+        self.src.write_bytes(base.SOURCE)
+        verified = self.rpc(verifyFiles=True)["evidence"]
+        self.assertEqual(verified["status"], "verified")
+        self.assertEqual(verified["dependencyCoverage"], "declared_files")
         self.unchanged()
 
     def test_package_preflight_is_confirmed_guarded_and_stops_before_script(self):

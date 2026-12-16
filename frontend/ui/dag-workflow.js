@@ -669,9 +669,12 @@ function validReceipt(row) {
   if (!("runtime" in row)) return true;
   const rt=row.runtime;
   const hashes=["launcherPathSha256","inputSha256","packageRevision"];
-  return exactFields(rt,["language","version","transport","elapsedMs","projectPackages",...hashes]) &&
+  return exactFields(rt,["language","version","transport","elapsedMs","projectPackages","packageProofs",...hashes]) &&
     ["host","staged_docker","project_rpc"].includes(rt.transport) &&
     hashes.every(field=>!(field in rt) || sha256(rt[field])) &&
+    (!("packageProofs" in rt) || (row.tool==="sciauto_run_python" && rt.transport==="host" && rt.language==="python" &&
+      sha256(rt.packageRevision) && !/^0+$/.test(rt.packageRevision) &&
+      typeof rt.packageProofs==="string" && /^(?:[vm][a-f0-9]{16}){1,32}$/.test(rt.packageProofs))) &&
     ["language","version"].every(field=>!(field in rt) || (typeof rt[field]==="string" && /^[\w.-]+$/.test(rt[field]))) &&
     (!("elapsedMs" in rt) || Number.isFinite(rt.elapsedMs)) &&
     (!("projectPackages" in rt) || typeof rt.projectPackages==="boolean");
@@ -680,6 +683,8 @@ function validReceipt(row) {
 const dependencyReasons={
   undeclared_input:"脚本可能读取未声明的文件，请核对输入清单。",
   dynamic_input:"动态输入路径无法确认，请核对脚本和实际读取的文件。",
+  unsupported_reader:"无法核对该读取方式，请检查脚本和实际读取的文件。",
+  unsupported_program:"无法静态核对该程序的输入，请在原流程检查实际读取的文件。",
   definition_changed:"脚本、参数或声明与执行回执不一致，请核对原流程。"
 };
 
@@ -700,8 +705,9 @@ function currentEvidence(graph, workflowId, revision) {
   if (data.status==="changed" && !Array.isArray(data.changedNodes)) return null;
   if (data.status==="unverified") return {status:data.status,
     dependencyNotice:dependencyNotice(graph,data.dependencyIssues)};
+  if ("dependencyCoverage" in data && data.dependencyCoverage!=="declared_files") return null;
   if (data.status!=="verified") return data;
-  if (!exactFields(data,["format","workflowId","workflowRevision","checkedAt","status","fileCount","nodes"]) ||
+  if (!exactFields(data,["format","workflowId","workflowRevision","checkedAt","status","fileCount","nodes","dependencyCoverage"]) ||
       !Number.isFinite(Date.parse(data.checkedAt)) || !Array.isArray(graph.nodes)) return null;
   const keys=new Map(graph.nodes.map(node=>[node.id,node.tool]));
   if (!keys.size || keys.size!==graph.nodes.length || !Array.isArray(data.nodes) ||
@@ -773,6 +779,8 @@ function EvidenceStatus({data,changedNodes,busy,onCheck,canExport,canInspect}) {
   const text=evidenceMessage(data,changedNodes);
   return h("div",{className:"flex flex-wrap items-center gap-2 text-xs"},
     h("span",{role:changed?"alert":"status",className:changed?"sciauto-banner-error":"text-muted-foreground"},text),
+    data?.dependencyCoverage==="declared_files" &&
+      h("span",{className:"text-muted-foreground"},"仅核对声明的文件，未追踪程序运行时的全部读取。"),
     h(Button,{type:"button",size:"sm",variant:"ghost",disabled:busy,onClick:()=>onCheck(false)},"重新核对"),
     canInspect && h(Button,{type:"button",size:"sm",variant:"outline",disabled:busy,
       title:"读取当前流程文件，核对本会话图件和稿件附件，不重跑流程。",

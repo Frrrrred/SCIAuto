@@ -17,6 +17,8 @@ class DependencyIssue(ValueError):
             "definition_changed": "脚本、参数或输入声明与执行回执不一致",
             "undeclared_input": "脚本可能读取未声明的文件",
             "dynamic_input": "脚本含动态读取或无法静态确认的输入",
+            "unsupported_reader": "文件读取方式无法静态核对",
+            "unsupported_program": "程序输入无法静态核对",
         }[reason]
         super().__init__(f"步骤 {node} 的{message}，请在原流程核对。")
 
@@ -32,6 +34,11 @@ def _symbol(expr, imports):
         return imports.get(expr.id, expr.id)
     if isinstance(expr, ast.Attribute):
         return _symbol(expr.value, imports) + "." + expr.attr
+    if isinstance(expr, ast.Call) and _symbol(expr.func, imports) in {"getattr", "builtins.getattr"}:
+        attr = _argument(expr, 1)
+        if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
+            return _symbol(expr.args[0], imports) + "." + attr.value
+        return "<dynamic_attribute>"
     return ""
 
 
@@ -50,11 +57,32 @@ def _literal(expr, imports, aliases):
             return join(left, right) if isinstance(expr.op, ast.Div) else left + right
 
 
+# File is the first argument. Its keyword is part of the reader contract.
 _READERS = {
-    "pandas.read_csv", "pandas.read_table", "pandas.read_excel", "pandas.read_parquet",
-    "pandas.read_pickle", "pandas.read_feather", "numpy.load", "numpy.loadtxt", "numpy.genfromtxt",
+    "pandas.read_csv": "filepath_or_buffer", "pandas.read_table": "filepath_or_buffer",
+    "pandas.read_fwf": "filepath_or_buffer", "pandas.read_sas": "filepath_or_buffer",
+    "pandas.read_stata": "filepath_or_buffer", "pandas.read_pickle": "filepath_or_buffer",
+    "pandas.read_excel": "io", "pandas.read_parquet": "path", "pandas.read_feather": "path",
+    "pandas.read_orc": "path", "pandas.read_json": "path_or_buf", "pandas.read_hdf": "path_or_buf",
+    "pandas.read_xml": "path_or_buffer", "numpy.load": "file", "numpy.fromfile": "file",
+    "numpy.loadtxt": "fname", "numpy.genfromtxt": "fname",
 }
 _OPENERS = {"open", "io.open", "builtins.open", "gzip.open", "bz2.open", "lzma.open"}
+
+
+def _unknown_reader(call, symbol, imports):
+    # Never infer a path's position or mode from an unfamiliar API's name.
+    if isinstance(call.func, ast.Attribute):
+        if call.func.attr in {"read_text", "read_bytes", "open"}:
+            return False  # Check the Path receiver below, not a detached method alias.
+        if call.func.attr == "read" and _is_stream(call.func.value, imports):
+            return False
+    if symbol in {"json.load", "pickle.load", "tomllib.load"}:
+        return not _is_stream(_argument(call, 0, "fp", "file"), imports)
+    name = symbol.rsplit(".", 1)[-1]
+    return (name.startswith(("read_", "load_", "open_", "scan_"))
+            or name in {"<dynamic_attribute>", "read", "load", "open", "fromfile", "imread", "loadmat",
+                        "loadtxt", "genfromtxt", "memmap"})
 
 
 def _is_stream(expr, imports):
@@ -66,18 +94,20 @@ def _is_stream(expr, imports):
             or isinstance(expr.func, ast.Attribute) and expr.func.attr == "open")
 
 
-def _access(call, imports, aliases):
+def _access(call, imports, aliases, key):
     symbol = _symbol(call.func, imports)
     if symbol in _READERS:
-        arg = _argument(call, 0, "filepath_or_buffer", "path", "io", "file", "fname")
+        arg = _argument(call, 0, _READERS[symbol])
         if _is_stream(arg, imports):
             return
         return arg, "r"
     if symbol in _OPENERS:
         path = _argument(call, 0, "file", "filename")
         mode = _argument(call, 1, "mode")
+    elif _unknown_reader(call, symbol, imports):
+        raise DependencyIssue(key, "unsupported_reader", call.lineno)
     elif isinstance(call.func, ast.Attribute):
-        if call.func.attr in {"to_csv", "to_excel", "to_parquet", "to_feather", "to_pickle"}:
+        if call.func.attr in {"to_csv", "to_json", "to_excel", "to_parquet", "to_feather", "to_pickle"}:
             target = _argument(call, 0, "path", "path_or_buf", "excel_writer")
             mode = next((kw.value for kw in call.keywords if kw.arg == "mode"), None)
             return target, "w" if mode is None else _literal(mode, imports, aliases)
@@ -108,7 +138,7 @@ def _bindings(stmt, imports, aliases):
         for target in targets:
             if isinstance(target, ast.Name):
                 aliases[target.id] = value
-                imports[target.id] = source if source in _READERS or source in _OPENERS else target.id
+                imports[target.id] = source or target.id
                 if stream:
                     imports[target.id] = "<stream>"
     else:
@@ -146,7 +176,7 @@ def _scan_body(stmt, key, declared, imports, aliases):
 def _scan_statement(stmt, roots, key, declared, imports, aliases):
     produced = set()
     for call in (n for root in roots for n in ast.walk(root) if isinstance(n, ast.Call)):
-        access = _access(call, imports, aliases)
+        access = _access(call, imports, aliases, key)
         if access is None:
             continue
         path, mode = access
@@ -173,12 +203,18 @@ def _scan_reads(tree, key, declared, imports=None, aliases=None):
         if scoped:
             _scan_body(stmt, key, declared, imports.copy(), aliases.copy())
             if not isinstance(stmt, ast.With):
+                # The helper's body was inspected above, even if named load_table().
+                aliases.pop(stmt.name, None)
+                imports[stmt.name] = stmt.name if stmt.decorator_list else "<scanned_function>"
                 continue
         _bindings(stmt, imports, aliases)
 
 
 def _check_python_reads(step, inputs):
     if step["tool"] != "sciauto_run_python":
+        if (step["tool"].startswith("sciauto_run_") or step["tool"].endswith("_notebook_cell")
+                or "code" in step.get("args", {})):
+            raise DependencyIssue(step["id"], "unsupported_program")
         return
     try:
         tree = ast.parse(step["args"]["code"])
@@ -362,6 +398,8 @@ def report(project, state, revision, *, full=False, trace=None, batch=None):
             checked = dict(status="changed", changedNodes=result["changedNodes"])
         else:
             checked = dict(status="verified", nodes=result["rows"], fileCount=len(files.files))
+        # A syntax scan cannot certify all I/O performed by arbitrary libraries.
+        checked["dependencyCoverage"] = "declared_files"
     except file_evidence.Deferred:
         checked = dict(status="deferred")
     except (OSError, file_evidence.Changed):
