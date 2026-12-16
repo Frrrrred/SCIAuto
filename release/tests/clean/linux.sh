@@ -8,8 +8,7 @@ unset DOCKER_HOST DOCKER_CONTEXT
 test -z "$(docker image ls --format '{{.Repository}}' | grep -E 'sciauto' || true)"
 test ! -e "$HOME/.cc-switch"
 test ! -e "$HOME/.config/sciauto"
-curl --fail --location --silent --show-error -o clean.zip https://github.com/Frrrrred/SCIAuto/releases/latest/download/SCIAuto-1.0.0-windows-x64-quick.zip
-echo '68b1a894715a96a78b46e5b800caa79c0a179530872455b9bbf405e4987799f5  clean.zip' | sha256sum -c -
+echo '12e971f5db35a7f1fa1b6f3b1130e99683d4a61832cbccf845e50b9acbdb5210  clean.zip' | sha256sum -c -
 python3 -IB -m zipfile -e clean.zip ./clean
 R=$PWD/clean/SCIAuto
 S=$PWD/fresh-state
@@ -18,6 +17,20 @@ engine=unix:///var/run/docker.sock
 mkdir "$S" synthetic
 cd "$R"
 common=(--runtime "$R" --state "$S" --docker-host "$engine")
+tag=local/sciautomemory:1.1.0-r1
+for attempt in 1 2; do
+  python3 -IB local_setup.py fetch-memory --runtime "$R" --docker-host "$engine"
+  docker inspect --type=image "$tag" --format '{{.Id}} {{.Architecture}}'
+done
+test -z "$(docker ps -aq --filter ancestor=$tag)"
+mem=$(docker run --pull=never -d --shm-size=1g -p 127.0.0.1:8888:8888 -p 127.0.0.1:9999:9999 "$tag")
+for attempt in {1..48}; do
+  if docker exec "$mem" python3 -IB /opt/health.py 2>/dev/null; then break; fi
+  sleep 4
+done
+curl -fsS http://127.0.0.1:8888/health/ready | python3 -c 'import sys,json; assert json.load(sys.stdin)["status"]=="healthy"'
+curl -fsSL http://127.0.0.1:9999/ -o "$S/home"
+grep -o '<title>SCIAutoMemory Control Plane</title>' "$S/home"
 python3 -IB local_setup.py configure "${common[@]}" --mode local-docker --build-from-source --projects-dir "$RUNNER_TEMP/synthetic" --port 57981 > "$S/config.out"
 docker image ls --format '{{.Repository}} {{.Tag}} {{.Size}}' | grep sciauto
 python3 -IB local_setup.py ensure-docker "${common[@]}" --apply-project "$project" --verify-installation
@@ -30,6 +43,8 @@ from workbench.host_pair import HostPair
 client = HostPair(os.environ["SCIAUTO_HOST_PAIR"])
 assert client.check_bridge() and not client.catalog()
 print("clean profile, connected bridge, no preconfigured models")
+assert client.hindsight("ready","sciauto-"+"a"*32,{}) == {"ready":True,"port":8888}
+print("verified SCIAutoMemory via the installed host bridge")
 def call(name,args):
     body = json.dumps(dict(jsonrpc="2.0",id=1,method="tools/call",params=dict(name=name, arguments=args))).encode()
     data=container_rpc._probe_endpoint(os.environ["SCIAUTO_PAPER_MCP_URL"],"/mcp",body,20)
@@ -46,3 +61,5 @@ for attempt in {1..30}; do
   sleep 2
 done
 python3 -IB installation_check.py --project "$project" --roles workbench,paper,science,typesetter --port 57981 --docker-host "$engine" --require-pair
+docker stop -t 45 "$mem"
+python3 -IB local_setup.py stop-host-pair --state "$S"

@@ -1,4 +1,5 @@
 """One closed-loop test fixture, using only a disposable runner's own new listener."""
+import hashlib
 import os
 import socket
 import time
@@ -19,8 +20,11 @@ with socket.socket() as listener:
         except OSError:
             break
     print(address[1], flush=True)
-    marker = sys.stdin.readline().strip()
-    if marker.startswith("SCIAuto.Loopback.v1."):
+    if len(sys.argv) == 1:
+        sys.stdin.readline()
+    else:
+        data = f"{sys.argv[1]}|bridge|{sys.executable.upper()}|{address[1]}"
+        marker = "SCIAuto.Loopback.v1." + hashlib.sha256(data.encode()).hexdigest().upper()
         # Only watch our own test rule. The original helper verifies active
         # and persistent policy independently before reporting success.
         import winreg

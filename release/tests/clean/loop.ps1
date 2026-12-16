@@ -125,7 +125,9 @@ try {
 # installed repair code with a controlled application-level interruption as well.
 function Test-ControlledListener([bool]$resume) {
     $info = [Diagnostics.ProcessStartInfo]::new($python, "-IB `"$PSScriptRoot\listener.py`"")
+    if($resume){$info.Arguments += " " + $identity.User.Value}
     $info.UseShellExecute=$false
+    $info.RedirectStandardError=$true
     $info.RedirectStandardOutput=$info.RedirectStandardInput=$true
     $info.CreateNoWindow=$true
     $p=[Diagnostics.Process]::Start($info)
@@ -138,14 +140,9 @@ function Test-ControlledListener([bool]$resume) {
         $endpoint.GetType().GetField('Port',$instance).SetValue($endpoint,$port)
         $plan=$planner.Invoke($null,@($endpoint,$null))
         if(!$plan -or $plan.program -ne $python -or $port -lt 1024 -or (Test-TestListener)){throw 'controlled listener precondition failed'}
-        if($resume){
-            $plan.sid=$identity.User.Value
-            $marker=$plan.GetType().GetMethod('Fingerprint',$instance).Invoke($plan,$null)
-            $p.StandardInput.WriteLine($marker)
-            $p.StandardInput.Flush()
-        }
         $plan.action='apply'
         $result=$execute.Invoke($null,@($plan))
+        if($p.HasExited){Write-Output "Listener ended: $($p.ExitCode) $($p.StandardError.ReadToEnd())"}
         Write-Output "Controlled listener resume=$resume native repair code=$result"
         if($result -eq 0){
             try {
