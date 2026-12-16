@@ -154,9 +154,15 @@ def copy_frontend(front,target):
     if not (front/"local_server.py").is_file():
         raise ValueError("缺少 SCIAuto 后端入口")
     target.mkdir(parents=True)
-    for file in front.glob("*.py"):
-        if not file.name.startswith("test_"):
-            copy_source(front, file, target/file.name)
+    modules = [front]
+    rpc = front / "rpc"
+    if os.path.lexists(rpc):
+        source_identity(front, rpc, directory=True)
+        modules.append(rpc)
+    for folder in modules:
+        for file in folder.glob("*.py"):
+            if not file.name.startswith("test_"):
+                copy_source(front, file, target / file.relative_to(front))
     for name in ("terminal-helper.cjs","ssh-password.sh","research-browser.mjs"):
         helper=front/name
         if os.path.lexists(helper):
