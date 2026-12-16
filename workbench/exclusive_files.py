@@ -39,10 +39,23 @@ def _private_stage(parent):
             os.close(directory)
 
 
+def _mac_rename_new(directory, source, destination, leaf):
+    # Darwin's <sys/stdio.h>. Never fall back to a potentially replacing rename.
+    import ctypes
+
+    rename_excl = 0x00000004
+    rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(directory, os.fsencode(source), destination, os.fsencode(leaf), rename_excl) < 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), leaf)
+
+
 @contextmanager
 def _mac_staging(parent):
-    # macOS lacks O_TMPFILE. Keep the source in a private directory and use
-    # linkat so a competing file wins and attachment receipts keep their inode.
+    # A receipt binds the original inode and requires a single link even if
+    # the process exits immediately after publishing, before cleanup runs.
     with _private_stage(parent) as directory:
         source = uuid4().hex
         fd = os.open(source, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
@@ -54,11 +67,11 @@ def _mac_staging(parent):
             if published:
                 raise RuntimeError("文件已发布")
             leaf = os.fsdecode(target)
-            if leaf in ("", ".", "..") or "/" in leaf:
+            if leaf in ("", ".", "..") or "/" in leaf or "\0" in leaf:
                 raise ValueError("目标必须是单个文件名")
             if os.fstat(fd).st_nlink != 1 or not _same_entry(directory, source, fd):
                 raise PermissionError("暂存文件已改变")
-            os.link(source, leaf, src_dir_fd=directory, dst_dir_fd=destination, follow_symlinks=False)
+            _mac_rename_new(directory, source, destination, leaf)
             published = True
             if not _same_entry(destination, leaf, fd):
                 raise PermissionError("目标文件已改变，请核对后再继续")

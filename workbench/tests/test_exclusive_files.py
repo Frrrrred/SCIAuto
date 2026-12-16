@@ -10,13 +10,16 @@ from unittest.mock import patch
 from workbench import exclusive_files
 
 
-@unittest.skipUnless(os.name == "posix", "directory descriptors require POSIX")
+@unittest.skipUnless(sys.platform in ("darwin", "linux"), "requires exclusive rename")
 class ExclusivePublication(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.src = self.directory("staging")
         self.dst = self.directory("out")
-        self.enterContext(patch.object(sys, "platform", "darwin"))
+        if sys.platform == "linux":
+            from workbench.scaffold_linux import rename_new
+            self.enterContext(patch.object(exclusive_files, "_mac_rename_new", rename_new))
+            self.enterContext(patch.object(sys, "platform", "darwin"))
 
     def directory(self, name):
         path = self.root / name
@@ -36,6 +39,9 @@ class ExclusivePublication(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     publish(target, self.dst)
             publish("next", self.dst)
+            # The caller may exit before the staging context can unwind.
+            self.assertEqual(os.fstat(fd).st_nlink, 1)
+            self.assertTrue(os.path.samestat(before, (self.root / "out/next").stat()))
             with self.assertRaises(RuntimeError):
                 publish("duplicate", self.dst)
         new = self.root / "out/next"
@@ -50,7 +56,7 @@ class ExclusivePublication(unittest.TestCase):
         with self.assertRaises(OSError) as failure:
             with exclusive_files.staging(self.src) as (fd, publish):
                 os.write(fd, b"incomplete")
-                with patch.object(os, "link", side_effect=OSError(errno.EXDEV, "cross-device")):
+                with patch.object(exclusive_files, "_mac_rename_new", side_effect=OSError(errno.EXDEV, "cross-device")):
                     publish("partial", self.dst)
         self.assertEqual(failure.exception.errno, errno.EXDEV)
         self.assertEqual(list((self.root / "out").iterdir()), [])
@@ -59,7 +65,7 @@ class ExclusivePublication(unittest.TestCase):
     def test_invalid_target_cannot_escape_destination(self):
         with exclusive_files.staging(self.src) as (fd, publish):
             os.write(fd, b"complete")
-            for target in ("../escape", str(self.root / "escape"), "", ".", ".."):
+            for target in ("../escape", str(self.root / "escape"), "", ".", "..", "name\0alias"):
                 with self.assertRaises(ValueError):
                     publish(target, self.dst)
         self.assertFalse((self.root / "escape").exists())
