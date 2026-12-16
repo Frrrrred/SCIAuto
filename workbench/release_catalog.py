@@ -14,7 +14,7 @@ from typing import Any
 
 
 PRODUCT_VERSION = "1.0.0"
-WINDOWS_TAG = f"v{PRODUCT_VERSION}-r8"
+WINDOWS_TAG = f"v{PRODUCT_VERSION}-r9"
 _WINDOWS_BASE = "https://github.com/Frrrrred/SCIAuto/releases/download/"
 _WINDOWS_ASSETS = (
     (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline.exe", "离线安装包（含 Python）", "Offline installer with Python"),
@@ -87,10 +87,78 @@ def validate_distribution_whitelist(candidate_paths: list[str] | tuple[str, ...]
 _WINDOWS_UPDATE = {
     "version": PRODUCT_VERSION,
     "tag": WINDOWS_TAG,
+    "date": "2026-12-17",
+    "channel": "stable",
+    "zh": {
+        "title": f"SCIAuto {WINDOWS_TAG} — 检查和修复 Windows 回环连接",
+        "tagline": "工作台打不开或聚合模型目录为空时，在下载助手或环境管理中打开「本机连接诊断」。",
+        "highlights": [
+            "按实际进程和端口分别检查本机聚合代理、宿主配对服务和本地工作台。配对服务已退出时，可确认使用专用 Python 进行临时自检。",
+            "仅为连接失败且身份可核验的服务提供修复。每次确认后只允许一个程序的一个 TCP 端口，源地址和目标地址都限定为 127.0.0.1。",
+            "写入后从管理员辅助进程和桌面程序复测。验证失败时尝试自动回退，服务停止后也可在原窗口撤销已保存规则。",
+            "Docker 宿主配对服务优先复用已确认端口。若端口被占用，系统会分配新端口，原规则范围保持不变。",
+        ],
+        "breakthroughs": [
+            dict(title="定位连接中断的位置", pain="端口显示正在监听，工作台却仍然连接超时。",
+                 mechanism="核对监听进程、程序路径和启动时间，再尝试连接该端口。",
+                 result="用户可区分未发现监听、连接失败和连接正常，决定下一步要检查的服务。", route="settings", routeLabel="打开设置"),
+            dict(title="撤销单项修复", pain="程序换了路径或端口后，旧规则可能不再需要。",
+                 mechanism="在「已保存的规则」中核对所选程序、端口和地址后再撤销。",
+                 result="仅移除相符的规则，并清除对应的配对端口偏好。", route="settings", routeLabel="打开设置"),
+        ],
+        "benchmarks": [
+            dict(scenario="断网 Windows 沙盒", before="合成服务使用系统随机端口", after="识别合成代理和虚拟环境的实际监听进程", change="两项 TCP 连接均通过"),
+            dict(scenario="注入连接验证失败", before="已写入测试规则", after="自动回退并核对防火墙策略", change="持久规则和生效规则均无测试残留"),
+        ],
+        "securityAndDataSafety": [
+            "诊断不会调用模型。规则允许同机进程连接该端口，需用同一 Windows 帐户确认管理员授权。",
+            "升级前备份工程、渠道设置和 desktop.env。回退前先在 r9 撤销不再需要的规则，另存新工作，再用 r8 和原备份恢复。",
+        ],
+        "limitations": [
+            "自动修复限 Windows 上可核验的 IPv4 回环监听。组织策略或第三方软件仍可能阻止连接。",
+            "TCP 连通后，请在模型设置中重新检测并同步，核对聚合应用、模型目录和账号授权。",
+        ],
+    },
+    "en": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Diagnose and repair Windows loopback connections",
+        "tagline": "If the workbench fails to open or the model catalog is empty, open Local connection diagnostics in Setup or Environment management.",
+        "highlights": [
+            "Check the actual processes and ports for the local aggregation proxy, the pairing bridge and the local workbench. If pairing has stopped, you can approve a temporary test with the dedicated Python runtime.",
+            "For each failed connection with a verified listener, review and approve one executable and one TCP port. Both addresses are restricted to 127.0.0.1.",
+            "The elevated helper and desktop app retest the connection. Failed verification triggers a rollback attempt. You can also remove a saved rule after the service stops.",
+            "The Docker pairing bridge tries to reuse the approved port. If it is busy, Windows assigns another port and the existing rule stays unchanged.",
+        ],
+        "breakthroughs": [
+            dict(title="Locate the failed connection", pain="A port can be listening while the workbench still times out.",
+                 mechanism="Check the process, executable path and start time, then connect to the port.",
+                 result="Each service shows whether a listener was found and whether the connection succeeded.", route="settings", routeLabel="Open settings"),
+            dict(title="Undo one repair", pain="A rule may no longer be needed after a path or port changes.",
+                 mechanism="Review the program, port and addresses under Saved rules before removing a rule.",
+                 result="The tool removes only the matching rule and clears its corresponding bridge port preference.", route="settings", routeLabel="Open settings"),
+        ],
+        "benchmarks": [
+            dict(scenario="Offline Windows Sandbox", before="Synthetic services on random ports", after="Identified the test proxy and the virtual environment listener", change="Both TCP checks passed"),
+            dict(scenario="Injected verification failure", before="Test rule installed", after="Automatic rollback and policy check", change="No test rules left in either persistent or active policy"),
+        ],
+        "securityAndDataSafety": [
+            "Diagnostics make no model requests. Rules permit other processes on the same computer to reach the port. Approve elevation with the same Windows account.",
+            "Back up projects, channel settings and desktop.env. Before rolling back, remove unneeded rules in r9, save new work separately and restore r8 with your original backup.",
+        ],
+        "limitations": [
+            "Automatic repair requires a verified Windows IPv4 loopback listener. Organizational policy or third-party software can still block the connection.",
+            "Once TCP works, run Detect and sync in model settings to verify the aggregation app, model catalog and account access.",
+        ],
+    },
+}
+
+
+_WINDOWS_R8 = {
+    "version": PRODUCT_VERSION,
+    "tag": "v1.0.0-r8",
     "date": "2026-12-16",
     "channel": "stable",
     "zh": {
-        "title": f"SCIAuto {WINDOWS_TAG} — 从零构建科研环境，诊断聚合模型配对",
+        "title": "SCIAuto v1.0.0-r8 — 从零构建科研环境，诊断聚合模型配对",
         "tagline": "在新电脑上构建 Docker 镜像，用示例数据检查计算、绘图和论文排版。模型列表为空时，可在设置中查看配对状态。",
         "highlights": [
             "在安装向导或环境设置中选择从零构建，联网获取基础镜像与依赖，在本机生成工作台、文献、计算和排版四个镜像。",
@@ -120,7 +188,7 @@ _WINDOWS_UPDATE = {
         ],
     },
     "en": {
-        "title": f"SCIAuto {WINDOWS_TAG} — Build research environments from scratch and diagnose model pairing",
+        "title": "SCIAuto v1.0.0-r8 — Build research environments from scratch and diagnose model pairing",
         "tagline": "Build Docker images on a new computer and check analysis, figures and typesetting with sample data. If the model list is empty, check pairing in Settings.",
         "highlights": [
             "Choose a clean build in the setup wizard or environment settings. SCIAuto downloads base images and dependencies and builds four images locally for the workbench, literature tools, computation and typesetting.",
@@ -420,7 +488,7 @@ def _windows_links(lang: str, tag: str) -> str:
     return " · ".join(f"[{zh if lang == 'zh' else en}]({_WINDOWS_BASE}{tag}/{name})" for name, zh, en in _WINDOWS_ASSETS)
 
 
-_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
+_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R8, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
 _WINDOWS_TAGS = {entry["tag"] for entry in _WINDOWS_EDITIONS}
 
 _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (

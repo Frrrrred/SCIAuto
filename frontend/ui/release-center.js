@@ -33,7 +33,7 @@ function maybePortal(vnode, anchorEl) {
   return vnode;
 }
 
-const WINDOWS_TAG = "v1.0.0-r8";
+const WINDOWS_TAG = "v1.0.0-r9";
 const WINDOWS_DOWNLOADS = [
   {"name": "SCIAuto-1.0.0-windows-x64-offline.exe", "zh": "离线安装包（含 Python）", "en": "Offline installer with Python"},
   {"name": "SCIAuto-1.0.0-windows-x64.exe", "zh": "轻量安装包", "en": "Lightweight installer"},
@@ -66,26 +66,26 @@ const OFFLINE_FALLBACK_PAYLOAD = {
     {
       version: "1.0.0",
       tag: WINDOWS_TAG,
-      date: "2026-12-16",
+      date: "2026-12-17",
       channel: "stable",
       zh: {
-        title: "SCIAuto v1.0.0-r8 — 从零构建科研环境，诊断聚合模型配对",
-        tagline: "在新电脑上构建 Docker 镜像，用示例数据检查计算、绘图和论文排版。模型列表为空时，可在设置中查看配对状态。",
+        title: "SCIAuto v1.0.0-r9 — 检查和修复 Windows 回环连接",
+        tagline: "工作台打不开或聚合模型目录为空时，在下载助手或环境管理中打开「本机连接诊断」。",
         highlights: [
-          "在安装向导或环境设置中选择从零构建，联网获取基础镜像与依赖，在本机生成工作台、文献、计算和排版四个镜像。",
-          "完整安装检查用 Python 和 R 分析同一组数据，再读取 Typst 和 LaTeX 生成的 PDF，核对正文与图件。",
-          "聚合模型诊断会区分配对文件读取失败、宿主服务无法连接和模型目录为空。修复后可重新检测。",
-          "Paper MCP 收到停止信号后会关闭文献服务。构建镜像不会自动启用 Hindsight 记忆。",
+          "按实际进程和端口分别检查本机聚合代理、宿主配对服务和本地工作台。配对服务已退出时，可确认使用专用 Python 进行临时自检。",
+          "仅为连接失败且身份可核验的服务提供修复。每次确认后只允许一个程序的一个 TCP 端口，源地址和目标地址都限定为 127.0.0.1。",
+          "写入后从管理员辅助进程和桌面程序复测。验证失败时尝试自动回退，服务停止后也可在原窗口撤销已保存规则。",
+          "Docker 宿主配对服务优先复用已确认端口。若端口被占用，系统会分配新端口，原规则范围保持不变。",
         ],
       },
       en: {
-        title: "SCIAuto v1.0.0-r8 — Build research environments from scratch and diagnose model pairing",
-        tagline: "Build Docker images on a new computer and check analysis, figures and typesetting with sample data. If the model list is empty, check pairing in Settings.",
+        title: "SCIAuto v1.0.0-r9 — Diagnose and repair Windows loopback connections",
+        tagline: "If the workbench fails to open or the model catalog is empty, open Local connection diagnostics in Setup or Environment management.",
         highlights: [
-          "Choose a clean build in the setup wizard or environment settings. SCIAuto downloads base images and dependencies and builds four images locally for the workbench, literature tools, computation and typesetting.",
-          "The full installation check analyzes the same data with Python and R, then reads the PDFs produced by Typst and LaTeX to verify text and figures.",
-          "Model diagnostics distinguish unreadable pairing files, an unreachable host service and an empty aggregation catalog. Retry detection after fixing the issue.",
-          "Paper MCP now handles shutdown signals. Building images leaves your Hindsight memory settings unchanged.",
+          "Check the actual processes and ports for the local aggregation proxy, the pairing bridge and the local workbench. If pairing has stopped, you can approve a temporary test with the dedicated Python runtime.",
+          "For each failed connection with a verified listener, review and approve one executable and one TCP port. Both addresses are restricted to 127.0.0.1.",
+          "The elevated helper and desktop app retest the connection. Failed verification triggers a rollback attempt. You can also remove a saved rule after the service stops.",
+          "The Docker pairing bridge tries to reuse the approved port. If it is busy, Windows assigns another port and the existing rule stays unchanged.",
         ],
       },
     },

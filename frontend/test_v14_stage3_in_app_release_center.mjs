@@ -309,15 +309,15 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
     doc.body.appendChild(fallback);
     rtMod.createRoot(fallback).render(h(relMod.ReleaseCenterPanel, {}));
     await tick();
-    assert.match(fallback.textContent, /v1\.0\.0-r8/);
-    assert.match(fallback.textContent, /2026-12-16/);
-    assert.match(fallback.textContent, /从零构建/);
-    assert.match(fallback.textContent, /聚合/);
+    assert.match(fallback.textContent, /v1\.0\.0-r9/);
+    assert.match(fallback.textContent, /2026-12-17/);
+    assert.match(fallback.textContent, /本机连接诊断/);
+    assert.match(fallback.textContent, /聚合代理/);
     assert.match(fallback.textContent, /配对/);
-    assert.match(fallback.textContent, /Paper MCP/);
-    assert.match(fallback.textContent, /Typst/);
-    assert.match(fallback.textContent, /LaTeX/);
-    assert.match(fallback.textContent, /Hindsight/);
+    assert.match(fallback.textContent, /127\.0\.0\.1/);
+    assert.match(fallback.textContent, /TCP/);
+    assert.match(fallback.textContent, /确认/);
+    assert.match(fallback.textContent, /撤销/);
     assert.doesNotMatch(fallback.textContent, /无需开启聚合/);
 
     const rpcCalls = [];
@@ -349,9 +349,9 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
     // Runtime integrity badges & Chinese content
     const links = box.findAll(n => n.tagName === "A").map(n => n.getAttribute("href"));
     for (const suffix of [".exe", "-offline.exe", "-quick.zip", "-offline-quick.zip"]) {
-      assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64" + suffix));
+      assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64" + suffix));
     }
-    assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SHA256SUMS"));
+    assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SHA256SUMS"));
     assert.match(box.textContent, /desktop\.env/);
     assert.match(box.textContent, /1\.0\.0/);
     assert.match(box.textContent, /2c84924c15ce/);

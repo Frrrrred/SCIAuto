@@ -6,6 +6,52 @@
 
 ---
 
+## [v1.0.0-r9] - 2026-12-17
+
+[离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SHA256SUMS)
+
+### SCIAuto v1.0.0-r9 — 检查和修复 Windows 回环连接
+*SCIAuto v1.0.0-r9 — Diagnose and repair Windows loopback connections*
+
+> 工作台打不开或聚合模型目录为空时，在下载助手或环境管理中打开「本机连接诊断」。
+
+#### 核心亮点 (Highlights)
+
+- 按实际进程和端口分别检查本机聚合代理、宿主配对服务和本地工作台。配对服务已退出时，可确认使用专用 Python 进行临时自检。
+- 仅为连接失败且身份可核验的服务提供修复。每次确认后只允许一个程序的一个 TCP 端口，源地址和目标地址都限定为 127.0.0.1。
+- 写入后从管理员辅助进程和桌面程序复测。验证失败时尝试自动回退，服务停止后也可在原窗口撤销已保存规则。
+- Docker 宿主配对服务优先复用已确认端口。若端口被占用，系统会分配新端口，原规则范围保持不变。
+
+#### 关键能力演进（痛点 → 机制 → 可核对收益）
+
+1. **定位连接中断的位置**
+   - **科研痛点**：端口显示正在监听，工作台却仍然连接超时。
+   - **核心机制**：核对监听进程、程序路径和启动时间，再尝试连接该端口。
+   - **可核对结果**：用户可区分未发现监听、连接失败和连接正常，决定下一步要检查的服务。
+2. **撤销单项修复**
+   - **科研痛点**：程序换了路径或端口后，旧规则可能不再需要。
+   - **核心机制**：在「已保存的规则」中核对所选程序、端口和地址后再撤销。
+   - **可核对结果**：仅移除相符的规则，并清除对应的配对端口偏好。
+
+#### 实测基线 (Measured Baseline)
+
+| 实测场景 | 优化前 / 传统方案 | 当前实测表现 | 关键变化 |
+| :--- | :--- | :--- | :--- |
+| 断网 Windows 沙盒 | 合成服务使用系统随机端口 | 识别合成代理和虚拟环境的实际监听进程 | **两项 TCP 连接均通过** |
+| 注入连接验证失败 | 已写入测试规则 | 自动回退并核对防火墙策略 | **持久规则和生效规则均无测试残留** |
+
+#### 安全加固、数据保护与溯源保证 (Security, Data Protection & Provenance)
+
+- 诊断不会调用模型。规则允许同机进程连接该端口，需用同一 Windows 帐户确认管理员授权。
+- 升级前备份工程、渠道设置和 desktop.env。回退前先在 r9 撤销不再需要的规则，另存新工作，再用 r8 和原备份恢复。
+
+#### 适用边界与已知限制 (Scope & Limitations)
+
+- 自动修复限 Windows 上可核验的 IPv4 回环监听。组织策略或第三方软件仍可能阻止连接。
+- TCP 连通后，请在模型设置中重新检测并同步，核对聚合应用、模型目录和账号授权。
+
+---
+
 ## [v1.0.0-r8] - 2026-12-16
 
 [离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SHA256SUMS)

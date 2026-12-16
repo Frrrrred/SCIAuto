@@ -104,7 +104,7 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
     def test_windows_and_linux_downloads_track_their_own_revisions(self) -> None:
         version = release_catalog.PRODUCT_VERSION
         releases = "https://github.com/Frrrrred/SCIAuto/releases"
-        windows = f"v{version}-r8"
+        windows = f"v{version}-r9"
         prefix = f"{windows}/SCIAuto-{version}-windows-x64"
         downloads = {
             prefix + "-offline.exe", prefix + ".exe", prefix + "-offline-quick.zip", prefix + "-quick.zip",
@@ -116,7 +116,7 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
                 targets = re.findall(r"\]\(" + re.escape(releases) + r"/download/([^)]+)\)", doc)
                 self.assertEqual(set(targets), downloads)
                 self.assertIn(f'{releases}/tag/{windows}"', doc)
-                self.assertIn(f"]({releases}/tag/v{version}-r7)", doc)
+                self.assertIn(f"]({releases}/tag/v{version}-r8)", doc)
                 self.assertIn("Responses", doc)
                 self.assertNotRegex(doc, r"本地预览|本地开发版|(?i:local preview|local development build)")
                 self.assertIn("不含 Docker 镜像" if label == "README.md" else "does not include Docker images", doc)
