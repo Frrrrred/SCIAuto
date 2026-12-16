@@ -33,7 +33,7 @@ function maybePortal(vnode, anchorEl) {
   return vnode;
 }
 
-const WINDOWS_TAG = "v1.0.0-r6";
+const WINDOWS_TAG = "v1.0.0-r7";
 const WINDOWS_DOWNLOADS = [
   {"name": "SCIAuto-1.0.0-windows-x64-offline.exe", "zh": "离线安装包（含 Python）", "en": "Offline installer with Python"},
   {"name": "SCIAuto-1.0.0-windows-x64.exe", "zh": "轻量安装包", "en": "Lightweight installer"},
@@ -66,17 +66,17 @@ const OFFLINE_FALLBACK_PAYLOAD = {
     {
       version: "1.0.0",
       tag: WINDOWS_TAG,
-      date: "2026-12-15",
+      date: "2026-12-16",
       channel: "stable",
       zh: {
-        title: "SCIAuto v1.0.0-r6 — 直连配置与实时对话",
-        tagline: "没有启动代理也能找到直连配置入口。提问发出后即可看到自己的消息，并逐段阅读回复。",
-        highlights: ["区分直连、代理和独立客户端。已配置的应用会显示接入方式，普通路由无需开启聚合。", "可为各账号分别配置 Messages、Chat Completions、Responses、Gemini 或 Ollama，保存前请核对地址和模型 ID。", "发送后立即显示提问，随后显示公开回复和工具进度。重连预览时不会重新发送提问。"],
+        title: "SCIAuto v1.0.0-r7 — 聚合模型、实时对话与并行审校",
+        tagline: "升级后请启用对应应用的聚合模式，重新检测并选择模型。独立配置的直连渠道仍可使用。",
+        highlights: ["发送后立即显示提问，按提供方返回的顺序显示公开回复和工具进度。可为分析与审校分别选择模型，授权后并行执行。", "本机 Hindsight 默认关闭。可按工程查看记忆图谱，确认写入、反思或更新知识模型。服务可能调用外部模型。", "通过 SSH 连接工作站、云主机或云容器。已移除 Slurm 入口，旧调度任务不会自动转为远程命令。", "Windows 离线版含 Python，不含 Docker 镜像。首次构建容器通常需要联网。"],
       },
       en: {
-        title: "SCIAuto v1.0.0-r6 — Direct providers and streaming chat",
-        tagline: "Set up a direct provider with the proxy off. See your prompt immediately and read the reply as it arrives.",
-        highlights: ["Check which apps use a direct connection, a proxy or a separate client. Routing works without Aggregation.", "Set up Messages, Chat Completions, Responses, Gemini or Ollama separately for each account. Verify endpoints and model IDs before saving.", "See your question, public reply text and tool progress. Reconnecting the preview does not resend the question."],
+        title: "SCIAuto v1.0.0-r7 — Model aggregation, streaming chat and parallel review",
+        tagline: "After upgrading, enable aggregation for the app, refresh the catalog and reselect the model. Independently configured direct providers remain available.",
+        highlights: ["See your question immediately, then follow public replies and tool progress as they arrive. Choose separate models for analysis and review and approve parallel execution.", "Local Hindsight is off by default. Explore the project memory graph and approve writes, reflection or mental model updates. The service may call external models.", "Connect to workstations, cloud hosts and containers over SSH. Slurm controls have been removed. Old jobs never become remote commands automatically.", "The Windows offline package includes Python. It does not include Docker images. The first container build usually needs internet access."],
       },
     },
   ],

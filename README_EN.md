@@ -10,13 +10,13 @@ Check sources, run Python or R, and write your paper in LaTeX or Typst in one pr
 
 Keep the original data and scripts alongside each figure so you can redraw it during peer review.
 
-<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r6"><img alt="Windows v1.0.0-r6" src="https://img.shields.io/badge/Windows-v1.0.0--r6-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r7"><img alt="Windows v1.0.0-r7" src="https://img.shields.io/badge/Windows-v1.0.0--r7-2563eb"></a>
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Linux amd64" src="https://img.shields.io/badge/Linux-amd64-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac preview](release/desktop/MACOS.md#apple-silicon-preview) · [All releases](https://github.com/Frrrrred/SCIAuto/releases) · [中文](README.md)
+**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac preview](release/desktop/MACOS.md#apple-silicon-preview) · [All releases](https://github.com/Frrrrred/SCIAuto/releases) · [中文](README.md)
 
-**Windows r6** adds direct setup when the CC Switch proxy is off. See your question immediately and follow the reply and tool progress as they arrive. Reconnecting the preview does not resubmit your question.
+**Windows r7 · 2026-12-16** uses only active CC Switch aggregation catalogs. After upgrading, refresh the catalog and reselect your model. See your prompt immediately, follow streamed answers and tool progress, and choose different models for parallel analysis and review.
 
 [Quick start](#quick-start) · [Workflow](#research-workflow) · [Models](#models-and-tools) · [Install](#installation)
 
@@ -35,7 +35,7 @@ Keep the original data and scripts alongside each figure so you can redraw it du
 
 ## Quick start
 
-1. **Open the workbench.** Run the [Windows offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64-offline.exe), choose **Local Python** and check the project folder. Use **One-click setup** for the bundled Python, or select an existing Python 3.11+ interpreter and choose **Save and configure**.
+1. **Open the workbench.** Run the [Windows offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe), choose **Local Python** and check the project folder. Use **One-click setup** for the bundled Python, or select an existing Python 3.11+ interpreter and choose **Save and configure**.
 2. **Connect a model.** Add a provider in **Settings → Model services**, use a local Ollama model or [connect CC Switch](#models-and-tools).
 3. **Try an analysis.** In your project chat, open **Conversation options**, choose **Single agent** and send the example below.
 
@@ -72,9 +72,9 @@ In this example, group A takes **2 seconds** longer on average. Set aside the 14
 Switch models in chat and track usage and budgets in Settings. Import research skills or connect your own tools via MCP.
 
 <details>
-<summary><strong>Local preview beyond r6 · CC Switch aggregation, parallel review and Hindsight</strong></summary>
+<summary><strong>Multi-model collaboration, skills and Hindsight memory</strong></summary>
 
-The preview connects to CC Switch through active aggregation catalogs only. Providers configured independently in SCIAuto and local Ollama models remain available.
+Multi-model collaboration respects each channel's permissions. Hindsight is off by default. Check data retention and model settings before enabling it.
 
 **Parallel review**
 
@@ -98,16 +98,6 @@ The planner considers opted-in receipts in the last 64 goals for the current pro
 
 Enter current USD rates per million input and output tokens. Comparisons use measured usage without separate cache discounts. They exclude other service charges. A missing rate disables price comparisons for that topic. Insufficient metering disables token comparisons too. The output target of 256–4096 tokens per role depends on provider support. The ChatGPT Official Codex route does not accept it. It cannot cap spending.
 
-**Project memory and Hindsight**
-
-Native Mental Models on local Hindsight 1.1.0 cover project overview, methods and reproducibility, and conflicting evidence. Check status, preview, then confirm a single creation or delta refresh. Optional maintenance of one topic permits 1–3 submissions in total. It checks on confirmation, after an approved memory write, or on manual advancement. Changes arriving during a job wait for the next check. Status, evidence and history reads never trigger generation. No scheduler is installed. Disabling the integration or restarting the SCIAuto service revokes future permission. Submitted jobs can still finish.
-
-History shows up to ten prior versions. After a lost receipt, check the Hindsight service before manually clearing the pause. Pending operation IDs live only until the SCIAuto service restarts. Check for unfinished jobs before opting back in. Hindsight may call external models and retain older facts. Missing document IDs or unmatched source revisions block adoption. A separately approved Reflect query can help check the evidence.
-
-Project owners can enable a running [local Hindsight service](https://github.com/hindsightai/hindsight) under Research memory → Hindsight. This integration is off by default and uses loopback only. The default port is 8888. Set `SCIAUTO_HINDSIGHT_PORT` and optionally `SCIAUTO_HINDSIGHT_API_KEY` before launching SCIAuto. Installation and startup remain under your control.
-
-Open **Memory → Research memory → Memory graph** to load the project's bank statistics and entity co-occurrences on demand. Search and select entities, zoom or pan. The graph shows up to 80 entities and 320 links, with shortened labels. Older records may still be present. Co-occurrence alone cannot establish causation. With the default API port and a detected local Hindsight control plane, you can open the native console at `127.0.0.1:9999` in your browser. It uses its own permissions and can switch banks. SCIAuto passes no API key to the browser.
-
 **Import DeepSeek Harness (DSH) resources**
 
 1. In Skills, open import management and select **扫描 DSH** under local discovery. Refresh includes DSH until you stop scanning or switch projects. Discovery never starts the CLI, plugins or MCP servers and sends no model requests.
@@ -124,6 +114,16 @@ Discovery recognizes a static subset of Cordis configuration and profile package
 - Agents and the conversation panel show each branch's status, model, rounds, tools and verification records. The status bar counts branches and does not predict remaining time.
 - With two or more team execution records, expand **Model performance** in the conversation. The table compares the latest record for each role by model. The success rate counts confirmed returns and failures only. It cannot measure scientific quality. Token totals require reported input and output. Cost subtotals include only known amounts.
 - **Settings → Context and diagnostics** shows recorded parent and child usage. The process retains up to 32 recent child references per chat, 48 rounds per chat and usage for 256 chats. Without a selected chat, the panel covers 24 recent gateway rounds. Cache share divides reported cache reads by inclusive input for rounds reporting both. The last 12 rounds are plotted with gaps for missing or estimated values. These diagnostics cannot replace billing records.
+
+**Project memory and Hindsight**
+
+Project owners can enable a running [local Hindsight service](https://github.com/hindsightai/hindsight) under Research memory → Hindsight. This integration is off by default and uses loopback only. The default port is 8888. Set `SCIAUTO_HINDSIGHT_PORT` and optionally `SCIAUTO_HINDSIGHT_API_KEY` before launching SCIAuto. Installation and startup remain under your control.
+
+Open **Memory → Research memory → Memory graph** to load the project's bank statistics and entity co-occurrences on demand. Search and select entities, zoom or pan. The graph shows up to 80 entities and 320 links, with shortened labels. Older records may still be present. Co-occurrence alone cannot establish causation. With the default API port and a detected local Hindsight control plane, you can open the native console at `127.0.0.1:9999` in your browser. It uses its own permissions and can switch banks. SCIAuto passes no API key to the browser.
+
+Native Mental Models on local Hindsight 1.1.0 cover project overview, methods and reproducibility, and conflicting evidence. Check status, preview, then confirm a single creation or delta refresh. Optional maintenance of one topic permits 1–3 submissions in total. It checks on confirmation, after an approved memory write, or on manual advancement. Changes arriving during a job wait for the next check. Status, evidence and history reads never trigger generation. No scheduler is installed. Disabling the integration or restarting the SCIAuto service revokes future permission. Submitted jobs can still finish.
+
+History shows up to ten prior versions. After a lost receipt, check the Hindsight service before manually clearing the pause. Pending operation IDs live only until the SCIAuto service restarts. Check for unfinished jobs before opting back in. Hindsight may call external models and retain older facts. Missing document IDs or unmatched source revisions block adoption. A separately approved Reflect query can help check the evidence.
 
 Refresh to see readiness, documents, facts, pending operations and failures. Preview and confirm each approved note before indexing it. Re-indexing replaces that document in Hindsight. Recall lists only current, approved local versions. Select a result to add an `@memory` reference to the draft. Blinding and safe mode block requests. Check whether Hindsight calls external models. Disabling it or removing a local memory leaves the service copy intact.
 
@@ -144,7 +144,9 @@ Explicit long-term preferences can become local memory candidates. Negative find
 </details>
 
 <details>
-<summary><strong>Connect CC Switch in the local preview</strong></summary>
+<summary><strong>Connect CC Switch aggregation and migrate existing settings</strong></summary>
+
+**Upgrading from r6.** Ordinary proxy routes, legacy manual CC Switch model entries and linked accounts no longer participate in discovery or dispatch. Follow the steps below to select an aggregated model again. Direct channels configured independently in SCIAuto and local Ollama models remain available. If aggregation or authorization changes, dispatch stops without switching providers.
 
 1. Open the app in [CC Switch](https://github.com/farion1231/cc-switch/blob/v4.0.55/docs/user-manual/zh/4-proxy/4.6-aggregation.md) and confirm that Aggregation is active. Set the default provider, publish models and keep CC Switch running. Opening the tab, keeping a saved list or enabling regular routing alone does not activate aggregation.
 2. Choose **Settings → Model services → CC Switch → Detect and sync** in SCIAuto. Check Claude Code, Claude Desktop, Codex and Antigravity separately. If the port differs, open **Connection settings**, enter the loopback port and choose **Save and check**. Only enter the local proxy credential for the corresponding app if authentication is required.
@@ -179,11 +181,11 @@ Each branch receives a self-contained request with tools limited by its permissi
 
 If the service has no catalog, enter a model ID manually. Both Chat and Responses accept `deployment=returned-model-id` when the names differ. Confirm manual entries with an actual conversation. Existing direct connections and Harness records remain manageable. New connections are organized by protocol.
 
-**Missing models**　Re-add missing secondary members in the corresponding aggregation settings. For the official default, check Codex sign-in, version and default proxy address. For a connection failure, check the listener and port. Environments without the host's live state require a catalog with recognizable aggregation IDs. Legacy manual CC Switch model entries and linked accounts are inactive.
+**Missing models**　Re-add missing secondary members in the corresponding aggregation settings. For the official default, check Codex sign-in, version and default proxy address. For a connection failure, check the listener and port. Environments without the host's live state require a catalog with recognizable aggregation IDs.
 
-Discovery reads the catalog without sending a test message. SCIAuto does not install CC Switch, change its settings, import provider keys or use login tokens. Failed aggregate requests are never retried on another provider. Existing GitHub r6 installers keep their original setup flow.
+Discovery reads the catalog without sending a test message. SCIAuto does not install CC Switch, change its settings, import provider keys or use login tokens. Failed aggregate requests are never retried on another provider.
 
-**Local development build · reasoning effort.** In the composer, open session options. Available levels depend on the catalog declaration and the request format. Default lets the service decide. Some older models have no declaration and show an unverified compatibility notice. Switching to an incompatible route resets the selection to default. Refresh and choose again if the catalog changes before dispatch.
+**Reasoning effort.** In the composer, open session options. Available levels depend on the catalog declaration and the request format. Default lets the service decide. Some older models have no declaration and show an unverified compatibility notice. Switching to an incompatible route resets the selection to default. Refresh and choose again if the catalog changes before dispatch.
 
 **Direct budgets and usage.** In model settings, edit a direct provider to set USD prices per million input and output tokens. Rates apply to every model in that provider. Use separate providers for different rates. Built-in estimates are available for some families. CC Switch usage is grouped by application, provider and requested model. Missing amounts appear separately. CC Switch manages its own aggregate budgets.
 
@@ -195,7 +197,7 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 **Figures and papers.** Compare additional figures in batches against verified archived data while their original versions still match. These extra previews are read-only. Multiple sources for an attachment require manual review. Sample matching preserves original identifiers and stops when a recognized unit column changes. File adoption, figure updates and saving a compiled manuscript each require separate confirmation.
 
-**Local development build · Long conversations.** Opening a chat loads its history. Running goals and tool approvals can refresh independently. List or authorization changes trigger a fresh snapshot of the affected state. ChatGPT Official can reuse identical attachment passages with an unambiguous source. Changed, failed or uncertain reads keep the original output.
+**Long conversations.** Opening a chat loads its history. Running goals and tool approvals can refresh independently. List or authorization changes trigger a fresh snapshot of the affected state. ChatGPT Official can reuse identical attachment passages with an unambiguous source. Changed, failed or uncertain reads keep the original output.
 
 **Reading skills on demand.** Call `sciauto_activate_skill` with `slug` and `outline=true` to list headings. Select a unique heading by title, or send its number (e.g. `section="#2"`) with the outline's `sourceSha256`. A missing or ambiguous heading returns an error and the outline. Send only `slug` for the full instructions. Reading instructions grants no MCP or other tool permissions.
 
@@ -209,15 +211,15 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 | Download | When to use it |
 | --- | --- |
-| **[Windows x64 offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64-offline.exe)** | Recommended for first use. Includes Python 3.13.17. |
-| [Windows x64 lightweight installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64.exe) | Select an existing Python 3.11+ interpreter. If none is available, choose **Download and configure** to fetch one. |
-| [Windows x64 offline portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | Includes Python. Extract to an empty folder and run `SCIAuto/SCIAuto.exe`. |
-| [Windows x64 lightweight portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64-quick.zip) | Use Python 3.11+ or download it during setup. Extract and run `SCIAuto/SCIAuto.exe`. |
+| **[Windows x64 offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe)** | Recommended for first use. Includes Python 3.13.17. |
+| [Windows x64 lightweight installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64.exe) | Select an existing Python 3.11+ interpreter. If none is available, choose **Download and configure** to fetch one. |
+| [Windows x64 offline portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | Includes Python. Extract to an empty folder and run `SCIAuto/SCIAuto.exe`. |
+| [Windows x64 lightweight portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-quick.zip) | Use Python 3.11+ or download it during setup. Extract and run `SCIAuto/SCIAuto.exe`. |
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | Requires Python 3.11+ and venv. |
 
-**[Windows v1.0.0-r6](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r6)** requires WebView2. The offline installer sets up the local workbench without internet access. Cloud models and online searches still need a connection. [Verify the Windows files](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SHA256SUMS)
+**[Windows v1.0.0-r7](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r7)** requires WebView2. The offline package includes Python for local setup without internet access. It **does not include Docker images**. The first container build usually requires a connection. Cloud models and online searches still need a connection. [Verify the Windows files](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SHA256SUMS)
 
-**Connecting over SSH?** In Hosts, add a host and paste a login command such as `ssh -p 22022 user@vm.example.org`, a URI such as `ssh://user@[2001:db8::2]:22022`, or a single OpenSSH Host block. Fill the form, review the fields, choose an alias and save. Parsing never runs a command or loads your SSH config. Keep passwords, keys and tokens out of this field.
+**Connecting over SSH?** Windows r7 removes Slurm integration. Existing jobs never turn into SSH commands automatically. In Hosts, add a host and paste a login command such as `ssh -p 22022 user@vm.example.org`, a URI such as `ssh://user@[2001:db8::2]:22022`, or a single OpenSSH Host block. Fill the form, review the fields, choose an alias and save. Parsing never runs a command or loads your SSH config. Keep passwords, keys and tokens out of this field.
 
 - Supported options are `-p`, `-l`, one `-J` hop and `-i ~/.ssh/cloud.pem`. Host blocks accept Host, HostName, User, Port, ProxyJump and IdentityFile. With IdentityFile you can keep `IdentitiesOnly yes`. Remove extra options and remote commands. Use a session password, an SSH agent, default keys or a key filename. Windows local mode supports password sign-in without Git.
 - If the cloud address or port changes, edit the existing host. Save your work first. Saving the profile disconnects its terminals and remote desktop sessions. Authenticate again and verify the remote copy before submitting work.
@@ -226,7 +228,7 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 **Using an Apple Silicon Mac?** [Get the preview and installation guide](release/desktop/MACOS.md#apple-silicon-preview). The DMG includes Python. Drag SCIAuto into Applications to install it. Preview builds are available through GitHub Actions and have yet to be notarized by Apple, so macOS may block them.
 
-**Upgrade or roll back.** Back up projects and settings, then stop the service and exit from the system tray before running the new installer. Extract portable builds into a fresh folder. To roll back, keep a separate copy of any new work and use [Windows v1.0.0-r5](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r5) with your pre-upgrade backup. Keep a separate copy of the new provider settings. Saving them in r5 may remove independent Responses channels because r5 cannot read them.
+**Upgrade or roll back.** Back up projects, provider settings and `desktop.env`. Stop the service and exit from the tray before running the installer. Extract portable ZIPs to a new folder. To roll back, keep new work separately and restore [Windows v1.0.0-r6](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r6) with the pre-upgrade backup. Installer names are unchanged across revisions. Verify each file against SHA256SUMS for the chosen tag.
 
 **Reinstalling?** Uninstalling preserves projects and any edited Docker settings in `desktop.env`. Choose **Yes** to reuse that file only if you trust its source. **No** stops the installation and keeps the file intact. For an unattended reinstall, independently verify the file’s SHA-256 before passing `--quiet --keep-desktop-env=<64-hex-digit-digest>`.
 

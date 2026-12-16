@@ -10,13 +10,13 @@
 
 把图和生成它的数据、脚本放在一起，返修时随时可以重画。
 
-<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r6"><img alt="Windows v1.0.0-r6" src="https://img.shields.io/badge/Windows-v1.0.0--r6-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r7"><img alt="Windows v1.0.0-r7" src="https://img.shields.io/badge/Windows-v1.0.0--r7-2563eb"></a>
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Linux amd64" src="https://img.shields.io/badge/Linux-amd64-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac 预览版](release/desktop/MACOS.md) · [所有版本](https://github.com/Frrrrred/SCIAuto/releases) · [English](README_EN.md)
+**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac 预览版](release/desktop/MACOS.md) · [所有版本](https://github.com/Frrrrred/SCIAuto/releases) · [English](README_EN.md)
 
-**Windows r6** 支持在 CC Switch 未启用代理时配置直连。发送后立即显示提问，回复文字和工具进度随到随显。重连预览不会重复提交提问。
+**Windows r7 · 2026-12-16**　CC Switch 仅接入生效的聚合目录。升级后请重新检测并选择模型。发送即显示提问，回复与工具进度随到随显。可为并行分析和审校选择不同模型。
 
 [快速开始](#快速开始) · [工作流](#科研工作流) · [模型与扩展](#模型与扩展) · [安装指南](#安装与配置)
 
@@ -35,7 +35,7 @@
 
 ## 快速开始
 
-1. **打开工作台。** 运行 [Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64-offline.exe)，选择「本机 Python」，核对项目目录。使用内置 Python 时点击「一键配置」，使用已有 Python 3.11+ 时选择解释器并点击「保存并配置」。
+1. **打开工作台。** 运行 [Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe)，选择「本机 Python」，核对项目目录。使用内置 Python 时点击「一键配置」，使用已有 Python 3.11+ 时选择解释器并点击「保存并配置」。
 2. **连接模型。** 在「设置 → 模型服务 · 套餐」中添加服务，或使用本机 Ollama、[CC Switch](#模型与扩展)。
 3. **试跑一次分析。** 在项目对话的「会话选项」里选择「单智能体 · 直接执行」，用下面的虚构数据试一试。
 
@@ -62,7 +62,7 @@ B 组：6, 8, 7, 9, 10
 - **跑分析**　查看 Python 或 R 的运行进度。分批任务中断后，可[从已保存的断点继续](docs/program-checkpoints.md)。
 - **核对变更**　在「科研成果」中核对数据、图件与稿件的关联。打开原流程，预览受影响的步骤，确认后再重算。先比较新旧结果，采用时再备份并替换工作文件。可从「成果版本」恢复原件。
 - **比对样本**　按样本 ID、分组和时间点对齐新旧表格。需要跨进程恢复时，逐次确认「保存本地进度」。默认不保存恢复记录。
-- **用服务器跑大任务**　通过 SSH 连接独立工作站、云主机或有 SSH 入口的云容器。按需同步变更的数据块，运行脚本、核对断点，再把结果取回项目。
+- **用服务器跑大任务**　通过 SSH 连接独立工作站、云主机或有 SSH 入口的云容器。r7 已移除 Slurm 组件，旧调度任务不会自动转为 SSH 命令。按需同步变更的数据块，运行脚本、核对断点，再把结果取回项目。
 - **改论文**　调整脚本重新出图，预览 SVG，再用 LaTeX 或 Typst 编译论文。
 
 ## 模型与扩展
@@ -70,9 +70,9 @@ B 组：6, 8, 7, 9, 10
 在对话中切换模型，在设置中查看用量和预算。你也可以导入科研技能，或通过 MCP 连接自己的工具。
 
 <details>
-<summary><strong>本地预览 · CC Switch 聚合模型、并行审校与 Hindsight（r6 安装包未包含）</strong></summary>
+<summary><strong>多模型协作、技能与 Hindsight 记忆</strong></summary>
 
-本地预览只接入 CC Switch 已生效的聚合目录。SCIAuto 自己添加的模型服务和本地 Ollama 可继续使用。
+多模型协作沿用各渠道的访问权限。Hindsight 默认关闭，启用前请核对服务的数据保留和模型调用设置。
 
 **并行分析与审校**
 
@@ -144,7 +144,9 @@ Docker 桌面版通过已获管理权限的宿主机配对连接本机服务。�
 </details>
 
 <details>
-<summary><strong>连接已有的 CC Switch（本地预览）</strong></summary>
+<summary><strong>连接 CC Switch 聚合模型与迁移旧设置</strong></summary>
+
+**从 r6 升级**　普通路由、旧版手填的 CC Switch 模型和关联账号不再用于发现或发送。请按以下步骤重新选择聚合模型。独立添加到 SCIAuto 的直连渠道和本机 Ollama 仍可单独使用。聚合失效或授权变化时会停止发送，不会自动改用其他渠道。
 
 1. 在 [CC Switch 聚合模式](https://github.com/farion1231/cc-switch/blob/v4.0.55/docs/user-manual/zh/4-proxy/4.6-aggregation.md) 中，进入对应应用，确认「聚合」标有「生效中」。配置默认供应商与要发布的模型，保持 CC Switch 运行。单击页签、保留旧名单或只开启普通路由都不会启用聚合。
 2. 打开 SCIAuto「设置 → 模型服务 · 套餐 → CC Switch」，点「检测并同步」。Claude Code、Claude Desktop、Codex 和 Antigravity 各自显示目录状态。若端口不同，在「连接设置」中填入本机端口并点「保存并检测」。仅在代理要求认证时填写对应应用的本地代理访问密钥。
@@ -179,11 +181,11 @@ Docker 桌面版通过已获管理权限的宿主机配对连接本机服务。�
 
 如果服务不提供目录，请手填模型 ID。Chat 和 Responses 的部署名与回包 ID 不同时，可填 `部署名=返回模型ID`。手填候选需通过实际对话确认。旧版直连配置和已有 Harness 记录仍可使用和管理，新建渠道不再按厂商分类。
 
-**缺少模型时**，先查看对应应用的检测结果。附加成员失效只需在对应的聚合页重新添加。官方渠道缺失时，检查 Codex 登录、版本和默认代理地址。无法连接时，检查本机代理与端口。没有宿主配对的容器只接受带有对应聚合标识的目录。旧版手填的 CC Switch 模型和账号授权不再生效。
+**缺少模型时**，先查看对应应用的检测结果。附加成员失效只需在对应的聚合页重新添加。官方渠道缺失时，检查 Codex 登录、版本和默认代理地址。无法连接时，检查本机代理与端口。没有宿主配对的容器只接受带有对应聚合标识的目录。
 
-检测只查目录，SCIAuto 不会自动安装 CC Switch、修改其设置、导入供应商密钥或使用登录令牌。聚合请求失败时不会转发给其他供应商。现有 GitHub r6 安装包仍使用该版本的接入流程。
+检测只查目录，SCIAuto 不会自动安装 CC Switch、修改其设置、导入供应商密钥或使用登录令牌。聚合请求失败时不会转发给其他供应商。
 
-**本地开发版 · 推理强度**　在输入框的「会话选项」中选择档位。可选项取决于当前模型目录的声明和渠道实际能发送的参数。选「默认」会交给服务决定。旧目录未声明档位时，部分已有型号会提示支持情况未经验证。切换到不支持原档位的模型后，界面会回到默认。若发送前目录已变更，请刷新后重选。
+**推理强度**　在输入框的「会话选项」中选择档位。可选项取决于当前模型目录的声明和渠道实际能发送的参数。选「默认」会交给服务决定。旧目录未声明档位时，部分已有型号会提示支持情况未经验证。切换到不支持原档位的模型后，界面会回到默认。若发送前目录已变更，请刷新后重选。
 
 **直连预算与用量**　在「设置 → 模型服务」编辑直连渠道，可填写每百万输入和输出 Token 的美元单价，适用于该渠道下的全部模型。不同计价方案请分别建渠道。留空时可用内置参考价估算。CC Switch 的流量按应用、供应商和请求模型分别汇总，费用缺失会单列，聚合渠道仍沿用 CC Switch 自身的预算规则。
 
@@ -195,7 +197,7 @@ Docker 桌面版通过已获管理权限的宿主机配对连接本机服务。�
 
 **图件和稿件**　重算对比先展示一批图件，其他图件可在原图版本仍一致时按需复核。续查图件只供对照。相同附件存在多个可能来源时请人工确认。按样本对齐保留原始标识符，明确单位列发生变化时暂停数值比较。采用文件、更新图件、保存整篇稿件的编译预览分别需要确认。
 
-**本地开发版 · 长对话与进度**　首次打开会话时加载历史。目标运行和工具审批状态可以独立刷新。目标列表或权限范围改变时，客户端重新获取对应快照。ChatGPT Official 收到完全相同且来源明确的附件片段时，可以复用已有文本。内容变动、读取失败或无法确认对应关系时保留原文。
+**长对话与进度**　首次打开会话时加载历史。目标运行和工具审批状态可以独立刷新。目标列表或权限范围改变时，客户端重新获取对应快照。ChatGPT Official 收到完全相同且来源明确的附件片段时，可以复用已有文本。内容变动、读取失败或无法确认对应关系时保留原文。
 
 **按需读取技能**　调用 `sciauto_activate_skill` 时可传入 `slug` 和 `outline=true` 查看目录。再用唯一章节标题，或用目录编号（如 `section="#2"`）和同一份目录的 `sourceSha256` 读取章节。章节缺失或有歧义时返回错误和目录。仅传 `slug` 仍可读取全文。读取说明不会授予 MCP 或其他工具的执行权限。
 
@@ -209,13 +211,13 @@ Docker 桌面版通过已获管理权限的宿主机配对连接本机服务。�
 
 | 下载安装包 | 适用场景 |
 | --- | --- |
-| **[Windows x64 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64-offline.exe)** | 首次安装推荐，内含 Python 3.13.17。 |
-| [Windows x64 轻量版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64.exe) | 选择已有的 Python 3.11+。缺少解释器时，可点击「下载并配置」。 |
-| [Windows x64 离线免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | 内含 Python。解压到空目录后运行 `SCIAuto/SCIAuto.exe`。 |
-| [Windows x64 轻量免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SCIAuto-1.0.0-windows-x64-quick.zip) | 使用已有的 Python 3.11+ 或联网配置。解压后运行 `SCIAuto/SCIAuto.exe`。 |
+| **[Windows x64 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe)** | 首次安装推荐，内含 Python 3.13.17。 |
+| [Windows x64 轻量版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64.exe) | 选择已有的 Python 3.11+。缺少解释器时，可点击「下载并配置」。 |
+| [Windows x64 离线免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | 内含 Python。解压到空目录后运行 `SCIAuto/SCIAuto.exe`。 |
+| [Windows x64 轻量免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-quick.zip) | 使用已有的 Python 3.11+ 或联网配置。解压后运行 `SCIAuto/SCIAuto.exe`。 |
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | 需要 Python 3.11+ 和 venv。 |
 
-**[Windows v1.0.0-r6](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r6)** 需要 WebView2。离线版可在断网时完成本机配置，云模型和在线检索仍需联网。[校验 Windows 下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r6/SHA256SUMS)
+**[Windows v1.0.0-r7](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r7)** 需要 WebView2。离线版含 Python，可断网配置本机 Python 模式，**不含 Docker 镜像**。首次构建容器通常需要联网，云模型和在线检索也需要网络。[校验 Windows 下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SHA256SUMS)
 
 **连接远程服务器**　在「主机 → 添加 SSH 主机」粘贴云平台登录命令、SSH 地址或单个 OpenSSH Host 配置，点击「填入表单」，检查地址、端口和用户名，填写别名后保存。例如 `ssh -p 22022 user@vm.example.org` 或 `ssh://user@[2001:db8::2]:22022`。解析不会执行命令、读取本机配置或自动连接。请勿粘贴密码、私钥或令牌。
 
@@ -226,7 +228,7 @@ Docker 桌面版通过已获管理权限的宿主机配对连接本机服务。�
 
 **使用 M 系列 Mac？** [下载 Apple Silicon 预览版并查看安装说明](release/desktop/MACOS.md)。DMG 自带 Python，把应用拖入「应用程序」即可安装。预览版通过 GitHub Actions 提供，尚未经过 Apple 公证，系统可能阻止打开。
 
-**升级与回退**　备份项目和配置，在托盘菜单选择「停止服务并退出」，再运行新版安装包。免安装版请解压到新目录。需要回退时，保留新版项目副本，使用 [Windows v1.0.0-r5](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r5) 和升级前的备份。请另存新版渠道配置。r5 无法识别独立 Responses 渠道，用旧版保存设置可能移除这些记录。
+**升级与回退**　先备份工程、渠道设置和 `desktop.env`，从托盘停止服务并退出，再运行新版安装包。免安装版请解压到新目录。回退前另存升级后的工作，使用 [Windows v1.0.0-r6](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r6) 和升级前的备份恢复。各修订版安装包同名，务必核对所选标签下的 SHA256SUMS。
 
 **重新安装**　卸载会保留项目和修改过的 Docker 配置 `desktop.env`。只有确认文件来源可信时才选择「是」沿用。选择「否」会停止安装，保留原文件。静默重装如需沿用，请先独立核对该文件的 SHA-256，再传入 `--quiet --keep-desktop-env=<64位十六进制摘要>`。
 

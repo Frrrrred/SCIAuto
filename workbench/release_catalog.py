@@ -14,7 +14,7 @@ from typing import Any
 
 
 PRODUCT_VERSION = "1.0.0"
-WINDOWS_TAG = f"v{PRODUCT_VERSION}-r6"
+WINDOWS_TAG = f"v{PRODUCT_VERSION}-r7"
 _WINDOWS_BASE = "https://github.com/Frrrrred/SCIAuto/releases/download/"
 _WINDOWS_ASSETS = (
     (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline.exe", "离线安装包（含 Python）", "Offline installer with Python"),
@@ -87,10 +87,78 @@ def validate_distribution_whitelist(candidate_paths: list[str] | tuple[str, ...]
 _WINDOWS_UPDATE = {
     "version": PRODUCT_VERSION,
     "tag": WINDOWS_TAG,
+    "date": "2026-12-16",
+    "channel": "stable",
+    "zh": {
+        "title": f"SCIAuto {WINDOWS_TAG} — 聚合模型、实时对话与并行审校",
+        "tagline": "升级后请启用对应应用的聚合模式，重新检测并选择模型。独立配置的直连渠道仍可使用。",
+        "highlights": [
+            "发送后立即显示提问，按提供方返回的顺序显示公开回复和工具进度。可为分析与审校分别选择模型，授权后并行执行。",
+            "本机 Hindsight 默认关闭。可按工程查看记忆图谱，确认写入、反思或更新知识模型。服务可能调用外部模型。",
+            "通过 SSH 连接工作站、云主机或云容器。已移除 Slurm 入口，旧调度任务不会自动转为远程命令。",
+            "Windows 离线版含 Python，不含 Docker 镜像。首次构建容器通常需要联网。",
+        ],
+        "breakthroughs": [
+            dict(title="核对正在使用的模型", pain="旧代理目录可能保留已停用的模型。",
+                 mechanism="只发现生效的聚合目录，发送前复核路由。旧版手填模型和关联账号不再生效。",
+                 result="聚合路由失效时停止发送，不会自动改用其他渠道。", route="settings", routeLabel="打开模型设置"),
+            dict(title="核对变更再采用", pain="重跑分析可能覆盖已用于论文的图件。",
+                 mechanism="先预览受影响的步骤，确认后在副本中重算，再比对数据与图件。",
+                 result="采用候选、更新附件和保存编译预览需分别确认。", route="chat", routeLabel="返回项目会话"),
+        ],
+        "benchmarks": [
+            dict(scenario="本机模拟代理", before="选定模型后关闭聚合", after="发送前拦截", change="上游收到 0 次模型请求"),
+            dict(scenario="模拟流式响应", before="只返回首行事件", after="一次读取即交付首行", change="中断时不标记完成"),
+        ],
+        "securityAndDataSafety": [
+            "多模型协作会产生多次请求。提交前请核对每个模型的数据权限和费用。",
+            "升级前备份项目、渠道设置和 desktop.env，再停止服务并退出。回退时另存新工作，用 r6 和升级前的备份恢复。",
+        ],
+        "limitations": [
+            "选择性重算仅覆盖明确输入输出的本机 Python 步骤和相关文件读取。R 和容器任务需回原环境复核。",
+            "一次性返回的模型只能在完成时显示正文。Windows x64 需要 WebView2，安装前请核对 SHA-256。",
+        ],
+    },
+    "en": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Model aggregation, streaming chat and parallel review",
+        "tagline": "After upgrading, enable aggregation for the app, refresh the catalog and reselect the model. Independently configured direct providers remain available.",
+        "highlights": [
+            "See your question immediately, then follow public replies and tool progress as they arrive. Choose separate models for analysis and review and approve parallel execution.",
+            "Local Hindsight is off by default. Explore the project memory graph and approve writes, reflection or mental model updates. The service may call external models.",
+            "Connect to workstations, cloud hosts and containers over SSH. Slurm controls have been removed. Old jobs never become remote commands automatically.",
+            "The Windows offline package includes Python. It does not include Docker images. The first container build usually needs internet access.",
+        ],
+        "breakthroughs": [
+            dict(title="Check the active model", pain="An old proxy catalog may list disabled models.",
+                 mechanism="Discover only active aggregation catalogs and recheck the route before sending. Legacy manual IDs and linked accounts are inactive.",
+                 result="If aggregation becomes unavailable, the request stops without switching providers.", route="settings", routeLabel="Open model settings"),
+            dict(title="Review changes before adoption", pain="Rerunning an analysis can overwrite figures used in a manuscript.",
+                 mechanism="Preview affected steps, approve a rerun on a copy, then compare data and figures.",
+                 result="Adoption, attachment updates and saving a compilation preview each require confirmation.", route="chat", routeLabel="Return to chat"),
+        ],
+        "benchmarks": [
+            dict(scenario="Local mock proxy", before="Aggregation disabled after selection", after="Dispatch blocked", change="0 upstream model requests"),
+            dict(scenario="Simulated event stream", before="Only the first event line available", after="First line delivered in one read", change="Interrupted turns stay incomplete"),
+        ],
+        "securityAndDataSafety": [
+            "Parallel work makes multiple requests. Check each model's data permissions and costs before you delegate.",
+            "Back up projects, provider settings and desktop.env before stopping the service and exiting. To roll back, keep new work separately and restore r6 with the pre-upgrade backup.",
+        ],
+        "limitations": [
+            "Selective reruns cover local Python steps with declared inputs and outputs and related file reads. Review R and container tasks in their original environments.",
+            "Non-streaming providers show text on completion. Windows x64 requires WebView2. Verify SHA-256 before installation.",
+        ],
+    },
+}
+
+
+_WINDOWS_R6 = {
+    "version": "1.0.0",
+    "tag": "v1.0.0-r6",
     "date": "2026-12-15",
     "channel": "stable",
     "zh": {
-        "title": f"SCIAuto {WINDOWS_TAG} — 直连配置与实时对话",
+        "title": "SCIAuto v1.0.0-r6 — 直连配置与实时对话",
         "tagline": "没有启动代理也能找到直连配置入口。提问发出后即可看到自己的消息，并逐段阅读回复。",
         "highlights": [
             "区分直连、代理和独立客户端。已配置的应用会显示接入方式，普通路由无需开启聚合。",
@@ -119,7 +187,7 @@ _WINDOWS_UPDATE = {
         ],
     },
     "en": {
-        "title": f"SCIAuto {WINDOWS_TAG} — Direct providers and streaming chat",
+        "title": "SCIAuto v1.0.0-r6 — Direct providers and streaming chat",
         "tagline": "Set up a direct provider with the proxy off. See your prompt immediately and read the reply as it arrives.",
         "highlights": [
             "Check which apps use a direct connection, a proxy or a separate client. Routing works without Aggregation.",
@@ -284,7 +352,7 @@ def _windows_links(lang: str, tag: str) -> str:
     return " · ".join(f"[{zh if lang == 'zh' else en}]({_WINDOWS_BASE}{tag}/{name})" for name, zh, en in _WINDOWS_ASSETS)
 
 
-_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R5, _WINDOWS_R4)
+_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
 _WINDOWS_TAGS = {entry["tag"] for entry in _WINDOWS_EDITIONS}
 
 _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (
