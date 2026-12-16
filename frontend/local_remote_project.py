@@ -149,16 +149,82 @@ def check_scope(profile, lease, config, row, source, source_lease, db, record, o
         raise Busy("工程授权已变化，请刷新")
 
 
+def _command_key(args):
+    # Disjoint from file transfer IDs (32 hex characters), including on older clients.
+    return "command:" + args["intent"]
+
+
+def _command_digest(data):
+    return hashlib.sha256(json.dumps([data.get("command"), data.get("timeoutSec")]).encode()).hexdigest()
+
+
+def _write_command(config, args, state):
+    config.execute("INSERT OR REPLACE INTO remote_transfer(intent,item,state) VALUES(?,'',?)",
+                   (_command_key(args), json.dumps(state)))
+
+
+def _reserve_command(config, args):
+    from local_remote_blocks import load
+    prior = load(config, _command_key(args), "")
+    if prior and prior["state"] != "finished":
+        raise Busy("上次普通脚本的状态未知，请先刷新文件核对回执。")
+    if "commandAttempt" not in args:
+        return
+    previous = prior and prior["attempt"]
+    attempt = args["commandAttempt"]
+    if args.get("priorCommand") != previous or attempt == previous:
+        raise Busy("上次操作编号已变化，请刷新文件后重新确认。")
+    _write_command(config, args, dict(state="unknown", attempt=attempt, digest=_command_digest(args)))
+
+
+def _matches(state, receipt):
+    return (isinstance(receipt, dict) and receipt.get("commandAttempt") == state["attempt"]
+            and type(receipt.get("exitCode")) is int and _command_digest(receipt) == state["digest"])
+
+
+def _prepare_command(config, args):
+    if args["op"] == "run-command":
+        _reserve_command(config, args)
+    elif args["op"] == "list-artifacts":
+        from local_remote_blocks import load
+        saved = load(config, _command_key(args), "")
+        if saved and saved["state"] == "unknown":
+            args["checkAttempt"] = saved["attempt"]
+
+
+def _settle_command(config, args, receipt):
+    from local_remote_blocks import load
+    state = load(config, _command_key(args), "")
+    matches = state and _matches(state, receipt)
+    if matches and state["state"] == "unknown":
+        state.update(state="finished", exitCode=receipt["exitCode"])
+        _write_command(config, args, state)
+    if "commandAttempt" in args and (not matches or state.get("exitCode") != receipt["exitCode"]):
+        raise Busy("计算回执与本次操作不一致，请刷新文件核对。")
+    return state
+
+
+def _reconcile_command(config, args, reply):
+    if args["op"] == "list-artifacts":
+        reply.pop("commandStatus", None)
+        state = _settle_command(config, args, reply.pop("commandReceipt", None))
+        if state:
+            reply["commandStatus"] = {k:v for k,v in state.items() if k != "digest"}
+    elif "commandAttempt" in args:
+        _settle_command(config, args, reply)
+
+
 def scoped_request(profile,lease,row,source,source_lease,record,op,password,target=None):
     args = request_for(op, record)
     if target:
         args.update(target)
     # Queries and long-running commands must not monopolize either SQLite writer.
     # Recheck both leases, host version and project binding before publishing a result.
-    split = op in ("run", "run-command", "batch-progress", "storage-info")
+    split = op in ("run", "run-command", "batch-progress", "storage-info", "list-artifacts")
     if split:
         with profile.transaction(write=True) as config, source.transaction() as db:
             check_scope(profile, lease, config, row, source, source_lease, db, record, op)
+            _prepare_command(config, args)
         reply = local_ssh_transport.project_request(row,password,args)
     with profile.transaction(write=True) as config, source.transaction(write=not split) as db:
         check_scope(profile, lease, config, row, source, source_lease, db, record, op)
@@ -167,6 +233,7 @@ def scoped_request(profile,lease,row,source,source_lease,record,op,password,targ
         if not split:
             reply = local_ssh_transport.project_request(row,password,args)
         check_reply(op,args,reply)
+        _reconcile_command(config, args, reply)
         if op in ("grant","revoke"):
             config.execute("UPDATE remote_copies SET generation=?,active=? WHERE intent=?",
                            (reply["generation"],int(reply["reader"]),record["intent"]))
@@ -174,11 +241,12 @@ def scoped_request(profile,lease,row,source,source_lease,record,op,password,targ
 
 
 _BATCH_FIELDS = {"batchScript", "batchAttempt", "priorAttempt"}
+_SCRIPT_FIELDS = {"commandAttempt", "priorCommand"}
 _TARGET_FIELDS = {
     **dict.fromkeys(DOWNLOADS | {"copy-history", "run", "grant", "revoke"}, frozenset()),
     "migrate": {"snapshot", "chunked"},
     "list-artifacts": {"snapshot"},
-    "run-command": {"snapshot", "command", "timeoutSec"} | _BATCH_FIELDS,
+    "run-command": {"snapshot", "command", "timeoutSec"} | _BATCH_FIELDS | _SCRIPT_FIELDS,
     "download-artifact": {"snapshot", "artifact", "path"},
     "reader-download-artifact": {"artifact", "path"},
     "fetch-result": {"snapshot", "artifact"},
@@ -194,6 +262,32 @@ def _check_batch(options, is_copy):
     token(options["batchAttempt"])
     if options.get("priorAttempt") is not None:
         token(options["priorAttempt"])
+
+
+def _check_command(options, is_copy):
+    if options.keys() & _BATCH_FIELDS:
+        if options.keys() & _SCRIPT_FIELDS:
+            raise ValueError("普通脚本和分批计算的操作编号不能混用")
+        return _check_batch(options, is_copy)
+    if not is_copy:
+        if options.keys() & _SCRIPT_FIELDS:
+            raise ValueError("请选择工程副本")
+        return
+    token(options.get("commandAttempt"))
+    if options.get("priorCommand") is not None:
+        token(options["priorCommand"])
+    _check_script(options)
+
+
+def _check_script(options):
+    command = options.get("command")
+    if not isinstance(command, list) or len(command) != 2 or not isinstance(command[1], str):
+        raise ValueError("请选择工程副本中的脚本")
+    from remote_batch import _language
+    script = command[1].removeprefix("./")
+    runtime = "python3" if _language(script) == "python" else "Rscript"
+    if command != [runtime, "./"+script] or type(options.get("timeoutSec")) is not int or options["timeoutSec"] != 120:
+        raise ValueError("请核对普通脚本的解释器和两分钟时限")
 
 
 def _checked_target(project, op, target):
@@ -212,8 +306,8 @@ def _checked_target(project, op, target):
         source_key = project + ":" + snapshot
     elif op in ("storage-info", "clear-cache", "batch-progress", "fetch-result"):
         raise ValueError("请选择工程副本")
-    if op == "run-command" and options.keys() & _BATCH_FIELDS:
-        _check_batch(options, source_key != project)
+    if op == "run-command":
+        _check_command(options, source_key != project)
     if "path" in options:
         if "artifact" in options and options["path"] != options["artifact"]:
             raise ValueError("远端文件路径不一致")

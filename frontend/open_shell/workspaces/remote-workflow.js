@@ -53,6 +53,32 @@ function canStart(info) {
     info.attempt===null && info.total===null && info.completed===0;
 }
 
+const plainTimeout=120, batchTimeout=3600;
+function scriptPlan(copy) {
+  const command=[interpreter(copy.script),"./"+copy.script];
+  return {command,timeoutSec:copy.checkpoint?batchTimeout:plainTimeout};
+}
+
+function commandState(previous,next) {
+  if (!next && !previous) return null;
+  if (!validId(next?.attempt) || (previous?.state==="unknown" && next.attempt!==previous.attempt))
+    return {attempt:previous?.attempt,state:"unknown"};
+  if (next.state==="finished" && Number.isInteger(next.exitCode)) return next;
+  return {attempt:next.attempt,state:"unknown"};
+}
+
+function commandText(state) {
+  const label="普通脚本 · 操作 "+(state.attempt||"编号缺失");
+  if (state.state==="finished") return label+" · 已结束，退出码 "+state.exitCode+"。";
+  return label+" · 状态未知。请刷新文件核对回执，暂不重复提交。仍无法确认时，请人工核对远端进程和结果，确认已停止后另建副本。";
+}
+
+function planText(copy) {
+  const {command,timeoutSec}=scriptPlan(copy);
+  return command.join(" ")+" · 限时 "+timeoutSec+" 秒"+
+    (!copy.checkpoint && command[0]==="python3"?" · 无 python3 时使用远端工作站的 Python":"");
+}
+
 function chooser(label,value,rows,onChange,disabled) {
   return h(StudioSelect,{"aria-label":label,value,disabled,className:"min-w-0 max-w-full rounded-lg border px-2 py-1",
     onChange:e=>onChange(e.target.value)},rows.map(([id,text])=>h("option",{key:id,value:id},text)));
@@ -162,6 +188,7 @@ function useCopy({host,project,password,request,queue}) {
     const paused=large.find(p=>current.downloads?.includes(p));
     update({...current,scripts,script,paths,large,path:paused||output||paths[0],
       archived:current.archived || listing.archived===true,
+      commandStatus:commandState(current.commandStatus,listing.commandStatus),
       checkpoint:script===current.script?current.checkpoint:null});
     if (paused) return "已选中上次未取回的文件，可从已校验的位置继续。";
     return paths.length?"已读取 "+paths.length+" 个远程文件。":"远程副本中暂无文件。";
@@ -194,7 +221,7 @@ function useCopy({host,project,password,request,queue}) {
     update({...copy,checkpoint:{completed:0,total:null,reason:"请刷新断点，核对上次执行状态后再继续。"}});
   }
   function inspect(mode) {
-    if (!guard.live || guard.busy || guard.copy!==copy || copy.archived) return;
+    if (!guard.live || guard.busy || guard.copy!==copy || copy.archived || copy.commandStatus?.state==="unknown") return;
     if (mode==="plain") return update({...copy,checkpoint:null});
     return start("正在读取断点…",async()=>{
       awaitCheckpoint();
@@ -209,11 +236,14 @@ function useCopy({host,project,password,request,queue}) {
   }
   function run() {
     return start("正在计算，请等待服务器回执…",async()=>{
-      const command=[interpreter(copy.script),"./"+copy.script];
-      if (guard.copy!==copy || copy.archived || !canStart(copy.checkpoint)) throw Error("请先核对已有计算。");
-      const extra=copy.checkpoint ? {batchScript:copy.script,batchAttempt:makeIntent(),priorAttempt:copy.checkpoint.attempt,timeoutSec:3600}:{timeoutSec:120};
+      const {command,timeoutSec}=scriptPlan(copy);
+      if (guard.copy!==copy || copy.archived || copy.commandStatus?.state==="unknown" || !canStart(copy.checkpoint))
+        throw Error("请先核对已有计算。");
+      const extra=copy.checkpoint ? {batchScript:copy.script,batchAttempt:makeIntent(),priorAttempt:copy.checkpoint.attempt}:
+        {commandAttempt:makeIntent(),priorCommand:copy.commandStatus?.attempt||null};
       if (copy.checkpoint) awaitCheckpoint();
-      const reply=await call("run-command",{command,...extra});
+      else update({...copy,output:null,commandStatus:{state:"unknown",attempt:extra.commandAttempt}});
+      const reply=await call("run-command",{command,timeoutSec,...extra});
       if (JSON.stringify(reply.command)!==JSON.stringify(command) || !Number.isInteger(reply.exitCode))
         throw Error("无法确认计算结果，请先刷新文件，避免重复提交。");
       const report={...copy,storage:null,output:[reply.stdout,reply.stderr].filter(Boolean).join("\n").slice(-4000)};
@@ -224,6 +254,10 @@ function useCopy({host,project,password,request,queue}) {
             saved.exitCode!==reply.exitCode || (reply.exitCode===0 && !saved.finished))
           throw Error("计算回执与本次批次不符，请刷新断点。");
         report.checkpoint=saved;
+      } else {
+        if (reply.commandAttempt!==extra.commandAttempt || reply.timeoutSec!==timeoutSec)
+          throw Error("普通脚本的操作编号或时限与回执不符，请刷新文件。");
+        report.commandStatus={state:"finished",attempt:extra.commandAttempt,exitCode:reply.exitCode};
       }
       update(report);
       const message=reply.exitCode===0?"计算完成。":"计算失败，退出码 "+reply.exitCode+"。";
@@ -249,6 +283,7 @@ function useCopy({host,project,password,request,queue}) {
 function CopyActions({project,host,...props}) {
   const {busy,status,error,copy,history,sync,previous,run,retrieve,select,open,transfer,pause,resume,inspect,manage}=useCopy({project,host,...props});
   const checkpoint=copy?.checkpoint;
+  const locked=copy?.commandStatus?.state==="unknown";
   const button=(label,onClick,variant="outline")=>h(Button,{type:"button",size:"sm",variant,disabled:!!busy,onClick},label);
   const row="flex flex-wrap items-center gap-2";
   return h("div",{className:"space-y-2","aria-busy":!!busy},
@@ -266,10 +301,12 @@ function CopyActions({project,host,...props}) {
     copy && h("div",{className:row},
       h("code",{title:"~/sciauto-r3-"+copy.remoteId+"/files"},"副本 "+copy.remoteId.slice(0,8)),
       copy.archived && h("p",{role:"status"},"此副本仅供查阅，请取回已有结果，另建副本后再计算。"),
-      !copy.archived && copy.scripts.length>0 && chooser("远程脚本",copy.script,copy.scripts.map(s=>[s,s]),script=>select({script}),!!busy),
-      !copy.archived && copy.script && chooser("脚本运行方式",checkpoint?"batch":"plain",[["plain","普通脚本"],["batch","分批计算与续算"]],inspect,!!busy),
-      !copy.archived && copy.script && canStart(checkpoint) && button(checkpoint?.available?"从断点继续":"提交计算",run,"default"),
-      !copy.archived && copy.script && !checkpoint && h("span",{className:"text-muted-foreground"},"普通脚本限 2 分钟"),
+      !copy.archived && copy.scripts.length>0 && chooser("远程脚本",copy.script,copy.scripts.map(s=>[s,s]),script=>select({script}),!!busy||locked),
+      !copy.archived && copy.script && chooser("脚本运行方式",checkpoint?"batch":"plain",[["plain","普通脚本"],["batch","分批计算与续算"]],inspect,!!busy||locked),
+      !copy.archived && copy.script && !locked && h("span",{className:"text-muted-foreground"},planText(copy)),
+      !copy.archived && copy.script && !locked && canStart(checkpoint) &&
+        button(checkpoint?.available?"从断点继续":!checkpoint&&copy.commandStatus?"再次提交计算":"提交计算",run,"default"),
+      copy.commandStatus && h("p",{className:"break-all text-muted-foreground",role:"status"},commandText(copy.commandStatus)),
       button("刷新文件",()=>open(copy)),!copy.storage && button("管理空间",()=>manage(),"ghost")),
     !copy?.archived && checkpoint && h("div",{className:row},
       checkpoint.total>0 && h("progress",{"aria-label":"已保存批次",value:checkpoint.completed,max:checkpoint.total}),
@@ -293,5 +330,5 @@ export function RemoteWorkflow({hosts,auth,project,request,queue}) {
     h("div",{className:"flex flex-wrap items-center gap-2"},
       h("strong",{className:"text-foreground"},"远程计算 · "+(project.title||"当前工程")),
       verified.length>1 && chooser("远程计算主机",host.version,verified.map(r=>[r.version,r.alias]),choose,false)),
-    h(CopyActions,{key:host.version,host,project:project.id,request,queue,password:auth[host.version].password}));
+    h(CopyActions,{key:project.id+":"+host.version,host,project:project.id,request,queue,password:auth[host.version].password}));
 }

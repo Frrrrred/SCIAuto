@@ -335,11 +335,37 @@ def archive_details(path):
     return {}
 
 
+def command_receipt(db, path, req, generation):
+    """Only recover a published receipt for this owner, copy and exact attempt."""
+    require(req.get("expected") == generation, "stale generation")
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='task_claims'").fetchone():
+        return None
+    row = db.execute("SELECT operation FROM task_claims WHERE id=? AND generation=? AND state='published'",
+                     (req["checkAttempt"], generation)).fetchone()
+    if not row:
+        return None
+    try:
+        name = "last-command-result.json"
+        if not stat.S_ISREG((path / name).lstat().st_mode):
+            return None
+        result = download_artifact(path, name)
+        if row[0] == "run-command:" + result["sha256"]:
+            data = json.loads(base64.b64decode(result["data"]))
+            return {k:data[k] for k in ("commandAttempt", "command", "timeoutSec", "exitCode")}
+    except (ValueError, KeyError, OSError, TypeError):
+        return None
+
+
 def workstation_task(path, req, key):
     import workstation_policy
     import uuid
-    claim = uuid.uuid4().hex
     command = req["op"] == "run-command"
+    claim = uuid.uuid4().hex
+    if "commandAttempt" in req:
+        claim = req["commandAttempt"]
+        require(command and "batchScript" not in req and isinstance(claim, str)
+                and re.fullmatch("[a-f0-9]{32}", claim) and req.get("timeoutSec") == 120,
+                "invalid command attempt")
     artifact = path / "last-command-result.json" if command else result_file(path)
     with workstation_lock(path), closing(database(path)) as db:
         with db:
@@ -353,11 +379,15 @@ def workstation_task(path, req, key):
             db.execute("CREATE TABLE IF NOT EXISTS task_claims(id TEXT PRIMARY KEY, operation TEXT, generation INTEGER, state TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS task_publications(claim TEXT PRIMARY KEY, name TEXT, generation INTEGER, data BLOB)")
             settle_workstation_results(db, path, generation)
+            require(not db.execute("SELECT 1 FROM task_claims WHERE id=?", (claim,)).fetchone(),
+                    "command already submitted")
             db.execute("UPDATE task_claims SET state='unconfirmed' WHERE state='started'")
             db.execute("INSERT INTO task_claims VALUES(?,?,?,'started')", (claim, req["op"], generation))
         try:
             if command:
                 candidate = run_command_task(path, req)
+                if "commandAttempt" in req:
+                    candidate.update(commandAttempt=claim, timeoutSec=req["timeoutSec"])
                 raw = encoded(candidate) + b"\n"
             else:
                 raw = artifact.read_bytes() if artifact.exists() else encoded(calculate(path)) + b"\n"
@@ -368,6 +398,8 @@ def workstation_task(path, req, key):
                 if authorized:
                     if not command and artifact.exists():
                         raw = artifact.read_bytes()
+                    if "commandAttempt" in req:
+                        db.execute("UPDATE task_claims SET operation=? WHERE id=?", ("run-command:"+digest(raw), claim))
                     db.execute("INSERT INTO task_publications VALUES(?,?,?,?)", (claim,artifact.name,generation,raw))
                 db.execute("UPDATE task_claims SET state=? WHERE id=?", ("ready" if authorized else "withheld", claim))
             if authorized:
@@ -402,7 +434,11 @@ def operate(path, req, key):
         if req["op"] == "download-artifact":
             return dict(download_artifact(path, req.get("artifact", "")), generation=current[2], role=subject, credentialTag=key[:16])
         if req["op"] == "list-artifacts":
-            return dict(list_artifacts(path), generation=current[2], role=subject, credentialTag=key[:16])
+            listing = dict(list_artifacts(path), generation=current[2], role=subject, credentialTag=key[:16])
+            if "checkAttempt" in req:
+                owner_only(subject)
+                listing["commandReceipt"] = command_receipt(db, path, req, current[2])
+            return listing
         owner_only(subject)
         if req["op"]=="batch-progress":
             import remote_batch

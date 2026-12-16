@@ -52,8 +52,9 @@ test("explicit sync, one submission and a verified export use a single snapshot"
   const handler=({op,target})=>{
     const remoteId="b".repeat(32);
     if(op==="migrate")return {source:"p",remoteId,files:{"a.py":"a".repeat(64),"x.csv":"b".repeat(64)}};
-    if(op==="run-command")return new Promise(done=>{resolve=()=>done({remoteId,command:target.command,exitCode:0,stdout:"ok"});});
-    if(op==="list-artifacts")return {remoteId,artifacts:[{path:"files/x.csv"},{path:"files/mean.csv"},{path:"files/a.py"}]};
+    if(op==="run-command")return new Promise(done=>{resolve=()=>done({remoteId,...target,exitCode:0,stdout:"ok"});});
+    if(op==="list-artifacts")return {remoteId,commandStatus:{state:"finished",attempt:actions()[1].target.commandAttempt,exitCode:0},
+      artifacts:[{path:"files/x.csv"},{path:"files/mean.csv"},{path:"files/a.py"}]};
     if(op==="download-artifact")return {remoteId,path:target.artifact,name:"mean.csv",bytes:1,data:"NA==",sha256:"f".repeat(64)};
   };
   const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":handler},Hosts,{initialSection:"ssh",downloads:queue});
@@ -61,10 +62,13 @@ test("explicit sync, one submission and a verified export use a single snapshot"
   const actions=()=>v.calls.filter(([k])=>k==="ssh-project").map(([,p])=>p);
   assert.equal(actions().length,0);
   await v.click("同步工程");
+  assert.match(v.box.textContent,/python3 .*a\.py.*120 秒/);
   const run=v.btn("提交计算");
   run.fire("click");run.fire("click");await settle();
   assert.equal(actions().length,2);
   assert.deepEqual(actions()[1].target.command,["python3","./a.py"]);
+  assert.match(actions()[1].target.commandAttempt,/^[a-f0-9]{32}$/);
+  assert.equal(actions()[1].target.timeoutSec,120);
   resolve();await settle();
   assert.match(v.box.textContent,/计算完成/);
   await v.click("取回结果");
@@ -76,6 +80,53 @@ test("explicit sync, one submission and a verified export use a single snapshot"
   await v.click("取回结果");
   assert.equal(calls.length,1);
   assert.match(v.box.textContent,/副本不符/);
+});
+
+for (const failure of ["disconnect","mismatch"]) test("plain command stays locked until its exact receipt returns "+failure,async t=>{
+  const remoteId="b".repeat(32), commands=[];
+  let commandStatus;
+  const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":({op,target})=>{
+    if(op==="migrate")return {remoteId,source:"p",files:{"fit.R":"r"}};
+    if(op==="list-artifacts")return {remoteId,artifacts:[{path:"files/fit.R"}],commandStatus};
+    if(op==="run-command"){
+      commands.push(target);
+      if(failure==="disconnect")throw Error("lost reply");
+      return {remoteId,...target,commandAttempt:"3".repeat(32),exitCode:0};
+    }
+  }},Hosts,{initialSection:"ssh"});
+  await v.click("认证测试");await v.submit();await v.click("关闭");await v.click("同步工程");
+  const stale=v.btn("提交计算")._sciautoProps.onClick;
+  await v.click("提交计算");
+  const attempt=commands[0].commandAttempt;
+  assert.match(attempt,/^[a-f0-9]{32}$/);
+  assert.match(v.box.textContent,/状态未知/);
+  assert.ok(!v.btn("提交计算"));
+  assert.ok(!v.field("脚本运行方式")||v.field("脚本运行方式").disabled);
+  commandStatus={state:"finished",attempt:"9".repeat(32),exitCode:0};
+  await v.click("刷新文件");
+  assert.ok(!v.btn("再次提交计算"));
+  stale({});await settle();
+  assert.equal(commands.length,1);
+  commandStatus={state:"finished",attempt,exitCode:7};
+  await v.click("刷新文件");
+  assert.match(v.box.textContent,/退出码 7/);
+  assert.equal(commands.length,1);
+  await v.click("再次提交计算");
+  assert.equal(commands[1].priorCommand,attempt);
+  assert.notEqual(commands[1].commandAttempt,attempt);
+});
+
+test("an unknown script after a restart keeps files accessible but cannot start a job",async t=>{
+  const record={snapshot:"1".repeat(32),remoteId:"2".repeat(32)};
+  const v=await screen(t,{"ssh-identity":verifiedHost,"ssh-project":({op})=>{
+    if(op==="copy-history")return {items:[record]};
+    return {...record,artifacts:[{path:"files/analysis.py"}],commandStatus:{state:"unknown",attempt:"4".repeat(32)}};
+  }},Hosts,{initialSection:"ssh"});
+  await v.click("认证测试");await v.submit();await v.click("关闭");
+  await v.click("历史同步");await v.fill("选择历史副本",record.snapshot);
+  assert.match(v.box.textContent,/状态未知/);
+  assert.ok(v.btn("取回结果"));
+  assert.ok(!v.btn("提交计算"));
 });
 
 test("reopening an older copy reads its actual files without a new upload or job",async t=>{
