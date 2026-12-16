@@ -11,7 +11,9 @@ import { MemberMetrics, TeamFeedback } from "../components/team-performance.js";
 import { ModelComparison } from "../components/model-visual.js";
 import { renderMarkdownBlocks } from "../components/streaming-markdown.js";
 import { CollapsibleThinkingCard } from "../../ui/prose-craft.js";
-import { humanizeToolName, LiveExecutionHud } from "../../ui/live-execution-hud.js";
+import { humanizeToolName } from "../../ui/live-execution-hud.js";
+import { GoalActivity, SpecialTurnEcho } from "../components/goal-activity.js";
+import { LiveTurn } from "../components/live-turn.js";
 import { extractTurnArtifacts, ArtifactInlineCard } from "../../ui/generative-artifacts.js";
 import { PierreSplitDiffReviewer, OpenSessionChangesSummaryBar } from "../../ui/split-diff-reviewer.js";
 import { AnimatedHeroEmblem, RadialContextMeter, IllustratedStarterDeck } from "../components/visual-graphics.js";
@@ -814,6 +816,7 @@ export function ConversationWorkspace({
   activeProject,
   session,
   outgoing,
+  onOpenLiveChat,
   goals = [],
   gatedWfCount = 0,
   handoffBoot = null,
@@ -862,14 +865,39 @@ export function ConversationWorkspace({
 
   const messages = Array.isArray(session?.messages) ? session.messages : [];
   const last = messages.at(-1);
-  const pending = outgoing && outgoing.project === activeProject?.id && outgoing.chat === (session?.id || "") &&
+  const pending = outgoing && !outgoing.kind && outgoing.project === activeProject?.id && outgoing.chat === (session?.id || "") &&
     outgoing.priorTurn === last?.turn ? outgoing : null;
   const livePreview = (session?.active && session.preview) || pending?.preview;
   const prompt = livePreview?.prompt || pending?.prompt;
   const echoed = last?.role === "user" && last.content === prompt && (!last.turn || last.turn === session?.stopId);
-  const reply = livePreview?.text ?? livePreview?.content;
   const sessionArtifacts = React.useMemo(() => extractTurnArtifacts(messages), [messages]);
   const receipts = useToolRecords(messages, activeProject?.id, session?.id);
+  const goalCard = goal =>
+      h(
+        ErrorBoundary,
+        { key: JSON.stringify([activeProject?.id, session?.id, goal.id]), fallbackTitle: `目标工作流 ${goal.id} 渲染异常` },
+        h(
+          "div",
+          { className: "sciauto-rail-card space-y-2" },
+          h(
+            "div",
+            { className: "flex flex-wrap items-center justify-between gap-2 text-xs" },
+            h("strong", { className: "text-foreground" }, `工作流 · ${goal.objective || goal.id}`),
+            h(GoalControls, { goal, session, project:activeProject?.id, writable, request, onRefreshSession }),
+          ),
+          h(GoalActivity,{goal}),
+          (goal.team || goal.adaptive) && h(TeamResults,{goal,project:activeProject?.id,session,writable,request,onRefreshSession}),
+          h(DagTopologyGraph, {
+            goal,
+            topology: goal.topology,
+            writable,
+            onNodeAction: (nodeId, action, extra) =>
+              request("goal-node-action", { project: activeProject.id, chat: session.id, goal: goal.id, node: nodeId, action, ...(extra || {}) }).then(
+                onRefreshSession,
+              ),
+          }),
+        ),
+      );
 
   return h(
     "div",
@@ -888,32 +916,7 @@ export function ConversationWorkspace({
       ),
 
     h(ModelComparison,{key:JSON.stringify([activeProject?.id,session?.id]),goals}),
-    goals.map((goal) =>
-      h(
-        ErrorBoundary,
-        { key: JSON.stringify([activeProject?.id, session?.id, goal.id]), fallbackTitle: `目标工作流 ${goal.id} 渲染异常` },
-        h(
-          "div",
-          { className: "sciauto-rail-card space-y-2" },
-          h(
-            "div",
-            { className: "flex flex-wrap items-center justify-between gap-2 text-xs" },
-            h("strong", { className: "text-foreground" }, `工作流 · ${goal.objective || goal.id}`),
-            h(GoalControls, { goal, session, project:activeProject?.id, writable, request, onRefreshSession }),
-          ),
-          (goal.team || goal.adaptive) && h(TeamResults,{goal,project:activeProject?.id,session,writable,request,onRefreshSession}),
-          h(DagTopologyGraph, {
-            goal,
-            topology: goal.topology,
-            writable,
-            onNodeAction: (nodeId, action, extra) =>
-              request("goal-node-action", { project: activeProject.id, chat: session.id, goal: goal.id, node: nodeId, action, ...(extra || {}) }).then(
-                onRefreshSession,
-              ),
-          }),
-        ),
-      ),
-    ),
+    goals.filter(goal=>goal.status!=="running").map(goalCard),
 
     messages.length === 0 && goals.length === 0 && !livePreview && !pending
       ? h(
@@ -1237,22 +1240,9 @@ export function ConversationWorkspace({
           );
         }),
 
-    prompt && !echoed && h("article",{className:"sciauto-msg-user space-y-1.5","data-turn-prompt":"true"},
-      renderMarkdownBlocks(prompt)),
-    pending && !livePreview && h("div",{role:"status",className:"text-xs text-muted-foreground"},"正在发送…"),
-    livePreview &&
-      h(
-        "div",
-        { className: "space-y-2" },
-        h(LiveExecutionHud, {
-          preview: livePreview,
-          planSteps,
-          streaming: true,
-        }),
-        reply && h("article",{className:"sciauto-msg-assistant","data-turn-reply":"true"},
-          renderMarkdownBlocks(reply, { theme, onOpenArtifact })),
-      ),
-
+    goals.filter(goal=>goal.status==="running").map(goalCard),
+    h(LiveTurn,{pending,preview:livePreview,echoed,planSteps,onOpenLiveChat}),
+    h(SpecialTurnEcho,{outgoing,session,project:activeProject?.id}),
     h(ToolPermissionGateCard, { key:JSON.stringify([activeProject?.id,session?.id]), pendingTools,
       onAnswer:writable ? onAnswerTool : null, onRefresh:onRefreshSession }),
     h(AskQuestionDecisionCard, {

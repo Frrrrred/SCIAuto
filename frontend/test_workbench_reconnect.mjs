@@ -4,6 +4,18 @@ import {rpcRequest} from "./open_shell/api/rpc-client.js";
 
 const expired = () => Response.json({error:"请从本机 SCIAuto 启动窗口打开"},{status:403});
 
+test("a dropped history refresh is distinguishable from denied access, without replay",async t=>{
+  let network=true;
+  const {calls}=setup(t,async()=>false,()=>{
+    if(network) throw new TypeError("offline");
+    return expired();
+  });
+  await assert.rejects(rpcRequest("conversation"),e=>e.transportFailure===true);
+  network=false;
+  await assert.rejects(rpcRequest("conversation"),e=>e.status===403 && !e.transportFailure);
+  assert.equal(calls.length,2);
+});
+
 function setup(t, refreshSession, send) {
   let token="first";
   const calls=[];

@@ -110,6 +110,8 @@ Open **Memory → Research memory → Memory graph** to load the project's bank 
 
 **Collaboration and usage views**
 
+- Submitted instructions appear immediately. The reply updates as the provider delivers text. Scroll up to pause following and use the jump button to resume. Providers that return a single answer show progress until it arrives. You can draft a new instruction while waiting.
+- Research turns show the last 12 tool steps, including approvals, execution, completion and failure. The progress view omits raw arguments, tool payloads and private reasoning. Goal tasks show their own phases. A completed tool step does not establish that the research task succeeded.
 - Agents and the conversation panel show each branch's status, model, rounds, tools and verification records. The status bar counts branches and does not predict remaining time.
 - With two or more team execution records, expand **Model performance** in the conversation. The table compares the latest record for each role by model. The success rate counts confirmed returns and failures only. It cannot measure scientific quality. Token totals require reported input and output. Cost subtotals include only known amounts.
 - **Settings → Context and diagnostics** shows recorded parent and child usage. The process retains up to 32 recent child references per chat, 48 rounds per chat and usage for 256 chats. Without a selected chat, the panel covers 24 recent gateway rounds. Cache share divides reported cache reads by inclusive input for rounds reporting both. The last 12 rounds are plotted with gaps for missing or estimated values. These diagnostics cannot replace billing records.

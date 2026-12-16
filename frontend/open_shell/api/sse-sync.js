@@ -17,13 +17,22 @@ function automaticTarget(event, project, chat, session) {
 }
 
 // The timeout and cancellation scope never include the submission itself.
-async function readPreview({request,signal}, action, body) {
+async function readPreview(scope, action, body) {
+  const {request,signal,loader,store,chat} = scope;
+  const session=store.getSnapshot().session, sent=scope.entry(), owner=loader.current;
   const controller = new AbortController();
   const cancel = () => controller.abort();
   signal.addEventListener("abort",cancel,{once:true});
   const timeout = setTimeout(cancel, 4500);
   try {
     return await request(action,body,controller.signal);
+  } catch (error) {
+    if ([401,403].includes(error?.status) && ownsPreview(scope,owner,sent,session)) {
+      if (sent) updateEntry(scope,sent,{preview:null,retired:true,reservedChat:null});
+      if (chat && session?.id===chat && session.project===scope.project)
+        store.patch({session:null});
+    }
+    throw error;
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener("abort",cancel);
@@ -56,6 +65,18 @@ function showHomePreview(scope, sent, data) {
   updateEntry(scope,sent,{reservedChat:data.id,stopId:data.stopId,preview:data.preview});
 }
 
+function permissionPhase(steps) {
+  return steps?.findLast?.(s=>s.status==="waiting" || s.status==="running")?.status;
+}
+
+async function refreshPermissions(scope, session) {
+  const {project,chat,store}=scope;
+  const details=await readPreview(scope,"conversation",{project,chat});
+  if (!scope.selected() || store.getSnapshot().session!==session || details?.id!==chat ||
+      details.project!==project || details.stopId!==session.stopId || !details.toolPermissions) return;
+  store.patch({session:{...session,toolPermissions:details.toolPermissions}});
+}
+
 function showChatPreview(scope, session, sent, data) {
   const {project,chat,store,loader} = scope;
   if (session?.id !== chat || session.project !== project) return;
@@ -67,8 +88,12 @@ function showChatPreview(scope, session, sent, data) {
     store.patch({session:{...session,active:data.active,stopId:null,preview:null}});
     return loader.loadSession(project,chat);
   }
-  if (data.preview)
-    store.patch({session:{...session,active:data.active,stopId:data.stopId,preview:data.preview}});
+  if (!data.preview) return;
+  const next={...session,active:data.active,stopId:data.stopId,preview:data.preview};
+  store.patch({session:next});
+  const waiting=permissionPhase(data.preview.steps)==="waiting";
+  const hasRequest=session.toolPermissions?.calls?.some(r=>r.job===data.stopId && r.status==="pending");
+  if (data.stopId && waiting!==Boolean(hasRequest)) return refreshPermissions(scope,next);
 }
 
 function ownsPreview(scope, owner, sent, session) {
@@ -80,8 +105,9 @@ function ownsPreview(scope, owner, sent, session) {
 async function refreshPreview(scope) {
   const {store,loader,project,chat,entry} = scope;
   const {session} = store.getSnapshot(), sent = entry(), owner = loader.current;
-  if (sent?.retired) return;
+  if (sent?.retired || sent?.kind==="goal") return;
   const current = () => ownsPreview(scope,owner,sent,session);
+  if (!sent && activeGoal(session)) return refreshGoal(scope,current);
   const target = chat || await reservedChat(scope,sent);
   if (!target || !current()) return;
   const data = await readPreview(scope,"turn-preview",{project,chat:target});
@@ -90,11 +116,24 @@ async function refreshPreview(scope) {
   showHomePreview(scope,sent,data);
 }
 
+function activeGoal(session) {
+  return !session?.stopId && session?.goals?.some(g=>g.status==="running");
+}
+
+async function refreshGoal(scope,current) {
+  const {project,chat,store}=scope;
+  const data=await readPreview(scope,"conversation",{project,chat});
+  if (!current() || data?.project!==project || data.id!==chat || !Array.isArray(data.goals)) return;
+  const session=store.getSnapshot().session;
+  if (session?.project!==project || session?.id!==chat) return;
+  store.patch({session:{...session,goals:data.goals,toolPermissions:data.toolPermissions ?? session.toolPermissions}});
+}
+
 function needsPreview(scope) {
   const sent = scope.entry();
-  if (sent) return !sent.retired;
+  if (sent && sent.kind!=="supplement") return !sent.retired && !sent.kind;
   const {session} = scope.store.getSnapshot();
-  return Boolean(session?.stopId || session?.preview);
+  return Boolean(session?.stopId || session?.preview || activeGoal(session));
 }
 
 function previewSchedule(scope) {
@@ -106,7 +145,10 @@ function previewSchedule(scope) {
     if (!needsPreview(scope)) {
       clearTimeout(timer);
       timer = null;
-    } else if (!timer) timer = setTimeout(read, 1000);
+    } else if (!timer) {
+      const {session}=store.getSnapshot();
+      timer=setTimeout(read,activeGoal(session) ? 2000 : session?.preview?.text ? 450 : 750);
+    }
   }
 
   async function read() {
@@ -125,8 +167,13 @@ function previewSchedule(scope) {
     }
   }
   const stop = store.subscribe(schedule);
+  const visible=()=>{if(needsPreview(scope)) void read();};
+  globalThis.document?.addEventListener?.("visibilitychange",visible);
   schedule();
-  return { read, dispose(){ stop(); clearTimeout(timer); } };
+  return { read, dispose(){
+    stop(); clearTimeout(timer);
+    globalThis.document?.removeEventListener?.("visibilitychange",visible);
+  } };
 }
 
 function watchPreview({project,chat,loader,store,request}) {

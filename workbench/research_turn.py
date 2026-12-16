@@ -228,7 +228,8 @@ def _is_parallel_safe_readonly_call(call: dict) -> bool:
 
 
 def _execute_one_call(reply, task, call, guard, connector, approve, record_result, agent_call=None, request_fn=None, secret_vault=None):
-    from .services import spill_store, turn_orchestrator
+    from .services import turn_orchestrator
+    from .turns import LiveReplies
 
     if secret_vault and isinstance(call.get("input"), dict):
         call = {**call, "input": turn_orchestrator.unmask_secrets_in_obj(call["input"], secret_vault)}
@@ -247,6 +248,18 @@ def _execute_one_call(reply, task, call, guard, connector, approve, record_resul
         return res_err
     if approve:
         approve(call)
+    job = getattr(task, "id", None)
+    LiveReplies.tool_status(job, call, "running")
+    result = None
+    try:
+        content = _run_approved_call(reply, task, call, guard, connector, agent_call, request_fn)
+        result = _record_observation(task, call, content, record_result)
+        return result
+    finally:
+        LiveReplies.tool_status(job, call, "failed" if not result or result.get("is_error") else "done")
+
+
+def _run_approved_call(reply, task, call, guard, connector, agent_call, request_fn):
     from . import agent_exchange
     direct = {READ["name"], interactive_controls.ASK_QUESTION_SCHEMA["name"], MCP["name"], column_notebook.NAME, csv_figure.NAME, *agent_exchange.LABELS}
     if call["name"] in direct:
@@ -269,11 +282,25 @@ def _execute_one_call(reply, task, call, guard, connector, approve, record_resul
             if mode == "deny":
                 raise PermissionError("当前会话策略已禁止此工具")
             if agent_call and call["name"] in agent_exchange.LABELS:
-                content = agent_call(task, call)
-            else:
-                content = reply.dispatch(task, call, guard, connector, request_fn=request_fn)
-    else:
-        content = reply.dispatch(task, call, guard, connector, request_fn=request_fn)
+                return agent_call(task, call)
+            return reply.dispatch(task, call, guard, connector, request_fn=request_fn)
+    return reply.dispatch(task, call, guard, connector, request_fn=request_fn)
+
+
+def _tool_failed(content):
+    if not isinstance(content, str) or not content.lstrip().startswith("{"):
+        return False
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and (payload.get("ok") is False or payload.get("isError") is True)
+
+
+def _record_observation(task, call, content, record_result):
+    from .services import spill_store
+    # A spill envelope may omit the connector's original isError flag.
+    failed = _tool_failed(content)
     if isinstance(content, str):
         raw_len = len(content)
         content = spill_store.maybe_spill_tool_output(
@@ -285,16 +312,11 @@ def _execute_one_call(reply, task, call, guard, connector, approve, record_resul
         )
         if len(content) < raw_len and '"spilled": true' in content:
             telemetry.record_context_event(getattr(task, "chat", ""), "output_spilled", f"{call.get('name')}: {raw_len} chars")
-    if call.get("name") == "sciauto_activate_skill" and isinstance(content, str) and '"ok": false' not in content[:200]:
+    if call.get("name") == "sciauto_activate_skill" and isinstance(content, str) and not failed:
         telemetry.record_context_event(getattr(task, "chat", ""), "skill_loaded", str((call.get("input") or {}).get("slug") or ""))
     result = {"type": "tool_result", "tool_use_id": call["id"], "content": content}
-    if isinstance(content, str) and content.lstrip().startswith("{"):
-        try:
-            payload = json.loads(content)
-            if isinstance(payload, dict) and payload.get("ok") is False:
-                result["is_error"] = True
-        except ValueError:
-            pass
+    if failed:
+        result["is_error"] = True
     if record_result:
         record_result(result)
     return result
@@ -475,8 +497,6 @@ def run(task, body, request, guard, connector=None, notes=tuple, approve=None, r
             seen.add(c["id"])
         from . import harness_chat
         ref=harness_chat.binding.get()
-        tool_names_str = ", ".join(c["name"] for c in calls[:3])
-        LiveReplies.update_meta(task_id, step=index + 1, maxSteps=max_rounds, activeTool=calls[0]["name"], focus=f"正在执行 {tool_names_str}")
         if len(calls) > 1 and all(_is_parallel_safe_readonly_call(c) for c in calls) and approve is None:
             with ThreadPoolExecutor(max_workers=min(4, len(calls))) as pool:
                 results = list(
@@ -492,7 +512,6 @@ def run(task, body, request, guard, connector=None, notes=tuple, approve=None, r
         else:
             results = []
             for call in calls:
-                LiveReplies.update_meta(task_id, activeTool=call["name"], focus=f"正在执行 {call['name']}")
                 run=harness_chat.phase_binding.get()
                 result=_execute_one_call(reply,task,call,guard,connector,approve,record_result,agent_call,request_fn=request,secret_vault=secret_vault)
                 results.append(result)
@@ -673,7 +692,9 @@ def tool_cards(pair, *, evidence=False):
         if isinstance(res, dict) and res.get("type") == "tool_result":
             name = calls_by_id.get(res.get("tool_use_id"), "tool")
             card={"name":name,"value":res.get("content","")}
-            if evidence and res.get("tool_use_id") in calls_by_id:
-                card.update(callId=res["tool_use_id"],isError=bool(res.get("is_error")))
+            if res.get("tool_use_id") in calls_by_id:
+                card["isError"] = bool(res.get("is_error"))
+                if evidence:
+                    card["callId"] = res["tool_use_id"]
             cards.append(card)
     return cards

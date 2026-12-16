@@ -1414,9 +1414,12 @@ test("Enter immediately echoes the draft and a delayed reply advances even witho
   ui.input().fire("input"); await tick();
   ui.input().fire("keydown",{key:"Enter"}); await tick();
   assert.equal(ui.find("data-turn-prompt","true")?.textContent,prompt);
+  assert.equal(ui.input().value,"","the submitted prompt moves into the transcript immediately");
   assert.ok(ui.find("data-empty-stage","false"));
   assert.ok(feed.scrollTop>=600);
   feed.scrollTop=100;feed.fire("scroll");
+  await tick();
+  assert.ok(ui.find("aria-label","回到实时输出"));
   await t.waitFor(()=>assert.match(ui.find("data-turn-reply","true")?.textContent||"",/分段输出/),{timeout:4200});
   assert.equal(feed.scrollTop,100,"reading earlier messages must pause auto-follow");
   assert.deepEqual(reads.slice(0,2),[[pid,cid],[pid,cid]]);
@@ -1463,7 +1466,8 @@ test("pending submissions block duplicate sends only in the originating conversa
   await go("/project/b/chat/chat");
   replies.a.reject(Error("private error A"));
   await tick();
-  assert.equal(input().value, "second");
+  assert.equal(input().value, "");
+  assert.equal(find("data-turn-prompt","true").textContent,"second");
   assert.ok(find("aria-label","提交中"));
   assert.doesNotMatch(box.textContent, /private error A/);
   replies.b.resolve({status:"done"});

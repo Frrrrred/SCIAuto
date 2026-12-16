@@ -13,6 +13,8 @@ import { bootstrapWindowAuth, rpcRequest, createScopedRpcClient } from "./api/rp
 import { createWorkbenchLoader, loadInitialSelection, projectActions } from "./api/workbench-loader.js";
 import { agentControls, chooseComposerModel, createConversation, changePermissionPreset, dispatchWorkbenchPrompt, openRewind, requiresModelCatalog, readOnlyPrompt, sendModel, stageDraftFiles, supportsModelEffort, saveSessionOptions, stopPhase, stopTurn } from "./api/turn-submit.js";
 import { subscribeSession } from "./api/sse-sync.js";
+import { revealPendingDraft } from "./api/turn-submit.js";
+import { useConversationScroll } from "./components/live-turn.js";
 import { createWorkbenchStore, computeContextBreakdown } from "./store/workbench-store.js";
 import { createDraftStore, draftKey } from "./store/draft-store.js";
 import { PRIMARY_WORKSPACES, RIGHT_TABS, parseRoute, currentRoute, navigateTo, navigateWorkspace } from "./router/spa-router.js";
@@ -43,7 +45,7 @@ const subscribeEvents = eventStreamMod.subscribeEvents || (() => () => {});
 export const SURFACE_TABS = [["/", "对话"], ["/lab", "工作流"], ["/manuscript", "文稿"], ["/settings", "设置"], ["/skills", "技能"], ["/agents", "智能体"], ["/hosts", "主机"], ["/images", "图表"]];
 export { PRIMARY_WORKSPACES, rpcRequest };
 
-function useComposerDraft(loader, draftStore, sendingKeys) {
+function useComposerDraft(loader, draftStore, store, state) {
   React.useSyncExternalStore(draftStore.subscribe, draftStore.getSnapshot);
   const [attachmentsByChat, setAttachmentsByChat] = React.useState({});
   const editorPid = loader.draftProjectId, editorCid = loader.draftChatId;
@@ -57,26 +59,14 @@ function useComposerDraft(loader, draftStore, sendingKeys) {
       return next;
     });
   }
-  const draft = draftStore.getDraft(editorPid, editorCid);
-  const setDraft = React.useCallback((nextVal) => draftStore.setDraft(editorPid, editorCid, nextVal), [draftStore, editorPid, editorCid]);
+  const hidden = state.outgoing?.[attachmentKey]?.hideDraft;
+  const draft = hidden ? "" : draftStore.getDraft(editorPid, editorCid);
+  const setDraft = React.useCallback(next => {
+    if (hidden) revealPendingDraft(store, attachmentKey);
+    draftStore.setDraft(editorPid, editorCid, hidden && typeof next === "function" ? next("") : next);
+  }, [store,attachmentKey,hidden,draftStore,editorPid,editorCid]);
   return { editorCid, attachmentKey, draft, setDraft, stagedFiles, stagedFolder, setStagedFiles,
-    sending: sendingKeys.includes(attachmentKey) };
-}
-
-function useConversationScroll({ session, routeState, outgoing }, key) {
-  const ref = React.useRef(null), follow = React.useRef(true);
-  const pending = outgoing?.[key];
-  const chat = routeState.surface === "/";
-  React.useLayoutEffect(() => { follow.current = true; }, [key,chat]);
-  React.useLayoutEffect(() => { if (pending) follow.current = true; }, [pending?.intent]);
-  React.useLayoutEffect(() => {
-    const feed = ref.current;
-    if (chat && feed && follow.current && (session || pending)) feed.scrollTop = feed.scrollHeight;
-  }, [chat,key,pending,session?.preview,session?.messages]);
-  return { ref, onScroll: () => {
-    const feed = ref.current;
-    if (feed && chat) follow.current = feed.scrollHeight - feed.scrollTop - feed.clientHeight <= 40;
-  }};
+    sending: state.sendingKeys.includes(attachmentKey) };
 }
 
 function useSessionStatus({ session, activeProject, railSnap, routeState, outgoing }) {
@@ -181,7 +171,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
     || (routeState.surface==="/hosts" && routeState.subSection!=="ssh");
   const {settingsView,fileView} = React.useMemo(() => ({settingsView:createSettingsView(),fileView:{path:""}}),[store,req,curPid]);
   const { editorCid, attachmentKey, draft, setDraft, stagedFiles, stagedFolder, setStagedFiles, sending } =
-    useComposerDraft(loader, draftStore, state.sendingKeys);
+    useComposerDraft(loader, draftStore, store, state);
   const hasPendingFiles = () => store.getSnapshot().stagingBatches.some(batch=>batch.key===attachmentKey);
   const preparingFiles = hasPendingFiles();
   const conversationScroll = useConversationScroll(state,attachmentKey);
@@ -382,7 +372,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
         curCid && h(Button, { size: "sm", variant: "default", disabled: !writable,
           onClick: () => followBranch(() => rpcClient.handoff(curPid, curCid)) }, "携带 Process.md 新窗口继续"),
       ),
-      h("div", { ...conversationScroll, "data-workspace-surface": routeState.surface, "data-tour-spotlight": ["lab", "vault", "manuscript"].includes(tourSpotlight) ? "true" : undefined, className: "sciauto-stream-scroll" },
+      h("div", { ...conversationScroll.feed, "data-workspace-surface": routeState.surface, "data-tour-spotlight": ["lab", "vault", "manuscript"].includes(tourSpotlight) ? "true" : undefined, className: "sciauto-stream-scroll" },
         h(ManuscriptAndLiteratureWorkspace, { downloads, environmentView:settingsView.environment, onManageEnvironment:task.open("manuscript"), key: "manuscript:"+attachmentKey, active: routeState.surface === "/manuscript", initialSubSection: routeState.subSection || "", project: activeProject, session, tourSpotlight, request: req, writable, onInsertPrompt: jumpWithPrompt, onManuscriptGatePass: (passed) => store.patch({ manuscriptVerified: Boolean(passed) }), onMutated: () => loadRail(curPid, curCid) }),
         routeState.surface === "/mission-control"
           ? h(MissionAutomationsWorkspace, {
@@ -407,6 +397,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
                       ? h(CapabilitiesAndSettingsWorkspace, { taskReturn:task.back, key: "ws-settings", settingsView, resolvingProject:opening && !curPid, modelActions, initialSection: routeState.subSection || "rules", project: activeProject, session, railSnap, watermarks: projectPolicy, request: req, writable, onInsertSkill: jumpWithPrompt, onWatermarksChanged: (wm) => { if (store.getSnapshot().activeProject?.id === curPid) store.patch({ watermarks: wm, watermarksProject: curPid }); }, onMutated: () => loadRail(curPid, curCid), onNavigateSurface: (path) => jumpSurface(path) })
                       : h(ConversationWorkspace, {
                           outgoing:state.outgoing?.[attachmentKey],
+                          onOpenLiveChat:cid=>ownsSelection() && navigateProject(curPid,cid,true),
                           downloads, activeProject, session, goals, gatedWfCount, handoffBoot, pendingTools, turnDecision, isPlanReady, recentToolErrors, writable, sending, modelSubmitBlocked: !writable || !canSendModel(), hideStarterDeck: true, theme, planSteps: railSnap?.plan?.steps || [], request: req,
                           onSetDraft: setDraft, onDismissBootstrap: dismissBootstrap, onSubmitPrompt: handleSubmitPrompt,
                           onEditResend: (_turn, nextText) => handleSubmitPrompt(nextText),
@@ -421,6 +412,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
                           onOpenArtifact: (art) => { setActiveArtifact(allSessionArtifacts.find((a) => a.id === art?.id) || art); openRightDock("artifact"); },
                         }),
       ),
+      conversationScroll.jump,
       routeState.surface === "/" && h(ResearchComposerDock, { // Scope [data-mention-popover] to the verified selection.
         showSetup: isHomeEmpty && !!curPid && !!catalog && writable,
         submitBlocked: Boolean(stopping || state.switchingModel || preparingFiles) || (requiresModelCatalog(draft, session) && !canSendModel()),

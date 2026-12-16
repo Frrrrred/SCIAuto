@@ -125,6 +125,7 @@ def once(jobs, task, call):
 
 
 def wait(jobs, task, call, body):
+    from .turns import LiveReplies
     diagnostic = _optional_diagnostic(call)
     with jobs.project.transaction(write=True) as db:
         jobs._check(db, task)
@@ -132,9 +133,16 @@ def wait(jobs, task, call, body):
     if not any(s["name"] == call["name"] for s in body.get("tools", [])):
         raise permits.ToolDenied("模型请求了本次任务未提供的工具")
     status = once(jobs,task,call)
-    while status == "pending":
-        sleep(.15)
-        status = once(jobs,task,call)
+    if status == "pending":
+        # Only advertise an approval after the pending row has committed.
+        LiveReplies.tool_status(task.id, call, "waiting")
+        try:
+            while status == "pending":
+                sleep(.15)
+                status = once(jobs,task,call)
+        finally:
+            if status != "allowed":
+                LiveReplies.tool_status(task.id, call, "failed")
     if diagnostic and status in ("denied", "expired"):
         with jobs.project.transaction(write=True) as db:
             jobs._check(db, task)
@@ -150,6 +158,7 @@ def wait(jobs, task, call, body):
         return False
     if status != "allowed":
         raise permits.ToolDenied("本次工具操作未获授权")
+    LiveReplies.tool_status(task.id, call, "running")
     if diagnostic:
         return call.receipt
 

@@ -2037,7 +2037,7 @@ export function ResearchComposerDock({
           }
         },
         placeholder: stopping === "unconfirmed" ? "等待状态确认，可继续编辑草稿…" :
-          stopping ? "等待任务停止，可继续编辑草稿…" : sessionActive ? "模型推理中：输入补充要求并回车排队纠偏…" : "输入研究问题，/ 调用命令，@ 引用上下文…",
+          stopping ? "等待任务停止，可继续编辑草稿…" : sending ? "正在处理，可先写下一条指令…" : sessionActive ? "输入补充要求，回车发送…" : "输入研究问题，/ 调用命令，@ 引用上下文…",
         className: "sciauto-composer-textarea",
       }),
       h(

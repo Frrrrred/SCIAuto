@@ -197,6 +197,7 @@ def prepare_solo(task,call,title):
         content=title
     else:
         raise ValueError("工具或参数不在授权范围")
+    LiveReplies.tool_status(task.id, call, "done")
     return {"type":"tool_result","tool_use_id":call["id"],"content":content},figure
 
 
@@ -402,7 +403,7 @@ from weakref import WeakSet
 
 class LiveReplies:
     _INSTANCES = WeakSet()
-    _SUPPRESSED = set()
+    _SUPPRESSED = {}
     _META_LOCK = Lock()
 
     def __init__(self, notify=None):
@@ -414,12 +415,15 @@ class LiveReplies:
         self.pending = {}
         self.carried_text = {}
         self.meta = {}
+        self.tool_steps = {}
         self.serial = 0
         self.settled = deque(maxlen=128)
         with self._META_LOCK:
             self._INSTANCES.add(self)
 
     def watch(self, project, task):
+        with self.lock:
+            self.tool_steps[task.id] = (getattr(task, "project_path", None), {})
         if self.notify is None:
             return
         scope = dict(project=project, chat=task.chat, actor=task.lease.sid)
@@ -469,6 +473,47 @@ class LiveReplies:
         for inst in instances:
             inst._update_local_meta(job, **fields)
 
+    @classmethod
+    def tool_status(cls, job, call, status):
+        """Publish only fixed host tool names and status. Call IDs stay private."""
+        from .tool_permissions import TOOLS
+        if not job or status not in ("waiting", "running", "done", "failed"):
+            return
+        with cls._META_LOCK:
+            if job in cls._SUPPRESSED:
+                return
+            instances = list(cls._INSTANCES)
+        name = call.get("name")
+        tool = name if isinstance(name, str) and name.startswith("sciauto_") and name in TOOLS else "tool"
+        for inst in instances:
+            inst._record_step(job, call["id"], tool, status)
+
+    def _record_step(self, job, key, tool, status):
+        with self.lock:
+            if job not in self.tool_steps:
+                return
+            _, rows = self.tool_steps[job]
+            meta = self.meta.setdefault(job, {"startedMs": int(time.time()*1000)})
+            row = dict(step=meta.get("step", 1), tool=tool, status=status)
+            if rows.get(key) == row:
+                return
+            rows[key] = row
+            if len(rows) > 12:
+                del rows[next(iter(rows))]
+            active = next((r for r in reversed(rows.values()) if r["status"] in ("waiting","running")), None)
+            meta["activeTool"] = active["tool"] if active else ""
+            meta["focus"] = {"waiting":"等待工具授权", "running":"正在执行工具",
+                             "done":"工具执行完成", "failed":"工具执行失败"}[(active or row)["status"]]
+        self._changed(job)
+
+    @staticmethod
+    def _hide_tool_names(root):
+        from . import hooks
+        try:
+            return root is None or bool(hooks._list_blind_locks_readonly(root, strict=True))
+        except PermissionError:
+            return True
+
     def _advance_local_step(self, job, *, step: int, max_steps: int, active_tool: str, focus: str, now_ms: int):
         with self.lock:
             blocks = self.pending.pop(job, {})
@@ -495,12 +540,14 @@ class LiveReplies:
             yield
             return
         with cls._META_LOCK:
-            cls._SUPPRESSED.add(job)
+            cls._SUPPRESSED[job] = cls._SUPPRESSED.get(job, 0) + 1
         try:
             yield
         finally:
             with cls._META_LOCK:
-                cls._SUPPRESSED.discard(job)
+                cls._SUPPRESSED[job] -= 1
+                if not cls._SUPPRESSED[job]:
+                    del cls._SUPPRESSED[job]
 
     def complete(self,project,task,status):
         if status not in ("done","failed"):return
@@ -527,12 +574,13 @@ class LiveReplies:
 
     def read(self, job):
         with self.lock:
-            blocks = self.pending.get(job, {})
-            cur = "\n\n".join("".join(blocks[i]) for i in sorted(blocks))
-            carried = self.carried_text.get(job, "")
-            if carried and cur:
-                return carried + "\n\n" + cur
-            return cur or carried
+            return self._buffered_text(job)
+
+    def _buffered_text(self, job):
+        blocks = self.pending.get(job, {})
+        cur = "\n\n".join("".join(blocks[i]) for i in sorted(blocks))
+        carried = self.carried_text.get(job, "")
+        return (carried + "\n\n" + cur) if (carried and cur) else (cur or carried)
 
     def has_meta(self, job) -> bool:
         with self.lock:
@@ -540,15 +588,25 @@ class LiveReplies:
 
     def read_rich(self, job):
         now_ms = int(time.time() * 1000)
+        with self._META_LOCK:
+            suppressed = job in self._SUPPRESSED
         with self.lock:
-            blocks = self.pending.get(job, {})
-            cur = "\n\n".join("".join(blocks[i]) for i in sorted(blocks))
-            carried = self.carried_text.get(job, "")
-            text = (carried + "\n\n" + cur) if (carried and cur) else (cur or carried)
+            text = self._buffered_text(job)
             m = dict(self.meta.get(job) or {})
+            root, rows = self.tool_steps.get(job, (None, {}))
+            steps = [dict(row) for row in rows.values()]
+        if suppressed:
+            steps = []
+            m.update(activeTool="", focus="")
+        elif (steps or m.get("activeTool")) and self._hide_tool_names(root):
+            for row in steps:
+                row["tool"] = "tool"
+            if m.get("activeTool"):
+                m["activeTool"] = "tool"
         started = int(m.get("startedMs") or now_ms)
         return {
             "text": text,
+            "steps": steps,
             "step": int(m.get("step") or 1),
             "maxSteps": int(m.get("maxSteps") or 1),
             "activeTool": str(m.get("activeTool") or ""),
@@ -564,6 +622,7 @@ class LiveReplies:
             self.pending.pop(job, None)
             self.carried_text.pop(job, None)
             self.meta.pop(job, None)
+            self.tool_steps.pop(job, None)
             self.next_update.pop(job, None)
             scope = self.scopes.pop(job, None)
         if scope:

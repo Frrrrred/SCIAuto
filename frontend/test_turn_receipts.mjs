@@ -71,6 +71,20 @@ for(const home of [false,true]) test("renders prompt, public deltas and tool sta
   assert.equal(v.draft(),"");
 });
 
+test("the same live message accumulates public steps before the final, excluding private payloads",async t=>{
+  const v=streamFixture(t);
+  v.frame.preview.steps=[{step:1,status:"done",tool:"sciauto_list_files",input:"private-data"},
+    {step:2,status:"running",tool:"sciauto_read_file",result:"private-result"}];
+  await v.deliver(); await tick();
+  assert.match(v.box.textContent,/浏览工程目录.*已完成/);
+  assert.match(v.box.textContent,/读取工程文件.*执行中/);
+  assert.doesNotMatch(v.box.textContent,/private/);
+  v.frame.preview.steps[1].status="failed";
+  await v.deliver(); await tick();
+  assert.match(v.box.textContent,/读取工程文件.*失败/);
+  v.response.resolve(); await v.pending;
+});
+
 test("stale preview reads and failed sends cannot leak into the next chat or erase drafts",async t=>{
   const v=streamFixture(t);
   await v.deliver("another");
@@ -135,6 +149,19 @@ for (const [reason,change] of [
   assert.deepEqual(calls,[["turn-preview"],["conversation",project,chat]]);
 });
 
+for (const status of [401,403]) test("explicit preview denial removes visible live data and controls "+status,async t=>{
+  const project="p",chat="c";
+  const store=createWorkbenchStore({activeProject:{id:project},session:{
+    project,id:chat,active:"sent",stopId:"j",preview:{prompt:"Q",text:"prior reply"},
+    toolPermissions:{calls:[{job:"j",status:"pending"}]}}});
+  let next;
+  t.after(subscribeSession({project,chat,store,loader:{matches:()=>true},subscribe(_,cb){next=cb;},
+    request:async ()=>{throw Object.assign(Error("denied"),{status});}}));
+  await next({project,chat,topic:"turn-preview"});
+  const {session}=store.getSnapshot();
+  assert.ok(!session?.preview && !session?.stopId && !session?.toolPermissions);
+});
+
 test("home preview never follows a later job in the same reserved chat or erases the submitted draft",async t=>{
   const v=streamFixture(t,true);
   await v.deliver();
@@ -147,6 +174,59 @@ test("home preview never follows a later job in the same reserved chat or erases
   assert.equal(v.calls.length,3);
   v.response.reject(Error("rejected")); await v.pending;
   assert.equal(v.draft(),"first prompt");
+});
+
+test("a waiting tool requests its scoped approval panel while send-turn is unresolved",async t=>{
+  const project="p",chat="c",calls=[];
+  const store=createWorkbenchStore({activeProject:{id:project},session:{project,id:chat,stopId:"j",active:"sent"}});
+  let next;
+  const request=async(op,args)=>{
+    calls.push(op);
+    assert.deepEqual(args,{project,chat});
+    if(op==="turn-preview")return {project,id:chat,active:"sent",stopId:"j",preview:{steps:[
+      {step:1,tool:"sciauto_read_file",status:"waiting"}]}};
+    if(op==="conversation")return {project,id:chat,stopId:"j",toolPermissions:{calls:[{id:"req",status:"pending",job:"j"}]}};
+  };
+  t.after(subscribeSession({project,chat,store,request,loader:{matches:()=>true},
+    subscribe(_,cb){next=()=>cb({topic:"turn-preview",project,chat});}}));
+  await next(); await next();
+  assert.equal(store.getSnapshot().session.toolPermissions?.calls?.[0]?.id,"req");
+  assert.deepEqual(calls,["turn-preview","conversation","turn-preview"]);
+});
+
+test("a live goal advances on a quiet event stream and stops refreshing on completion",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const project="p",chat="c",calls=[];
+  const goal={id:"g",status:"running",events:[]};
+  const store=createWorkbenchStore({activeProject:{id:project},session:{project,id:chat,goals:[goal]}});
+  const request=async(op,args)=>{
+    calls.push(op);assert.deepEqual(args,{project,chat});
+    return {project,id:chat,goals:[{...goal,status:"complete",events:[{sequence:1,kind:"完成"}]}]};
+  };
+  t.after(subscribeSession({project,chat,store,request,loader:{matches:()=>true},subscribe(){}}));
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  t.mock.timers.tick(2500);await settle();
+  assert.equal(store.getSnapshot().session.goals[0].status,"complete");
+  t.mock.timers.tick(2500);await settle();
+  assert.deepEqual(calls,["conversation"]);
+});
+
+test("without a single push event a pending turn still shows the first chunk and more before completion",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const project="p",chat="c",calls=[];
+  const store=createWorkbenchStore({activeProject:{id:project},session:{project,id:chat}});
+  const request=async op=>{
+    calls.push(op);
+    return {project,id:chat,active:"sent",stopId:"j",preview:{prompt:"统计",text:calls.length===1?"均值":"均值为 5"}};
+  };
+  t.after(subscribeSession({project,chat,store,request,loader:{matches:()=>true},subscribe(){}}));
+  store.patch({outgoing:{[draftKey(project,chat)]:{project,chat,intent:"i",prompt:"统计"}}});
+  for (const [delay,expected] of [[800,"均值"],[500,"均值为 5"]]) {
+    t.mock.timers.tick(delay);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(store.getSnapshot().session.preview?.text,expected);
+  }
+  assert.deepEqual(calls,["turn-preview","turn-preview"]);
 });
 
 test("a stalled preview times out and the next tick recovers, navigation cancels only the pending read",async t=>{

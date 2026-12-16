@@ -1,4 +1,45 @@
+import { draftKey } from "../store/draft-store.js";
+
 export const isVisibleProject = p => p && !p.personal && !String(p.title || "").startsWith(".personal-");
+
+function sameScope(a, b) {
+  return Boolean(a && b && a.id === b.id && a.project === b.project &&
+    a.actor === b.actor && a.generation === b.generation);
+}
+
+function liveJob(session) {
+  return session?.stopId && ["queued","armed","sent"].includes(session.active);
+}
+
+function olderPreview(next, shown) {
+  if (!next || !shown || next.prompt !== shown.prompt) return false;
+  if (typeof shown.text !== "string" || typeof next.text !== "string") return false;
+  if (shown.text === next.text) return shown.elapsedMs > next.elapsedMs;
+  return shown.text.startsWith(next.text);
+}
+
+function keepNewerPreview(incoming, before, live) {
+  if (!sameScope(before, live) || !sameScope(live, incoming)) return incoming;
+  if (!liveJob(incoming)) return incoming;
+  // An old active snapshot cannot revive a stream already retired or superseded.
+  if (live.stopId !== incoming.stopId) return incoming.stopId === before.stopId ? live : incoming;
+  if (before.preview === live.preview || !liveJob(live)) return incoming;
+  return olderPreview(incoming.preview, live.preview) ? {...incoming, preview:live.preview} : incoming;
+}
+
+function interruptedRead(err) {
+  if (!err || err.code === "window_session_expired") return false;
+  if (err.status) return [502,503,504].includes(err.status);
+  return err.transportFailure === true || err.name === "TimeoutError" ||
+    (err instanceof TypeError && /fetch|network|load failed/i.test(err.message));
+}
+
+function retainLiveSession(state, owner, before, error) {
+  const live = state.session;
+  if (!owner.verified || !interruptedRead(error) || !sameScope(before, live)) return false;
+  if (live.id !== owner.cid || live.project !== owner.pid || live.active === "unknown") return false;
+  return liveJob(live) || Boolean(state.outgoing?.[draftKey(owner.pid, owner.cid)]);
+}
 
 export async function loadInitialSelection({ request, store, loader, applyThemeDom, isCurrent }) {
   const [appearance, inventory] = await Promise.all([
@@ -145,6 +186,7 @@ export function createWorkbenchLoader(client, store, drafts) {
   async function loadSession(pid, cid, afterRewind = false) {
     if (!cid || !matches(pid, cid)) return;
     const owner = current;
+    const before = store.getSnapshot().session;
     client.abortScope("catalog");
     client.abortScope("rail");
     if (store.getSnapshot().catalog) store.patch({ catalog: null });
@@ -154,7 +196,8 @@ export function createWorkbenchLoader(client, store, drafts) {
         afterRewind && read("open", { project:pid }),
       ]));
       if (stale || owner !== current) return;
-      const [session, project] = data;
+      const [incoming, project] = data;
+      const session = afterRewind ? incoming : keepNewerPreview(incoming, before, store.getSnapshot().session);
       if (session?.id !== cid || session.project !== pid) throw new Error("读取的会话与当前选择不符");
       if (afterRewind && (project?.id !== pid || !project.chats?.some(c => c.id === cid)))
         throw Error("回退后的工程与当前会话不符");
@@ -179,7 +222,10 @@ export function createWorkbenchLoader(client, store, drafts) {
             errorBanner:"已回退，当前仍显示旧内容，请重新刷新会话。" });
           throw err;
         }
-        store.patch({ session: null, ...clearedRail(), catalog: { error: true, retry: "session" }, errorBanner: err?.message || "读取会话详情失败" });
+        const keep = retainLiveSession(store.getSnapshot(), owner, before, err);
+        if (!keep) owner.verified = false;
+        store.patch({ ...(!keep && {session:null}), ...clearedRail(),
+          catalog: { error: true, retry: "session" }, errorBanner: err?.message || "读取会话详情失败" });
       }
     }
   }

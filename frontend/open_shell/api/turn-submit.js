@@ -232,7 +232,7 @@ export async function dispatchWorkbenchPrompt(input) {
   const submitted = draftCleanup(input, raw);
   store.patch({ sendingKeys: [...pending, key], errorBanner: "" });
   try {
-    await dispatch({ ...input, ownsSelection }, raw, submitted.clear);
+    await dispatch({ ...input, ownsSelection, submitted }, raw, submitted.clear);
   } catch (err) {
     if (ownsSelection()) store.patch({ errorBanner: err?.message || "提交请求未成功" });
   } finally {
@@ -436,15 +436,38 @@ const commands = {
   },
 };
 
-function draftCleanup({ draftStore, curPid, curCid, overrideText, decisionPayload }, raw) {
+export function revealPendingDraft(store, key) {
+  store.patch(({outgoing}) => {
+    const entry = outgoing?.[key];
+    if (entry?.hideDraft) return {outgoing:{...outgoing,[key]:{...entry,hideDraft:false}}};
+  });
+}
+
+function draftCleanup(input, raw) {
+  const { draftStore, curPid, curCid, overrideText, decisionPayload } = input;
   const original = draftStore?.getDraft?.(curPid, curCid);
   if (overrideText !== null || decisionPayload || original?.trim() !== raw) return { clear() {} };
+  return watchSubmittedDraft(input,original);
+}
+
+function watchSubmittedDraft({ store, draftStore, curPid, curCid }, original) {
   // An edited draft is a new message even when the user eventually types the same text.
+  const key = draftKey(curPid,curCid);
   let edited = false;
-  const unchanged = () => draftStore.getDraft(curPid, curCid) === original;
+  const unchanged = () => !edited && draftStore.getDraft(curPid, curCid) === original;
+  function onEdit() {
+    if (edited || unchanged()) return;
+    edited = true;
+    revealPendingDraft(store,key);
+  }
   return {
-    release: draftStore.subscribe?.(() => { if (!unchanged()) edited = true; }),
-    clear() { if (!edited && unchanged()) draftStore.clearDraft(curPid, curCid); },
+    get hideDraft() { return unchanged(); },
+    release: draftStore.subscribe?.(onEdit),
+    clear() {
+      if (!unchanged() || store.getSnapshot().outgoing?.[key]?.hideDraft === false) return;
+      edited = true;
+      draftStore.clearDraft(curPid, curCid);
+    },
   };
 }
 
@@ -467,20 +490,41 @@ function verifyEcho(result, request) {
   }
 }
 
+function outgoingMessage(input, action, request) {
+  const entry = { project:input.curPid, chat:input.curCid, intent:request.intent,
+    prompt:request.prompt, priorTurn:input.session?.messages?.at(-1)?.turn, hideDraft:Boolean(input.submitted.hideDraft) };
+  if (action === "add-supplement")
+    return {...entry,kind:"supplement",job:request.job,prompt:request.text};
+  if (action === "start-goal" || (action === "start-home-turn" && request.prompt.startsWith("/goal ")))
+    return {...entry,kind:"goal",prompt:input.rawText.trim()};
+  return entry;
+}
+
+function echoSubmission(input, action, request) {
+  const key = draftKey(input.curPid, input.curCid);
+  const entry = outgoingMessage(input,action,request);
+  input.store.patch(({ outgoing }) => ({ outgoing: { ...outgoing, [key]:entry } }));
+  return (result, ok) => {
+    if (!entry.kind || !ok) return;
+    input.store.patch(({outgoing}) => {
+      const current = outgoing?.[key];
+      if (current?.intent !== entry.intent) return;
+      const goal = action === "start-goal" ? result.id : undefined;
+      return {outgoing:{...outgoing,[key]:{...current,accepted:true,goal}}};
+    });
+  };
+}
+
 async function submit(input, action, body, accepted) {
   const { request, type, retry, finish } = reserveIntent(input, action, body);
-  if (action === "send-turn" || action === "start-home-turn") {
-    const key = draftKey(input.curPid, input.curCid);
-    const entry = { project:input.curPid, chat:input.curCid, intent:request.intent,
-      prompt:body.prompt, priorTurn:input.session?.messages?.at(-1)?.turn };
-    input.store.patch(({ outgoing }) => ({ outgoing: { ...outgoing, [key]:entry } }));
-  }
+  const confirmEcho = echoSubmission(input, action, request);
   const result = type
     ? await trackedReceipt(input, action, request, retry, type)
     : await input.req(action, request);
   if (type === turnReceipt) validateReceipt(result, request, type);
   else verifyEcho(result, request);
   const ok = accepted(result, request);
+  confirmEcho(result, ok);
   if (ok || ["failed", "stopped"].includes(result?.status)) {
     finish();
     await confirmSubmission(input, type, request, result);

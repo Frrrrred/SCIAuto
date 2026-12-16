@@ -159,7 +159,8 @@ export async function rpcRequest(action, data = {}, signal) {
       throw Object.assign(Error("工作台已重新连接，此次操作未执行，请重新提交。"), {status:403});
     }
     const status = connected ? "工作台已重新连接。" : "工作台连接中断，正在自动重连。";
-    throw Error(status + (read ? "请稍后重试。" : "请先确认操作结果，避免重复提交。"));
+    throw Object.assign(Error(status + (read ? "请稍后重试。" : "请先确认操作结果，避免重复提交。")),
+      {transportFailure:true});
   }
 }
 
