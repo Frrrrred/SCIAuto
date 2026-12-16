@@ -231,7 +231,10 @@ for raw in sys.stdin:
                     zf.writestr("plugin.json", json.dumps({"name": "clean-pack", "version": "1.0.0"}))
                     zf.writestr("skills/clean-stat/SKILL.md", "---\nname: clean-stat\ndescription: Power analysis\n---\n# Power\nCheck beta.")
                 pl_b64 = base64.b64encode(pbuf.getvalue()).decode("ascii")
-                ins_pl = post_json("/local/ecosystem", {"project": pid, "op": "install_plugin", "args": {"archive": pl_b64, "fileName": "clean-pack.zip"}})
+                source = {"archive": pl_b64, "fileName": "clean-pack.zip"}
+                view = post_json("/local/ecosystem", {"project": pid, "op": "inspect_plugin", "args": source})
+                ins_pl = post_json("/local/ecosystem", {"project": pid, "op": "install_plugin",
+                                                       "args": {**source, "previewToken": view["preview"]["previewToken"]}})
                 self.assertTrue(ins_pl["ok"])
 
                 exp = post_json(

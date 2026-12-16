@@ -10,7 +10,7 @@ Implements:
 3. Standard `mcpServers` JSON batch parser (`stdio`, `http`, `sse`);
 4. Composite plugin package (`.zip` / `.tar.gz` / `.tgz`) inspector, registry, enable/disable toggle, and uninstaller
    covering `skills`, `mcpServers`, `rules`, and `subagents`;
-5. Native custom skill builder (`SKILL.md` + attachments) and secret-free distributable plugin `.zip` exporter;
+5. Native custom skill builder (`SKILL.md` + attachments) and selective plugin `.zip` exporter;
 6. Bounded host-side MCP tool probe/call helper for Docker `HostPair` container bridging.
 """
 from __future__ import annotations
@@ -943,7 +943,7 @@ def build_export_plugin_zip_bytes(
     rules_markdown: str = "",
     subagents: list[dict[str, Any]] | None = None,
 ) -> tuple[str, bytes]:
-    """Export selected SCIAuto extensions into a clean, secret-free distributable `.zip` plugin bundle."""
+    """Validate MCP references and include selected free-form documents as supplied."""
     p_slug = slugify(name, "plugin")
     p_meta = {
         "name": p_slug,
@@ -972,8 +972,8 @@ def build_export_plugin_zip_bytes(
         for mc in mcp_connectors or ():
             mname = sanitize_mcp_name(str(mc.get("name") or ""))
             cfg = mc.get("config")
-            if not isinstance(cfg, dict):
-                continue
+            if not isinstance(cfg, dict) or not cfg or mc.get("migrationRequired"):
+                raise DomainError("plugin_missing_item", f"MCP {mname} 配置不可用，未生成插件包。", http_status=409)
             _require_portable(cfg)
             # Strictly enforce checked_config so ONLY ${SCIAUTO_MCP_*} placeholders can ever be exported!
             clean_cfg = dict(connector_privacy.checked_config(dict(cfg)))
@@ -1003,8 +1003,10 @@ def build_export_plugin_zip_bytes(
 class PluginRegistry:
     """Persistent registry for installed composite plugins and subscribed Git skill repositories."""
 
+    # Every RPC gets a new instance, but writes share one file in this process.
+    _lock = RLock()
+
     def __init__(self, credentials_dir: Path | None = None):
-        self._lock = RLock()
         self.base_dir = Path(credentials_dir).resolve() if credentials_dir else provider_hub.default_credentials_dir()
 
     @property
@@ -1017,48 +1019,59 @@ class PluginRegistry:
             return {"version": 1, "plugins": [], "skillRepos": []}
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(doc, dict):
-                return {
-                    "version": 1,
-                    "plugins": doc.get("plugins") if isinstance(doc.get("plugins"), list) else [],
-                    "skillRepos": doc.get("skillRepos") if isinstance(doc.get("skillRepos"), list) else [],
-                }
-        except (OSError, ValueError):
-            pass
-        return {"version": 1, "plugins": [], "skillRepos": []}
+            if (isinstance(doc, dict) and doc.get("version", 1) == 1
+                    and all(isinstance(doc.get(key, []), list) for key in ("plugins", "skillRepos"))):
+                return {"version": 1, "plugins": [], "skillRepos": [], **doc}
+        except (OSError, ValueError) as exc:
+            raise DomainError("plugin_registry_unreadable", "插件登记信息无法读取，请先核对备份。", http_status=409) from exc
+        raise DomainError("plugin_registry_unreadable", "插件登记信息格式异常，请先核对备份。", http_status=409)
 
     def _save(self, state: dict[str, Any]) -> None:
         provider_hub._atomic_write_private_json(self.registry_file, {**state, "updatedAt": _utc_now()})
 
-    def list_plugins(self) -> list[dict[str, Any]]:
+    def list_plugins(self, project_id: str) -> list[dict[str, Any]]:
         with self._lock:
-            return [{k: v for k, v in p.items() if not k.startswith("_")} for p in self._load()["plugins"] if isinstance(p, dict)]
+            result = []
+            for item in self._load()["plugins"]:
+                if not isinstance(item, dict) or item.get("projectId", project_id) != project_id:
+                    continue
+                if "projectId" not in item or not item.get("installationId"):
+                    result.append({**{key: item.get(key) for key in ("slug", "name", "version")}, "needsReview": True})
+                else:
+                    result.append({k: v for k, v in item.items() if not k.startswith("_")})
+            return result
 
-    def get_plugin(self, slug: str) -> dict[str, Any] | None:
+    def get_plugin(self, slug: str, project_id: str) -> dict[str, Any] | None:
         with self._lock:
             for p in self._load()["plugins"]:
-                if isinstance(p, dict) and p.get("slug") == slug:
+                if isinstance(p, dict) and p.get("slug") == slug and p.get("projectId") == project_id:
                     return dict(p)
         return None
 
     def upsert_plugin(self, record: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             st = self._load()
-            plugins = [p for p in st["plugins"] if isinstance(p, dict) and p.get("slug") != record["slug"]]
-            plugins.append(record)
-            st["plugins"] = plugins
+            for i, item in enumerate(st["plugins"]):
+                if isinstance(item, dict) and (item.get("projectId"), item.get("slug")) == (record["projectId"], record["slug"]):
+                    if item.get("installationId") != record["installationId"]:
+                        raise DomainError("plugin_changed", "插件已更改，请刷新后重试。", http_status=409)
+                    st["plugins"][i] = record
+                    break
+            else:
+                st["plugins"].append(record)
             self._save(st)
         return {k: v for k, v in record.items() if not k.startswith("_")}
 
-    def remove_plugin(self, slug: str) -> dict[str, Any] | None:
+    def remove_plugin(self, slug: str, project_id: str, installation_id: str) -> None:
         with self._lock:
             st = self._load()
-            target = next((p for p in st["plugins"] if isinstance(p, dict) and p.get("slug") == slug), None)
-            if target is None:
-                return None
-            st["plugins"] = [p for p in st["plugins"] if isinstance(p, dict) and p.get("slug") != slug]
-            self._save(st)
-            return dict(target)
+            for i, item in enumerate(st["plugins"]):
+                if (isinstance(item, dict) and item.get("slug") == slug and item.get("projectId") == project_id
+                        and item.get("installationId") == installation_id):
+                    st["plugins"].pop(i)
+                    self._save(st)
+                    return
+            raise DomainError("plugin_changed", "插件已更改，请刷新后重试。", http_status=409)
 
     def list_skill_repos(self) -> list[dict[str, Any]]:
         with self._lock:

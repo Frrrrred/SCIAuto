@@ -84,7 +84,12 @@ function triggerBase64ZipDownload(fileName, base64Data) {
     a.href = url;
     a.download = fileName || "sciauto-plugin.zip";
     document.body?.appendChild?.(a);
-    a.click?.();
+    if (typeof a.click !== "function") {
+      a.remove?.();
+      URL.revokeObjectURL(url);
+      return false;
+    }
+    a.click();
     a.remove?.();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
     return true;
@@ -98,7 +103,7 @@ async function callEcosystemRpc(request, projectId, op, args = {}) {
     return await request("ecosystem", { project: projectId || "", op, args });
   } catch (err) {
     // A lost write receipt is not permission to repeat a pinned import.
-    if (args.dshSelections || !/本地请求|未知|404|route/i.test(String(err?.message))) throw err;
+    if (args.dshSelections || op.endsWith("_plugin") || !/本地请求|未知|404|route/i.test(String(err?.message))) throw err;
     return request("lab-resources", {
       project: projectId || "default",
       op: "v13-ecosystem",
@@ -300,7 +305,10 @@ function ProjectEcosystemHub({
   const [exportDesc, setExportDesc] = React.useState("");
   const [exportSkills, setExportSkills] = React.useState({});
   const [exportMcps, setExportMcps] = React.useState({});
-  const [exportIncludeRules, setExportIncludeRules] = React.useState(true);
+  const [exportIncludeRules, setExportIncludeRules] = React.useState(false);
+  const chosenSkills = Object.keys(exportSkills).filter(slug => exportSkills[slug] === true);
+  const chosenMcps = Object.keys(exportMcps).filter(name => exportMcps[name] === true);
+  const exportCount = chosenSkills.length + chosenMcps.length + Number(exportIncludeRules);
 
   const includeDsh=React.useRef(false);
   const scanOwner=React.useRef(null);
@@ -315,6 +323,9 @@ function ProjectEcosystemHub({
     const owner=Symbol("scan");
     scanOwner.current=owner;
     clearSelection();
+    setExportSkills({});
+    setExportMcps({});
+    setExportIncludeRules(false);
     setLoading(true);
     try {
       const [ecoRes, catRes, connRes] = await Promise.all([
@@ -431,6 +442,9 @@ function ProjectEcosystemHub({
     setBusyKey("inspect-plugin");
     setBanner(null);
     setPluginPreview(null);
+    setPluginGitUrl("");
+    setPluginArchiveB64("");
+    setPluginFileName("");
     try {
       const b64 = await readLocalArchiveBase64(file);
       setPluginArchiveB64(b64);
@@ -442,6 +456,13 @@ function ProjectEcosystemHub({
     } finally {
       setBusyKey("");
     }
+  }
+
+  function changePluginUrl(e) {
+    setPluginGitUrl(e.target.value);
+    setPluginArchiveB64("");
+    setPluginFileName("");
+    setPluginPreview(null);
   }
 
   async function handleInspectGitPlugin() {
@@ -462,14 +483,16 @@ function ProjectEcosystemHub({
   }
 
   async function handleInstallPlugin() {
-    if (!writable || (!pluginArchiveB64 && !pluginGitUrl.trim()) || busyKey) return;
+    if (!writable || !pluginPreview?.previewToken || pluginPreview.alreadyInstalled || busyKey) return;
     setBusyKey("install-plugin");
     setBanner(null);
     try {
       const res = await callEcosystemRpc(request, pid, "install_plugin", {
         scope: pid ? "project" : "host",
+        previewToken: pluginPreview.previewToken,
         ...(pluginArchiveB64 ? { archive: pluginArchiveB64, fileName: pluginFileName } : { gitUrl: pluginGitUrl.trim() }),
       });
+      if (!res?.ok || !res.plugin?.installationId) throw new Error("未收到安装回执，请先刷新核对插件状态。");
       setPluginPreview(null);
       setPluginArchiveB64("");
       setPluginFileName("");
@@ -478,18 +501,21 @@ function ProjectEcosystemHub({
       await reloadAll();
       onMutated?.();
     } catch (err) {
+      setPluginPreview(null);
       setBanner({ tone: "error", text: err?.message || "安装复合插件失败" });
     } finally {
       setBusyKey("");
     }
   }
 
-  async function handleTogglePlugin(slug, enabled) {
-    if (!writable || busyKey) return;
+  async function handleTogglePlugin({slug, installationId}, enabled) {
+    if (!writable || !installationId || busyKey) return;
     setBusyKey(`toggle-pl:${slug}`);
     setBanner(null);
     try {
-      await callEcosystemRpc(request, pid, "toggle_plugin", { slug, enabled });
+      const result = await callEcosystemRpc(request, pid, "toggle_plugin", { slug, installationId, enabled });
+      if (result?.plugin?.installationId !== installationId || result.plugin.enabled !== enabled)
+        throw new Error("未确认插件启用状态，请刷新后核对。");
       await reloadAll();
       onMutated?.();
     } catch (err) {
@@ -499,12 +525,13 @@ function ProjectEcosystemHub({
     }
   }
 
-  async function handleUninstallPlugin(slug) {
-    if (!writable || busyKey) return;
+  async function handleUninstallPlugin({slug, installationId}) {
+    if (!writable || !installationId || busyKey) return;
     setBusyKey(`rm-pl:${slug}`);
     setBanner(null);
     try {
-      await callEcosystemRpc(request, pid, "uninstall_plugin", { slug });
+      const result = await callEcosystemRpc(request, pid, "uninstall_plugin", { slug, installationId });
+      if (!result?.ok || result.removed !== slug) throw new Error("未收到卸载回执，请刷新核对插件状态。");
       setBanner({ tone: "ok", text: `已卸载复合插件 ${slug}。` });
       await reloadAll();
       onMutated?.();
@@ -626,23 +653,22 @@ function ProjectEcosystemHub({
   }
 
   async function handleExportPlugin() {
-    if (busyKey) return;
+    if (busyKey || !exportCount) return;
     setBusyKey("export-plugin");
     setBanner(null);
     try {
-      const chosenSkills = Object.keys(exportSkills).filter((k) => exportSkills[k]);
-      const chosenMcps = Object.keys(exportMcps).filter((k) => exportMcps[k]);
       const res = await callEcosystemRpc(request, pid, "export_plugin", {
         name: exportName.trim() || "sciauto-research-pack",
         description: exportDesc.trim(),
-        skillSlugs: chosenSkills.length ? chosenSkills : localSkills.slice(0, 5).map((s) => s.slug),
+        skillSlugs: chosenSkills,
         mcpNames: chosenMcps,
         includeProjectRules: exportIncludeRules,
       });
-      const downloaded = res?.archiveBase64 ? triggerBase64ZipDownload(res.fileName, res.archiveBase64) : false;
+      if (!res?.ok || !res.archiveBase64) throw new Error("未收到有效插件包，请重试。");
+      if (!triggerBase64ZipDownload(res.fileName, res.archiveBase64)) throw new Error("已打包，浏览器未能启动下载。");
       setBanner({
         tone: "ok",
-        text: `已生成纯净无密钥可分发插件包 ${res?.fileName || "plugin.zip"}（${Number(res?.sizeBytes || 0)} B）${downloaded ? "，已触发浏览器下载" : ""}。`,
+        text: `已请求浏览器下载 ${res.fileName || "plugin.zip"}（${Number(res.sizeBytes || 0)} B），请核对下载结果。`,
       });
     } catch (err) {
       setBanner({ tone: "error", text: err?.message || "导出插件压缩包失败" });
@@ -1007,10 +1033,10 @@ function ProjectEcosystemHub({
               "aria-label": "GitHub 复合插件仓库地址",
               "data-eco-input": "plugin-git-url",
               value: pluginGitUrl,
-              disabled: !writable,
+              disabled: !writable || Boolean(busyKey),
               placeholder: "或粘贴 https://github.com/owner/plugin-repo",
-              onInput: (e) => setPluginGitUrl(e.target.value),
-              onChange: (e) => setPluginGitUrl(e.target.value),
+              onInput: changePluginUrl,
+              onChange: changePluginUrl,
               className: "min-w-0 flex-1 rounded-lg border bg-background px-2.5 py-1 font-mono text-xs",
             }),
             pluginGitUrl.trim() &&
@@ -1040,11 +1066,11 @@ function ProjectEcosystemHub({
                     size: "sm",
                     variant: "default",
                     "data-eco-action": "confirm-install-plugin",
-                    disabled: !writable || busyKey === "install-plugin",
+                    disabled: !writable || Boolean(busyKey) || !pluginPreview.previewToken || Boolean(pluginPreview.alreadyInstalled),
                     onClick: handleInstallPlugin,
                     className: "rounded-full",
                   },
-                  busyKey === "install-plugin" ? "安装中…" : "确认整包安装",
+                  pluginPreview.alreadyInstalled ? "该插件已安装" : busyKey === "install-plugin" ? "安装中…" : "确认整包安装",
                 ),
               ),
               h(
@@ -1055,6 +1081,9 @@ function ProjectEcosystemHub({
                 h("span", { className: "sciauto-chip" }, `规则 ${pluginPreview.rules?.length || 0}`),
                 h("span", { className: "sciauto-chip" }, `子智能体 ${pluginPreview.subagents?.length || 0}`),
               ),
+              h("p", {className:"break-all text-muted-foreground"}, `SHA-256 ${pluginPreview.sha256 || "未知"}`),
+              pluginPreview.mcpServers?.length > 0 && h("p", null, pid ? "MCP 同时写入个人信任列表和当前工程。" : "MCP 将写入个人信任列表。"),
+              pluginPreview.rules?.length > 0 && h("p", null, "规则将追加到指令文件。停用或卸载后保留，请手动核对。"),
             ),
 
           installedPlugins.length > 0 &&
@@ -1065,7 +1094,7 @@ function ProjectEcosystemHub({
               installedPlugins.map((pl) =>
                 h(
                   "div",
-                  { key: pl.slug, "data-installed-plugin": pl.slug, className: "sciauto-provider-saved-row" },
+                  { key: pl.installationId || pl.slug, "data-installed-plugin": pl.slug, className: "sciauto-provider-saved-row" },
                   h(
                     "div",
                     { className: "min-w-0 flex-1" },
@@ -1075,7 +1104,9 @@ function ProjectEcosystemHub({
                       h("span", { className: `sciauto-led ${pl.enabled ? "sciauto-led-ok" : "sciauto-led-idle"}` }),
                       h("strong", { className: "truncate" }, pl.name || pl.slug),
                       h("code", { className: "sciauto-provider-mono-tag" }, `v${pl.version || "1.0"}`),
-                      h("span", { className: "sciauto-provider-subline" }, `技能 ${(pl.skillSlugs || []).length} · MCP ${(pl.mcpNames || []).length}`),
+                      h("span", { className: "sciauto-provider-subline" }, !pl.installationId || pl.needsReview
+                        ? "旧记录缺少归属信息，仅供核对"
+                        : `技能 ${(pl.skillSlugs || []).length} · MCP ${(pl.mcpNames || []).length}${pl.ruleCount ? " · 停用或卸载后保留规则" : ""}`),
                     ),
                   ),
                   h(
@@ -1086,8 +1117,8 @@ function ProjectEcosystemHub({
                       {
                         type: "button",
                         "data-eco-toggle-plugin": pl.slug,
-                        disabled: !writable || Boolean(busyKey),
-                        onClick: () => handleTogglePlugin(pl.slug, !pl.enabled),
+                        disabled: !writable || Boolean(busyKey) || !pl.installationId || Boolean(pl.needsReview),
+                        onClick: () => handleTogglePlugin(pl, !pl.enabled),
                         className: "sciauto-provider-outline-btn",
                       },
                       pl.enabled ? "停用" : "启用",
@@ -1097,8 +1128,8 @@ function ProjectEcosystemHub({
                       {
                         type: "button",
                         "data-eco-uninstall-plugin": pl.slug,
-                        disabled: !writable || Boolean(busyKey),
-                        onClick: () => handleUninstallPlugin(pl.slug),
+                        disabled: !writable || Boolean(busyKey) || !pl.installationId || Boolean(pl.needsReview),
+                        onClick: () => handleUninstallPlugin(pl),
                         className: "sciauto-provider-danger-btn",
                       },
                       "卸载",
@@ -1495,7 +1526,7 @@ function ProjectEcosystemHub({
               "span",
               { className: "inline-flex items-center gap-1.5 font-semibold text-foreground" },
               h(ShieldCheckSvg, { className: "size-3.5" }),
-              "导出插件包（不含密钥）",
+              `导出插件包 · 已选 ${exportCount} 项`,
             ),
             h(
               Button,
@@ -1503,11 +1534,11 @@ function ProjectEcosystemHub({
                 size: "sm",
                 variant: "secondary",
                 "data-eco-action": "export-plugin",
-                disabled: busyKey === "export-plugin",
+                disabled: Boolean(busyKey) || !exportCount,
                 onClick: handleExportPlugin,
                 className: "rounded-full",
               },
-              busyKey === "export-plugin" ? "正在打包…" : "导出纯净插件包 (.zip)",
+              busyKey === "export-plugin" ? "正在打包…" : "导出所选项 (.zip)",
             ),
           ),
           h(
@@ -1530,43 +1561,47 @@ function ProjectEcosystemHub({
               value: exportDesc,
               onInput: (e) => setExportDesc(e.target.value),
               onChange: (e) => setExportDesc(e.target.value),
-              placeholder: "课题组可共享技能与 MCP 模板合集（自动剔除私密密钥值）",
+              placeholder: "课题组可共享的技能与 MCP 模板合集",
               className: "rounded-lg border bg-background px-2.5 py-1 text-xs",
             }),
           ),
-          (localSkills.length > 0 || localConnectors.length > 0) &&
+          h("p", {className:"text-xs text-muted-foreground"}, "仅打包勾选项。技能只包含 SKILL.md，分享前请检查正文和指令中的敏感信息。"),
+          (pid || localSkills.length > 0 || localConnectors.length > 0) &&
             h(
               "div",
-              { className: "flex flex-wrap items-center gap-2 pt-0.5 text-xs" },
-              localSkills.slice(0, 8).map((sk) =>
+              { className: "flex max-h-48 flex-wrap items-center gap-2 overflow-y-auto pt-0.5 text-xs" },
+              localSkills.map((sk) =>
                 h(
                   "label",
-                  { key: sk.slug, className: "inline-flex items-center gap-1 sciauto-chip cursor-pointer" },
+                  { key: "skill:"+sk.slug, className: "inline-flex items-center gap-1 sciauto-chip cursor-pointer" },
                   h("input", {
                     type: "checkbox",
-                    checked: Boolean(exportSkills[sk.slug]),
+                    "data-eco-export-skill": sk.slug,
+                    checked: exportSkills[sk.slug] === true,
                     onChange: (e) => setExportSkills((prev) => ({ ...prev, [sk.slug]: Boolean(e.target.checked) })),
                   }),
                   sk.label || sk.name || sk.slug,
                 ),
               ),
-              localConnectors.slice(0, 6).map((cn) =>
+              localConnectors.map((cn) =>
                 h(
                   "label",
-                  { key: cn.name, className: "inline-flex items-center gap-1 sciauto-chip cursor-pointer font-mono" },
+                  { key: "mcp:"+cn.name, className: "inline-flex items-center gap-1 sciauto-chip cursor-pointer font-mono" },
                   h("input", {
                     type: "checkbox",
-                    checked: Boolean(exportMcps[cn.name]),
+                    "data-eco-export-mcp": cn.name,
+                    checked: exportMcps[cn.name] === true,
                     onChange: (e) => setExportMcps((prev) => ({ ...prev, [cn.name]: Boolean(e.target.checked) })),
                   }),
                   `MCP:${cn.name}`,
                 ),
               ),
-              h(
+              pid && h(
                 "label",
                 { className: "inline-flex items-center gap-1 text-muted-foreground cursor-pointer" },
                 h("input", {
                   type: "checkbox",
+                  "data-eco-export-rules": "project",
                   checked: exportIncludeRules,
                   onChange: (e) => setExportIncludeRules(Boolean(e.target.checked)),
                 }),

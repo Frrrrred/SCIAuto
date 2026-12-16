@@ -298,17 +298,19 @@ for raw in sys.stdin:
                     self.assertEqual(len(inspected_pl["preview"]["mcpServers"]), 1)
 
                     installed_pl = lib.lab_resources(
-                        pid, "v13-ecosystem", {"op": "install_plugin", "archive": archive_b64, "fileName": "bio-stats-pack.zip"}
+                        pid, "v13-ecosystem", {"op": "install_plugin", "archive": archive_b64, "fileName": "bio-stats-pack.zip",
+                                                "previewToken": inspected_pl["preview"]["previewToken"]}
                     )
                     self.assertTrue(installed_pl["ok"])
                     self.assertIn("bio-anova", {s["slug"] for s in lib.lab_catalog(pid)["items"]})
 
                     # Toggle disable -> bio-anova & bio_api deactivated; toggle enable -> restored!
-                    lib.lab_resources(pid, "v13-ecosystem", {"op": "toggle_plugin", "slug": "bio-stats-pack", "enabled": False})
+                    identity = {"slug": "bio-stats-pack", "installationId": installed_pl["plugin"]["installationId"]}
+                    lib.lab_resources(pid, "v13-ecosystem", {"op": "toggle_plugin", **identity, "enabled": False})
                     pl_list_off = lib.lab_resources(pid, "v13-ecosystem", {"op": "list_plugins"})["plugins"]
                     self.assertFalse(next(p for p in pl_list_off if p["slug"] == "bio-stats-pack")["enabled"])
 
-                    lib.lab_resources(pid, "v13-ecosystem", {"op": "toggle_plugin", "slug": "bio-stats-pack", "enabled": True})
+                    lib.lab_resources(pid, "v13-ecosystem", {"op": "toggle_plugin", **identity, "enabled": True})
                     pl_list_on = lib.lab_resources(pid, "v13-ecosystem", {"op": "list_plugins"})["plugins"]
                     self.assertTrue(next(p for p in pl_list_on if p["slug"] == "bio-stats-pack")["enabled"])
 
@@ -334,7 +336,7 @@ for raw in sys.stdin:
                     self.assertIn("cryo-dose-calib", all_text)
 
                     # Uninstall bio-stats-pack cleanly
-                    lib.lab_resources(pid, "v13-ecosystem", {"op": "uninstall_plugin", "slug": "bio-stats-pack"})
+                    lib.lab_resources(pid, "v13-ecosystem", {"op": "uninstall_plugin", **identity})
                 finally:
                     lib.notebooks.close_all()
 

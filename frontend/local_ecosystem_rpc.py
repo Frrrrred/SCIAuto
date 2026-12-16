@@ -9,17 +9,21 @@ from __future__ import annotations
 
 import base64
 from collections import Counter
+import hmac
 import json
 from pathlib import Path
 import re
+from threading import RLock
 from typing import Any
 import urllib.request
+from uuid import uuid4
 
 from sciauto import route_policy
 from sciauto.contracts import DomainError
 from workbench import ecosystem_hub, provider_hub
 
 
+_PLUGIN_WRITES = RLock()
 _GH_REPO_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/tree/([A-Za-z0-9_./-]+))?/?$")
 
 
@@ -71,29 +75,6 @@ def _upsert_skill_zip(lib, pid: str | None, zip_bytes: bytes, *, scope: str = "p
     return {"slug": pkg.slug, "scope": "project", "updated": False}
 
 
-def _remove_skill_slug(lib, pid: str | None, slug: str, *, scope: str = "project") -> bool:
-    import local_host_skills
-    import local_sidebar
-    import local_skill_updates
-
-    clean_slug = ecosystem_hub.slugify(slug)
-    removed = False
-    if scope in ("project", "both") and pid:
-        with lib.selected(pid) as (proj, lease, _):
-            if (proj.path / ".agents" / "skills" / clean_slug).exists():
-                proj.check(lease, "write")
-                local_skill_updates.swap(proj, lease, clean_slug, {})
-                removed = True
-    if scope in ("host", "both") or not pid:
-        anchor_pid = pid or lib.ensure_default_project()["id"]
-        with local_sidebar.preferences(lib) as db:
-            rev, digest, _ = local_host_skills.current(db, clean_slug)
-        if digest is not None:
-            lib.remove_host_skill(anchor_pid, clean_slug, rev)
-            removed = True
-    return removed
-
-
 def _upsert_mcp_connector(
     lib,
     pid: str | None,
@@ -135,21 +116,6 @@ def _upsert_mcp_connector(
     }
 
 
-def _remove_mcp_connector(lib, pid: str | None, name: str) -> bool:
-    clean_name = ecosystem_hub.sanitize_mcp_name(name)
-    removed = False
-    if pid:
-        proj_c = next((c for c in lib.connectors(pid).get("items", []) if c.get("name") == clean_name), None)
-        if proj_c:
-            lib.drop_connector(pid, proj_c["version"], clean_name)
-            removed = True
-    host_c = next((c for c in lib.connectors(None).get("items", []) if c.get("name") == clean_name), None)
-    if host_c:
-        lib.drop_connector(None, host_c["version"], clean_name)
-        removed = True
-    return removed
-
-
 def _upsert_subagent_profile(
     lib,
     pid: str | None,
@@ -181,18 +147,6 @@ def _upsert_subagent_profile(
         },
     )
     return {"name": clean_name, "filename": saved.get("filename"), "version": saved.get("version")}
-
-
-def _remove_subagent_profile(lib, pid: str | None, name: str) -> bool:
-    scope_key = pid if pid else None
-    existing = next(
-        (a for a in lib.subagents(scope_key).get("items", []) if str(a.get("name") or "").casefold() == str(name or "").strip().casefold()),
-        None,
-    )
-    if existing and existing.get("filename") and existing.get("version"):
-        lib.delete_subagent(scope_key, existing["filename"], existing["version"])
-        return True
-    return False
 
 
 def _append_rule_snippet(lib, pid: str | None, title: str, rule_markdown: str, *, scope: str = "project") -> dict[str, Any]:
@@ -307,11 +261,14 @@ def _parse_plugin(args):
     archive = str(args.get("archive") or "").strip()
     file_name = str(args.get("fileName") or "plugin.zip").strip()
     git_url = str(args.get("gitUrl") or "").strip()
+    if archive and git_url:
+        raise DomainError("ambiguous_archive", "请选择归档文件或 Git 仓库中的一种来源。", http_status=400)
+    source = ["archive", file_name] if archive else ["git", git_url]
     if not archive and git_url:
         archive, file_name = _fetch_github_zip_base64(git_url)
     if not archive:
         raise DomainError("missing_archive", "请上传插件归档包 (.zip/.tar.gz) 或输入公开 GitHub 仓库地址。", http_status=400)
-    return ecosystem_hub.parse_composite_plugin_archive(archive, file_name=file_name)
+    return ecosystem_hub.parse_composite_plugin_archive(archive, file_name=file_name), source
 
 
 def _plugin_metadata(parsed):
@@ -320,6 +277,130 @@ def _plugin_metadata(parsed):
 
 def _public_items(rows):
     return [{key: value for key, value in row.items() if not key.startswith("_")} for row in rows]
+
+
+def _plugin_conflict(item):
+    return DomainError("plugin_conflict", f"{item} 已存在、已变更或归属不明，请先核对。", http_status=409)
+
+
+def _check_plugin_target(item, current, expected, activating):
+    if activating:
+        if current is not None:
+            raise _plugin_conflict(item)
+    elif not expected or current != expected:
+        raise _plugin_conflict(item)
+
+
+def _prepare_plugin_skill(lib, pid, skill, activating):
+    """Prepare a create-only install or a removal pinned to the exact installed package."""
+    import local_skill_package
+
+    slug, encoded = skill["slug"], skill["zipBase64"]
+    package = local_skill_package.parse(encoded)
+    if package.slug != slug:
+        raise _plugin_conflict(slug)
+    if not pid:
+        anchor = lib.ensure_default_project()["id"]
+        view = lib.inspect_host_skill(anchor, encoded)
+        revision = view["revision"] if view["replaces"] else None
+        _check_plugin_target(slug, revision, skill.get("revision"), activating)
+        if not activating:
+            return lambda: lib.remove_host_skill(anchor, slug, revision)
+
+        def install_host():
+            receipt = lib.install_host_skill(anchor, encoded, view["ticket"])
+            skill["revision"] = receipt["revision"]
+        return install_host
+
+    if activating:
+        if (Path(lib.project_path(pid)) / ".agents" / "skills" / slug).exists():
+            raise _plugin_conflict(slug)
+        view = lib.inspect_skill(pid, encoded)
+
+        def install_project():
+            lib.install_skill(pid, encoded, view["ticket"])
+            with lib.selected(pid) as (project, lease, _):
+                skill["directory"] = _plugin_directory(project, lease, package)
+        return install_project
+
+    with lib.selected(pid) as (project, lease, _):
+        _check_plugin_target(slug, _plugin_directory(project, lease, package), skill.get("directory"), False)
+
+    def remove_project():
+        import local_skill_updates as updates
+        from sciauto import fs_atomic
+        with lib.selected(pid) as (project, lease, _), fs_atomic.cross_process_lock(project.path / ".sciauto/skill-update"):
+            project.check(lease, "write")
+            updates.recover_swap(project, lease, slug)
+            _check_plugin_target(slug, _plugin_directory(project, lease, package), skill["directory"], False)
+            updates.swap(project, lease, slug, {})
+    return remove_project
+
+
+def _plugin_directory(project, lease, package):
+    import local_members
+    import local_skill_updates
+    project.check(lease, "read")
+    files, _ = local_skill_updates.working_tree(project, lease, package.slug)
+    if files != package.files:
+        raise _plugin_conflict(package.slug)
+    with local_members.scoped(project, ".agents/skills/" + package.slug) as (_, key, _, _):
+        return key
+
+
+def _prepare_plugin_mcp(lib, pid, credentials_dir, item, activating):
+    name = item["name"]
+    targets = [(None, "hostVersion")]
+    if pid:
+        targets.append((pid, "version"))
+    for key, field in targets:
+        match = next((c for c in lib.connectors(key)["items"] if c["name"].casefold() == name.casefold()), None)
+        _check_plugin_target(f"MCP {name}", match and match["version"], item.get(field), activating)
+
+    def commit():
+        if activating and "_rawConfig" in item:
+            _, item["config"], _ = ecosystem_hub.normalize_and_vault_mcp_config(
+                name, item.pop("_rawConfig"), vault_secrets=True, credentials_dir=credentials_dir)
+        for key, field in targets:
+            if activating:
+                saved = lib.put_connector(key, None, {"name": name, "config": item["config"]})
+                item[field] = saved["version"]
+            else:
+                lib.drop_connector(key, item[field], name)
+    return commit
+
+
+def _prepare_plugin_agent(lib, pid, item, activating):
+    name = item["name"]
+    match = next((a for a in lib.subagents(pid)["items"] if a["name"].casefold() == name.casefold()), None)
+    _check_plugin_target(name, match and match["version"], item.get("version"), activating)
+    if not activating:
+        if not item.get("filename") or item["filename"] != match["filename"]:
+            raise _plugin_conflict(name)
+        return lambda: lib.delete_subagent(pid, item["filename"], item["version"])
+
+    def install():
+        fields = {k: item[k] for k in ("name", "description", "prompt")}
+        saved = lib.save_subagent(pid, None, None, dict(fields, skills=[], mcpServers=[]))
+        item.update(filename=saved["filename"], version=saved["version"])
+    return install
+
+
+def _export_selection(args, key):
+    values = args.get(key, [])
+    if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
+        raise DomainError("invalid_export_selection", "请选择有效的插件项目。", http_status=400)
+    return set(values)
+
+
+def _selected_rows(wanted, rows, kind, *, exact=False):
+    def key(row):
+        return row["name"] if exact else row["name"].casefold()
+    selected = [row for row in rows if key(row) in wanted]
+    missing = wanted - {key(row) for row in selected}
+    if missing or len(selected) != len(wanted):
+        raise DomainError("plugin_missing_item", f"{kind} 缺失或同名冲突（{', '.join(sorted(missing or wanted))}），未生成插件包。", http_status=409)
+    return selected
 
 
 class _Ecosystem:
@@ -358,7 +439,7 @@ class _Ecosystem:
         if args.get("includeDsh") is True:
             import local_dsh
             local_dsh.extend(self.lib,self.pid,self.pair,merged)
-        merged["installedPlugins"] = self.registry.list_plugins()
+        merged["installedPlugins"] = self.registry.list_plugins(self.pid or "")
         merged["skillRepos"] = self.registry.list_skill_repos()
         return merged
 
@@ -454,124 +535,151 @@ class _Ecosystem:
         self._publish()
         return {"ok": True, "connector": saved, "probe": probe}
 
+    def _preview_token(self, args, parsed, source):
+        identity = ["plugin-v1", self.pid, _scope(args) if self.pid else "host", source,
+                    parsed["slug"], parsed["sha256"]]
+        return hmac.digest(self.lib.member_key, json.dumps(identity).encode(), "sha256").hex()
+
     def inspect_plugin(self, args):
-        parsed = _parse_plugin(args)
+        parsed, source = _parse_plugin(args)
         preview = _plugin_metadata(parsed)
         for field in ("skills", "mcpServers", "rules", "subagents"):
             preview[field] = _public_items(parsed[field])
-        preview["alreadyInstalled"] = self.registry.get_plugin(parsed["slug"]) is not None
+        preview["alreadyInstalled"] = self.registry.get_plugin(parsed["slug"], self.pid or "") is not None
+        preview["previewToken"] = self._preview_token(args, parsed, source)
         return {"ok": True, "preview": preview}
 
     def install_plugin(self, args):
-        parsed = _parse_plugin(args)
-        scope = _scope(args) if self.pid else "host"
-        record = _plugin_metadata(parsed)
-        skills, mcps = [], []
-        for skill in parsed["skills"]:
-            data = skill["_zipBytes"]
-            _upsert_skill_zip(self.lib, self.pid, data, scope=scope)
-            skills.append({"slug": skill["slug"], "name": skill["name"], "zipBase64": base64.b64encode(data).decode("ascii")})
-        for item in parsed["mcpServers"]:
-            saved = self._save_mcp(item["name"], item["_rawConfig"])
-            mcps.append({"name": saved["name"], "config": saved["config"]})
-        agents = [self._save_agent(agent) for agent in parsed["subagents"]]
-        for rule in parsed["rules"]:
-            _append_rule_snippet(self.lib, self.pid, f"{parsed['slug']}:{rule['path']}", rule["_content"], scope=scope)
-        record.update(
-            scope=scope, enabled=True, skillSlugs=[s["slug"] for s in skills],
-            mcpNames=[m["name"] for m in mcps], subagentNames=[a["name"] for a in agents],
-            ruleCount=len(parsed["rules"]), installedAt=ecosystem_hub._utc_now(),
-            _storedSkills=skills, _storedMcps=mcps, _storedSubagents=agents,
+        token = args.get("previewToken")
+        if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token):
+            raise DomainError("plugin_preview_required", "请重新预检插件后再安装。", http_status=409)
+        parsed, source = _parse_plugin(args)
+        if not hmac.compare_digest(token, self._preview_token(args, parsed, source)):
+            raise DomainError("plugin_changed", "插件内容、来源或目标已改变，未安装。请重新预检。", http_status=409)
+        skills = [{"slug": s["slug"], "zipBase64": base64.b64encode(s["_zipBytes"]).decode("ascii")}
+                  for s in parsed["skills"]]
+        mcps = [{"name": m["name"], "_rawConfig": m["_rawConfig"]} for m in parsed["mcpServers"]]
+        agents = [{"name": a["name"], "description": a["description"], "prompt": a["_prompt"]}
+                  for a in parsed["subagents"]]
+        record = dict(
+            _plugin_metadata(parsed), scope=_scope(args) if self.pid else "host", enabled=True,
+            projectId=self.pid or "", installationId=uuid4().hex,
+            skillSlugs=[s["slug"] for s in skills], mcpNames=[m["name"] for m in mcps],
+            subagentNames=[a["name"] for a in agents], ruleCount=len(parsed["rules"]),
+            installedAt=ecosystem_hub._utc_now(), _storedSkills=skills, _storedMcps=mcps, _storedSubagents=agents,
         )
-        saved = self.registry.upsert_plugin(record)
+        with _PLUGIN_WRITES:
+            if self.registry.get_plugin(record["slug"], record["projectId"]) is not None:
+                raise _plugin_conflict(record["slug"])
+            self._apply_plugin(record, True)
+            for rule in parsed["rules"]:
+                _append_rule_snippet(self.lib, self.pid, f"{parsed['slug']}:{rule['path']}", rule["_content"], scope=record["scope"])
+            saved = self.registry.upsert_plugin(record)
         self._publish()
         return {"ok": True, "plugin": saved}
 
     def list_plugins(self, args):
-        return {"ok": True, "plugins": self.registry.list_plugins()}
+        return {"ok": True, "plugins": self.registry.list_plugins(self.pid or "")}
 
     def _plugin(self, args):
-        slug = ecosystem_hub.slugify(str(args.get("slug") or ""), "plugin")
-        record = self.registry.get_plugin(slug)
+        slug = _required_name(args.get("slug"), "missing_plugin", "请选择已安装插件。")
+        record = self.registry.get_plugin(slug, self.pid or "")
         if record is None:
-            raise DomainError("plugin_not_found", f"未找到已安装插件 '{slug}'。", http_status=404)
-        return slug, record, str(record.get("scope") or "project")
+            raise DomainError("plugin_not_found", "当前工程未找到对应的插件安装记录。", http_status=404)
+        if (not record.get("installationId") or args.get("installationId") != record["installationId"]
+                or record.get("scope") not in ("host", "project") or record.get("projectId") != (self.pid or "")
+                or record.get("slug") != slug or type(record.get("enabled")) is not bool):
+            raise _plugin_conflict(slug)
+        return record
 
-    def _deactivate(self, record, scope):
-        for slug in _values(record, "skillSlugs"):
-            _remove_skill_slug(self.lib, self.pid, slug, scope=scope)
-        for name in _values(record, "mcpNames"):
-            _remove_mcp_connector(self.lib, self.pid, name)
-        for name in _values(record, "subagentNames"):
-            _remove_subagent_profile(self.lib, self.pid, name)
-
-    def _restore(self, record, scope):
-        for item in _values(record, "_storedSkills"):
-            if item.get("zipBase64"):
-                _upsert_skill_zip(self.lib, self.pid, base64.b64decode(item["zipBase64"]), scope=scope)
-        for item in _values(record, "_storedMcps"):
-            if item.get("name") and isinstance(item.get("config"), dict):
-                self._save_mcp(item["name"], item["config"])
-        for item in _values(record, "_storedSubagents"):
-            if item.get("name"):
-                _upsert_subagent_profile(self.lib, self.pid, name=item["name"],
-                                         description=item.get("description", ""), prompt=item.get("prompt", ""))
+    def _apply_plugin(self, record, activating):
+        # Prepare the entire bundle before any writes. Never take over an existing installation.
+        pid = self.pid if record["scope"] == "project" else None
+        steps = []
+        for field, index, key, prepare in (
+            ("_storedSkills", "skillSlugs", "slug", _prepare_plugin_skill),
+            ("_storedMcps", "mcpNames", "name", lambda lib, project, row, active:
+                _prepare_plugin_mcp(lib, project, self.creds_dir, row, active)),
+            ("_storedSubagents", "subagentNames", "name", _prepare_plugin_agent),
+        ):
+            rows = record.get(field)
+            if not isinstance(rows, list) or [item.get(key) for item in rows] != record.get(index):
+                raise _plugin_conflict(record["slug"])
+            if len({item[key].casefold() for item in rows}) != len(rows):
+                raise _plugin_conflict(record["slug"])
+            steps.extend(prepare(self.lib, pid, item, activating) for item in rows)
+        for step in steps:
+            step()
 
     def toggle_plugin(self, args):
-        _, record, scope = self._plugin(args)
-        enabled = bool(args.get("enabled", True))
-        if enabled:
-            self._restore(record, scope)
-        else:
-            self._deactivate(record, scope)
-        record["enabled"] = enabled
-        updated = self.registry.upsert_plugin(record)
+        if type(args.get("enabled")) is not bool:
+            raise DomainError("invalid_toggle", "请确认启用或停用插件。", http_status=400)
+        with _PLUGIN_WRITES:
+            record = self._plugin(args)
+            if record["enabled"] != args["enabled"]:
+                self._apply_plugin(record, args["enabled"])
+                record["enabled"] = args["enabled"]
+                updated = self.registry.upsert_plugin(record)
+            else:
+                updated = _public_items([record])[0]
         self._publish()
         return {"ok": True, "plugin": updated}
 
     def uninstall_plugin(self, args):
-        slug, record, scope = self._plugin(args)
-        self._deactivate(record, "both" if scope == "project" else "host")
-        self.registry.remove_plugin(slug)
+        with _PLUGIN_WRITES:
+            record = self._plugin(args)
+            if record["enabled"]:
+                self._apply_plugin(record, False)
+            self.registry.remove_plugin(record["slug"], record["projectId"], record["installationId"])
         self._publish()
-        return {"ok": True, "removed": slug}
+        return {"ok": True, "removed": record["slug"]}
 
     def _export_skills(self, slugs):
         import local_host_skills
 
+        if not slugs:
+            return []
+        if not self.pid:
+            raise DomainError("plugin_missing_item", "请先选择包含这些技能的工程。", http_status=409)
         skills = []
-        if self.pid and slugs:
-            with self.lib.selected(self.pid) as (project, lease, _):
-                for slug in sorted(slugs):
-                    try:
-                        row, body = local_host_skills.resolved(self.lib, project, lease, slug)
-                        skills.append({"slug": slug, "description": row.get("description", ""), "body": body})
-                    except Exception:
-                        continue
+        with self.lib.selected(self.pid) as (project, lease, _):
+            for slug in sorted(slugs):
+                try:
+                    row, body = local_host_skills.resolved(self.lib, project, lease, slug)
+                except Exception as exc:
+                    raise DomainError("plugin_missing_item", f"技能 {slug} 无法读取，未生成插件包。", http_status=409) from exc
+                if row.get("slug", slug) != slug or not isinstance(body, str) or not body.strip():
+                    raise DomainError("plugin_missing_item", f"技能 {slug} 已变更或为空，未生成插件包。", http_status=409)
+                skills.append({"slug": slug, "description": row.get("description", ""), "body": body})
         return skills
 
     def _export_rules(self, args):
-        if args.get("includeProjectRules") and self.pid:
-            return str(self.lib.project_instructions(self.pid).get("content") or "")
-        if args.get("includeHostRules"):
-            return str(self.lib.agent_file().get("content") or "")
-        return ""
+        project, host = args.get("includeProjectRules", False), args.get("includeHostRules", False)
+        if type(project) is not bool or type(host) is not bool or (project and (host or not self.pid)):
+            raise DomainError("invalid_export_selection", "请明确选择一种可用的指令范围。", http_status=400)
+        if not project and not host:
+            return ""
+        rules = self.lib.project_instructions(self.pid) if project else self.lib.agent_file()
+        content = str(rules.get("content") or "")
+        if not content.strip():
+            raise DomainError("plugin_missing_item", "选定的指令为空，未生成插件包。", http_status=409)
+        return content
 
     def export_plugin(self, args):
-        wanted = {ecosystem_hub.slugify(str(s)) for s in _values(args, "skillSlugs")}
-        names = {ecosystem_hub.sanitize_mcp_name(str(m)) for m in _values(args, "mcpNames")}
-        agents = {str(a).strip().casefold() for a in _values(args, "subagentNames")}
+        wanted = _export_selection(args, "skillSlugs")
+        names = _export_selection(args, "mcpNames")
+        agents = {a.casefold() for a in _export_selection(args, "subagentNames")}
+        rules = self._export_rules(args)
+        if not (wanted or names or agents or rules):
+            raise DomainError("empty_export", "请先勾选要导出的内容。", http_status=400)
         skills = self._export_skills(wanted)
-        connectors = self.lib.connectors(self.pid or None).get("items", [])
-        profiles = self.lib.subagents(self.pid or None).get("items", [])
+        connectors = _selected_rows(names, self.lib.connectors(self.pid)["items"], "MCP", exact=True) if names else []
+        profiles = _selected_rows(agents, self.lib.subagents(self.pid)["items"], "子智能体") if agents else []
         slug, data = ecosystem_hub.build_export_plugin_zip_bytes(
             name=str(args.get("name") or "sciauto-plugin-pack").strip(),
             description=str(args.get("description") or "").strip(),
             version=str(args.get("version") or "1.0.0"),
-            skills=skills,
-            mcp_connectors=[c for c in connectors if c.get("name") in names],
-            rules_markdown=self._export_rules(args),
-            subagents=[a for a in profiles if str(a.get("name") or "").casefold() in agents],
+            skills=skills, mcp_connectors=connectors, rules_markdown=rules, subagents=profiles,
         )
         return {
             "ok": True, "slug": slug, "fileName": f"{slug}.zip", "sizeBytes": len(data),

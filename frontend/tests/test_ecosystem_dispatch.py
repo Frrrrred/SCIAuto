@@ -13,7 +13,7 @@ from workbench import ecosystem_hub as hub
 class EcosystemDispatch(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
-        self.lib = MagicMock(endpoint=None, _host_pair=None, _provider_hub=SimpleNamespace(credentials_dir=self.root))
+        self.lib = MagicMock(endpoint=None, member_key=b"synthetic", _host_pair=None, _provider_hub=SimpleNamespace(credentials_dir=self.root))
         self.project, self.profile = Mock(), Mock()
         self.lib.selected.return_value.__enter__.return_value = (self.project, "lease", None)
         self.lib.profile_scope.return_value.__enter__.return_value = (self.profile, "personal")
@@ -228,64 +228,53 @@ class EcosystemDispatch(unittest.TestCase):
         self.lib._publish_event.assert_not_called()
 
     def test_inspect_and_install_plugin_keep_private_payloads_internal(self):
+        import base64
         self.error("missing_archive", "inspect_plugin")
         meta = dict(slug="pack", name="Pack", version="1", description="desc", sha256="digest")
-        parsed = dict(meta, skills=[dict(slug="calc", name="Calc", _zipBytes=b"a")],
+        package = hub.build_skill_zip_bytes(slug="calc", name="Calc", description="Calculation", body="Check units")
+        parsed = dict(meta, skills=[dict(slug="calc", name="Calc", _zipBytes=package)],
                       subagents=[dict(name="Editor", description="", _prompt="prompt")],
                       rules=[dict(path="policy.md", _content="rule")],
                       mcpServers=[dict(name="demo", _rawConfig={"type": "stdio"})], _extra="private")
         parse = self.mock(hub, "parse_composite_plugin_archive", return_value=parsed)
         self.fetch.return_value = ("encoded", "pack.zip")
         self.registry.get_plugin.return_value = None
-        preview = self.invoke("inspect_plugin", gitUrl="mock")["preview"]
+        preview = self.invoke("inspect_plugin", project="", gitUrl="mock")["preview"]
+        token = preview.pop("previewToken")
         parse.assert_called_once_with("encoded", file_name="pack.zip")
         self.assertEqual(preview, dict(meta, alreadyInstalled=False, skills=[{"slug": "calc", "name": "Calc"}],
                                        rules=[{"path": "policy.md"}], mcpServers=[{"name": "demo"}],
                                        subagents=[{"name": "Editor", "description": ""}]))
         self.skill.assert_not_called()
         self.registry.upsert_plugin.assert_not_called()
-        self.invoke("install_plugin", archive="provided", gitUrl="ignored", project="")
-        self.fetch.assert_called_once_with("mock")
-        parse.assert_called_with("provided", file_name="plugin.zip")
+        self.lib.inspect_host_skill.return_value = {"replaces":False, "revision":0, "ticket":"accepted"}
+        self.lib.install_host_skill.return_value = {"revision":1}
+        self.lib.connectors.return_value = {"items":[]}
+        self.lib.put_connector.return_value = {"version":"v1"}
+        self.lib.save_subagent.return_value = {"filename":"ed", "version":"v2"}
+        self.mock(hub, "normalize_and_vault_mcp_config", return_value=("demo", {"type":"stdio"}, []))
+        self.invoke("install_plugin", gitUrl="mock", project="", previewToken=token)
+        self.assertEqual(self.fetch.call_args_list, [call("mock"),call("mock")])
         self.rule.assert_called_once_with(self.lib, None, "pack:policy.md", "rule", scope="host")
         rec = self.registry.upsert_plugin.call_args.args[0]
         self.assertEqual(rec["scope"], "host")
-        self.assertEqual(rec["_storedSkills"][0]["zipBase64"], "YQ==")
-        self.assertEqual(rec["_storedMcps"], [{"name": "demo", "config": {"type": "stdio"}}])
-        self.assertEqual(rec["_storedSubagents"], [{"name": "Editor", "prompt": "prompt", "description": ""}])
+        self.assertEqual(base64.b64decode(rec["_storedSkills"][0]["zipBase64"]), package)
+        self.assertEqual(rec["_storedMcps"], [{"name":"demo", "config":{"type":"stdio"}, "hostVersion":"v1"}])
+        self.assertEqual(rec["_storedSubagents"], [{"name":"Editor", "prompt":"prompt", "description":"", "filename":"ed", "version":"v2"}])
         self.lib._publish_event.assert_called_once_with("rail", project="")
 
-    def test_toggle_and_uninstall_scope_and_missing_plugin(self):
-        remove = self.mock(rpc, "_remove_skill_slug")
-        remove_mcp = self.mock(rpc, "_remove_mcp_connector")
-        remove_agent = self.mock(rpc, "_remove_subagent_profile")
-        self.registry.get_plugin.return_value = None
+    def test_unknown_or_unowned_installations_cannot_change_resources(self):
         for op in ("toggle_plugin", "uninstall_plugin"):
-            self.error("plugin_not_found", op, 404, slug="Missing")
-        record = dict(skillSlugs=["calc"], mcpNames=["demo"], subagentNames=["Editor"],
-                      _storedSkills=[{}, {"zipBase64": "YQ=="}], _storedMcps=[{"name": "demo", "config": {}}, {}],
-                      _storedSubagents=[{}, {"name": "Editor"}])
-        self.registry.get_plugin.return_value = {"_storedSkills": None, "_storedMcps": None}
-        self.invoke("toggle_plugin", slug="older")
-        self.registry.get_plugin.return_value = record
-        self.invoke("toggle_plugin", slug="Pack", enabled=False)
-        remove.assert_called_once_with(self.lib, "p", "calc", scope="project")
-        remove_mcp.assert_called_once_with(self.lib, "p", "demo")
-        remove_agent.assert_called_once_with(self.lib, "p", "Editor")
-        self.assertFalse(record["enabled"])
-        self.invoke("toggle_plugin", slug="pack")
-        self.assertTrue(record["enabled"])
-        self.skill.assert_called_once_with(self.lib, "p", b"a", scope="project")
-        self.mcp.assert_called_once_with(self.lib, "p", "demo", {}, credentials_dir=self.root)
-        self.agent.assert_called_once_with(self.lib, "p", name="Editor", description="", prompt="")
-        self.assertEqual(self.invoke("uninstall_plugin", slug="Pack"), {"ok": True, "removed": "pack"})
-        self.registry.remove_plugin.assert_called_once_with("pack")
-        remove.assert_called_with(self.lib, "p", "calc", scope="both")
-        record["scope"] = "host"
-        self.invoke("uninstall_plugin", slug="Pack")
-        remove.assert_called_with(self.lib, "p", "calc", scope="host")
+            self.registry.get_plugin.return_value = None
+            self.error("plugin_not_found", op, 404, slug="missing", enabled=False)
+            self.registry.get_plugin.return_value = {"slug":"older", "_storedSkills":None}
+            self.error("plugin_conflict", op, 409, slug="older", enabled=False)
+        self.lib.remove_host_skill.assert_not_called()
+        self.lib.drop_connector.assert_not_called()
+        self.lib.delete_subagent.assert_not_called()
+        self.registry.remove_plugin.assert_not_called()
 
-    def test_export_filters_and_rules_precedence(self):
+    def test_export_filters_and_explicit_rules_scope(self):
         import local_host_skills
 
         self.mock(local_host_skills, "resolved", side_effect=[LookupError(), ({"description": "d"}, "body")])
@@ -294,8 +283,11 @@ class EcosystemDispatch(unittest.TestCase):
         self.lib.subagents.return_value = {"items": [{"name": "Editor"}, {"name": "Reviewer"}]}
         self.lib.project_instructions.return_value = {"content": "project"}
         self.lib.agent_file.return_value = {"content": "host"}
-        result = self.invoke("export_plugin", skillSlugs=["zz", "aa"], mcpNames=["yes"], subagentNames=["editor"],
-                             includeProjectRules=True, includeHostRules=True)
+        self.error("invalid_export_selection", "export_plugin", includeProjectRules=True, includeHostRules=True)
+        self.error("plugin_missing_item", "export_plugin", 409, skillSlugs=["zz", "aa"], mcpNames=["yes"])
+        build.assert_not_called()
+        result = self.invoke("export_plugin", skillSlugs=["zz"], mcpNames=["yes"], subagentNames=["editor"],
+                             includeProjectRules=True)
         self.assertEqual(result, {"ok": True, "slug": "pack", "fileName": "pack.zip", "sizeBytes": 1, "archiveBase64": "YQ=="})
         params = build.call_args.kwargs
         self.assertEqual(params["rules_markdown"], "project")
