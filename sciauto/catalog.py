@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 
 MAX_CATALOG_BYTES = 1 << 20
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 
 class CatalogError(ValueError):
@@ -65,6 +66,19 @@ class PublishedModel:
     display_name: str
     window_label: str = ""
     route_sha256: str = field(default="", repr=False)
+    protocol: str = ""
+    # No declaration and an explicit empty list are distinct.
+    effort_levels: tuple[str, ...] | None = None
+
+
+def published_options(model):
+    """Only compact, typed hints may cross the paired host boundary."""
+    fields = {}
+    if getattr(model, "protocol", ""):
+        fields["sciautoProtocol"] = model.protocol
+    if getattr(model, "effort_levels", None) is not None:
+        fields["sciautoEffortLevels"] = list(model.effort_levels)
+    return fields
 
 
 def _unique_fields(pairs):
@@ -119,7 +133,15 @@ def _published_model(row):
     route = row.get("sciautoRouteSha256", "")
     if not isinstance(route, str) or (route and not re.fullmatch("[a-f0-9]{64}", route)):
         raise CatalogError("invalid provider route revision")
-    return PublishedModel(key, name, _window_label(row.get("description")), route)
+    protocol = row.get("sciautoProtocol", "")
+    if not isinstance(protocol, str) or not re.fullmatch("[a-z_]{0,40}", protocol):
+        raise CatalogError("invalid route protocol")
+    levels = row.get("sciautoEffortLevels")
+    if "sciautoEffortLevels" in row:
+        if not isinstance(levels, list) or any(value not in EFFORT_LEVELS for value in levels):
+            raise CatalogError("invalid effort levels")
+        levels = tuple(value for value in EFFORT_LEVELS if value in levels)
+    return PublishedModel(key, name, _window_label(row.get("description")), route, protocol, levels)
 
 
 def _window_label(description):

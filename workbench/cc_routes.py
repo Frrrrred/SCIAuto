@@ -4,7 +4,7 @@ from hashlib import sha256
 from http.client import HTTPException
 import json
 
-from sciauto.catalog import CatalogError, paged_catalog
+from sciauto.catalog import CatalogError, paged_catalog, published_options
 from . import cc_linked, cc_profiles
 from . import cc_switch_client as cc
 
@@ -56,6 +56,7 @@ def _routed_id(profile, protocol, upstream):
 
 def _route(conn, model, protocol, description):
     row = cc._catalogue_row(model, description, conn.api_key)
+    row.update(published_options(model), sciautoProtocol=protocol)
     profile = conn.profile
     # Keep existing IDs. Additional profiles must keep their own identity even
     # when an identically named model disappears from a different catalogue.

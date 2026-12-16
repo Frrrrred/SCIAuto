@@ -4,6 +4,7 @@ import json
 from sciauto.catalog import CatalogError
 from . import cc_profiles
 from . import cc_switch_client as cc
+from .model_effort import declared_levels
 
 
 def _gemini_row(row):
@@ -75,8 +76,12 @@ def _compact(item, profile, warnings):
         raise CatalogError("invalid identifier")
     label = row.get("display_name", row.get("displayName", row.get("name")))
     description = row.get("description")
-    return {"type":"model", "id":mid, "display_name":label if _printable(label) else mid,
-            "description":description if isinstance(description, str) else ""}, wire
+    result = {"type":"model", "id":mid, "display_name":label if _printable(label) else mid,
+              "description":description if isinstance(description, str) else ""}
+    levels = declared_levels(item)
+    if levels is not None:
+        result["sciautoEffortLevels"] = levels
+    return result, wire
 
 
 def _models(rows, profile, protocols, warnings):

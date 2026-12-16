@@ -505,6 +505,18 @@ def _validate_automation_params(ws: Path | None, tpl_id: str, params: dict) -> N
                     raise PermissionError(f"自定义巡检路径包含符号链接或重解析点: {raw_glob}")
 
 
+def _gateway_cost_line(today):
+    unknown = today.get("unknownCostRequests") or 0
+    cost = today.get("costUsd")
+    if cost is None or (unknown and not cost and unknown >= (today.get("requests") or 0)):
+        return f"- 模型网关今日费用未知（{unknown} 次）" if unknown else "- 模型网关今日费用未知"
+    value = f"${float(cost):.9f}".rstrip("0").rstrip(".")
+    details = ["含估算"] if today.get("estimatedCostRequests") else []
+    if unknown:
+        details.append(f"{unknown} 次费用未知")
+    return " · ".join([f"- 模型网关今日费用小计 {value}", *details])
+
+
 def _execute_template(
     library,
     rule: dict,
@@ -758,7 +770,7 @@ def _execute_template(
             f"- 记忆引用过期项：{doc_rot_count}",
             *(
                 [
-                    f"- 模型网关今日累计花费：${float((cc_snap.get('today') or {}).get('costUsd') or 0.0):.2f}",
+                    _gateway_cost_line(cc_snap.get("today") or {}),
                     f"- 模型配额高水位预警（≥80%）：{', '.join(cc_high_watermarks) or '无'}",
                 ]
                 if cc_snap.get("configured")

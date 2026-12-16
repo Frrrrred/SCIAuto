@@ -37,9 +37,9 @@ def defaults(model):
     return default_turn_options(model)
 
 
-def validate(model, options):
+def validate(model, options, published=None):
     agent_tools.ensure_registered()
-    return validate_turn_options(model, options)
+    return validate_turn_options(model, options, published, pending_catalogue=published is None)
 
 
 def settings(db, chat, model):
@@ -50,8 +50,8 @@ def settings(db, chat, model):
     return defaults(model)
 
 
-def save(db, chat, model, options):
-    validate(model, options)
+def save(db, chat, model, options, *, published=None):
+    validate(model, options, published)
     core_options = {"effort": options["effort"], "mode": options["mode"]}
     db.execute("CREATE TABLE IF NOT EXISTS chat_options(chat TEXT PRIMARY KEY,model TEXT,options TEXT)")
     db.execute("INSERT OR REPLACE INTO chat_options VALUES(?,?,?)", (chat, model, json.dumps(core_options)))
@@ -91,6 +91,8 @@ def _reserve_receipt(db, task, intent):
 
 def reserve(db, task):
     turn = task.turn
+    if "options" in turn:
+        validate_turn_options(task.model.id, turn["options"], task.model)
     if "receiptIntent" in turn:
         _reserve_receipt(db, task, turn.pop("receiptIntent"))
     if "options" in turn and settings(db, task.chat, task.model.id) != turn["options"]:

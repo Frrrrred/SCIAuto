@@ -13,6 +13,7 @@ import tomllib
 from sciauto.catalog import PublishedModel
 from . import cc_switch_client as cc, codex_stdio, official_context, official_inputs, official_tools, official_session
 from .codex_stdio import Unavailable
+from .model_effort import declared_levels, wire_effort
 
 _ENV = frozenset("LOCALAPPDATA APPDATA PROGRAMDATA USERPROFILE TEMP TMP PATH SYSTEMROOT SYSTEMDRIVE WINDIR "
                  "COMSPEC PATHEXT HOMEPATH HOMEDRIVE HOME CODEX_HOME LANG LC_ALL".split())
@@ -75,7 +76,7 @@ def _visible(row):
         return None
     if slug.startswith(("ccs-", "hub-")):
         return None
-    return PublishedModel(slug, slug+" · ChatGPT Official")
+    return PublishedModel(slug, slug+" · ChatGPT Official", effort_levels=declared_levels(row))
 
 
 def _rows(client, deadline, *, images=False):
@@ -272,7 +273,7 @@ def _check_dispatch(conn, key, deadline, cancelled):
         raise Unavailable("route_mismatch")
 
 
-def _verified_client(stack, conn, slug, images, deadline, cancelled):
+def _verified_client(stack, conn, slug, images, deadline, cancelled, body):
     settings = runtime(conn)
     command, env, key = settings
     url = conn.base_url+"/v1"
@@ -283,6 +284,7 @@ def _verified_client(stack, conn, slug, images, deadline, cancelled):
     original = selected(standard,deadline)
     if not original:
         raise Unavailable("image_unavailable" if images else "no_models")
+    wire_effort(body, "official", declared_levels(original))
     _check_dispatch(conn,key,deadline,cancelled)
     optional = stack.enter_context(ExitStack())
     client = official_context.choose(optional, standard, settings, original, selected, url, deadline, cancelled)
@@ -323,7 +325,7 @@ def _session_stamp(conn):
         return None
 
 
-def _reuse(item, route, deadline, cancelled):
+def _reuse(item, route, deadline, cancelled, body):
     """Before sending a delta, check the live unmodified catalog and the idle client."""
     conn = route.connection
     command, env, key = runtime(conn)
@@ -331,6 +333,7 @@ def _reuse(item, route, deadline, cancelled):
         row = _select(standard, deadline, route.upstream, False)
         if not row:
             raise Unavailable("no_models")
+        wire_effort(body, "official", declared_levels(row))
     client = item.client
     client.cancelled = cancelled
     try:
@@ -348,7 +351,7 @@ def _reuse(item, route, deadline, cancelled):
 
 def _acquire(stack, item, route, body, tools, deadline, cancelled):
     if item:
-        old = _reuse(item,route,deadline,cancelled)
+        old = _reuse(item,route,deadline,cancelled,body)
         if old:
             stack.enter_context(item.stack.pop_all())
             current = official_inputs.turn_input({"messages":body["messages"][-1:]})
@@ -356,7 +359,7 @@ def _acquire(stack, item, route, body, tools, deadline, cancelled):
         item.close()
     inputs = official_inputs.turn_input(body)
     images = any(part["type"] == "image" for part in inputs)
-    client,key = _verified_client(stack,route.connection,route.upstream,images,deadline,cancelled)
+    client,key = _verified_client(stack,route.connection,route.upstream,images,deadline,cancelled,body)
     thread = _start(client,route.upstream,body,deadline,tools)
     return client,key,thread,inputs,0
 
@@ -370,9 +373,11 @@ def _dispatch(route, body, reply, cancelled, item, stack, stamp, capture):
     _check_dispatch(conn,key,deadline,cancelled)
     if stamp and stamp!=_session_stamp(conn):
         raise Unavailable("route_mismatch")
+    effort = wire_effort(body, "official", route.row.get("sciautoEffortLevels"))
     turn = client.call("turn/start", {
         "threadId":thread, "environments":[], "model":route.upstream,
         "input":inputs,
+        **({"effort":effort} if effort else {}),
     }, deadline)
     telemetry.record_dispatch("cc_switch", route.row["id"])
     if count:

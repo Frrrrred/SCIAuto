@@ -19,6 +19,7 @@ import http.client
 import ipaddress
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -37,7 +38,8 @@ from sciauto import route_policy
 from sciauto.contracts import DomainError
 from sciauto.json_codec import strict_loads
 from sciauto.messages import message_usage
-from . import cc_profiles, cc_switch_client, dsh_channel, identity, telemetry
+from .model_effort import declared_levels, wire_effort
+from . import cc_profiles, cc_switch_client, dsh_channel, identity, provider_usage, telemetry
 
 PROTOCOL_LABELS = {
     "openai_compatible": "OpenAI Chat Completions",
@@ -111,6 +113,20 @@ def _safe_pos_float(val: Any, default: float = 1.0) -> float:
         return default
 
 
+def _validate_cost_fields(fields):
+    for key in ("inputPricePerM", "outputPricePerM", "limitDailyUsd", "limitMonthlyUsd", "costMultiplier"):
+        value = fields.get(key)
+        if value is None or value == "":
+            continue
+        try:
+            number = float(value)
+        except (ValueError, TypeError, OverflowError):
+            number = math.nan
+        minimum = 0 if key == "costMultiplier" else 0.0001
+        if isinstance(value, bool) or not math.isfinite(number) or number < minimum or round(number, 4) != number:
+            raise DomainError("invalid_cost", "预算和单价应为正数，倍率可为零，最多保留四位小数。", http_status=400)
+
+
 def estimate_round_cost_usd(
     *,
     protocol: str,
@@ -121,12 +137,16 @@ def estimate_round_cost_usd(
     cost_multiplier: float = 1.0,
     input_price_per_m: float | None = None,
     output_price_per_m: float | None = None,
-) -> float:
+) -> float | None:
+    if cost_multiplier == 0:
+        return 0.0
     if protocol == "ollama" and input_price_per_m is None and output_price_per_m is None:
         return 0.0
-    in_t = max(0, int(input_tokens or 0))
-    out_t = max(0, int(output_tokens or 0))
-    cache_t = max(0, int(cache_read_tokens or 0))
+    if input_tokens is None or output_tokens is None:
+        return None
+    in_t = max(0, int(input_tokens))
+    out_t = max(0, int(output_tokens))
+    cache_t = min(in_t, max(0, int(cache_read_tokens or 0)))
     in_rate = input_price_per_m
     out_rate = output_price_per_m
     # A custom input price has no separate cache price. Do not assume free cache hits.
@@ -135,19 +155,19 @@ def estimate_round_cost_usd(
         low = slug.lower()
         matched = False
         for key, r_in, r_out, r_cache in _FAMILY_PRICING_PER_1M:
-            if key in low:
+            if re.match(r"(?:claude-)?" + re.escape(key) + r"(?:$|[.:-])", low.rsplit("/", 1)[-1]):
                 in_rate = r_in if in_rate is None else in_rate
                 out_rate = r_out if out_rate is None else out_rate
                 cache_rate = r_cache if cache_rate is None else cache_rate
                 matched = True
                 break
         if not matched:
-            in_rate = 1.0 if in_rate is None else in_rate
-            out_rate = 4.0 if out_rate is None else out_rate
-            cache_rate = 0.1 if cache_rate is None else cache_rate
+            if (in_rate is None and in_t) or (out_rate is None and out_t):
+                return None
+            in_rate, out_rate, cache_rate = in_rate or 0, out_rate or 0, cache_rate or 0
     billable_in = max(0, in_t - cache_t)
     base_cost = (billable_in * float(in_rate) + out_t * float(out_rate) + cache_t * float(cache_rate)) / 1_000_000.0
-    return round(max(0.0, base_cost * max(0.0, float(cost_multiplier))), 6)
+    return round(max(0.0, base_cost * max(0.0, float(cost_multiplier))), 9)
 
 
 def default_credentials_dir() -> Path:
@@ -553,11 +573,16 @@ def _deployment_model(item, slug, protocol):
     return response_model
 
 
+def _declared_options(row, key="supported_reasoning_levels"):
+    levels = declared_levels(row)
+    return {} if levels is None else {key: list(levels)}
+
+
 def _model_entry(item, protocol):
     slug = _text_field(item, "slug") or _text_field(item, "id")
     label = _text_field(item, "label") or _text_field(item, "display_name") or slug
     _ensure_not_bare_external_paid_relay(slug, label)
-    entry = {"slug": slug, "label": label[:160]}
+    entry = {"slug": slug, "label": label[:160], **_declared_options(item)}
     if "responseModel" in item:
         entry["responseModel"] = _deployment_model(item, slug, protocol)
     elif not _valid_slug(slug, protocol):
@@ -629,6 +654,7 @@ def _probe_url(base, protocol):
 
 
 def _inference_request(base, protocol, slug, body):
+    wire_effort(body, protocol)
     if protocol == "gemini":
         root = base.removesuffix("/v1beta") + "/v1beta"
         url = f"{root}/models/{slug.removeprefix('models/')}:streamGenerateContent?alt=sse"
@@ -728,7 +754,7 @@ def _probe_models(source, rows, manual_ids=()):
             if mid in manual_ids:
                 raise DomainError("model_excluded", "目录明确排除了指定模型，请核对协议和模型 ID。", http_status=400)
             continue
-        entry = {"slug": mid, "label": label}
+        entry = {"slug": mid, "label": label, **_declared_options(row)}
         if type(window) is int and window > 0:
             entry["contextWindow"] = window
         yield entry
@@ -745,7 +771,7 @@ def _extract_system_text(body: dict[str, Any]) -> str:
     return ""
 
 
-def _build_openai_chat_payload(slug: str, body: dict[str, Any]) -> dict[str, Any]:
+def _build_openai_chat_payload(slug: str, body: dict[str, Any], *, for_responses=False) -> dict[str, Any]:
     messages_out: list[dict[str, Any]] = []
     sys_txt = _extract_system_text(body)
     if sys_txt:
@@ -840,6 +866,10 @@ def _build_openai_chat_payload(slug: str, body: dict[str, Any]) -> dict[str, Any
     ]
     if oa_tools:
         oa_body["tools"] = oa_tools
+    if not for_responses:
+        effort = wire_effort(body, "chat")
+        if effort:
+            oa_body["reasoning_effort"] = effort
     return oa_body
 
 
@@ -867,6 +897,8 @@ def _cloud_chat_payload(base, slug, body):
         # DeepSeek requires replaying private reasoning for thinking-mode tool calls.
         # Keep tool turns and their continuations stateless instead.
         if _has_tool_turn(payload):
+            if "reasoning_effort" in payload:
+                raise ValueError("此渠道在工具回合中无法指定推理强度，请选择默认档位。")
             payload["thinking"] = {"type": "disabled"}
     elif openai:
         payload["max_completion_tokens"] = payload.pop("max_tokens")
@@ -1300,64 +1332,49 @@ class ProviderHub:
                 )
                 """
             )
+            provider_usage.ensure_schema(conn)
             try:
                 os.chmod(db_path, 0o600)
             except OSError:
                 pass
         return closing(conn)
 
-    def record_provider_usage(
-        self,
-        *,
-        provider: dict[str, Any],
-        slug: str,
-        input_tokens: int | None,
-        output_tokens: int | None,
-        cache_read_tokens: int | None = 0,
-        estimated: bool = False,
-    ) -> float:
-        pid = str(provider.get("id") or "direct")
-        proto = str(provider.get("protocol") or "openai_compatible")
-        mult = _safe_pos_float(provider.get("costMultiplier"), 1.0)
-        in_p = _safe_opt_float(provider.get("inputPricePerM"))
-        out_p = _safe_opt_float(provider.get("outputPricePerM"))
-        cost = estimate_round_cost_usd(
-            protocol=proto,
+    @staticmethod
+    def _price(provider, slug, **tokens):
+        return estimate_round_cost_usd(
+            protocol=str(provider.get("protocol") or "openai_compatible"),
             slug=_response_model(provider, slug),
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_read_tokens=cache_read_tokens,
-            cost_multiplier=mult,
-            input_price_per_m=in_p,
-            output_price_per_m=out_p,
+            cost_multiplier=_safe_pos_float(provider.get("costMultiplier"), 1.0),
+            input_price_per_m=_safe_opt_float(provider.get("inputPricePerM")),
+            output_price_per_m=_safe_opt_float(provider.get("outputPricePerM")), **tokens,
         )
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        in_t = max(0, int(input_tokens or 0))
-        out_t = max(0, int(output_tokens or 0))
-        cache_t = max(0, int(cache_read_tokens or 0))
-        if estimated:
-            # Keep the conservative budget estimate without claiming measured tokens.
-            in_t = out_t = cache_t = 0
-        with self._lock:
-            ctx = self._open_usage_db(write=True)
-            assert ctx is not None
-            with ctx as db:
-                db.execute(
-                    """
-                    INSERT INTO gateway_usage_daily_rollups
-                        (date, provider_id, model, request_count, input_tokens, output_tokens, cache_read_tokens, total_cost_usd)
-                    VALUES (?, ?, ?, 1, ?, ?, ?, ?)
-                    ON CONFLICT(date, provider_id, model) DO UPDATE SET
-                        request_count = request_count + 1,
-                        input_tokens = input_tokens + excluded.input_tokens,
-                        output_tokens = output_tokens + excluded.output_tokens,
-                        cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
-                        total_cost_usd = ROUND(total_cost_usd + excluded.total_cost_usd, 6)
-                    """,
-                    (today_str, pid, slug, in_t, out_t, cache_t, cost),
-                )
-                db.commit()
-        return cost
+
+    def _reserve_attempt(self, provider, slug, payload):
+        request_id = uuid.uuid4().hex
+        daily = _safe_opt_float(provider.get("limitDailyUsd"))
+        monthly = _safe_opt_float(provider.get("limitMonthlyUsd"))
+        hold = 0.0
+        if daily or monthly:
+            hold = provider_usage.quote(payload, lambda **counts: self._price(provider, slug, **counts))
+        try:
+            with self._open_usage_db(write=True) as db:
+                provider_usage.reserve(db, request_id, provider["id"], slug, daily, monthly, hold)
+        except (sqlite3.Error, OSError) as exc:
+            raise provider_usage.BudgetBlocked("用量账本暂时不可用，已暂停发送，请稍后重试。") from exc
+        return request_id
+
+    def record_provider_usage(
+        self, *, provider, slug, input_tokens, output_tokens, cache_read_tokens=0,
+        estimated=False, request_id=None,
+    ) -> float | None:
+        cost = self._price(provider, slug, input_tokens=input_tokens, output_tokens=output_tokens,
+                           cache_read_tokens=cache_read_tokens)
+        counts = (input_tokens, output_tokens, cache_read_tokens)
+        measured = tuple(0 if estimated else max(0, int(v or 0)) for v in counts)
+        pricing = "unknown" if cost is None else "estimated" if cost else "free"
+        with self._open_usage_db(write=True) as db:
+            return provider_usage.settle(db, request_id or uuid.uuid4().hex, provider.get("id") or "direct",
+                                         slug, measured, cost, pricing)
 
     def _query_native_rollups(self) -> dict[str, Any]:
         now_utc = datetime.now(timezone.utc)
@@ -1375,16 +1392,7 @@ class ProviderHub:
                 return {"today": today_totals, "month": month_totals, "byProvider": by_provider, "byModel": by_model}
             try:
                 with ctx as db:
-                    has_tbl = db.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_usage_daily_rollups'"
-                    ).fetchone()
-                    if not has_tbl:
-                        return {"today": today_totals, "month": month_totals, "byProvider": by_provider, "byModel": by_model}
-                    rows = db.execute(
-                        "SELECT date, provider_id, model, request_count, input_tokens, output_tokens, cache_read_tokens, total_cost_usd "
-                        "FROM gateway_usage_daily_rollups WHERE date >= ? ORDER BY date DESC",
-                        (cutoff_30d,),
-                    ).fetchall()
+                    rows = provider_usage.summary_rows(db, cutoff_30d)
             except sqlite3.DatabaseError:
                 rows = []
 
@@ -1451,6 +1459,9 @@ class ProviderHub:
                 m_slot["monthRequests"] += reqs
                 m_slot["monthTokens"] += tot_t
                 m_slot["monthCostUsd"] += cost
+                provider_usage.add_cost_details(r, month_totals, p_agg, m_slot, "month")
+                if is_today:
+                    provider_usage.add_cost_details(r, today_totals, p_agg, m_slot, "today")
 
         return {"today": today_totals, "month": month_totals, "byProvider": by_provider, "byModel": by_model}
 
@@ -1572,8 +1583,8 @@ class ProviderHub:
             d_lim = _safe_opt_float(dp.get("limitDailyUsd"))
             m_lim = _safe_opt_float(dp.get("limitMonthlyUsd"))
             u_row = prov_usage.get(pid) or {}
-            t_cost = round(float(u_row.get("todayCostUsd") or 0.0), 4)
-            m_cost = round(float(u_row.get("monthCostUsd") or 0.0), 4)
+            t_cost = round(float(u_row.get("todayCostUsd") or 0.0), 9)
+            m_cost = round(float(u_row.get("monthCostUsd") or 0.0), 9)
             d_pct = round(min(999.9, t_cost * 100.0 / d_lim), 1) if d_lim else None
             m_pct = round(min(999.9, m_cost * 100.0 / m_lim), 1) if m_lim else None
             worst_pct = max([x for x in (d_pct, m_pct) if x is not None], default=None)
@@ -1589,6 +1600,7 @@ class ProviderHub:
                     "limitDailyUsd": d_lim,
                     "limitMonthlyUsd": m_lim,
                     "providerType": str(dp.get("protocol") or "direct"),
+                    **provider_usage.cost_details(u_row),
                     "todayRequests": int(u_row.get("todayRequests") or 0),
                     "todayTokens": int(u_row.get("todayTokens") or 0),
                     "todayCostUsd": t_cost,
@@ -1617,21 +1629,22 @@ class ProviderHub:
         n_today = native_roll["today"]
         n_month = native_roll["month"]
 
-        comb_today_cost = round(float(p_today.get("costUsd") or 0.0) + float(n_today["costUsd"]), 4)
-        comb_month_cost = round(float(p_month.get("costUsd") or 0.0) + float(n_month["costUsd"]), 4)
+        comb_today_cost = round(float(p_today.get("costUsd") or 0.0) + float(n_today["costUsd"]), 9)
+        comb_month_cost = round(float(p_month.get("costUsd") or 0.0) + float(n_month["costUsd"]), 9)
 
         comb_daily_lim = (
-            round(float(p_today.get("limitUsd") or 0.0) + direct_daily_lim, 2)
+            round(float(p_today.get("limitUsd") or 0.0) + direct_daily_lim, 4)
             if (p_today.get("limitUsd") is not None or has_direct_daily)
             else None
         )
         comb_monthly_lim = (
-            round(float(p_month.get("limitUsd") or 0.0) + direct_monthly_lim, 2)
+            round(float(p_month.get("limitUsd") or 0.0) + direct_monthly_lim, 4)
             if (p_month.get("limitUsd") is not None or has_direct_monthly)
             else None
         )
 
         today_merged = {
+            **provider_usage.merged_details(p_today, n_today),
             "requests": int(p_today.get("requests") or 0) + int(n_today["requests"]),
             "inputTokens": int(p_today.get("inputTokens") or 0) + int(n_today["inputTokens"]),
             "outputTokens": int(p_today.get("outputTokens") or 0) + int(n_today["outputTokens"]),
@@ -1644,6 +1657,7 @@ class ProviderHub:
             else None,
         }
         month_merged = {
+            **provider_usage.merged_details(p_month, n_month),
             "requests": int(p_month.get("requests") or 0) + int(n_month["requests"]),
             "inputTokens": int(p_month.get("inputTokens") or 0) + int(n_month["inputTokens"]),
             "outputTokens": int(p_month.get("outputTokens") or 0) + int(n_month["outputTokens"]),
@@ -1661,8 +1675,8 @@ class ProviderHub:
             {
                 **m,
                 "providerName": prov_name_map.get(m["providerId"], m["providerId"]),
-                "todayCostUsd": round(m["todayCostUsd"], 4),
-                "monthCostUsd": round(m["monthCostUsd"], 4),
+                "todayCostUsd": round(m["todayCostUsd"], 9),
+                "monthCostUsd": round(m["monthCostUsd"], 9),
             }
             for m in native_roll["byModel"].values()
         ]
@@ -1714,8 +1728,8 @@ class ProviderHub:
         d_lim = _safe_opt_float(record.get("limitDailyUsd"))
         m_lim = _safe_opt_float(record.get("limitMonthlyUsd"))
         u = usage_row or {}
-        t_cost = round(float(u.get("todayCostUsd") or 0.0), 4)
-        m_cost = round(float(u.get("monthCostUsd") or 0.0), 4)
+        t_cost = round(float(u.get("todayCostUsd") or 0.0), 9)
+        m_cost = round(float(u.get("monthCostUsd") or 0.0), 9)
         d_pct = round(min(999.9, t_cost * 100.0 / d_lim), 1) if d_lim else None
         m_pct = round(min(999.9, m_cost * 100.0 / m_lim), 1) if m_lim else None
         worst_pct = max([x for x in (d_pct, m_pct) if x is not None], default=None)
@@ -1732,6 +1746,7 @@ class ProviderHub:
             "limitDailyUsd": d_lim,
             "limitMonthlyUsd": m_lim,
             "costMultiplier": _safe_pos_float(record.get("costMultiplier"), 1.0),
+            **provider_usage.cost_details(u),
             "inputPricePerM": _safe_opt_float(record.get("inputPricePerM")),
             "outputPricePerM": _safe_opt_float(record.get("outputPricePerM")),
             "priority": int(record.get("priority") if record.get("priority") is not None else 100),
@@ -1788,6 +1803,7 @@ class ProviderHub:
     def save_provider(self, fields: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(fields, dict):
             raise DomainError("invalid_payload", "模型服务配置格式无效。", http_status=400)
+        _validate_cost_fields(fields)
         protocol = str(fields.get("protocol") or "ollama").strip().lower()
         name = str(fields.get("name") or PROTOCOL_LABELS.get(protocol, "自定义模型渠道")).strip()[:80]
         raw_id = str(fields.get("id") or "").strip()
@@ -1928,14 +1944,14 @@ class ProviderHub:
                                    if k != dsh_channel.PROTOCOL],
         }
 
-    def catalog_rows(self) -> list[dict[str, str]]:
+    def catalog_rows(self) -> list[dict[str, Any]]:
         with self._lock:
             store = self._load_store()
             providers = sorted(
                 (p for p in store["providers"] if isinstance(p, dict)),
                 key=lambda x: (int(x.get("priority") or 100), str(x.get("name") or "")),
             )
-        rows: list[dict[str, str]] = []
+        rows: list[dict[str, Any]] = []
         seen: set[str] = set()
         for p in providers:
             if not p.get("enabled", True):
@@ -1970,6 +1986,8 @@ class ProviderHub:
                         "type": "model",
                         "id": full_id,
                         "sciautoRouteSha256": _route_digest(p, slug, m),
+                        "sciautoProtocol": proto,
+                        **_declared_options(m, "sciautoEffortLevels"),
                         "display_name": display[:500],
                         "description": desc[:500],
                     }
@@ -2045,7 +2063,9 @@ class ProviderHub:
         # Bind the route before checking budgets. A locked, exhausted primary must stop here.
         if not allow_failover:
             candidates = candidates[:1]
-        usage_by_prov = self._query_native_rollups()["byProvider"]
+        # The SQLite reservation is authoritative. Unlimited calls need no monthly dashboard scan.
+        has_limits = any(p.get("limitDailyUsd") or p.get("limitMonthlyUsd") for p, _ in candidates)
+        usage_by_prov = self._query_native_rollups()["byProvider"] if has_limits else {}
         eligible: list[tuple[dict[str, Any], str]] = []
         budget_reasons: list[str] = []
         for prov, sl in candidates:
@@ -2055,25 +2075,15 @@ class ProviderHub:
             else:
                 eligible.append((prov, sl))
 
+        def deny_budget():
+            payload = json.dumps({"type": "error", "error": {"type": "rate_limit_error",
+                                  "message": "；".join(budget_reasons)}}, ensure_ascii=False).encode("utf-8")
+            head = ("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode("ascii")
+            downstream_sock.sendall(head + payload)
+
         if not eligible:
-            err_payload = json.dumps(
-                {
-                    "type": "error",
-                    "error": {
-                        "type": "rate_limit_error",
-                        "message": "；".join(budget_reasons) or "模型渠道已达预算限额上限，请在配额设置中调整。",
-                    },
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            head = (
-                "HTTP/1.1 429 Too Many Requests\r\n"
-                "Content-Type: application/json\r\n"
-                f"Content-Length: {len(err_payload)}\r\n"
-                "Connection: close\r\n\r\n"
-            ).encode("ascii")
-            downstream_sock.sendall(head + err_payload)
-            return
+            return deny_budget()
 
         downstream_sock.settimeout(None)
         headers_sent = False
@@ -2094,11 +2104,15 @@ class ProviderHub:
             api_key = _provider_key(provider, None, base_url, protocol)
             host_tag = f"hub:{provider['id']}"
             try:
-                telemetry.record_dispatch(host_tag, f"hub-{provider['id']}--{slug}")
                 self._stream_provider(protocol=protocol, provider=provider, outbound_base=outbound_base, api_key=api_key,
                                       slug=slug, returned_model=model_id, host_tag=host_tag, body=body,
                                       send=send_downstream, is_cancelled=is_cancelled)
                 return
+            except provider_usage.BudgetBlocked as exc:
+                budget_reasons.append(str(exc))
+                if idx + 1 < len(eligible):
+                    continue
+                return deny_budget()
             except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
                 return
             except Exception as exc:
@@ -2111,6 +2125,8 @@ class ProviderHub:
                 status = exc.status if isinstance(exc, _UpstreamBudgetOrStatusError) else None
                 if type(status) is int and 400 <= status <= 599:
                     error = dict(type="api_error", http_status=status, message=f"上游模型服务返回 HTTP {status}")
+                    if status in (429, 529):
+                        error["code"] = "capacity"
                 else:
                     error = dict(type="api_error", message=(str(exc).replace(api_key, mask_api_key(api_key)) if api_key else str(exc))[:400])
                 send_downstream(_sse_bytes("error", {"type": "error", "error": error}))
@@ -2118,28 +2134,48 @@ class ProviderHub:
 
     def _stream_provider(self, *, protocol, provider, outbound_base, api_key, slug,
                          returned_model, host_tag, body, send, is_cancelled):
+        model = next((m for m in provider.get("models", ()) if m.get("slug") == slug), {})
+        wire_effort(body, protocol, declared_levels(model))
         if protocol == dsh_channel.PROTOCOL:
-            return dsh_channel.infer(slug, api_key, body, _ModelReply(returned_model, send), is_cancelled)
-        url, payload = _inference_request(outbound_base, protocol, slug, body)
-        conn, resp = _open_streaming_post(url, _probe_headers(protocol, api_key), payload)
-        with closing(conn):
-            if resp.status != 200:
-                raise _UpstreamBudgetOrStatusError(resp.status, f"上游模型服务返回 HTTP {resp.status}")
-            deepseek = protocol == "openai_compatible" and urlsplit(outbound_base).hostname == "api.deepseek.com"
-            reply = _ModelReply(returned_model, send, expose_thinking=not deepseek)
-            try:
-                _read_model_reply(resp, reply, protocol, is_cancelled, expected_slug=_response_model(provider, slug))
-            except _ResponseModelMismatch:
-                raise
-            except (TypeError, ValueError, AttributeError, IndexError, KeyError) as exc:
-                raise ValueError("上游模型响应无效或未完整结束，请检查模型渠道") from exc
-            tokens = {key: reply.usage.get(key) for key in ("input_tokens", "output_tokens")}
-            tokens["cache_read_tokens"] = reply.cache
-            tokens["estimated"] = reply.usage.get("estimated", False)
-            self.record_provider_usage(provider=provider, slug=slug, **tokens)
-            telemetry.record_gateway_round(host=host_tag, model=f"hub-{provider['id']}--{slug}",
-                                           requested_model=returned_model, **tokens,
-                                           thinking=reply.thinking, tool_count=reply.tool_count, stream_mode="live")
+            url, payload = None, {}
+        else:
+            url, payload = _inference_request(outbound_base, protocol, slug, body)
+        deepseek = protocol == "openai_compatible" and urlsplit(outbound_base).hostname == "api.deepseek.com"
+        reply = _ModelReply(returned_model, send, expose_thinking=not deepseek)
+        if is_cancelled():
+            raise ConnectionAbortedError()
+        request_id = self._reserve_attempt(provider, slug, payload)
+        actual_model = f"hub-{provider['id']}--{slug}"
+        try:
+            telemetry.record_dispatch(host_tag, actual_model)
+            if protocol == dsh_channel.PROTOCOL:
+                dsh_channel.infer(slug, api_key, body, reply, is_cancelled)
+            else:
+                _stream_http_reply(url, protocol, api_key, payload, reply, is_cancelled, _response_model(provider, slug))
+        except Exception as exc:
+            refused = isinstance(exc, (ConnectionRefusedError, _UpstreamBudgetOrStatusError))
+            with self._open_usage_db(write=True) as db:
+                provider_usage.failed(db, request_id, refused=refused)
+            raise
+        tokens = {key: reply.usage.get(key) for key in ("input_tokens", "output_tokens")}
+        tokens["cache_read_tokens"] = reply.cache
+        tokens["estimated"] = reply.usage.get("estimated", False)
+        self.record_provider_usage(provider=provider, slug=slug, request_id=request_id, **tokens)
+        telemetry.record_gateway_round(host=host_tag, model=actual_model, requested_model=returned_model,
+                                       **tokens, thinking=reply.thinking, tool_count=reply.tool_count, stream_mode="live")
+
+
+def _stream_http_reply(url, protocol, api_key, payload, reply, is_cancelled, expected_slug):
+    conn, resp = _open_streaming_post(url, _probe_headers(protocol, api_key), payload)
+    with closing(conn):
+        if resp.status != 200:
+            raise _UpstreamBudgetOrStatusError(resp.status, f"上游模型服务返回 HTTP {resp.status}")
+        try:
+            _read_model_reply(resp, reply, protocol, is_cancelled, expected_slug=expected_slug)
+        except _ResponseModelMismatch:
+            raise
+        except (TypeError, ValueError, AttributeError, IndexError, KeyError) as exc:
+            raise ValueError("上游模型响应无效或未完整结束，请检查模型渠道") from exc
 
 
 _DEFAULT_HUB_LOCK = RLock()

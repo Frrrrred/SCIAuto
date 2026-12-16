@@ -117,6 +117,7 @@ def _isolate_continuation(body, model, authorization):
 
 
 def _rows(items, allowed, descriptions: dict[str, str] | None = None, *, authorization=None):
+    from sciauto.catalog import published_options
     allow_all = "*" in allowed
     desc_map = descriptions or {}
     out = []
@@ -127,6 +128,7 @@ def _rows(items, allowed, descriptions: dict[str, str] | None = None, *, authori
             continue
         desc = desc_map.get(i.id) or (f"Paired host · Route · {i.window_label}" if i.window_label else "")
         row = {"type": "model", "id": i.id, "display_name": i.display_name, "description": desc}
+        row.update(published_options(i))
         route = _paired_route(i, authorization) if authorization else getattr(i, "route_sha256", "")
         if route:
             row["sciautoRouteSha256"] = route

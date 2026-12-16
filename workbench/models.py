@@ -29,25 +29,14 @@ import uuid
 
 from sciauto import route_policy
 from sciauto.contracts import DomainError
-from sciauto.catalog import PublishedModel, _headers, _line, _unique_fields, fetch_catalog
+from sciauto.catalog import EFFORT_LEVELS, PublishedModel, _headers, _line, _unique_fields, fetch_catalog
 from sciauto.http_admission import Inbound, SlotLimited
 from sciauto.messages import TARGET_MODEL, canonical_model
 from sciauto.windows_manager import ManagerIdentityError, WindowsManager
 from . import cc_routes, cc_switch_client, model_catalog, telemetry
 from .identity import directory_key, private_directory, process_birth
+from .model_effort import default_effort, options_for, wire_effort
 
-EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-_REASONING_PREFIXES = (
-    "claude-",
-    "gpt-5",
-    "gpt-6",
-    "o1",
-    "o3",
-    "o4",
-    "gemini-",
-    "deepseek-r1",
-    "deepseek-reasoner",
-)
 DEFAULT_REVIEWER_MODEL_ID = "agy-gemini--gemini-4-carbon-high"
 _SENTINEL = object()
 
@@ -57,18 +46,17 @@ def is_paid_relay_model(model_id, display_name=""):
 
 
 def supports_effort(model_id):
-    if model_id == TARGET_MODEL:
-        return True
-    canon = canonical_model(model_id)
-    return any(canon.startswith(prefix) for prefix in _REASONING_PREFIXES)
+    return bool(options_for(model_id)[0])
 
 
-def default_turn_options(model_id):
-    if model_id == TARGET_MODEL:
-        return {"mode": "quick", "effort": "max"}
-    if supports_effort(model_id):
-        return {"mode": "quick", "effort": "high"}
-    return {"mode": "quick", "effort": "default"}
+def default_turn_options(model_id, model=None):
+    return {"mode": "quick", "effort": default_effort(model_id, model)}
+
+
+def effort_capabilities(model_id, model=None):
+    levels, reason = options_for(model_id, model)
+    return dict(supportsEffort=bool(levels), effortLevels=list(levels), effortReason=reason,
+                defaults=default_turn_options(model_id, model))
 
 
 PLAN_SAFE_TOOLS = frozenset(
@@ -99,13 +87,20 @@ def is_plan_mode_safe_tool(tool_name: str) -> bool:
     return name.startswith(("sciauto_read_", "sciauto_list_", "sciauto_inspect_", "sciauto_search_"))
 
 
-def validate_turn_options(model_id, options):
+def validate_turn_options(model_id, options, model=None, *, pending_catalogue=False):
     if not isinstance(options, dict):
         raise ChoiceError("会话选项无效")
     keys = set(options.keys())
     if not ({"effort", "mode"} <= keys <= {"effort", "mode", "responseStyle"}):
         raise ChoiceError("会话选项无效")
-    efforts = ("default", *EFFORT_LEVELS) if supports_effort(model_id) else ("default",)
+    if model is not None and model.id != model_id:
+        raise ChoiceError("会话模型已改变，请刷新模型目录")
+    levels = options_for(model_id, model)[0]
+    if pending_catalogue and model is None and isinstance(model_id, str) and model_id.startswith(("hub-", "ccs-")):
+        # The stored ID alone cannot identify newly declared levels. Check the live
+        # catalogue before acknowledging an edit and again before dispatch.
+        levels = EFFORT_LEVELS
+    efforts = ("default", *levels)
     if options["mode"] not in ("quick", "solo", "research", "plan") or options["effort"] not in efforts:
         raise ChoiceError("当前模型或执行模式不支持该选项")
     if "responseStyle" in options:
@@ -446,8 +441,8 @@ def message_body(model, history, system=""):
     body = {"model": model.id, "stream": True, "max_tokens": 8192, "messages": list(history)}
     if system:
         body["system"] = system
-    if supports_effort(model.id):
-        effort = default_turn_options(model.id)["effort"]
+    effort = default_effort(model.id, model)
+    if effort != "default":
         body.update(thinking={"type": "adaptive"}, output_config={"effort": effort})
     return body
 
@@ -1067,11 +1062,17 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
             route = self._current_cc_route(model_id, expected)
             if route is None:
                 return
+            request = json.loads(raw_body)
+            try:
+                wire_effort(request, route.protocol, route.row.get("sciautoEffortLevels"))
+            except ValueError as exc:
+                self._send_json(400, {"type":"error","error":{"type":"invalid_request_error","message":str(exc)}})
+                return
             if route.protocol != "messages":
-                cc_routes.stream_compatible(route, json.loads(raw_body), self)
+                cc_routes.stream_compatible(route, request, self)
                 return
             if model_id != route.upstream:
-                raw_body = json.dumps({**json.loads(raw_body), "model": route.upstream}, ensure_ascii=False).encode("utf-8")
+                raw_body = json.dumps({**request, "model": route.upstream}, ensure_ascii=False).encode("utf-8")
             with cc_switch_client.open_upstream_messages_socket(route.connection, raw_body, timeout=10.0) as up:
                 telemetry.record_dispatch("cc_switch", model_id)
                 self.request.settimeout(None)

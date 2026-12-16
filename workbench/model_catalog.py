@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 
 from sciauto.route_policy import paid as _is_paid_relay
+from sciauto.messages import canonical_model
 
 DEFAULT_STAGE_POLICIES: dict[str, dict] = {
     "literature_screen": {
@@ -72,20 +73,12 @@ class DowngradeForbiddenError(PermissionError):
 
 _VALID_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._:\[\]-]*(?:/[a-z0-9][a-z0-9._:\[\]-]*)*", re.I)
 _LOW_TIER_SUFFIX_RE = re.compile(r"(?:^|[-_])(?:low|lite|mini|nano)(?:$|[-_\[])", re.I)
-_WINDOW_BRACKET_RE = re.compile(r"\[[^\]]+\]$")
 
 
 def normalize_model_identity(model_id_or_slug: str) -> str:
-    """Normalize a canonical model ID (including CC Switch `ccs-*--slug[1m]`) for comparison."""
-    s = str(model_id_or_slug or "").strip().casefold()
-    if "--" in s:
-        s = s.split("--", 1)[1]
-    s = _WINDOW_BRACKET_RE.sub("", s).strip()
-    if s in ("claude-opus-5-5", "claude-opus-5-5-high"):
-        return "claude-opus-5-5"
-    if s in ("claude-sonnet-5-5", "claude-sonnet-5-5-high"):
-        return "claude-sonnet-5-5"
-    return s
+    """Comparison only. Never use this projection for transport or billing."""
+    text = str(model_id_or_slug or "").strip().casefold()
+    return canonical_model(text.partition("--")[2] if "--" in text else text)
 
 
 def models_equivalent(requested: str, actual: str) -> bool:
@@ -155,6 +148,8 @@ def _matches_preferred_token(model_id: str, tok: str, *, allow_downgrade: bool) 
     if "--" in tok:
         # An explicit published route must not match the same slug on another channel.
         return model_id == tok
+    if "/" in tok:
+        return model_id == tok or model_id.partition("--")[2] == tok
     slug_part = normalize_model_identity(model_id)
     mid_low = str(model_id or "").strip().casefold()
     tok_low = normalize_model_identity(tok)

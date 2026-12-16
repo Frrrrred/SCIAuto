@@ -1,6 +1,7 @@
 """Translate CC Switch's Responses channels to the workbench Messages stream."""
 from sciauto.json_codec import strict_loads
 from sciauto.messages import canonical_model
+from .model_effort import wire_effort
 
 
 def _input_items(messages):
@@ -26,9 +27,12 @@ def _input_items(messages):
 def build_payload(slug, body):
     from .provider_hub import _build_openai_chat_payload
 
-    chat = _build_openai_chat_payload(slug, body)
+    chat = _build_openai_chat_payload(slug, body, for_responses=True)
     messages = chat["messages"]
     payload = {"model": slug, "stream": True, "store": False, "input": list(_input_items(messages))}
+    effort = wire_effort(body, "responses")
+    if effort:
+        payload["reasoning"] = {"effort": effort}
     limit = body.get("max_tokens")
     if type(limit) is int and limit > 0:
         payload["max_output_tokens"] = limit
