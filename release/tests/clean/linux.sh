@@ -1,0 +1,48 @@
+#!/bin/bash
+# No source directory on the application's import path. Only a public release and synthetic data.
+set -euo pipefail
+[[ $RUNNER_ENVIRONMENT == github-hosted && $GITHUB_REPOSITORY == Frrrrred/SCIAuto ]]
+umask 077
+cd "$RUNNER_TEMP"
+unset DOCKER_HOST DOCKER_CONTEXT
+test -z "$(docker image ls --format '{{.Repository}}' | grep -E 'sciauto' || true)"
+test ! -e "$HOME/.cc-switch"
+test ! -e "$HOME/.config/sciauto"
+curl --fail --location --silent --show-error -o clean.zip https://github.com/Frrrrred/SCIAuto/releases/latest/download/SCIAuto-1.0.0-windows-x64-quick.zip
+echo '68b1a894715a96a78b46e5b800caa79c0a179530872455b9bbf405e4987799f5  clean.zip' | sha256sum -c -
+python3 -IB -m zipfile -e clean.zip ./clean
+R=$PWD/clean/SCIAuto
+S=$PWD/fresh-state
+project=sciauto-desktop-$(id -u)
+engine=unix:///var/run/docker.sock
+mkdir "$S" synthetic
+cd "$R"
+common=(--runtime "$R" --state "$S" --docker-host "$engine")
+python3 -IB local_setup.py configure "${common[@]}" --mode local-docker --build-from-source --projects-dir "$RUNNER_TEMP/synthetic" --port 57981 > "$S/config.out"
+docker image ls --format '{{.Repository}} {{.Tag}} {{.Size}}' | grep sciauto
+python3 -IB local_setup.py ensure-docker "${common[@]}" --apply-project "$project" --verify-installation
+python3 -IB installation_check.py --project "$project" --roles workbench,paper,science,typesetter --port 57981 --docker-host "$engine" --require-pair
+web=$(docker ps -q --filter label=com.docker.compose.service=sciauto-web --filter label=com.docker.compose.project="$project")
+docker exec -i --user sciauto "$web" python3 -IB - <<'PY'
+import json, os
+from workbench import container_rpc
+from workbench.host_pair import HostPair
+client = HostPair(os.environ["SCIAUTO_HOST_PAIR"])
+assert client.check_bridge() and not client.catalog()
+print("clean profile, connected bridge, no preconfigured models")
+def call(name,args):
+    body = json.dumps(dict(jsonrpc="2.0",id=1,method="tools/call",params=dict(name=name, arguments=args))).encode()
+    data=container_rpc._probe_endpoint(os.environ["SCIAUTO_PAPER_MCP_URL"],"/mcp",body,20)
+    result=data["result"]
+    assert not result["isError"] and result["structuredContent"]["ok"]
+    print("executed",name)
+    return result["structuredContent"]
+assert "proseAudit" in call("prose_deai_audit",{"text":"We fitted the linear regression to six observations.","humanize":False})
+assert "reviewConvergence" in call("integrity_failure_audit",{"code_text":"y = 2*x + 3", "manuscript_text":"Six observations were measured."})
+PY
+docker restart "$web" >/dev/null
+for attempt in {1..30}; do
+  if curl -fsS http://127.0.0.1:57981/local/instance -o /dev/null; then break; fi
+  sleep 2
+done
+python3 -IB installation_check.py --project "$project" --roles workbench,paper,science,typesetter --port 57981 --docker-host "$engine" --require-pair

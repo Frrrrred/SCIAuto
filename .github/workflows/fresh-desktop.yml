@@ -1,0 +1,29 @@
+name: Fresh desktop acceptance
+on:
+  push:
+    branches: [codex/sciautomemory-r1]
+    paths:
+      - .github/workflows/fresh-desktop.yml
+      - release/tests/clean/**
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test GitHub installer, loopback and CC Switch with a local upstream
+        shell: powershell
+        run: ./release/tests/clean/windows.ps1
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download the public bundle and build the four local images
+        run: bash release/tests/clean/linux.sh
