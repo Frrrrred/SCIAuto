@@ -532,6 +532,22 @@ test("a pending host pair waits for the desktop instead of configuring the conta
   assert.ok(!ui.find("data-ccswitch-use","true"));
 });
 
+test("paired bridge diagnostics distinguish repairable faults without surfacing paths, proxy secrets or fallback models",async t=>{
+  for(const [code,expected] of [
+    ["pair_permission",/配对.*权限.*安装/],["pair_invalid",/配对.*无效.*宿主机/],
+    ["pair_expired",/配对已过期/],["pair_untrusted",/配对.*身份.*核对/],
+    ["host_unreachable",/无法连接宿主机.*桥接/],["bad-fixture",/宿主机连接中断/],
+  ]){
+    const v=await panel(t,{...status(ready),hostPairActive:false,hostPairReadOnly:true,
+      hostPairProblem:code,hostPairNotice:"private-fixture",hostGateway:{...ready,localProxyStatus:code}});
+    assert.match(v.card().textContent,expected);
+    assert.doesNotMatch(v.card().textContent,/private-fixture|bad-fixture|Alpha|15721|开启聚合模式/);
+    assert.ok(v.find("data-provider-refresh-live","true"));
+    assert.ok(!v.find("data-toggle-ccswitch-override","true"));
+    assert.ok(!v.find("data-ccswitch-use","true"));
+  }
+});
+
 test("declared capabilities do not turn missing listeners into non-aggregate profiles",async t=>{
   const profiles={localProxyProfiles:[{id:"next",label:"New Client"}],localProxyDetected:true};
   const ui=await panel(t,status({...profiles,localProxyStatus:"inactive"}));
@@ -714,6 +730,15 @@ test("rejected writes retain the editor and never signal success",async t=>{
   assert.ok(v.find("data-provider-banner","error"));
   assert.doesNotMatch(v.box.textContent,/sensitive-data|已保存设置/);
   assert.equal(v.events.length,2);
+});
+test("a bridge failure during save points to the host, never to a proxy credential",async t=>{
+  const v=await panel(t,null,{reply:p=>p.op==="status"?{...status(ready),hostGateway:ready,hostPairActive:true}:
+    {ok:false,code:"host_unreachable",error:"private-fixture"}});
+  await click(v.find("data-toggle-ccswitch-override","true"));
+  await click(v.find("data-ccswitch-action","save"));
+  const banner=v.find("data-provider-banner","error");
+  assert.match(banner.textContent,/宿主机.*桥接/);
+  assert.doesNotMatch(banner.textContent,/private-fixture|密钥/);
 });
 test("catalog mismatch and read-only projects never offer an unusable switch",async t=>{
   const v=await panel(t,status(ready),{catalogItems:[items[1]],writable:false});

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import hashlib
 from http.server import ThreadingHTTPServer
 from itertools import islice
@@ -18,9 +18,11 @@ import logging
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+from threading import current_thread, main_thread
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 
@@ -514,13 +516,19 @@ def build_http_server(host: str, port: int) -> ThreadingHTTPServer:
 
 
 def serve_http(host: str, port: int) -> int:
-    srv = build_http_server(host, port)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        srv.server_close()
+    with ExitStack() as cleanup:
+        srv = build_http_server(host, port)
+        cleanup.callback(srv.server_close)
+        # Linux PID 1 needs an explicit SIGTERM handler. Unwind the listener on
+        # its own thread: calling shutdown() there would wait for itself.
+        if current_thread() is main_thread():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                previous = signal.getsignal(signum)
+                if previous is not None:  # Leave non-Python handlers untouched.
+                    cleanup.callback(signal.signal, signum, previous)
+                    signal.signal(signum, signal.default_int_handler)
+        with suppress(KeyboardInterrupt):
+            srv.serve_forever()
     return 0
 
 

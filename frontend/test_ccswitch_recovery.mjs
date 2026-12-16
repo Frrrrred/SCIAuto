@@ -112,6 +112,22 @@ test("broken host pairing does not sync a fallback provider and model-only grant
   assert.doesNotMatch(ui.box.textContent,/接入 CC Switch/);
 });
 
+test("a broken host pair hides cached host models, retains local routes, and clears diagnostics on repair",async t=>{
+  let repaired=false;
+  const ui=await picker(t,()=>repaired ? {...ready,hostPairActive:true,hostGateway:ready.gateway} :
+    {...ready,hostPairNotice:"private-fixture",hostPairProblem:"pair_permission",
+      gateway:{localProxySource:"none",models:[items[1]]},hostPairActive:false,hostPairReadOnly:true});
+  assert.match(ui.box.textContent,/配对权限/);
+  assert.ok(!ui.find("data-model-choice","proxy"));
+  assert.ok(ui.find("data-model-choice","direct"));
+  assert.doesNotMatch(ui.box.textContent,/private-fixture/);
+  repaired=true;
+  await click(ui.refresh());
+  assert.ok(ui.find("data-model-choice","proxy"));
+  assert.doesNotMatch(ui.box.textContent,/配对权限/);
+  assert.equal(ui.calls.filter(([,op])=>op==="sync").length,1);
+});
+
 async function manager(t,reply,sync) {
   const ui=mount(t),calls=[];
   const request=async(api,{op})=>{calls.push(op);return reply(op);};

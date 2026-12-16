@@ -1,6 +1,7 @@
 """Exercise the desktop gateway with a synthetic late mount, without listeners or real credentials."""
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
+import errno
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -97,6 +98,144 @@ class PairRefresh(TestCase):
         self.assertEqual(self.gateway._send_json.call_args.args[0], 503)
         self.gateway._proxy_cc_messages.assert_not_called()
         self.resolver.assert_not_called()
+        self.http.request.assert_not_called()
+
+    def assert_problem(self, problem, pending=True):
+        status = self.provider_rpc(self.lib, op="status")
+        self.assertEqual(status["hostGateway"]["localProxyStatus"], problem)
+        self.assertEqual(status["hostPairProblem"], problem)
+        self.assertEqual(status["hostPairPending"], pending)
+        self.assertFalse(status["hostPairActive"])
+        self.assertTrue(status["hostPairReadOnly"])
+        self.assertEqual(status["ccSwitch"]["localProxyModels"], [])
+        self.assertEqual(status["ccSwitch"]["localProxyModelCount"], 0)
+        self.assertNotIn("private-fixture", json.dumps(status))
+        self.assertNotIn("b"*64, json.dumps(status))
+        self.resolver.assert_not_called()
+
+    def test_pending_mount_does_not_leak_container_proxy_quota_into_settings(self):
+        import local_lab_rpc
+        self.start()
+        self.lib.manager.catalogue.return_value = None
+        with patch.object(self.hub, "cc_switch_status") as read_proxy, \
+                patch.object(models.telemetry, "quota_ledger_snapshot", return_value={}):
+            status = local_lab_rpc.quota_payload(self.lib)
+        read_proxy.assert_not_called()
+        self.assertEqual(status["gateway"], {})
+        self.assertEqual(status["catalogStatus"], "offline")
+
+    def test_configuration_rpc_on_failed_bridge_returns_safe_diagnostic_only(self):
+        self.publish()
+        self.start()
+        self.http.connect.side_effect = ConnectionRefusedError("private-fixture")
+        with self.assertRaises(DomainError) as err:
+            self.provider_rpc(self.lib, op="configure_ccswitch", args={"baseUrl":"15721"})
+        self.assertEqual(err.exception.code, "host_unreachable")
+        self.assertNotIn("private-fixture", err.exception.message)
+        self.http.request.assert_not_called()
+        self.resolver.assert_not_called()
+
+    def test_permission_error_is_actionable_and_recovers_after_mount_repair(self):
+        self.publish()
+        real_stat = Path.stat
+
+        def inaccessible(path, *args, **kw):
+            if path == self.mount / "pair.json":
+                raise PermissionError(errno.EACCES, "private-fixture")
+            return real_stat(path, *args, **kw)
+
+        with patch.object(Path, "stat", inaccessible):
+            self.start()
+            self.assert_problem("pair_permission")
+            with self.assertRaises(DomainError) as err:
+                self.provider_rpc(self.lib, op="configure_ccswitch", args={"baseUrl":"15721"})
+            self.assertEqual(err.exception.code, "pair_permission")
+            self.assertIn("权限", err.exception.message)
+            code, body = self.catalogue()
+            self.assertEqual(code, 503)
+            self.assertEqual(body["error"]["code"], "pair_permission")
+            self.submit()
+            self.assertIn("权限", self.gateway._send_json.call_args.args[1]["error"]["message"])
+            self.http.request.assert_not_called()
+        self.assertTrue(self.provider_rpc(self.lib)["hostPairActive"])
+        self.assertEqual(self.catalogue()[0], 200)
+        self.resolver.assert_not_called()
+
+    def test_missing_malformed_and_untrusted_mount_have_separate_states(self):
+        self.start()
+        self.assert_problem("pair_pending")
+        self.publish()
+        for raw in ("{", "[]", '{"port": "private-fixture"}', "null"):
+            with self.subTest(raw=raw):
+                (self.mount / "pair.json").write_text(raw, encoding="utf8")
+                self.assert_problem("pair_invalid")
+        self.publish()
+        self.context.side_effect = host_pair.ssl.SSLError("private-fixture")
+        self.assert_problem("pair_invalid")
+        self.context.side_effect = None
+        self.http.sock.getpeercert.return_value = b"untrusted"
+        self.assert_problem("pair_untrusted", False)
+        self.http.request.assert_not_called()
+        self.http.sock.getpeercert.return_value = b"synthetic"
+        self.assertTrue(self.provider_rpc(self.lib)["hostPairActive"])
+
+    def test_revoked_mount_stops_using_cached_grant_and_recovers(self):
+        self.publish()
+        self.start()
+        self.assertTrue(self.provider_rpc(self.lib)["hostPairActive"])
+        self.http.request.reset_mock()
+        record = self.mount / "pair.json"
+        record.rename(self.mount / "removed")
+        self.assert_problem("pair_pending")
+        record.write_text('["private-fixture"]', encoding="utf8")
+        self.assert_problem("pair_invalid")
+        record.write_text('{"invalid":"private-fixture"}', encoding="utf8")
+        self.submit()
+        code, response = self.gateway._send_json.call_args.args
+        self.assertEqual(code, 503)
+        self.assertEqual(response["error"]["code"], "pair_invalid")
+        self.assertNotIn("private-fixture", json.dumps(response))
+        self.http.request.assert_not_called()
+        self.publish()
+        self.assertTrue(self.provider_rpc(self.lib)["hostPairActive"])
+
+    def test_bad_reply_from_in_memory_pair_does_not_attempt_a_file_read(self):
+        self.start()
+        self.lib._host_pair = object.__new__(host_pair.HostPair)
+        self.lib._host_pair.host_providers_status = Mock(side_effect=ValueError("private-fixture"))
+        self.assert_problem("host_error", False)
+        self.http.request.assert_not_called()
+
+    def test_expiry_distinguished_from_lost_bridge_and_empty_catalogue(self):
+        self.publish()
+        self.start()
+        with patch.object(self.server.host_pair, "expires", 1), patch.object(host_pair.time, "time", return_value=1):
+            self.assert_problem("pair_expired", False)
+        self.http.connect.side_effect = ConnectionRefusedError("private-fixture")
+        self.assert_problem("host_unreachable", False)
+        self.http.request.assert_not_called()
+        self.assertEqual(self.catalogue()[1]["error"]["code"], "host_unreachable")
+        self.http.connect.side_effect = None
+        empty = {"localProxyStatus":"empty","localProxyModelCount":0,"localProxyModels":[]}
+        with patch.object(self.server.host_pair, "host_providers_status", return_value={"ccSwitch":empty}):
+            status = self.provider_rpc(self.lib)
+        self.assertTrue(status["hostPairActive"])
+        self.assertEqual(status["hostGateway"]["localProxyStatus"], "empty")
+        self.assertNotIn("hostPairNotice", status)
+        self.resolver.assert_not_called()
+
+    def test_loaded_bridge_diagnostics_separate_mount_listener_tls_and_reply_errors(self):
+        self.publish()
+        self.start()
+        for exc, problem in (
+            (PermissionError(errno.EACCES, "private-fixture"), "pair_permission"),
+            (FileNotFoundError(errno.ENOENT, "private-fixture", "pair.sock"), "host_unreachable"),
+            (host_pair.ssl.SSLError("private-fixture"), "pair_untrusted"),
+            (ValueError("private-fixture"), "host_error"),
+            (RuntimeError("private-fixture"), "host_error"),
+        ):
+            with self.subTest(problem=problem), patch.object(self.server.host_pair, "_response", side_effect=exc):
+                self.assert_problem(problem, pending=problem=="pair_permission")
         self.http.request.assert_not_called()
 
     def test_late_mount_recovers_settings_and_bound_messages_without_restarting(self):

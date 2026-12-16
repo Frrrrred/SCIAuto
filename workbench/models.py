@@ -33,7 +33,7 @@ from sciauto.catalog import EFFORT_LEVELS, PublishedModel, _headers, _line, _uni
 from sciauto.http_admission import Inbound, SlotLimited
 from sciauto.messages import TARGET_MODEL, canonical_model
 from sciauto.windows_manager import ManagerIdentityError, WindowsManager
-from . import cc_routes, cc_switch_client, model_catalog, telemetry
+from . import cc_pair, cc_routes, cc_switch_client, model_catalog, telemetry
 from .identity import directory_key, private_directory, process_birth
 from .model_effort import default_effort, options_for, wire_effort
 
@@ -556,24 +556,16 @@ class _BodyTooLargeError(ValueError):
 
 
 def _mounted_pair(folder):
-    from .host_pair import HostPair
-
-    try:
-        if not folder.is_absolute() or folder.is_symlink():
-            return None
-        for path in (folder / "pair.json", folder / "host.pem"):
-            if path.is_symlink() or not path.is_file():
-                return None
-        return HostPair(folder)
-    except (OSError, ValueError, KeyError):
-        # The desktop may still be publishing the pair files on the mounted volume.
-        return None
+    return cc_pair.read_mount(folder)[0]
 
 
 def resolve_host_pair(server, override=None):
-    """Return one client snapshot and whether its configured mount is still pending."""
+    """Return one client snapshot and its failure code, if the mount is unavailable."""
+    if override is None and isinstance(server, _ThreadingTCPServer):
+        return server.pair_snapshot()
     pair = override if override is not None else getattr(server, "host_pair", None)
-    return pair, pair is None and getattr(server, "host_pair_configured", False) is True
+    pending = pair is None and getattr(server, "host_pair_configured", False) is True
+    return pair, "pair_pending" if pending else None
 
 
 class _ThreadingTCPServer(SlotLimited, socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -598,12 +590,16 @@ class _ThreadingTCPServer(SlotLimited, socketserver.ThreadingMixIn, socketserver
 
     @property
     def host_pair(self):
+        return self.pair_snapshot()[0]
+
+    def pair_snapshot(self):
         # Retry only the original mount, only until first load. HostPair retains
         # responsibility for the established client's TLS pin and lease.
         with self._pair_lock:
             if self._host_pair is None and self.host_pair_configured:
-                self._host_pair = _mounted_pair(self._pair_folder)
-            return self._host_pair
+                self._host_pair, problem = cc_pair.read_mount(self._pair_folder)
+                return self._host_pair, problem
+            return self._host_pair, None
 
     def get_request(self):
         sock, peer = super().get_request()
@@ -802,14 +798,15 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
         hub = getattr(self.server, "provider_hub", None)
         hub_rows = hub.catalog_rows() if hub is not None else []
 
-        pair, pending = resolve_host_pair(self.server)
-        if pair is not None or pending:
+        pair, problem = resolve_host_pair(self.server)
+        if pair is not None or problem:
             try:
                 rows = list(pair.catalog()) if pair is not None else None
-            except (OSError, ValueError, HTTPException):
+            except (OSError, ValueError, HTTPException, KeyError, TypeError) as exc:
+                problem = cc_pair.bridge_problem(exc, pair)
                 rows = None
             if rows is None and not hub_rows:
-                self._send_json(503, {"error": {"message": "受信宿主目录不可用，请核对配对配置"}})
+                self._send_json(503, {"error": {"code": problem, "message": cc_pair.MESSAGES[problem]}})
                 return
             rows = rows or []
             cc_ids = [r["id"] for r in rows if isinstance(r.get("id"), str) and not r["id"].startswith("hub-")]
@@ -999,10 +996,10 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
 
         hub = getattr(self.server, "provider_hub", None)
         route = getattr(self, "provider_route", "")
-        pair, pending = resolve_host_pair(self.server)
-        if pending and not (route and model_id.startswith("hub-")):
+        pair, problem = resolve_host_pair(self.server)
+        if problem and not (route and model_id.startswith("hub-")):
             self._send_json(503, {"type":"error", "error":{"type":"api_error",
-                "message":"宿主配对目录未就绪，请在宿主机启动后重新检测。"}})
+                "code":problem, "message":cc_pair.MESSAGES[problem]}})
             return
         try:
             if _use_local_provider(hub, pair, model_id, route):
@@ -1016,10 +1013,11 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
                     pair.messages(body, self.request, expected_route=route)
                 except DomainError:
                     raise
-                except (OSError, ValueError, HTTPException) as exc:
+                except (OSError, ValueError, HTTPException, KeyError, TypeError) as exc:
+                    problem = cc_pair.bridge_problem(exc, pair)
                     self._send_json(403 if isinstance(exc, PermissionError) else 503,
                                     {"type":"error", "error":{"type":"api_error",
-                                     "message":"配对宿主拒绝请求或无法完成发送，请核对配对和模型授权。"}})
+                                     "code":problem, "message":cc_pair.MESSAGES[problem]}})
                 return
         except DomainError as exc:
             self._send_json(exc.http_status, {"type":"error", "error":{"type":exc.code,"message":exc.message}})

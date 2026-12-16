@@ -20,6 +20,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -288,11 +289,34 @@ class _UpstreamHttpError(Exception):
         self.body = _sanitize_upstream_error_bytes(body)
 
 
+def _pair_stamp(folder):
+    """A revoked grant must not survive an unreadable or replaced mount."""
+    if not stat.S_ISDIR(folder.lstat().st_mode):
+        raise ValueError("宿主配对挂载无效")
+    files = [(folder / name).lstat() for name in ("pair.json", "host.pem")]
+    if not all(stat.S_ISREG(st.st_mode) for st in files):
+        raise ValueError("宿主配对文件无效")
+    return tuple((st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size) for st in files)
+
+
+def _grant_config(path):
+    config = json.loads(path.read_text("utf8"))
+    if not isinstance(config, dict) or config.get("transport", "tcp") not in ("tcp", "unix"):
+        raise ValueError("宿主配对配置无效")
+    port, expires = config.get("port"), config.get("expires")
+    if type(port) is not int or not 1 <= port <= 65535 or type(expires) is not int:
+        raise ValueError("宿主配对配置无效")
+    for field in ("sha256", "token"):
+        value = config.get(field)
+        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+            raise ValueError("宿主配对配置无效")
+    return config
+
+
 class HostPair:
     def __init__(self, folder, *, host: str | None = None):
         self._folder = Path(folder)
         self._host = str(host or "").strip()
-        self._pair_stamp = (-1, -1, -1, -1)
         self._load_from_folder()
 
     @property
@@ -303,44 +327,37 @@ class HostPair:
         folder = self._folder
         pair_file = folder / "pair.json"
         pem_file = folder / "host.pem"
-        st_pair = pair_file.stat()
-        st_pem = pem_file.stat()
-        config = json.loads(pair_file.read_text("utf8"))
-        port, expires = config["port"], config["expires"]
-        pin, token = config["sha256"], config["token"]
-        models = config["models"]
-        if (
-            type(port) is not int
-            or not 1 <= port <= 65535
-            or type(expires) is not int
-            or not re.fullmatch("[0-9a-f]{64}", pin)
-            or not re.fullmatch("[0-9a-f]{64}", token)
-            or not isinstance(models, list)
-            or not models
-            or not all(isinstance(i, str) and i for i in models)
-        ):
+        stamp = _pair_stamp(folder)
+        config = _grant_config(pair_file)
+        models = config.get("models")
+        if not isinstance(models, list) or not models or not all(isinstance(i, str) and i for i in models):
             raise ValueError("宿主配对配置无效")
         ctx = ssl.create_default_context(cafile=str(pem_file))
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        self.port, self.expires = port, expires
-        self.pin, self._token = pin, token
+        if stamp != _pair_stamp(folder):
+            raise ValueError("宿主配对正在更新，请重试")
+        self.port, self.expires = config["port"], config["expires"]
+        self.pin, self._token = config["sha256"], config["token"]
         self.allowed = frozenset(models)
         self.ctx = ctx
-        self._pair_stamp = (st_pair.st_mtime_ns, st_pair.st_size, st_pem.st_mtime_ns, st_pem.st_size)
+        self._native_socket = config.get("transport") == "unix"
+        self._pair_stamp = stamp
 
     def _reload_if_changed(self):
         folder = getattr(self, "_folder", None)
         if folder is None:
             return
-        try:
-            st_pair = (folder / "pair.json").stat()
-            st_pem = (folder / "host.pem").stat()
-            if (st_pair.st_mtime_ns, st_pair.st_size, st_pem.st_mtime_ns, st_pem.st_size) != getattr(
-                self, "_pair_stamp", (-1, -1, -1, -1)
-            ):
-                self._load_from_folder()
-        except (OSError, ValueError, KeyError):
-            pass
+        if _pair_stamp(folder) != self._pair_stamp:
+            self._load_from_folder()
+
+    def _connection(self, timeout):
+        host = getattr(self, "_host", "") or HOST
+        if getattr(self, "_native_socket", False):
+            if sys.platform != "linux":
+                raise ValueError("此平台不支持 Linux 本机配对")
+            from .pair_socket import SocketHTTPSConnection
+            return SocketHTTPSConnection(self._folder, host, self.port, timeout=timeout, context=self.ctx)
+        return HTTPSConnection(host, self.port, timeout=timeout, context=self.ctx)
 
     @contextmanager
     def _response(self, path, data=None, *, dispatch_model=None, expect_json=False, allow_json_error=False,
@@ -357,20 +374,19 @@ class HostPair:
             raise PermissionError("本次宿主配对已过期")
         if path in ("/v1/host-providers", "/v1/host-hindsight", "/v1/host-dsh") and "*" not in self.allowed:
             raise PermissionError("当前配对仅允许使用已授权模型")
-        target_host = getattr(self, "_host", "") or HOST
-        connection = HTTPSConnection(target_host, self.port, timeout=remaining(15), context=self.ctx)
+        connection = self._connection(remaining(15))
         try:
             try:
                 connection.connect()
             except ssl.SSLError:
                 connection.close()
                 self._load_from_folder()
-                connection = HTTPSConnection(target_host, self.port, timeout=remaining(15), context=self.ctx)
+                connection = self._connection(remaining(15))
                 connection.connect()
             if not hmac.compare_digest(self.pin, sha256(connection.sock.getpeercert(binary_form=True)).hexdigest()):
                 connection.close()
                 self._load_from_folder()
-                connection = HTTPSConnection(target_host, self.port, timeout=remaining(15), context=self.ctx)
+                connection = self._connection(remaining(15))
                 connection.connect()
                 if not hmac.compare_digest(self.pin, sha256(connection.sock.getpeercert(binary_form=True)).hexdigest()):
                     raise PermissionError("宿主证书与配对身份不符")
@@ -404,6 +420,11 @@ class HostPair:
                 yield reply
         finally:
             connection.close()
+
+    def check_bridge(self) -> bool:
+        """Authenticate this exact bridge without probing any provider or reading user data."""
+        with self._response("/v1/pair-health", expect_json=True, deadline=time.monotonic() + 6) as reply:
+            return json.loads(reply.read(256)) == {"ok": True, "service": "sciauto-host-pair"}
 
     def catalog(self):
         with self._response("/v1/models") as reply:
@@ -586,6 +607,10 @@ class _PairHandler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         base_path, _, query = self.path.partition("?")
+        if base_path == "/v1/pair-health":
+            self.inbound.finish_phase()
+            self._send_json_bytes(200, {"ok": True, "service": "sciauto-host-pair"})
+            return
         if base_path == "/v1/cc-switch-status":
             self.inbound.finish_phase()
             try:
@@ -832,6 +857,32 @@ class _PairHandler(BaseHTTPRequestHandler):
                 self.send_error(502)
 
 
+def _publish(server, target: Path, data: bytes):
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as fh:
+        pending = Path(fh.name)
+        fh.write(data)
+    try:
+        if getattr(server, "native_linux", False):
+            from .pair_socket import grant_read
+            grant_read(pending)
+        pending.replace(target)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def publish_grant(server, directory, fingerprint):
+    payload = {
+        "models": sorted(server.allowed),
+        "sha256": fingerprint,
+        "token": server._raw_token,
+        "expires": server.expires,
+        "port": server.server_port,
+    }
+    if getattr(server, "native_linux", False):
+        payload["transport"] = "unix"
+    _publish(server, directory / "pair.json", (json.dumps(payload, indent=2) + "\n").encode())
+
+
 def rotate_pair_certificate(
     server,
     directory: Path | str,
@@ -850,20 +901,8 @@ def rotate_pair_certificate(
     if lease_seconds is not None:
         server.expires = now_int + int(lease_seconds)
 
-    tmp_pem = directory / ".host.pem.tmp"
-    tmp_pem.write_bytes(pem)
-    tmp_pem.replace(directory / "host.pem")
-
-    pair_payload = {
-        "models": sorted(server.allowed),
-        "sha256": fingerprint,
-        "token": server._raw_token,
-        "expires": server.expires,
-        "port": server.server_port,
-    }
-    tmp_pair = directory / ".pair.json.tmp"
-    tmp_pair.write_text(json.dumps(pair_payload, indent=2) + "\n", encoding="utf8")
-    tmp_pair.replace(directory / "pair.json")
+    _publish(server, directory / "host.pem", pem)
+    publish_grant(server, directory, fingerprint)
     return {
         "sha256": fingerprint,
         "expires": int(server.expires),
@@ -911,11 +950,14 @@ def paired_server(endpoint, directory, models, *, port=0, openssl=None):
 
 
 @contextmanager
-def managed_pair_server(endpoint, directory, *, provider_hub=None, port=0, lease_seconds=7 * 24 * 3600, openssl=None):
+def managed_pair_server(endpoint, directory, *, provider_hub=None, port=0, lease_seconds=7 * 24 * 3600,
+                        openssl=None, native_linux=False):
     """Long-lived loopback TLS pairing server for local Docker desktop stacks, dynamically reflecting CC Switch models & quota."""
     from .identity import private_directory
 
-    directory = Path(directory).resolve()
+    directory = Path(directory).absolute()
+    if directory.is_symlink() or (native_linux and directory.resolve() != directory):
+        raise PermissionError("宿主配对目录包含重定向")
     openssl_bin = _locate_openssl(openssl)
     context, pem, fingerprint = _server_identity(openssl_bin, CERT_VALIDITY_DAYS)
     with _PairServer(("127.0.0.1", port), _PairHandler) as server:
@@ -929,20 +971,18 @@ def managed_pair_server(endpoint, directory, *, provider_hub=None, port=0, lease
         server._raw_token = token
         server.authorization = ("Bearer " + token).encode("ascii")
         server.expires = int(time.time()) + int(lease_seconds)
-        if not directory.exists():
-            private_directory(directory)
-        (directory / "host.pem").write_bytes(pem)
-        pair_payload = {
-            "models": ["*"],
-            "sha256": fingerprint,
-            "token": token,
-            "expires": server.expires,
-            "port": server.server_port,
-        }
-        tmp_pair = directory / ".pair.json.tmp"
-        tmp_pair.write_text(json.dumps(pair_payload, indent=2) + "\n", encoding="utf8")
-        tmp_pair.replace(directory / "pair.json")
-        yield server
+        server.native_linux = native_linux
+        if native_linux:
+            from .pair_socket import serve
+            listener = serve(server, directory)
+        else:
+            if not directory.exists():
+                private_directory(directory)
+            listener = nullcontext()
+        with listener:
+            _publish(server, directory / "host.pem", pem)
+            publish_grant(server, directory, fingerprint)
+            yield server
 
 
 if __name__ == "__main__":

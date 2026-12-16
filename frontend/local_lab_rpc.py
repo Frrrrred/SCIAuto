@@ -36,7 +36,7 @@ def quota_payload(lib) -> dict:
     from sciauto import route_policy
     from sciauto.windows_manager import ManagerIdentityError
     from workbench import cc_switch_client, model_catalog, provider_hub, telemetry
-    from workbench.models import ChoiceError, recommend_balanced_model
+    from workbench.models import ChoiceError, recommend_balanced_model, resolve_host_pair
 
     catalogue = None
     reg_srv = route_policy.registered_server(lib.endpoint) if route_policy.is_registered_endpoint(lib.endpoint) else None
@@ -65,7 +65,7 @@ def quota_payload(lib) -> dict:
                 "source": row.get("source", "本机统一模型网关已核验路由"),
             }
 
-    pair = getattr(lib, "_host_pair", None) or getattr(reg_srv, "host_pair", None)
+    pair, problem = resolve_host_pair(reg_srv, getattr(lib, "_host_pair", None))
     hub = getattr(lib, "_provider_hub", None) or getattr(reg_srv, "provider_hub", None) or provider_hub.default_hub()
     cc_snap: dict = {}
     if pair is not None and hasattr(pair, "cc_switch_status"):
@@ -77,7 +77,7 @@ def quota_payload(lib) -> dict:
                 cc_snap = paired_catalogue_view(cc_res.get("ccSwitch", cc_res), getattr(pair, "allowed", ()))
         except Exception:
             cc_snap = {}
-    if pair is None:
+    if pair is None and not problem:
         try:
             cc_snap = hub.cc_switch_status(live_probe=False) if hub is not None else cc_switch_client.read_traffic_and_quota_snapshot()
         except Exception:

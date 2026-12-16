@@ -6,7 +6,18 @@ export const PROXY_NAME = "CC Switch";
 export const HOST_CATALOG_NAME = "宿主机授权模型";
 export const PROXY_KEYWORDS = [PROXY_NAME, "CCSwitch", "CC-Switch", "本机代理"];
 
+const bridgeMessages = {
+  host_error: ["宿主机连接中断", "请检查宿主机配对连接后重新检测。"],
+  pair_pending: ["配对目录未就绪", "请等待宿主机工作台启动并完成配对，再重新检测。"],
+  pair_permission: ["配对权限不足", "请用安装 SCIAuto 的账户重新配置 Docker 环境，再点「检测并同步」。无需开放文件访问权限。"],
+  pair_invalid: ["配对文件无效", "请在宿主机重新启动工作台，等待配对信息更新后重新检测。"],
+  pair_expired: ["配对已过期", "请在宿主机重新启动工作台，更新配对后再检测。"],
+  pair_untrusted: ["配对身份验证失败", "请核对宿主机和配对授权，确认无误后重新配对。"],
+  host_unreachable: ["无法连接宿主机", "请确认宿主机的 SCIAuto 工作台和桥接服务正在运行，再点「检测并同步」。"],
+};
+
 const messages = {
+  ...bridgeMessages,
   aggregation_required: ["需开启聚合模式", "请在 CC Switch 开启聚合模式并启动本地代理，再点「检测并同步」。"],
   inactive: ["未找到代理端口", "已检测到聚合配置。请在 CC Switch 启动本地代理，核对监听端口，再点「检测并同步」。"],
   disabled: ["已停用", "确认代理地址后保存，即可重新启用本机代理。"],
@@ -18,10 +29,14 @@ const messages = {
   invalid_catalog: ["目录格式异常", "请核对聚合模式的端口及模型目录接口，再点「检测并同步」。"],
   invalid_url: ["地址无效", "请在连接设置中填写本机 HTTP 地址或端口。"],
   not_checked: ["尚未检测", "检测后可查看 CC Switch 聚合模式发布的模型。"],
-  host_error: ["宿主机连接中断", "请检查宿主机配对连接后重新检测。"],
-  pair_pending: ["配对目录未就绪", "请等待宿主机工作台启动并完成配对，再重新检测。"],
   ready: ["已读取目录", ""],
 };
+
+export function proxySaveError(code) {
+  if (Object.hasOwn(bridgeMessages,code)) return bridgeMessages[code].join("。");
+  if (code==="invalid_cc_profile") return "请检查代理访问密钥所属渠道。";
+  return "未能保存，请检查本机 HTTP 地址、端口和密钥。";
+}
 
 // A listener alone cannot substantiate a model catalogue, including on older hosts.
 export function proxyReady(snap) {
@@ -34,7 +49,12 @@ export function proxyReady(snap) {
 }
 export function proxyView(data) {
   if (!data) return null;
-  if (data.hostPairNotice && !data.hostPairActive) return {localProxyStatus:"host_error"};
+  if (data.hostPairNotice && !data.hostPairActive) {
+    const code=data.hostPairProblem;
+    const localProxyStatus=Object.hasOwn(bridgeMessages,code) ? code : "host_error";
+    const localModels=data.gateway?.localProxySource==="none" ? data.gateway.models : [];
+    return {localProxyStatus,localProxyModels:[],localProxyModelCount:0,localModels};
+  }
   if (data.hostGateway) return data.hostGateway;
   if (data.hostPairActive && data.ccSwitch) return data.ccSwitch;
   return data.gateway || data.ccSwitch || null;
@@ -58,6 +78,10 @@ export function aggregationRequired(snap) {
 
 export function sessionModels(items,snap,previous) {
   if (!Array.isArray(items)) return [];
+  if (Object.hasOwn(bridgeMessages,snap?.localProxyStatus)) {
+    const local=new Set((snap.localModels || []).map(row=>row.id));
+    return items.filter(row=>!row.manual && local.has(row.id));
+  }
   if (!Array.isArray(snap?.localProxyModels) || snap.catalogOnly) return items;
   const published=new Set(snap.localProxyModels.filter(row=>!row.manual).map(row=>row.id));
   const prior=Array.isArray(previous?.localProxyModels) ? previous.localProxyModels : [];
@@ -405,7 +429,7 @@ function proxyOptions(data,items,writable,failed,choose) {
   const snap = proxyView(data) || {};
   const [status,label,hint] = statusOf(data,snap,failed);
   const live = status==="ready";
-  const canEdit = writable && data && !data.hostPairReadOnly && !snap.catalogOnly && !["host_error","pair_pending"].includes(status);
+  const canEdit = writable && data && !data.hostPairReadOnly && !snap.catalogOnly && !Object.hasOwn(bridgeMessages,status);
   const catalog = snap.catalogOnly ? snap.models : snap.localProxyModels?.filter(row=>!row.manual);
   const ids = new Set((catalog || []).map(m=>m.id));
   const models = live && writable && choose && Array.isArray(catalog)

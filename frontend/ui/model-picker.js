@@ -7,7 +7,7 @@ import {effortForModel} from "./chat-state.mjs";
 export {reconcileEffortForModel} from "./chat-state.mjs";
 import {
   LocalProxyCard, PROXY_NAME, PROXY_KEYWORDS, HOST_CATALOG_NAME, compactModelId, proxyProblem, proxyReady,
-  proxyView, usePickerGateway, aggregationRequired, sessionModels, emptyCatalogReason, missingAggregate,
+  proxyView, proxySaveError, usePickerGateway, aggregationRequired, sessionModels, emptyCatalogReason, missingAggregate,
   codexOfficial, OfficialStatus, OFFICIAL_LABEL, OFFICIAL_NOTE, isOfficialModel, officialName,
 } from "./local-proxy.js";
 
@@ -383,13 +383,6 @@ function manualModels(value, protocol) {
     models.set(model.slug,model);
   }
   return [...models.values()];
-}
-
-function proxySaveError(code) {
-  switch (code) {
-    case "invalid_cc_profile": return "请检查代理访问密钥所属渠道。";
-    default: return "未能保存，请检查本机 HTTP 地址、端口和密钥。";
-  }
 }
 
 // Reject malformed entries before saving. A blank field is an explicit reset.

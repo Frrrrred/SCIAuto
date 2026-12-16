@@ -137,23 +137,22 @@ def _read_paired_provider_status(pair, live):
     return _paired_provider_status(pair, result)
 
 
-def _provider_status(hub, pair, live, pair_pending=False):
-    if pair is None and not pair_pending:
+def _provider_status(hub, pair, live, problem=None):
+    from workbench import cc_pair
+
+    if pair is None and not problem:
         return hub.status(live_probe=live)
     status = hub.status(live_probe=live, include_proxy=False)
-    if pair_pending:
-        gateway = {"localProxyStatus":"pair_pending", "localProxyModels":[], "localProxyModelCount":0}
-        return {**status, "hostGateway":gateway, "ccSwitch":gateway, "hostPairPending":True,
-                "hostPairActive":False, "hostPairReadOnly":True}
+    if problem:
+        return {**status, **cc_pair.unavailable(problem)}
     try:
         status.update(_read_paired_provider_status(pair, live))
         if not status.get("hostPairReadOnly", True):
             managed = [p for p in status.get("hostCustomProviders", ()) if p.get("protocol") == "deepseek_harness"]
             if managed:
                 status["customProviders"] = [*status.get("customProviders", ()), *managed]
-    except Exception:
-        status["hostPairActive"] = False
-        status["hostPairNotice"] = "无法读取宿主机代理状态，请检查配对连接后重试。"
+    except Exception as exc:
+        status.update(cc_pair.unavailable(cc_pair.bridge_problem(exc, pair)))
     return status
 
 
@@ -625,7 +624,7 @@ class Library(DesktopApi):
     def model_providers_rpc(self, project="", op="status", args=None):
         from sciauto import route_policy
         from sciauto.contracts import DomainError
-        from workbench import provider_hub
+        from workbench import cc_pair, provider_hub
         from workbench.models import resolve_host_pair
 
         safe_proj = str(project or "").strip()
@@ -634,14 +633,14 @@ class Library(DesktopApi):
 
         reg_srv = route_policy.registered_server(self.endpoint) if self.endpoint is not None else None
         hub = getattr(self, "_provider_hub", None) or getattr(reg_srv, "provider_hub", None) or provider_hub.default_hub()
-        pair, pair_pending = resolve_host_pair(reg_srv, getattr(self, "_host_pair", None))
+        pair, problem = resolve_host_pair(reg_srv, getattr(self, "_host_pair", None))
 
         if safe_op in ("status", "status_live"):
             live = safe_op == "status_live"
             if not safe_proj or safe_proj == "default":
-                return _provider_status(hub, pair, live, pair_pending)
+                return _provider_status(hub, pair, live, problem)
             with self.lane_reader(safe_proj) as (proj, lease, _):
-                status = _provider_status(hub, pair, live, pair_pending)
+                status = _provider_status(hub, pair, live, problem)
                 proj.check(lease, "read")
                 return status
 
@@ -666,11 +665,20 @@ class Library(DesktopApi):
             else:
                 res = dsh_channel.manage(hub, safe_op, safe_args)
         elif safe_op == "configure_ccswitch":
-            if pair_pending:
-                raise DomainError("pair_pending", "宿主配对目录未就绪，请在宿主机启动后重新检测。", http_status=503)
+            if problem:
+                raise DomainError(problem, cc_pair.MESSAGES[problem], http_status=503)
             if pair is not None and "*" not in getattr(pair, "allowed", ()):
                 raise DomainError("host_read_only", "当前配对仅允许使用已授权模型，请在宿主机修改连接设置。", http_status=403)
-            res = pair.host_providers_action("configure_ccswitch", safe_args) if pair is not None else hub.configure_ccswitch(safe_args)
+            if pair is None:
+                res = hub.configure_ccswitch(safe_args)
+            else:
+                try:
+                    res = pair.host_providers_action("configure_ccswitch", safe_args)
+                except DomainError:
+                    raise
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    code = cc_pair.bridge_problem(exc, pair)
+                    raise DomainError(code, cc_pair.MESSAGES[code], http_status=503) from None
             if pair is not None and res.get("ok"):
                 status = _paired_provider_status(pair, res)
                 res = {"ok": True, "gateway": status["hostGateway"], **status}
