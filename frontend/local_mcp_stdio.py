@@ -39,7 +39,9 @@ def startup(stack, streams):
 
 def local_executable(command):
     if os.name != "nt":
-        return command.is_absolute() and command.is_file() and os.access(command, os.X_OK)
+        # POSIX preserves a double leading slash for implementation-defined
+        # network roots. Reject those before any filesystem access.
+        return command.anchor == "/" and command.is_file() and os.access(command, os.X_OK)
     if not command.is_absolute() or len(command.drive) != 2 or command.suffix.lower() != ".exe":
         return False
     return ctypes.windll.kernel32.GetDriveTypeW(str(command.anchor)) == 3 and command.is_file()
