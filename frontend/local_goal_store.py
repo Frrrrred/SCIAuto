@@ -51,8 +51,11 @@ BLOCKING_STATUSES = ("running", "ready", "resume", "unknown")
 
 
 def public(state):
+    from workbench.team_planner import suggestion
     item = {k:state[k] for k in ("id","objective","model","status","requests","events","outputs","tasks","done")}
     item["reviewRequests"] = state.get("reviewRequests", 0)
+    if topics := suggestion(state):
+        item["teamSuggestion"] = topics
     if state.get("adaptive"):
         item["adaptive"] = dict(state["adaptive"])
     if state.get("teamRoutes"):

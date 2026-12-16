@@ -807,6 +807,8 @@ function Opinion({opinion,goal,access}) {
 
 function TeamResults({goal,...access}) {
   const {team,adaptive}=goal;
+  if (!team && goal.teamSuggestion?.length) return h("p",{className:"text-xs text-muted-foreground"},
+    "协作建议 · "+goal.teamSuggestion.join("、")+" · 未派发。需要分工时，可在新目标中明确指定并行任务。");
   if (!team) return h(AssignmentNote,{adaptive});
   const opinions=team.opinions || [];
   const members=team.members || [];
@@ -899,7 +901,7 @@ export function ConversationWorkspace({
             h(GoalControls, { goal, session, project:activeProject?.id, writable, request, onRefreshSession }),
           ),
           h(GoalActivity,{goal}),
-          (goal.team || goal.adaptive) && h(TeamResults,{goal,project:activeProject?.id,session,writable,request,onRefreshSession}),
+          (goal.team || goal.adaptive || goal.teamSuggestion?.length) && h(TeamResults,{goal,project:activeProject?.id,session,writable,request,onRefreshSession}),
           h(DagTopologyGraph, {
             goal,
             topology: goal.topology,

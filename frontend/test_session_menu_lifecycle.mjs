@@ -287,6 +287,11 @@ test("adaptive proposals show complexity, every role's rationale, synthesis and 
   const single=await draw();
   assert.match(single,/按任务自动组队.*单项任务.*主模型.*一个问题即可回答/);
   assert.doesNotMatch(single,/4 个角色|综合意见/);
+  delete goal.adaptive;
+  goal.teamSuggestion=["定量分析","文献证据"];
+  const proposed=await draw();
+  assert.match(proposed,/协作建议.*定量分析.*文献证据.*未派发/);
+  assert.doesNotMatch(proposed,/计划分工|自动分派|综合意见/);
 });
 
 test("restored goal cards show both budgets even when only a child has run",async t=>{

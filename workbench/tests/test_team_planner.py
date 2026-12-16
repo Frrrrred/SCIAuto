@@ -144,6 +144,17 @@ class Planning(unittest.TestCase):
         result = plan(FOUR, ids[0], catalogue(*ids), ids[1:], 4)
         self.assertCountEqual([m["model"] for m in result["members"]], ids)
 
+    def test_quantitative_role_follows_live_level_support_over_family_name(self):
+        from workbench.team_planner import plan
+        catalog = catalogue("hub-first--gpt-5", "hub-second--new")
+        first, second=catalog.items
+        catalog=replace(catalog, items=(replace(first,protocol="openai_compatible",effort_levels=()),
+                                        replace(second,protocol="openai_compatible",effort_levels=("high",))))
+        with patch("workbench.team_planner._matches_stage",return_value=False):
+            roles = plan("请核对统计和文献",first.id,catalog,[second.id],2)["members"]
+        self.assertEqual(roles[0]["model"],second.id)
+        self.assertIn("推理强度",roles[0]["reason"])
+
 
 class HostBoundTeam(unittest.TestCase):
     def setUp(self):

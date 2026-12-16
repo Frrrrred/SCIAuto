@@ -1,6 +1,7 @@
 """One read-only first wave, bound to this goal's model selection and grant."""
 
 from workbench import goal_plan, model_catalog, models
+from workbench import team_planner
 from workbench.parallel_subagents import reviewer_policy
 import local_team_performance as performance
 
@@ -54,6 +55,9 @@ def routes_match(state, catalogue, requested):
 
 
 def dispatch_error(state, step, catalogue, model):
+    if step.get("tool") in team_planner.DELEGATION_TOOLS and team_planner.delegation_locked(state):
+        if step.get("id") != "team" or not state.get("teamRoutes") or team_planner.lead_only(state):
+            return "本轮未授权额外协作，请由主模型处理。"
     if not routes_match(state, catalogue, model):
         return CHANGED
     if "teamRoutes" in state and step["id"] == "team":
@@ -92,12 +96,7 @@ def _first_wave(state, members, reason, catalogue):
     state["pending"] = [{"id":"team", "tool":"sciauto_delegate_parallel", "args":{"tasks":tasks}}]
 
 
-def _general_agent(state):
-    return goal_plan.agent_mode(state) and not (state["spec"].get("contract") or state["spec"].get("researchAction"))
-
-
 def _planned(state, catalogue, pool, limit, *, explicit_only, **options):
-    from workbench import team_planner
     primary = state["model"]
     plan = team_planner.plan(state["objective"], primary, catalogue, list(pool), limit,
                              explicit_only=explicit_only, **options)
@@ -119,7 +118,7 @@ def _adaptive(state, policy, catalogue, reviewer_explicit, history):
     primary = {"mode":"model", "model":state["model"]}
     for model in pool:
         reviewer_policy({"mode":"model", "model":model}, catalogue)
-    general = _general_agent(state)
+    general = team_planner.general_agent(state)
     prices = performance.price_map(policy.get("prices",[]))
     learn = policy.get("learn",False)
     tokens = policy.get("maxOutputTokens",4096)
@@ -139,10 +138,16 @@ def _adaptive(state, policy, catalogue, reviewer_explicit, history):
 
 def configure(state, policy, catalogue, *, reviewer_explicit, history=()):
     """A goal can only spend another channel's quota with a choice made this turn."""
+    if team_planner.general_agent(state) and team_planner.refused(state["objective"]):
+        if policy["mode"] == "team":
+            raise ValueError("任务中已拒绝并行，请先取消指定的并行分工，或修改目标。")
+        return {"mode":"off"}
     if policy["mode"] == "adaptive":
         return _adaptive(state, policy, catalogue, reviewer_explicit, history)
     if policy["mode"] == "team":
-        if not _general_agent(state):
+        if not reviewer_explicit:
+            raise ValueError("请为本次目标重新确认并行分工。")
+        if not team_planner.general_agent(state):
             raise ValueError("专项工作流自带核验流程，请关闭指定并行分析后再发送")
         _first_wave(state, [
             dict(role="独立分析", model=policy["analyst"], instruction="提出可实施的解决方案，区分已知事实与假设。"),
@@ -153,7 +158,7 @@ def configure(state, policy, catalogue, *, reviewer_explicit, history=()):
 
 
 def _optional_pair(state, policy, catalogue, reviewer_explicit):
-    if _general_agent(state) and policy["mode"] != "off":
+    if team_planner.general_agent(state) and policy["mode"] != "off":
         pool = [policy["model"]] if reviewer_explicit and policy["mode"] == "model" else []
         plan = _planned(state, catalogue, pool, 2, explicit_only=True)
         if plan:
@@ -162,18 +167,20 @@ def _optional_pair(state, policy, catalogue, reviewer_explicit):
 
 
 def reserve_child(state, step, model, call_id):
+    if team_planner.lead_only(state):
+        raise PermissionError("本轮没有授权协作，不会发起子模型请求。")
     role = None
     used = state.get("reviewRequests",0)
     if used >= REQUEST_LIMIT:
         raise ValueError("独立评审请求额度已用尽")
-    if state.get("adaptive") and _general_agent(state):
+    if state.get("adaptive") and team_planner.general_agent(state):
         from workbench.parallel_subagents import current_lane
         lane = current_lane.get()
         members = {m["role"]:m["model"] for m in state.get("teamMembers",[])}
         if step["id"] != "team" or not lane or members.get(lane[2]) != model:
             raise PermissionError("本轮只允许已确认的首批协作任务")
         submitted = state.setdefault("teamSubmitted", {})
-        if submitted.get(lane[2]) == call_id:
+        if lane[2] in submitted:
             raise PermissionError("该角色已发起过本次请求")
         submitted[lane[2]] = call_id
         role = lane[2]

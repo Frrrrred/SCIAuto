@@ -67,6 +67,8 @@ class Admission(unittest.TestCase):
         try:
             step = {"id":"team"}
             local_goal_team.reserve_child(state,step,"lead","team")
+            with self.assertRaises(PermissionError):
+                local_goal_team.reserve_child(state,step,"lead","different-call-for-same-attempt")
             for req,model in ((step,"lead"),(step,"peer"),({"id":"later"},"lead")):
                 with self.assertRaises(PermissionError):
                     local_goal_team.reserve_child(state,req,model,"team")

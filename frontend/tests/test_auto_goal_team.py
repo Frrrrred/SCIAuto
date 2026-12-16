@@ -11,6 +11,42 @@ TARGET = "请并行核查实验方法和绘图结果，再给出综合建议。"
 
 
 class Admission(unittest.TestCase):
+    def test_full_prompt_suggestions_never_grant_execution_or_copy_user_text(self):
+        for target in ("请核查统计和文献。", "请核查统计。另请核查文献。", "请核查统计。\n请核查文献。",
+                       "Review statistics. Also check citations.", "请核查统计。另请核查文献。核对统计。"):
+            with self.subTest(target=target):
+                state = self.configure(target)
+                self.assertFalse(state["pending"])
+                self.assertNotIn("teamRoutes",state)
+                self.assertEqual(local_goal_store.public(state).get("teamSuggestion"), ["定量分析","文献证据"])
+        for text in ("请核查统计。文献仅作背景", "请核查统计。原文为“请核查文献。”",
+                     "请核查统计和文献。不要并行。", "请核查统计。先核对文献然后交付",
+                     "Review statistics. Review citations. Do not use other agents."):
+            self.assertNotIn("teamSuggestion",local_goal_store.public(self.configure(text)))
+        self.assertNotIn("teamSuggestion",local_goal_store.public(self.configure("请核查统计和文献",{"mode":"off"})))
+
+    def test_rejection_beats_manual_team_and_cannot_be_bypassed_by_planner(self):
+        from workbench import goal_plan, team_planner
+        self.assertFalse(team_planner.delegation_locked(self.configure("请核查统计假设")))
+        self.assertFalse(team_planner.delegation_locked(self.configure("请核查统计和图件",contract="release")))
+        manual = {"mode":"team","analyst":"lead","model":"peer"}
+        allowed = self.configure("请比较不确定性和其他模型的误差", manual)
+        self.assertIn("teamRoutes",allowed)
+        self.assertFalse(team_planner.delegation_locked(allowed))
+        self.assertFalse(self.configure("Review methods. Review figures in parallel.")["pending"])
+        for ending in ("不要并行。", "请勿委派。", "必须单独完成", "Do not delegate."):
+            with self.subTest(ending=ending), self.assertRaisesRegex(ValueError,"并行"):
+                self.configure("请核查统计和文献。"+ending, manual)
+        for text in ("请核查统计。另请核查文献。", "请并行核查统计和文献。不要并行。"):
+            state = self.configure(text)
+            step = dict(id="child",tool="sciauto_delegate_parallel",args={})
+            self.assertTrue(local_goal_team.dispatch_error(state,step,None,"lead"))
+            with self.assertRaises(PermissionError):
+                local_goal_team.reserve_child(state,step,"lead","call")
+            self.assertNotIn("reviewRequests",state)
+            with self.assertRaisesRegex(ValueError,"协作"):
+                goal_plan.decode(dict(tasks=[],run=[step]),state)
+
     def configure(self, prompt, policy=None, *, reviewer_explicit=True, **spec):
         state = local_goal_store.make("f"*32, prompt, {"workflow":"agent","maxRequests":16,**spec}, [], "lead", "Demo")
         catalog = SimpleNamespace(items=[SimpleNamespace(id="lead", display_name="Demo"),
@@ -80,6 +116,8 @@ class Admission(unittest.TestCase):
 
     def test_manual_team_keeps_precedence_and_rejects_contracts(self):
         selected = {"mode":"team", "analyst":"lead", "model":"peer"}
+        with self.assertRaisesRegex(ValueError,"确认"):
+            self.configure(TARGET, selected, reviewer_explicit=False)
         self.assertFalse(local_goal_store.public(self.configure(TARGET,selected))["team"]["automatic"])
         with self.assertRaises(ValueError):
             self.configure(TARGET, selected, contract="release")
@@ -99,6 +137,25 @@ class Admission(unittest.TestCase):
 
 
 class Delivery(unittest.TestCase):
+    def test_suggestion_only_never_starts_a_child_or_sends_a_second_plan(self):
+        f = self.f
+        target = "请核查统计。另请核查文献。"
+        f.lib.tool_policy(f.pid,f.chat,"sciauto_delegate_parallel","allow",0)
+        local_goals.create(f.lib,f.scope,f.chat,f.run.identity,target,[],f.model,f.version)
+        self.assertTrue(f.run.claim())
+        self.assertFalse(f.received)
+        f.decisions=iter([{"blocked":"缺少可核对的附件"}])
+        local_goals.execute(f.lib,f.run)
+        self.assertEqual(len(f.received),1)
+        self.assertEqual(f.received[0][0],"lead")
+        self.assertNotIn("sciauto_delegate_parallel",f.received[0][-1])
+        self.assertNotIn("sciauto_delegate_subagent",f.received[0][-1])
+        self.assertIn(target,f.received[0][-1])
+        item=f.lib.conversation(f.pid,f.chat)["goals"][0]
+        self.assertEqual(item["teamSuggestion"], ["定量分析","文献证据"])
+        self.assertNotIn("team",item)
+        self.assertEqual(item["reviewRequests"],0)
+
     def setUp(self):
         self.f = fixture.GoalTeam()
         self.addCleanup(self.f.doCleanups)

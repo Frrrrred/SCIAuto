@@ -40,6 +40,17 @@ def context_for(state):
 
 
 class CompactGoal(unittest.TestCase):
+    def test_adaptive_synthesis_has_no_further_delegation_budget(self):
+        state = completed_team()
+        body, _, context = context_for(state)
+        for tool in ("sciauto_delegate_parallel", "sciauto_delegate_subagent",
+                     "sciauto_specialist_review", "sciauto_idea_challenger"):
+            self.assertNotIn(tool + "(", body["system"])
+            with self.assertRaisesRegex(ValueError,"协作"):
+                goal_plan.decode(dict(tasks=[],run=[dict(id="more",tool=tool,args={})]),state)
+        self.assertEqual(context["teamOpinions"], state["teamOpinions"])
+        self.assertIn("sciauto_read_file(", body["system"])
+
     def test_four_real_planner_roles_are_preserved_once_without_changing_the_checkpoint(self):
         state = completed_team()
         original=deepcopy(state)
