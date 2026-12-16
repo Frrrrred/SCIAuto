@@ -71,9 +71,8 @@ function Test-RealCC {
  if(!(Test-Path C:\CCLab)){Expand-Archive -LiteralPath 'C:\cc.zip' -DestinationPath 'C:\CCLab'}
  $exe=@(Get-ChildItem C:\CCLab -Recurse -Filter cc-switch.exe)
  if($exe.Count -ne 1){throw 'exe'}
- $p=Start-Process -FilePath $py -WindowStyle Hidden -ArgumentList @('-IB','-X','utf8',"$PSScriptRoot\cc_real.py",$homeDir,$exe[0].FullName) -PassThru -RedirectStandardOutput "$outDir\real.txt" -RedirectStandardError "$outDir\real-error.txt"
- if(!$p.WaitForExit(210000)){throw 'CC timeout'}
- if($p.ExitCode -ne 0){throw 'CC real test'}
+ & $py -IB -X utf8 "$PSScriptRoot\cc_real.py" $homeDir $exe[0].FullName > "$outDir\real.txt" 2> "$outDir\real-error.txt"
+ if($LASTEXITCODE -ne 0 -or !(Select-String -LiteralPath "$outDir\real.txt" -SimpleMatch '"event": "PASS"')){throw "CC real test $LASTEXITCODE"}
  Write-Proof 'real CC and synthetic provider passed'
 }
 function Invoke-Stage([string]$label,[scriptblock]$fn){

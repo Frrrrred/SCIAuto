@@ -120,3 +120,41 @@ try {
     if ($owns.Invoke($null,@($endpoint))) { throw 'Diagnostic listener did not stop' }
     Write-Output 'PASS listener stopped, persistent and active test rule counts both zero'
 }
+
+# A healthy Windows loopback may ignore explicit blocks. Exercise the unchanged
+# installed repair code with a controlled application-level interruption as well.
+function Test-ControlledListener([bool]$resume) {
+    $info = [Diagnostics.ProcessStartInfo]::new($python, "-IB `"$PSScriptRoot\listener.py`"")
+    $info.UseShellExecute=$false
+    $info.RedirectStandardOutput=$info.RedirectStandardInput=$true
+    $info.CreateNoWindow=$true
+    $p=[Diagnostics.Process]::Start($info)
+    try {
+        $line=$p.StandardOutput.ReadLineAsync()
+        if(!$line.Wait(9000)){throw 'test listener startup timeout'}
+        $port=[int]$line.Result
+        $endpoint=$probe.GetMethod('Identity',$static).Invoke($null,@($p.Id))
+        $endpoint.GetType().GetField('Kind',$instance).SetValue($endpoint,'bridge')
+        $endpoint.GetType().GetField('Port',$instance).SetValue($endpoint,$port)
+        $plan=$planner.Invoke($null,@($endpoint,$null))
+        if(!$plan -or $plan.program -ne $python -or $port -lt 1024 -or (Test-TestListener)){throw 'controlled listener precondition failed'}
+        if($resume){$p.StandardInput.WriteLine('after-rule')}
+        $plan.action='apply'
+        $result=$execute.Invoke($null,@($plan))
+        Write-Output "Controlled listener resume=$resume native repair code=$result"
+        if($result -eq 0){
+            try {
+                if(!$resume -or !(Test-TestListener)){throw 'unexpected repair'}
+            } finally { Remove-VerifiedAllow }
+        } elseif($resume -or $result -ne 13){throw 'unexpected rollback code'}
+    } finally {
+        $p.StandardInput.Close()
+        if(!$p.HasExited){$p.Kill()}
+        $null=$p.WaitForExit(5000)
+        $p.Dispose()
+        Assert-CleanPolicy
+    }
+}
+Test-ControlledListener $false
+Test-ControlledListener $true
+Write-Output 'PASS controlled connection failure, automatic rollback, receipt verification and explicit undo'
