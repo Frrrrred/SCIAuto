@@ -14,18 +14,18 @@ from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Proxy
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
-from workbench import program_checkpoint, runtime_paths
+from workbench import program_checkpoint, program_environment, runtime_paths
 from . import execution_receipt
 
 
-def _run_science_container(ctx, root, cname, timeout_sec, *, code=None, argv=None, notebook=None, progress=None):
+def _run_science_container(ctx, root, cname, timeout_sec, *, code=None, argv=None, notebook=None, progress=None, image=None):
     from workbench import research_engine
 
-    image = research_engine.role_image("science_notebook")
+    image = image or research_engine.role_image("science_notebook")
     process = _run_staged_docker_exec(
         root, cname, image,
         argv if argv is not None else ["python3", "-I", "-B", "-"],
-        ctx.guard, max(timeout_sec, 45), ctx=ctx, stdin_bytes=code,
+        ctx.guard, timeout_sec if argv is None and not notebook else max(timeout_sec, 45), ctx=ctx, stdin_bytes=code,
         scoped_target_rel=notebook,
         **({"progress": progress} if progress else {}),
     )
@@ -67,7 +67,6 @@ def _run_python_program(ctx, root, args, progress, *, packages=()):
     from workbench import container_rpc
 
     code = args["code"]
-    timeout_sec = int(args.get("timeout_sec") or 30)
     before_svgs = _snapshot_svgs(root)
     rpc_avail = container_rpc.can_use_project_sandbox(root, is_typeset=False)
     use_docker = True if ctx.sandbox_only else args.get("use_docker")
@@ -98,22 +97,30 @@ def _run_python_program(ctx, root, args, progress, *, packages=()):
     code_bytes = code.encode("utf-8")
     started = time.monotonic()
     if use_docker is True and rpc_avail:
-        rpc = _project_execution(root, kind="python", code=code, timeout_sec=max(timeout_sec, 45),
+        timeout_sec = program_environment.checked(ctx, "python", args, "project_rpc")
+        rpc = _project_execution(root, kind="python", code=code, timeout_sec=timeout_sec,
                                  **(ctx.program_watch.rpc_options() if getattr(ctx, "program_watch", None) else {}))
         execution = dict(rpc=rpc)
     elif use_docker is True:
+        image = program_environment.selected_image("python")
+        timeout_sec = program_environment.checked(ctx, "python", args, "staged_docker", image=image)
         execution = _run_science_container(ctx, root, f"sciauto-py-{uuid4().hex[:16]}",
-                                           timeout_sec, code=code_bytes, progress=progress)
+                                           timeout_sec, code=code_bytes, progress=progress, image=image)
     else:
         # Keep the existing audit shim active while disabling CWD and user-site imports.
         exe = runtime_paths.execution_python()
-        if expected and expected != runtime_paths.python_launcher_stamp(exe):
+        stamp = runtime_paths.python_launcher_stamp(exe)
+        if expected and expected != stamp:
             raise PermissionError("科研 Python 已变化，请重新核对脚本及执行环境。")
+        timeout_sec = program_environment.checked(ctx, "python", args, "host", launcher=stamp)
         execution = _host_python(
             exe, ["-B", "-s", "-P", "-"], root, ctx.guard, timeout_sec, stdin_bytes=code_bytes, packages=packages,
             **({"on_started": ctx.program_watch.started} if getattr(ctx, "program_watch", None) else {}),
         )
     result = execution_receipt.record(ctx, "python", started, code_bytes, **execution)
+    result["runtime"]["timeoutSec"] = timeout_sec
+    if result["transport"] == "host":
+        result["runtime"]["launcherStamp"] = stamp
     return _with_figures(result, ctx, root, before_svgs)
 
 
@@ -138,18 +145,19 @@ def _r_image():
 
 def _run_r_program(ctx, root, args, progress):
     code = args["code"]
-    timeout_sec = max(1, min(int(args.get("timeout_sec") or 60), 1800))
     before_svgs = _snapshot_svgs(root)
     cname = f"sciauto-r-{uuid4().hex[:16]}"
     from workbench import container_rpc
 
     started = time.monotonic()
     if container_rpc.can_use_project_sandbox(root, is_typeset=False):
+        timeout_sec = program_environment.checked(ctx, "r", args, "project_rpc")
         rpc = _project_execution(root, kind="r", code=code, timeout_sec=timeout_sec,
                                  **(ctx.program_watch.rpc_options() if getattr(ctx, "program_watch", None) else {}))
         execution = dict(rpc=rpc)
     else:
-        r_image = _r_image()
+        r_image = program_environment.selected_image("r") if getattr(ctx, "program_execution", None) else _r_image()
+        timeout_sec = program_environment.checked(ctx, "r", args, "staged_docker", image=r_image)
         argv = ["Rscript", "--no-restore-data", "--no-save"]
         options = dict(progress=progress, stdin_bytes=code.encode("utf-8")) if progress else {}
         process = _run_staged_docker_exec(
@@ -157,6 +165,7 @@ def _run_r_program(ctx, root, args, progress):
             ctx=ctx, **options)
         execution = dict(process=process, image=r_image)
     result = execution_receipt.record(ctx, "r", started, code.encode("utf-8"), **execution)
+    result["runtime"]["timeoutSec"] = timeout_sec
     return _with_figures(result, ctx, root, before_svgs)
 
 

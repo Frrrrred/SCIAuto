@@ -4,11 +4,44 @@ import { t as Button } from "./sciauto-button-primitive.js";
 const React=react(), h=React.createElement;
 const nonempty=value=>typeof value==="string" && value.trim().length>0;
 const paths=value=>Array.isArray(value) && value.every(nonempty);
+const routeNames={host:"本机 Python",project_rpc:"项目沙箱",staged_docker:"临时 Docker"};
+const digest=value=>typeof value==="string" && /^[a-f0-9]{64}$/.test(value);
+
+export function validExecution(node) {
+  const spec=node.execution;
+  if (spec===undefined) return true; // Older desktop bridges carry only the environment.
+  if (!spec || !Object.hasOwn(routeNames,spec.transport) || !digest(spec.identity)) return false;
+  const {transport,timeoutSec,requestedSec,imageDigest}=spec;
+  if (!Number.isSafeInteger(timeoutSec) || !Number.isSafeInteger(requestedSec) ||
+      timeoutSec<=0 || timeoutSec>requestedSec || (transport==="project_rpc" && timeoutSec>600)) return false;
+  if (imageDigest!==undefined && (transport!=="staged_docker" || !digest(imageDigest))) return false;
+  return transport==="host" ? node.environment==="local" && node.language!=="r" &&
+    node.launcherStamp===spec.identity : node.environment==="sandbox";
+}
+
+export function ExecutionDetails({node,recompute=false}) {
+  if (!node.execution) return null;
+  const {transport,identity,timeoutSec,requestedSec,imageDigest}=node.execution;
+  const local=transport==="host";
+  const evidence=local?"解释器标识 "+identity.slice(0,12):transport==="project_rpc"?
+    "按当前项目配置连接，运行前未探测服务或镜像版本":
+    imageDigest?"镜像摘要 "+imageDigest.slice(0,12):"镜像引用 "+identity.slice(0,12)+"，未验证镜像内容";
+  const replay=local && node.outputs.length>0?"支持在副本中选择性重算，届时需核对输入与环境。":
+    local?"未声明输出文件，无法单独生成重算结果。":"当前不支持在此环境选择性重算，不会改用本机执行。";
+  return h("div",{className:"space-y-1 text-muted-foreground"},
+    h("p",null,routeNames[transport]+" · 每次超时 "+timeoutSec+" 秒"+
+      (timeoutSec!==requestedSec?"（请求 "+requestedSec+" 秒，受环境上限限制）":"")),
+    h("p",null,evidence+(transport==="staged_docker"?" · 2 GiB 内存 · 禁用网络":"")),
+    recompute ? h("p",null,(node.originalVersion?"原运行 Python "+node.originalVersion+"，确认后先核对版本。":
+      "原回执未记录 Python 版本，请人工核对。")+(node.originalLauncherVerified?"":"原回执缺少解释器文件标识。")):
+      h("p",null,replay));
+}
 
 function validScript(node) {
   return nonempty(node?.id) && nonempty(node.code)
     && ["local","sandbox"].includes(node.environment)
     && ["python","r"].includes(node.language)
+    && validExecution(node)
     && [0,1,2].includes(node.retries)
     && typeof node.checkpointId==="string" && paths(node.inputs) && paths(node.outputs);
 }
@@ -29,8 +62,9 @@ function Script({node,selected,toggle}) {
     h("div",{className:"flex flex-wrap items-center gap-2"},
       h("strong",null,nonempty(title)&&title!==id?title+" · "+id:id),
       h("span",{className:"sciauto-chip"},language==="r"?"R":"Python"),
-      h("span",null,environment==="local"?"本机":"沙箱"),
+      !node.execution && h("span",null,environment==="local"?"本机":"沙箱"),
       checkpointId && h("span",{className:"text-muted-foreground"},"断点 "+checkpointId)),
+    h(ExecutionDetails,{node}),
     h("p",{className:"break-all"},"输入文件　",node.inputs.join("、") || "未声明"),
     h("p",{className:"break-all"},"输出文件　",node.outputs.join("、") || "未声明"),
     h("pre",{tabIndex:0,"aria-label":id+" 脚本原文",

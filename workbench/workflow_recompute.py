@@ -43,12 +43,23 @@ def _node(project, state, row):
     if not program_review.reviewable(step) or step["tool"] != "sciauto_run_python" or not node["outputs"]:
         raise conflict("仅支持有检查点和明确输出的本机 Python 脚本及文件读取步骤。")
     review = program_review._describe(project.path, task, step, node["inputs"])
-    if review["environment"] != "local" or row.get("runtime", {}).get("transport") != "host":
-        raise conflict("原有执行环境不可用于本机重算，不会自动切换运行环境。")
-    original = row["runtime"].get("launcherPathSha256")
+    runtime = row.get("runtime", {})
+    if review["environment"] != "local" or runtime.get("transport") != "host":
+        names = {"project_rpc":"项目沙箱", "staged_docker":"临时 Docker", "host":"本机 Python"}
+        origin = names.get(runtime.get("transport"), "未记录")
+        target = names[review["execution"]["transport"]]
+        raise conflict(f"步骤 {key} 原环境为{origin}，当前为{target}。仅本机 Python 支持在独立副本重算，"
+                       "请在原环境核对，不会自动切换运行环境。")
+    original = runtime.get("launcherPathSha256")
     if original and original != launcher_path_digest(runtime_paths.execution_python()):
         raise conflict("Python 解释器路径与原执行回执不同，请核对环境后再重算。")
-    node.update(code=review["code"], launcherStamp=review["launcherStamp"], checkpointId=review["checkpointId"])
+    if runtime.get("launcherStamp") and runtime["launcherStamp"] != review["launcherStamp"]:
+        raise conflict(f"步骤 {key} 的 Python 解释器文件已变化，请恢复原环境后重算。")
+    if runtime.get("timeoutSec") and runtime["timeoutSec"] != review["execution"]["timeoutSec"]:
+        raise conflict(f"步骤 {key} 的超时上限与原运行不符，请核对执行环境。")
+    node.update(code=review["code"], launcherStamp=review["launcherStamp"], checkpointId=review["checkpointId"],
+                execution=review["execution"], originalVersion=runtime.get("version"),
+                originalLauncherVerified=bool(runtime.get("launcherStamp")))
     packages = python_packages(review["code"])
     if packages:
         node["packages"] = list(packages)
@@ -257,15 +268,21 @@ def _package_difference(node, signal):
 
 def _check_environment(project, guard, nodes, original):
     checks = [n for n in nodes if n.get("packageRevision")]
-    if not checks:
+    scripts = [n for n in nodes if n.get("launcherStamp")]
+    if checks:
+        version, revisions = _probe_packages(project, guard, checks)
+    elif any(original[n["id"]].get("version") for n in scripts):
+        version, revisions = _probe_batch(project, guard, scripts, [])
+    else:
         return
-    version, revisions = _probe_packages(project, guard, checks)
-    for node in checks:
+    for node in scripts:
         key = node["id"]
         prior = original[key].get("version")
-        group = ",".join(node["packages"])
         if prior and prior != version:
             raise conflict(f"步骤 {key} 的 Python 版本由 {prior} 变为 {version}，未运行科研脚本。")
+    for node in checks:
+        key = node["id"]
+        group = ",".join(node["packages"])
         difference = _package_difference(node, revisions[group])
         if difference:
             affected = "、".join(node["downstream"]) or "无"
@@ -349,10 +366,11 @@ def execute(project, lease, state, prepared):
                 if prior.get("packageProofs") and prior["packageProofs"] != facts.get("packageProofs"):
                     raise conflict(f"步骤 {node['id']} 的依赖包明细与原回执不符，未发布对比结果。")
                 if any(prior.get(k) and prior[k] != facts.get(k)
-                       for k in ("language", "version", "launcherPathSha256")):
-                    raise conflict("Python 解释器或版本与原执行回执不同，未发布对比结果。")
+                       for k in ("language", "version", "launcherPathSha256", "launcherStamp", "timeoutSec")):
+                    raise conflict("Python 解释器、版本或超时与原执行回执不同，未发布对比结果。")
                 prepared["executions"].append(dict(node=node["id"], transport="host", **{
-                    k:facts[k] for k in ("language", "version", "launcherPathSha256", "packageRevision", "packageProofs", "inputSha256", "elapsedMs")
+                    k:facts[k] for k in ("language", "version", "launcherPathSha256", "launcherStamp", "timeoutSec",
+                                         "packageRevision", "packageProofs", "inputSha256", "elapsedMs")
                     if k in facts}))
             for path in node["outputs"]:
                 data = _read(root, None, path, result["outputDigests"][path], remaining)

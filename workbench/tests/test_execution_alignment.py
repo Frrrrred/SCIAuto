@@ -199,6 +199,107 @@ class HostInterpreter(TestCase):
 
 
 class ExecutionAlignment(TestCase):
+    def review(self, language="python", **args):
+        from workbench import program_review
+        step = dict(id="fit", tool="sciauto_run_"+language, outputs=["result.csv"],
+                    args=dict(code="print(3)", checkpoint_id="fit", **args))
+        node = program_review._describe(self.project, {}, step, [])
+        program_review.DesktopReview.authorize(self.ctx, step, ({}, node))
+        return node
+
+    def test_reviewed_rpc_deadline_matches_receipt_including_short_timeouts(self):
+        self.can_rpc.return_value = True
+        for lang, seconds, actual in [("python", 7, 7), ("r", 1200, 600)]:
+            node = self.review(lang, timeout_sec=seconds)
+            with patch.object(container_rpc, "try_project_sandbox_exec",
+                              return_value={"ok":True,"exitCode":0}) as send:
+                result = self.call("run_"+lang, code="print(3)", timeout_sec=seconds)
+            self.assertEqual(send.call_args.kwargs["timeout_sec"], actual)
+            self.assertEqual(result["runtime"]["timeoutSec"], actual)
+            self.assertEqual(node["execution"]["timeoutSec"], actual)
+            self.assertEqual(node["execution"]["transport"], "project_rpc")
+            self.assertEqual(node["execution"]["requestedSec"], seconds)
+
+    def test_rpc_change_after_approval_cannot_switch_to_docker_or_host(self):
+        self.can_rpc.return_value = True
+        self.review()
+        self.can_rpc.return_value = False
+        with patch.object(tools, "_run_staged_docker_exec") as stage:
+            with self.assertRaisesRegex(PermissionError, "环境"):
+                self.call("run_python", code="print(3)")
+            stage.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_reviewed_docker_image_and_timeout_are_bound_before_staging(self):
+        with patch("workbench.research_engine.role_image", return_value="lab:first") as image, \
+                patch.object(tools, "_run_staged_docker_exec", return_value=(0,"","")) as stage:
+            node = self.review(use_docker=True, timeout_sec=8)
+            result = self.call("run_python", use_docker=True, code="print(3)", timeout_sec=8)
+            self.assertEqual(stage.call_args.args[5], 8)
+            self.assertEqual(result["runtime"]["timeoutSec"], 8)
+            self.assertEqual(node["execution"]["transport"], "staged_docker")
+            image.return_value="lab:other"
+            with self.assertRaisesRegex(PermissionError, "环境"):
+                self.call("run_python", use_docker=True, code="print(3)", timeout_sec=8)
+            stage.assert_called_once()
+
+    def test_invalid_or_changed_timeout_does_not_dispatch(self):
+        with self.assertRaisesRegex(ValueError, "超时"):
+            self.call("run_python",code="pass",timeout_sec=0)
+        self.assertEqual(self.review()["execution"]["timeoutSec"],30)
+        self.review(timeout_sec=11)
+        for value in (0, -1, "11", 2.3, True, 12):
+            with self.subTest(value=value), self.assertRaises((PermissionError, ValueError)):
+                self.call("run_python", code="print(3)", timeout_sec=value)
+        self.run.assert_not_called()
+
+    def test_resumed_host_program_does_not_pick_up_higher_limit(self):
+        with patch.dict(os.environ, SCIAUTO_MAX_SUBPROC_TIMEOUT_SEC="100"):
+            node = self.review(timeout_sec=150)
+        self.ctx.program_execution = None
+        self.ctx.program_expected = dict(environment="local", execution=node["execution"])
+        with patch.dict(os.environ, SCIAUTO_MAX_SUBPROC_TIMEOUT_SEC="200"):
+            with self.assertRaisesRegex(PermissionError, "超时"):
+                self.call("run_python",code="pass",timeout_sec=150)
+        self.run.assert_not_called()
+
+    def test_same_transport_reconfigured_endpoint_does_not_receive_script(self):
+        self.can_rpc.return_value = True
+        with patch.dict(os.environ, SCIAUTO_SCIENCE_RPC_URL="http://first.invalid"):
+            node = self.review()
+            self.assertNotIn("first.invalid", json.dumps(node))
+        with patch.dict(os.environ, SCIAUTO_SCIENCE_RPC_URL="http://second.invalid"), \
+                patch.object(container_rpc,"try_project_sandbox_exec") as send:
+            with self.assertRaisesRegex(PermissionError, "环境"):
+                self.call("run_python",code="pass")
+            send.assert_not_called()
+
+    def test_one_second_and_resume_are_bound_to_the_transport_not_only_the_script(self):
+        with patch.dict(os.environ, SCIAUTO_MAX_SUBPROC_TIMEOUT_SEC="2400"):
+            self.ctx.program_expected = {"environment":"local"}
+            result = self.call("run_python", code="pass", timeout_sec=1)
+            self.assertEqual(result["runtime"]["timeoutSec"], 1)
+            self.assertEqual(self.run.call_args.args[3], 1)
+            self.ctx.program_expected = {"environment":"sandbox"}
+            with self.assertRaisesRegex(PermissionError, "环境"):
+                self.call("run_python", code="pass", timeout_sec=1)
+            self.run.assert_called_once()
+            with self.assertRaises(ValueError):
+                self.call("run_python", code="pass", timeout_sec=2**53)
+
+    def test_reviewed_r_binds_configured_image_without_a_docker_probe(self):
+        image = "sha256:" + "a"*64
+        with patch.object(tools, "DOCKER_R_IMAGE", image), patch.object(tools, "_r_image",
+                side_effect=AssertionError("implicit Docker probe")), patch.dict(os.environ,
+                SCIAUTO_MAX_SUBPROC_TIMEOUT_SEC="2100"), patch.object(tools,
+                "_run_staged_docker_exec", return_value=(0,"","")) as stage:
+            node = self.review("r", timeout_sec=2000)
+            self.assertEqual(node["execution"]["imageDigest"], image[7:])
+            result = self.call("run_r",code="print(3)", timeout_sec=2000)
+            self.assertEqual(result["runtime"]["timeoutSec"], 1800)
+            self.assertEqual(stage.call_args.args[2],image)
+            self.assertEqual(stage.call_args.args[5],1800)
+
     def setUp(self):
         parent = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.project = parent / "paper"

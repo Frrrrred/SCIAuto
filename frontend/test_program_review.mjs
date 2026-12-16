@@ -12,6 +12,17 @@ const second={workflowRevision:"v2",reviewId:"2".repeat(32),nodes:[{...plot,retr
 const review=programReview=>({ok:false,programReview});
 const settle=async()=>{await tick();await tick();};
 
+test("the review distinguishes the configured project sandbox and actual timeout",async t=>{
+  const execution={transport:"project_rpc",timeoutSec:600,requestedSec:1200,identity:"5".repeat(64)};
+  const v=await lab(t,()=>review({...first,nodes:[{...plot,execution}]}));
+  await v.click("运行就绪步骤");
+  const text=v.find("aria-label","本批次脚本确认").textContent;
+  assert.match(text,/项目沙箱/);
+  assert.match(text,/600 秒/);
+  assert.match(text,/1200 秒/);
+  assert.match(text,/选择性重算/);
+});
+
 async function lab(t,reply,initialNodes=[]){
   const v=mount(t),ops=[];
   const wf={id:"study",workflowRevision:"v1",pendingNodes:["sample","plot"],totalCount:2,doneCount:0,status:"ready"};

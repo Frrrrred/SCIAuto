@@ -63,12 +63,15 @@ def _runtime_metadata(runtime, transport):
         value = runtime.get(key)
         if isinstance(value, str) and 0 < len(value) <= 320 and value.isprintable():
             facts[key] = value
-    hashes = ("inputSha256", "launcherPathSha256") if transport == "host" else ("inputSha256",)
+    hashes = ("inputSha256", "launcherPathSha256", "launcherStamp") if transport == "host" else ("inputSha256",)
     for key in hashes:
         value = runtime.get(key)
         if isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value):
             facts[key] = value
     elapsed = runtime.get("elapsedMs")
+    timeout = runtime.get("timeoutSec")
+    if type(timeout) is int and 0 < timeout < 2**53:
+        facts["timeoutSec"] = timeout
     if type(elapsed) is int and 0 <= elapsed < 2**53:
         facts["elapsedMs"] = elapsed
     return facts

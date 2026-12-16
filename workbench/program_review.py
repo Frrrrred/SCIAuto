@@ -6,7 +6,7 @@ import time
 from uuid import uuid4
 
 from sciauto.contracts import DomainError
-from . import container_rpc, dag_receipts, runtime_paths
+from . import container_rpc, dag_receipts, program_environment, runtime_paths
 
 
 _reviews = OrderedDict()
@@ -39,12 +39,26 @@ def _describe(root, task, step, inputs, *, sandbox_only=False):
                or (args.get("use_docker") is None and rpc)
                or agent_tools._host_has_real_scancel() or agent_tools._blind_locks_require_docker(root))
     supported = not sandbox or (os.name == "posix" and rpc)
+    transport = ("project_rpc" if rpc else "staged_docker") if sandbox else "host"
+    launcher = None if sandbox else runtime_paths.python_launcher_stamp()
+    execution = program_environment.describe(language, args, transport, launcher=launcher)
     return dict(id=step["id"], title=task.get("title", step["id"]), language=language,
                 canRecoverInterrupted=supported and "sci_run_batches" in args["code"],
                 code=args["code"], checkpointId=args["checkpoint_id"], inputs=inputs,
                 outputs=list(step.get("outputs") or ()), retries=retries,
                 environment="sandbox" if sandbox else "local",
-                launcherStamp=None if sandbox else runtime_paths.python_launcher_stamp())
+                launcherStamp=launcher, execution=execution)
+
+
+def _sandbox_only(ctx):
+    from . import tool_permissions
+    if getattr(ctx, "sandbox_only", False):
+        return True
+    project = getattr(ctx, "host_project", None)
+    if project is None or not ctx.lease:
+        return False
+    with project.transaction() as db:
+        return tool_permissions.sandbox_required(db, tool_permissions.scope(ctx.chat_id, ctx.lease))
 
 
 def _issue(fingerprint, *, payload=None):
@@ -101,11 +115,13 @@ class DesktopReview:
         nodes, versions = [], {}
         for queued in wave:
             if reviewable(queued):
+                if not nodes:
+                    sandbox_only = _sandbox_only(ctx)
                 step = dag._resolved_step(queued, state)
                 version, hashes = dag._input_identity(root, step, state, with_hashes=True)
                 versions[step["id"]] = version, hashes
                 nodes.append(_describe(root, state["tasks"][step["id"]], step, list(hashes),
-                                       sandbox_only=getattr(ctx, "sandbox_only", False)))
+                                       sandbox_only=sandbox_only))
         if not nodes:
             if self.approval is not None:
                 raise _changed()
@@ -135,6 +151,7 @@ class DesktopReview:
         child.named_targets = (step["tool"],)
         child.program_retry_limit = node["retries"]
         child.program_launcher_stamp = node.get("launcherStamp")
+        child.program_execution = node.get("execution")
         child.program_stop_generation = node.get("stopGeneration")
         if node.get("recoverInterrupted"):
             child.program_recovery = node["environment"]

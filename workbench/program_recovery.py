@@ -217,6 +217,8 @@ class _Watcher:
                            seal=_seal(program, ctx.program_recovery == "sandbox"),
                            environment=ctx.program_recovery, identity=program.identity, inputs=program.inputs,
                            signature=signature.hex(), before=before)
+        if execution := getattr(ctx, "program_execution", None):
+            self.record["execution"] = execution
         self.stop = Event()
         self.worker = None
         self.last_stamp = None

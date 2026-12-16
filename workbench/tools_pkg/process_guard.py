@@ -552,8 +552,8 @@ def _run_guarded_process(
         control = execution_policy.directory(workspace)
         guard = execution_policy.live_guard(control, execution_policy.generation(control), guard)
     guard()
-    max_to = max(90, int(os.environ.get("SCIAUTO_MAX_SUBPROC_TIMEOUT_SEC") or 1800))
-    deadline = monotonic() + max(1, min(int(timeout_sec), max_to))
+    from workbench.program_environment import subprocess_limit
+    deadline = monotonic() + max(1, min(int(timeout_sec), subprocess_limit()))
     has_blind = workspace is not None and _blind_locks_require_docker(Path(workspace))
     if staged_container and list(cmd[:2]) != ["docker", "run"]:
         raise PermissionError("隔离执行器启动目标无效")

@@ -300,7 +300,8 @@ def _row(key, step, result, inputs, outputs):
         row["codeSha256"] = hashlib.sha256(code.encode()).hexdigest()
     runtime = result.get("runtime")
     if isinstance(runtime, dict) and result.get("transport") in ("host", "staged_docker", "project_rpc"):
-        fields = ("language", "version", "packageRevision", "packageProofs", "projectPackages", "launcherPathSha256", "elapsedMs", "inputSha256")
+        fields = ("language", "version", "packageRevision", "packageProofs", "projectPackages",
+                  "launcherPathSha256", "launcherStamp", "timeoutSec", "elapsedMs", "inputSha256")
         row["runtime"] = dict(transport=result["transport"], **{k: runtime[k] for k in fields if k in runtime})
     return row
 
