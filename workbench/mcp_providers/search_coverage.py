@@ -1,7 +1,8 @@
 """Per-source observations shared by the research MCP, review and public desk."""
 import re
 import xml.etree.ElementTree as ET
-from .schemas_and_sources import _call_fetcher, _norm_doi, _norm_title_key
+from itertools import islice, zip_longest
+from .schemas_and_sources import MAX_SEARCH_ITEMS, _call_fetcher, _norm_doi, _norm_title_key
 
 
 def _nested(obj, path):
@@ -57,7 +58,7 @@ def response_window(source,url,raw):
     if not isinstance(rows,list):
         raise ValueError("missing provider result collection: "+path)
     if isinstance(amount,dict):
-        amount=amount.get("value")
+        amount=amount.get("value") if amount.get("relation", "eq") == "eq" else None
     return len(rows),amount
 
 
@@ -80,10 +81,17 @@ def observe_source(adapter,source,query,limit,year,fetcher):
         if not bounds or int(bounds[1])>int(bounds[2] or bounds[1]):
             raise ValueError("年份范围无效")
         items=[item for item in items if str(item.get("year","")).isdigit() and int(bounds[1])<=int(item["year"])<=int(bounds[2] or bounds[1])]
-    n=next((q["rawCount"] for q in calls if q["rawCount"] is not None),len(items))
-    total=next((q["reportedTotal"] for q in calls if str(q["reportedTotal"]).isdigit()),None)
-    incomplete=n!=len(items) or (int(total)>n if total is not None else n>=limit)
-    return items,"partial" if incomplete else "complete",None,None,calls
+    window = next((q for q in calls if q["rawCount"] is not None), {})
+    state = _window_state(window.get("rawCount", len(items)), window.get("reportedTotal"), len(items))
+    return items, state, None, None, calls
+
+
+def _window_state(raw_count, total, normalized_count):
+    if raw_count != normalized_count:
+        return "partial"
+    if not re.fullmatch(r"[0-9]{1,19}", str(total)) or int(total) < raw_count:
+        return "unknown"
+    return "partial" if int(total) > raw_count else "complete"
 
 
 def coverage_status(states):
@@ -111,6 +119,17 @@ def _identity(row, provider, position):
     return ("unidentified", position)
 
 
+def source_window(items, limit):
+    """Keep existing order unless capped, then rotate in source order preserving local rank."""
+    if len(items) <= limit:
+        return items
+    groups = {}
+    for item in items:
+        groups.setdefault(item.get("source"), []).append(item)
+    ranked = (item for batch in zip_longest(*groups.values()) for item in batch if item is not None)
+    return list(islice(ranked, limit))
+
+
 def search_result(query, sources, limit, year, responses, search_id, started):
     attempts, works, errors = [], {}, {}
     for source in sources:
@@ -122,15 +141,16 @@ def search_result(query, sources, limit, year, responses, search_id, started):
                              state=state, requests=requests, rawCount=next((r["rawCount"] for r in requests if r["rawCount"] is not None),len(rows)), normalizedCount=len(rows), limit=limit, error=error, retryAfter=retry))
         for row in rows:
             key = _identity(row, provider, len(works))
-            work = works.setdefault(key, dict(row, origins=[]))
+            work = works.setdefault(key, dict(row, source=source, origins=[]))
             origin = dict(source=source, provider=provider, attemptId=f"{search_id}/{source}")
             if origin not in work["origins"]:
                 work["origins"].append(origin)
-    items = list(works.values())
-    bound = limit * min(len(sources), 3)
+    items = source_window(list(works.values()), MAX_SEARCH_ITEMS)
+    omitted = len(works) - len(items)
     state = coverage_status(a["state"] for a in attempts)
-    coverage = dict(searchId=search_id, startedNs=started, status="partial" if len(items)>bound else state,
+    coverage = dict(searchId=search_id, startedNs=started, status="partial" if omitted else state,
                     attempts=attempts, query=query, year=year, maxResults=limit,
-                    truncated=len(items)>bound or any(a["state"]=="partial" for a in attempts))
-    return dict(ok=state not in {"failed","unknown"}, query=query, sourcesQueried=sources,
-                count=len(items), items=items[:bound], sourceErrors=errors, cached=False, coverage=coverage)
+                    uniqueCount=len(works), omittedCount=omitted,
+                    truncated=bool(omitted) or any(a["state"]=="partial" for a in attempts))
+    return dict(ok=bool(attempts) and state != "failed", query=query, sourcesQueried=sources,
+                count=len(items), items=items, sourceErrors=errors, cached=False, coverage=coverage)

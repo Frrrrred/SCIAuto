@@ -17,7 +17,7 @@ class LiteratureAcceptance(unittest.TestCase):
         def fetch(url):
             if "crossref" in url:
                 raise TimeoutError("timeout")
-            return {"results": []}
+            return {"meta": {"count": 0}, "results": []}
         for sources, state in [(["openalex"], "complete"), (["crossref", "openalex"], "partial"), (["crossref"], "failed")]:
             with self.subTest(sources=sources):
                 result = self.search(sources, fetch)
@@ -120,7 +120,7 @@ class LiteratureAcceptance(unittest.TestCase):
             if len(calls)==1:
                 started.set()
                 assert release.wait(15)
-                return {"results":[]}
+                return {"meta":{"count":0},"results":[]}
             if len(calls)==2:
                 raise HTTPError(url,429,"limit",{"Retry-After":"11"},None)
             return {"meta":{"count":3},"results":[]}

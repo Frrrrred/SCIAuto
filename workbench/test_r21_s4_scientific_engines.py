@@ -43,7 +43,7 @@ class TestR21Stage4ScientificEngines(unittest.TestCase):
             def fake_fetch(url, raw=False):
                 hits[0] += 1
                 if "iacr" in url:
-                    return {"results": [{"title": "Lattice Zero-Knowledge Proofs", "authors": ["Alice"], "year": 2025, "doi": "10.1007/iacr.2025.1"}]}
+                    return {"total": 1, "results": [{"title": "Lattice Zero-Knowledge Proofs", "authors": ["Alice"], "year": 2025, "doi": "10.1007/iacr.2025.1"}]}
                 return {"results": [{"title": "OpenAIRE Quantum Sensing", "publication_year": 2025, "doi": "10.5281/zenodo.999"}]}
 
             r1 = research_mcp_server.dispatch_research_mcp_tool(

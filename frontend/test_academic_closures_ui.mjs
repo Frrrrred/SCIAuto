@@ -151,6 +151,15 @@ test("live paper search items disclose partial coverage and reject unrelated que
   query="other";await ui.run();assert.ok(ui.alert());assert.doesNotMatch(ui.box.textContent,/Dataset paper/);
 });
 
+test("search reports actual sources and separates unknown coverage from a complete zero",async t=>{
+  const ui=await panel(t,()=>({ok:true,query:"sample",items:[],sourcesQueried:["openalex","semantic_scholar"],
+    coverage:{status:"unknown"}}));
+  await ui.click("文献与DOI核验");await ui.set("学术闭环主输入 lit-verify","sample");await ui.run();
+  assert.match(ui.box.textContent,/semantic_scholar/);
+  assert.match(ui.box.textContent,/覆盖未知/);
+  assert.doesNotMatch(ui.box.textContent,/未检索到文献|CrossRef/);
+});
+
 test("a mismatched DOI response cannot serve as a verified record",async t=>{
   let response={ok:true,verified:true,doi:"10.1000/other"};
   const ui=await panel(t,()=>response);

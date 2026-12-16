@@ -30,6 +30,9 @@ SUPPORTED_ACADEMIC_SOURCES = (
     "base",
 )
 DEFAULT_SEARCH_SOURCES = ("openalex", "arxiv", "semantic_scholar", "europepmc")
+DEFAULT_RESULTS_PER_SOURCE = 6
+MAX_RESULTS_PER_SOURCE = 25
+MAX_SEARCH_ITEMS = 75  # Preserve the largest previous response budget, independent of source count.
 
 MCP_TOOLS = [
     {"name":"bound_scientific_cli","description":"Inspect registered scientific operations and use a host-bound project receipt.",
@@ -38,9 +41,10 @@ MCP_TOOLS = [
     {
         "name": "paper_search",
         "description": (
-            "Concurrent multi-source academic search across OpenAlex, arXiv, PubMed, PMC, EuropePMC, "
-            "Crossref, ACM OA, Semantic Scholar, OpenReview, DBLP, bioRxiv, medRxiv, Zenodo, and DOAJ "
-            "with automatic DOI/title deduplication."
+            f"Search {', '.join(SUPPORTED_ACADEMIC_SOURCES)} concurrently. "
+            f"Default sources: {', '.join(DEFAULT_SEARCH_SOURCES)}. "
+            f"Returns up to {MAX_SEARCH_ITEMS} deduplicated papers, rotating sources when capped. "
+            "count is the number returned. See coverage for source status, uniqueCount and omittedCount."
         ),
         "inputSchema": {
             "type": "object",
@@ -53,7 +57,9 @@ MCP_TOOLS = [
                     ],
                     "default": "default",
                 },
-                "max_results": {"type": "integer", "default": 6},
+                "max_results": {"type": "integer", "default": DEFAULT_RESULTS_PER_SOURCE,
+                                "minimum": 1, "maximum": MAX_RESULTS_PER_SOURCE,
+                                "description": "Requested results per source before deduplication."},
                 "year": {"type": "string", "description": "Optional publication year filter (e.g. '2024' or '2022-2026')."},
             },
             "required": ["query"],

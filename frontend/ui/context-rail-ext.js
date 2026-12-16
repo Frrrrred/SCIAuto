@@ -1233,9 +1233,11 @@ function auditSummary(out) {
 }
 
 function literatureSummary(out) {
-  const notice=out.coverage?.status==="complete" ? "" : "检索仅覆盖部分结果，请核对来源。\n";
+  const status=out.coverage?.status;
+  const notice=status==="complete" ? "" : status==="partial" ? "检索仅覆盖部分结果，请核对来源。" : "检索覆盖未知，请核对来源。";
+  const sources=Array.isArray(out.sourcesQueried) && out.sourcesQueried.length ? "查询来源 · "+out.sourcesQueried.join(" / ") : "";
   const rows=out.items.map((r,i)=>[i+1+". "+r.title,r.year,r.source,r.doi].filter(Boolean).join(" · "));
-  return notice+(rows.join("\n") || "未检索到文献");
+  return [sources,notice,rows.join("\n") || (notice ? "暂无可显示的文献" : "未检索到文献")].filter(Boolean).join("\n");
 }
 
 function academicSummary(output,apply) {
@@ -1352,7 +1354,7 @@ function sourceFields(active,{targetPath,lang,integMode,litMode},update) {
             h("input", { "aria-label": "引文键或预承诺标识", value: targetPath, onChange: (e) => update({targetPath:e.target.value}), placeholder: integMode === "claim-entailment" ? "引文键（如 smith2025）" : "承诺 ID（如 blind_01）", className: "min-w-0 flex-1 rounded-lg border bg-background px-2 py-1 font-mono text-xs" })),
       active === "lit-verify" &&
         h(StudioSelect, { "aria-label": "学术检索与核验模式", value: litMode, onChange: (e) => update({litMode:e.target.value,textA:"",textB:""}), className: "w-full rounded-lg border bg-background px-2 py-1 text-xs" },
-          h("option", { value: "academic_search" }, "四源聚合文献检索 (OpenAlex / CrossRef / arXiv / EuropePMC)"),
+          h("option", { value: "academic_search" }, "多源文献检索"),
           h("option", { value: "verify_doi_bibtex" }, "DOI 元数据逐字段核验与标准 BibTeX 导出")),
   ];
 }

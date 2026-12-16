@@ -171,13 +171,15 @@ def validate_contract_completion(project_path, contract_id, state_summary=None, 
 
 
 def _tool_idea_challenger(ctx, args):
+    from .mcp_providers.search_coverage import source_window
+
     title = str(args["title"]).strip()
     claim = str(args["claim"]).strip()
     design=idea_design(args)
     missing=[k for k in DESIGN_FIELDS if k not in design]
     query=design.get("domain_query")
     lit=agent_tools._tool_literature_search(ctx,{"query":query,"max_results":5}) if query else {}
-    neighbours=(lit.get("papers") or [])[:5]
+    neighbours=source_window(lit.get("papers") or [], 5)
     warnings=lit.get("warnings") or []
     search_status=("not_run" if not query else "partial" if neighbours and (warnings or lit.get("error")) else
                    "unavailable" if warnings or lit.get("error") else "matched" if neighbours else "no_matches")

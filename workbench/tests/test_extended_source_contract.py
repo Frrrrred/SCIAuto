@@ -107,7 +107,7 @@ class ExtendedSources(TestCase):
                     items, state, _, _, calls = observe_source(
                         _search_single_source, source, "q", 2, "", lambda url: payload)
                     self.assertEqual([i["title"] for i in items], [expected] if expected else [])
-                    self.assertEqual((state, calls[0]["rawCount"]), ("complete", len(items)))
+                    self.assertEqual((state, calls[0]["rawCount"]), ("unknown", len(items)))
 
     def test_nullable_chemrxiv_item_does_not_hide_outer_metadata(self):
         rows = self.read("chemrxiv", {"results": [{"title": "Outer", "item": None}]})

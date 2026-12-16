@@ -31,7 +31,9 @@ if str(REPO_ROOT) not in sys.path:
 from workbench import academic_closures, agent_tools, citation_audit, dag_executor, integrity_gates
 
 from workbench.mcp_providers.schemas_and_sources import (  # noqa: F401
+    DEFAULT_RESULTS_PER_SOURCE,
     DEFAULT_SEARCH_SOURCES,
+    MAX_RESULTS_PER_SOURCE,
     MCP_TOOLS,
     SUPPORTED_ACADEMIC_SOURCES,
     _TOOL_ALIASES,
@@ -266,12 +268,12 @@ class _ResearchTools:
         query = self._text("query").strip()
         if not query:
             raise ValueError("query is required")
-        limit = max(1, min(int(self.args.get("max_results") or 6), 25))
+        limit = max(1, min(int(self.args.get("max_results") or DEFAULT_RESULTS_PER_SOURCE), MAX_RESULTS_PER_SOURCE))
         year = self._text("year").strip()
         sources = _parse_sources(self.args.get("sources"))
         workspace = self._project if self.fetch_fn is None else None
         key = cache.make_key(
-            "paper_search_coverage_v2",
+            "paper_search_coverage_v3",
             {"q": query, "sources": sources, "limit": limit, "year": year, "project": str(self._project or "")},
             fetcher_tag=cache.fetcher_tag(self.fetch_fn),
         )
