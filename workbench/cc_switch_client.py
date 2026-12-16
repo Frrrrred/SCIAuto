@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from hashlib import sha256
 import http.client
 import json
@@ -664,6 +664,123 @@ def read_traffic_and_quota_snapshot(
     return traffic_snapshot(home, conn_info, live_probe=live_probe)
 
 
+def _traffic_totals():
+    return {"requests": 0, "inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0,
+            "totalTokens": 0, "costUsd": 0.0, "unknownCostRequests": 0}
+
+
+def _traffic_counters():
+    return {"todayRequests": 0, "todayTokens": 0, "todayCostUsd": 0.0, "todayUnknownCostRequests": 0,
+            "monthRequests": 0, "monthTokens": 0, "monthCostUsd": 0.0, "monthUnknownCostRequests": 0}
+
+
+def _optional_columns(columns, names):
+    # All identifiers come from fixed allowlists. Never select settings_config.
+    return ", ".join(name if name in columns else f"NULL AS {name}" for name in names)
+
+
+def _traffic_providers(db, members):
+    cols = _table_columns(db, "providers")
+    # A routing-only table has no display metadata. Do not expose its private IDs.
+    if not {"id", "app_type", "name"} <= cols:
+        return
+    fields = _optional_columns(cols, ("name", "is_current", "in_failover_queue", "cost_multiplier",
+                                       "limit_daily_usd", "limit_monthly_usd", "provider_type"))
+    for row in db.execute(f"SELECT id, app_type, {fields} FROM providers"):
+        pid = str(row["id"] or "")
+        name = str(row["name"] or "").strip()
+        if not name:
+            continue
+        app = str(row["app_type"] or "")
+        if pid == "default" and name == "default" and not row["is_current"]:
+            continue
+        yield {
+            "id": pid, "appType": app, "name": name,
+            "isCurrent": bool(row["is_current"]),
+            "inFailoverQueue": bool(row["in_failover_queue"]),
+            "inActiveStack": (app, pid) in members,
+            "costMultiplier": _safe_float(row["cost_multiplier"], 1.0),
+            "limitDailyUsd": positive_limit(row["limit_daily_usd"]),
+            "limitMonthlyUsd": positive_limit(row["limit_monthly_usd"]),
+            "providerType": str(row["provider_type"] or ""),
+            **_traffic_counters(),
+        }
+
+
+def _usage_rows(db, month_start, month_start_epoch):
+    # A rollup supersedes logs for the same route and day. If either source omits
+    # the alias, the upstream model is the most specific shared identity.
+    rolled = {}
+    common = "app_type, provider_id, model, input_tokens, output_tokens"
+    optional = ("request_model", "cache_read_tokens", "total_cost_usd")
+    daily = _table_columns(db, "usage_daily_rollups")
+    if daily:
+        for row in db.execute(
+            f"SELECT date, request_count, {common}, {_optional_columns(daily, optional)} "
+            "FROM usage_daily_rollups WHERE date >= ? ORDER BY date DESC", (month_start,),
+        ):
+            key = (row["date"], row["app_type"], row["provider_id"], row["model"])
+            rolled.setdefault(key, set()).add(row["request_model"] or "")
+            yield row["date"], row
+
+    logs = _table_columns(db, "proxy_request_logs")
+    if not logs:
+        return
+    for row in db.execute(
+        f"SELECT created_at, 1 AS request_count, {common}, {_optional_columns(logs, optional)} "
+        "FROM proxy_request_logs WHERE created_at >= ? OR created_at >= ? ORDER BY rowid DESC LIMIT 5000",
+        (month_start_epoch, month_start),
+    ):
+        date = _parse_log_date(row["created_at"])
+        aliases = rolled.get((date, row["app_type"], row["provider_id"], row["model"]))
+        if aliases and (not row["request_model"] or "" in aliases or row["request_model"] in aliases):
+            continue
+        yield date, row
+
+
+def _add_traffic(row, totals, period, targets):
+    requests = max(0, int(row["request_count"] or 0))
+    incoming = max(0, int(row["input_tokens"] or 0))
+    outgoing = max(0, int(row["output_tokens"] or 0))
+    cache = max(0, int(row["cache_read_tokens"] or 0))
+    amount = _safe_float(row["total_cost_usd"], -1.0)
+    unknown = requests if amount < 0 else 0
+    cost = max(0.0, amount)
+    totals["requests"] += requests
+    totals["inputTokens"] += incoming
+    totals["outputTokens"] += outgoing
+    totals["cacheReadTokens"] += cache
+    totals["totalTokens"] += incoming + outgoing
+    totals["costUsd"] += cost
+    totals["unknownCostRequests"] += unknown
+    for target in targets:
+        target[period + "Requests"] += requests
+        target[period + "Tokens"] += incoming + outgoing
+        target[period + "CostUsd"] += cost
+        target[period + "UnknownCostRequests"] += unknown
+
+
+def _read_usage(db, today, month_start_epoch, providers, models, today_totals, month_totals):
+    month_start = today[:7] + "-01"
+    for date, row in _usage_rows(db, month_start, month_start_epoch):
+        if not month_start <= date <= today:
+            continue
+        app, pid = str(row["app_type"] or ""), str(row["provider_id"] or "")
+        model = str(row["request_model"] or row["model"] or "unknown")
+        provider = providers.get((app, pid))
+        key = (app, pid, model)
+        if key not in models:
+            models[key] = {
+                "model": model, "appType": app, "providerId": pid,
+                "providerName": provider["name"] if provider else (pid or app),
+                **_traffic_counters(),
+            }
+        targets = (models[key], provider) if provider else (models[key],)
+        _add_traffic(row, month_totals, "month", targets)
+        if date == today:
+            _add_traffic(row, today_totals, "today", targets)
+
+
 def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_probe: bool = False, apps=None) -> dict:
     """Read a ledger for the same endpoint used by the caller's catalogue probe."""
     exe_path = detect_cc_switch_binary()
@@ -671,8 +788,6 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
 
     now_utc = datetime.now(timezone.utc)
     today_str = now_utc.strftime("%Y-%m-%d")
-    month_prefix = today_str[:7]
-    cutoff_30d = (now_utc - timedelta(days=30)).strftime("%Y-%m-%d")
     month_start_epoch = int(datetime(now_utc.year, now_utc.month, 1, tzinfo=timezone.utc).timestamp())
 
     running = probe_health(conn_info, timeout=1.8) if live_probe else False
@@ -680,12 +795,10 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
     providers_list: list[dict[str, Any]] = []
     sources = (conn_info, *conn_info.peers) if conn_info else ()
     members = {(c.profile, mid) for c in sources if c.stack_enabled for mid in c.stack_members}
-    prov_index: dict[str, dict[str, Any]] = {}
     proxy_apps: list[dict[str, Any]] = []
 
-    today_totals = {"requests": 0, "inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "totalTokens": 0, "costUsd": 0.0}
-    month_totals = {"requests": 0, "inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "totalTokens": 0, "costUsd": 0.0}
-    model_usage: dict[str, dict[str, Any]] = {}
+    today_totals, month_totals = _traffic_totals(), _traffic_totals()
+    model_usage: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     if db_path.is_file():
         try:
@@ -713,186 +826,9 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
                             }
                         )
 
-                if _table_exists(db, "providers"):
-                    # Ledger fields only. No provider settings or model hints.
-                    for r in db.execute(
-                        "SELECT id, app_type, name, is_current, in_failover_queue, cost_multiplier, "
-                        "limit_daily_usd, limit_monthly_usd, provider_type FROM providers"
-                    ).fetchall():
-                        pid = str(r["id"] or "")
-                        pname = str(r["name"] or pid)
-                        app_t = str(r["app_type"] or "")
-                        if pid == "default" and pname == "default" and not r["is_current"]:
-                            continue
-                        in_stack = (app_t, pid) in members
-                        entry = {
-                            "id": pid,
-                            "appType": app_t,
-                            "name": pname,
-                            "isCurrent": bool(r["is_current"]),
-                            "inFailoverQueue": bool(r["in_failover_queue"]),
-                            "inActiveStack": in_stack,
-                            "costMultiplier": _safe_float(r["cost_multiplier"], 1.0),
-                            "limitDailyUsd": positive_limit(r["limit_daily_usd"]),
-                            "limitMonthlyUsd": positive_limit(r["limit_monthly_usd"]),
-                            "providerType": str(r["provider_type"] or ""),
-                            "todayRequests": 0,
-                            "todayTokens": 0,
-                            "todayCostUsd": 0.0,
-                            "monthRequests": 0,
-                            "monthTokens": 0,
-                            "monthCostUsd": 0.0,
-                            "dailyUtilizationPct": None,
-                            "monthlyUtilizationPct": None,
-                            "budgetState": "unlimited",
-                        }
-                        providers_list.append(entry)
-                        prov_index[pid] = entry
-
-                rolled_dates_seen: set[tuple[str, str, str]] = set()
-                if _table_exists(db, "usage_daily_rollups"):
-                    ucols = _table_columns(db, "usage_daily_rollups")
-                    rm_expr = "request_model" if "request_model" in ucols else "model"
-                    cr_expr = "cache_read_tokens" if "cache_read_tokens" in ucols else "0"
-                    for r in db.execute(
-                        f"SELECT date, app_type, provider_id, model, {rm_expr} AS request_model, request_count, "
-                        f"input_tokens, output_tokens, {cr_expr} AS cache_read_tokens, total_cost_usd "
-                        "FROM usage_daily_rollups WHERE date >= ? ORDER BY date DESC",
-                        (min(cutoff_30d, f"{month_prefix}-01"),),
-                    ).fetchall():
-                        d_str = str(r["date"] or "")
-                        pid = str(r["provider_id"] or "")
-                        app_t = str(r["app_type"] or "")
-                        m_name = str(r["request_model"] or r["model"] or "unknown")
-                        rolled_dates_seen.add((d_str, pid, str(r["model"] or m_name)))
-                        reqs = max(0, int(r["request_count"] or 0))
-                        in_t = max(0, int(r["input_tokens"] or 0))
-                        out_t = max(0, int(r["output_tokens"] or 0))
-                        cache_t = max(0, int(r["cache_read_tokens"] or 0))
-                        tot_t = in_t + out_t
-                        cost = max(0.0, _safe_float(r["total_cost_usd"], 0.0))
-
-                        is_today = d_str == today_str
-                        is_month = d_str.startswith(month_prefix)
-                        if is_today:
-                            today_totals["requests"] += reqs
-                            today_totals["inputTokens"] += in_t
-                            today_totals["outputTokens"] += out_t
-                            today_totals["cacheReadTokens"] += cache_t
-                            today_totals["totalTokens"] += tot_t
-                            today_totals["costUsd"] += cost
-                        if is_month:
-                            month_totals["requests"] += reqs
-                            month_totals["inputTokens"] += in_t
-                            month_totals["outputTokens"] += out_t
-                            month_totals["cacheReadTokens"] += cache_t
-                            month_totals["totalTokens"] += tot_t
-                            month_totals["costUsd"] += cost
-
-                        p_entry = prov_index.get(pid)
-                        if p_entry is not None:
-                            if is_today:
-                                p_entry["todayRequests"] += reqs
-                                p_entry["todayTokens"] += tot_t
-                                p_entry["todayCostUsd"] += cost
-                            if is_month:
-                                p_entry["monthRequests"] += reqs
-                                p_entry["monthTokens"] += tot_t
-                                p_entry["monthCostUsd"] += cost
-
-                        if is_month:
-                            m_slot = model_usage.setdefault(
-                                m_name,
-                                {
-                                    "model": m_name,
-                                    "appType": app_t,
-                                    "providerId": pid,
-                                    "providerName": p_entry["name"] if p_entry else (pid or app_t),
-                                    "todayRequests": 0,
-                                    "todayTokens": 0,
-                                    "todayCostUsd": 0.0,
-                                    "monthRequests": 0,
-                                    "monthTokens": 0,
-                                    "monthCostUsd": 0.0,
-                                },
-                            )
-                            if is_today:
-                                m_slot["todayRequests"] += reqs
-                                m_slot["todayTokens"] += tot_t
-                                m_slot["todayCostUsd"] += cost
-                            m_slot["monthRequests"] += reqs
-                            m_slot["monthTokens"] += tot_t
-                            m_slot["monthCostUsd"] += cost
-
-                # Supplement unrolled live requests from proxy_request_logs for current month/today
-                if _table_exists(db, "proxy_request_logs"):
-                    for r in db.execute(
-                        "SELECT provider_id, app_type, model, status_code, input_tokens, output_tokens, "
-                        "cache_read_tokens, total_cost_usd, created_at FROM proxy_request_logs "
-                        "WHERE created_at >= ? OR created_at >= ? ORDER BY rowid DESC LIMIT 5000",
-                        (month_start_epoch, f"{month_prefix}-01"),
-                    ).fetchall():
-                        d_str = _parse_log_date(r["created_at"])
-                        if not d_str or not d_str.startswith(month_prefix):
-                            continue
-                        pid = str(r["provider_id"] or "")
-                        m_name = str(r["model"] or "unknown")
-                        if (d_str, pid, m_name) in rolled_dates_seen:
-                            continue
-                        app_t = str(r["app_type"] or "")
-                        in_t = max(0, int(r["input_tokens"] or 0))
-                        out_t = max(0, int(r["output_tokens"] or 0))
-                        cache_t = max(0, int(r["cache_read_tokens"] or 0))
-                        tot_t = in_t + out_t
-                        cost = max(0.0, _safe_float(r["total_cost_usd"], 0.0))
-                        is_today = d_str == today_str
-
-                        if is_today:
-                            today_totals["requests"] += 1
-                            today_totals["inputTokens"] += in_t
-                            today_totals["outputTokens"] += out_t
-                            today_totals["cacheReadTokens"] += cache_t
-                            today_totals["totalTokens"] += tot_t
-                            today_totals["costUsd"] += cost
-                        month_totals["requests"] += 1
-                        month_totals["inputTokens"] += in_t
-                        month_totals["outputTokens"] += out_t
-                        month_totals["cacheReadTokens"] += cache_t
-                        month_totals["totalTokens"] += tot_t
-                        month_totals["costUsd"] += cost
-
-                        p_entry = prov_index.get(pid)
-                        if p_entry is not None:
-                            if is_today:
-                                p_entry["todayRequests"] += 1
-                                p_entry["todayTokens"] += tot_t
-                                p_entry["todayCostUsd"] += cost
-                            p_entry["monthRequests"] += 1
-                            p_entry["monthTokens"] += tot_t
-                            p_entry["monthCostUsd"] += cost
-
-                        m_slot = model_usage.setdefault(
-                            m_name,
-                            {
-                                "model": m_name,
-                                "appType": app_t,
-                                "providerId": pid,
-                                "providerName": p_entry["name"] if p_entry else (pid or app_t),
-                                "todayRequests": 0,
-                                "todayTokens": 0,
-                                "todayCostUsd": 0.0,
-                                "monthRequests": 0,
-                                "monthTokens": 0,
-                                "monthCostUsd": 0.0,
-                            },
-                        )
-                        if is_today:
-                            m_slot["todayRequests"] += 1
-                            m_slot["todayTokens"] += tot_t
-                            m_slot["todayCostUsd"] += cost
-                        m_slot["monthRequests"] += 1
-                        m_slot["monthTokens"] += tot_t
-                        m_slot["monthCostUsd"] += cost
+                providers_list = list(_traffic_providers(db, members))
+                prov_index = {(p["appType"], p["id"]): p for p in providers_list}
+                _read_usage(db, today_str, month_start_epoch, prov_index, model_usage, today_totals, month_totals)
         except (OSError, sqlite3.DatabaseError, ValueError):
             pass
 
@@ -902,8 +838,8 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
     has_monthly_limit = False
 
     for p in providers_list:
-        p["todayCostUsd"] = round(p["todayCostUsd"], 4)
-        p["monthCostUsd"] = round(p["monthCostUsd"], 4)
+        p["todayCostUsd"] = round(p["todayCostUsd"], 9)
+        p["monthCostUsd"] = round(p["monthCostUsd"], 9)
         d_lim = p["limitDailyUsd"]
         m_lim = p["limitMonthlyUsd"]
         d_pct = round(min(999.9, p["todayCostUsd"] * 100.0 / d_lim), 1) if d_lim else None
@@ -929,16 +865,16 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
         )
     )
 
-    today_totals["costUsd"] = round(today_totals["costUsd"], 4)
-    today_totals["limitUsd"] = round(total_daily_limit, 2) if has_daily_limit else None
+    today_totals["costUsd"] = round(today_totals["costUsd"], 9)
+    today_totals["limitUsd"] = round(total_daily_limit, 4) if has_daily_limit else None
     today_totals["utilizationPct"] = (
         round(min(999.9, today_totals["costUsd"] * 100.0 / total_daily_limit), 1)
         if has_daily_limit and total_daily_limit > 0
         else None
     )
 
-    month_totals["costUsd"] = round(month_totals["costUsd"], 4)
-    month_totals["limitUsd"] = round(total_monthly_limit, 2) if has_monthly_limit else None
+    month_totals["costUsd"] = round(month_totals["costUsd"], 9)
+    month_totals["limitUsd"] = round(total_monthly_limit, 4) if has_monthly_limit else None
     month_totals["utilizationPct"] = (
         round(min(999.9, month_totals["costUsd"] * 100.0 / total_monthly_limit), 1)
         if has_monthly_limit and total_monthly_limit > 0
@@ -988,8 +924,8 @@ def traffic_snapshot(home: Path, conn_info: CCSwitchConnection | None, *, live_p
         (
             {
                 **m,
-                "todayCostUsd": round(m["todayCostUsd"], 4),
-                "monthCostUsd": round(m["monthCostUsd"], 4),
+                "todayCostUsd": round(m["todayCostUsd"], 9),
+                "monthCostUsd": round(m["monthCostUsd"], 9),
             }
             for m in model_usage.values()
         ),
