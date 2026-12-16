@@ -21,10 +21,10 @@ _NEGATED = re.compile(r"不要|不用|无需|不使用|不参考|不引用|忽�
 _SKIP_AUTO = re.compile(
     r"(?:不要|不允许|不用|不要再|无需|不|忽略|排除|禁用|别|勿|禁止|避免)\s*"
     r"(?:(?:自动|使用|访问|调用|搜索|检索|读取|参考|引用|加载|召回|用|查阅|项目|历史|长期|任何|本地|已有)\s*){0,5}"
-    r"(?:记忆|Hindsight)"
+    r"(?:记忆|SCIAutoMemory|Hindsight)"
     r"|\b(?:never|not|ignore|exclude|without|don['’]t|no)\s+"
-    r"(?:(?:use|using|query|recall|recalling|read|access|any|the|project|saved|long-term)\s+){0,5}"
-    r"(?:memor(?:y|ies)|hindsight)\b", re.I)
+    r"(?:(?:use|using|query|call|invoke|recall|recalling|read|access|any|the|project|saved|long-term)\s+){0,5}"
+    r"(?:memor(?:y|ies)|SCIAutoMemory|Hindsight)\b", re.I)
 
 
 def candidates(db,settings):

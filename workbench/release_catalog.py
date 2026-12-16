@@ -14,7 +14,7 @@ from typing import Any
 
 
 PRODUCT_VERSION = "1.0.0"
-WINDOWS_TAG = f"v{PRODUCT_VERSION}-r9"
+WINDOWS_TAG = f"v{PRODUCT_VERSION}-r10"
 _WINDOWS_BASE = "https://github.com/Frrrrred/SCIAuto/releases/download/"
 _WINDOWS_ASSETS = (
     (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline.exe", "离线安装包（含 Python）", "Offline installer with Python"),
@@ -87,10 +87,79 @@ def validate_distribution_whitelist(candidate_paths: list[str] | tuple[str, ...]
 _WINDOWS_UPDATE = {
     "version": PRODUCT_VERSION,
     "tag": WINDOWS_TAG,
+    "memoryTag": "sciautomemory-v1.1.0-r1",
     "date": "2026-12-17",
     "channel": "stable",
     "zh": {
-        "title": f"SCIAuto {WINDOWS_TAG} — 检查和修复 Windows 回环连接",
+        "title": f"SCIAuto {WINDOWS_TAG} — 单独安装 SCIAutoMemory",
+        "tagline": "按需下载记忆镜像，四个核心科研镜像继续在本机构建。已有本机记忆服务可以继续使用。",
+        "highlights": [
+            "在下载助手或环境管理中选择 SCIAutoMemory，也可单独运行 SCIAuto.exe --download-memory。导入前核对文件大小与 SHA-256，导入后核对镜像 ID。",
+            "Docker 环境中的工作台、文献、科研计算和排版镜像仍由本机生成。记忆镜像的下载和本地构建使用不同标签。",
+            "记忆默认关闭。导入镜像不会启动服务、复制记忆或写入现有数据库。请先单独启动服务，再由工程所有者确认启用。",
+            "工作台、记忆图谱和长期知识面板统一使用 SCIAutoMemory 名称。旧工程可沿用原来的 Bank 和连接配置。",
+        ],
+        "breakthroughs": [
+            dict(title="按需获取记忆服务", pain="只想添加记忆服务时，重新构建科研环境会占用额外时间。",
+                 mechanism="单独下载 Linux amd64 镜像并校验身份。", result="四个核心组件无需重建，用户自行决定何时启动记忆服务。",
+                 route="settings", routeLabel="打开设置"),
+            dict(title="保留原有记忆", pain="更换服务时，连接到空白卷可能让已有记录看似丢失。",
+                 mechanism="先核对已有容器、数据卷和工程 Bank，再决定是否切换。",
+                 result="升级工作台不需要迁移记忆库。", route="settings", routeLabel="打开设置"),
+        ],
+        "benchmarks": [
+            dict(scenario="Windows 下载目录", before="r9 的 4 个安装文件和校验清单", after="r10 保留 4 个安装文件和校验清单", change="记忆镜像独立发布"),
+            dict(scenario="完整科研环境", before="4 个核心 Docker 组件", after="仍为 4 个核心组件", change="记忆服务可选"),
+        ],
+        "securityAndDataSafety": [
+            "默认 API 地址为 127.0.0.1:8888。使用自定义端口时，请同时核对访问密钥。需要调用外部模型时，先核对费用和数据去向。",
+            "升级前备份工程、渠道设置、desktop.env 和记忆数据卷。回退时另存新增工作，用 r9 与升级前备份恢复。",
+        ],
+        "limitations": [
+            "独立镜像适用于 Linux amd64 容器引擎。Windows 需使用 Docker Desktop 的 Linux 容器模式和可用的宿主 Python。",
+            "记忆镜像不包含个人账户、数据库内容或模型密钥。健康检查通过后，还需单独验证记忆写入和召回。",
+        ],
+    },
+    "en": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Install SCIAutoMemory separately",
+        "tagline": "Download the optional memory image and build the four core research images locally. Existing local memory services can stay in use.",
+        "highlights": [
+            "Choose SCIAutoMemory in Setup or Environment management, or run SCIAuto.exe --download-memory on its own. Setup checks the archive size and SHA-256 before import and verifies the image ID afterward.",
+            "Docker still builds the workbench, literature tools, science runner and typesetter locally. The downloaded memory image and the local build use separate tags.",
+            "Memory is off by default. Importing the image does not start a service, copy memories or write to your database. Start the service separately before enabling it as the project owner.",
+            "The workbench, memory graph and long-term knowledge panel now use the name SCIAutoMemory. Existing projects can keep their banks and connection settings.",
+        ],
+        "breakthroughs": [
+            dict(title="Add memory on demand", pain="Rebuilding an entire research environment takes time when only memory is missing.",
+                 mechanism="Download and verify a separate Linux amd64 image.",
+                 result="Keep the four core components and choose when to start the memory service.", route="settings", routeLabel="Open settings"),
+            dict(title="Keep existing memories", pain="An empty volume can make existing records appear to be missing.",
+                 mechanism="Check the current container, volume and project bank before switching.",
+                 result="Upgrading the workbench requires no database migration.", route="settings", routeLabel="Open settings"),
+        ],
+        "benchmarks": [
+            dict(scenario="Windows downloads", before="4 installers or ZIPs and a checksum manifest in r9", after="4 installers or ZIPs and a checksum manifest in r10", change="Memory image published separately"),
+            dict(scenario="Full research environment", before="4 core Docker components", after="4 core Docker components", change="Memory remains optional"),
+        ],
+        "securityAndDataSafety": [
+            "The API defaults to 127.0.0.1:8888. Check the key when changing ports. Review cost and data handling before using external models.",
+            "Back up projects, channel settings, desktop.env and the memory volume. Save new work separately before rolling back to r9 with your previous backup.",
+        ],
+        "limitations": [
+            "The separate image targets Linux amd64. Windows users need Docker Desktop in Linux container mode and a host Python runtime.",
+            "The image contains no personal accounts, database contents or model keys. Test memory retention and recall separately after the health check.",
+        ],
+    },
+}
+
+
+_WINDOWS_R9 = {
+    "version": PRODUCT_VERSION,
+    "tag": "v1.0.0-r9",
+    "date": "2026-12-17",
+    "channel": "stable",
+    "zh": {
+        "title": "SCIAuto v1.0.0-r9 — 检查和修复 Windows 回环连接",
         "tagline": "工作台打不开或聚合模型目录为空时，在下载助手或环境管理中打开「本机连接诊断」。",
         "highlights": [
             "按实际进程和端口检查本机聚合代理、宿主配对服务、Python 工作台和 Docker 工作台映射。配对服务已退出时，可确认使用专用 Python 进行临时自检。",
@@ -120,7 +189,7 @@ _WINDOWS_UPDATE = {
         ],
     },
     "en": {
-        "title": f"SCIAuto {WINDOWS_TAG} — Diagnose and repair Windows loopback connections",
+        "title": "SCIAuto v1.0.0-r9 — Diagnose and repair Windows loopback connections",
         "tagline": "If the workbench fails to open or the model catalog is empty, open Local connection diagnostics in Setup or Environment management.",
         "highlights": [
             "Check the actual processes and ports for the local aggregation proxy, the pairing bridge, the Python workbench and the Docker workbench mapping. If pairing has stopped, you can approve a temporary test with the dedicated Python runtime.",
@@ -484,11 +553,16 @@ _WINDOWS_R4 = {
 }
 
 
-def _windows_links(lang: str, tag: str) -> str:
-    return " · ".join(f"[{zh if lang == 'zh' else en}]({_WINDOWS_BASE}{tag}/{name})" for name, zh, en in _WINDOWS_ASSETS)
+def _windows_links(lang: str, entry: dict[str, Any]) -> str:
+    tag = entry["tag"]
+    links = [f"[{zh if lang == 'zh' else en}]({_WINDOWS_BASE}{tag}/{name})" for name, zh, en in _WINDOWS_ASSETS]
+    if memory_tag := entry.get("memoryTag"):
+        label = "单独下载 SCIAutoMemory" if lang == "zh" else "Download SCIAutoMemory separately"
+        links.append(f"[{label}](https://github.com/Frrrrred/SCIAuto/releases/tag/{memory_tag})")
+    return " · ".join(links)
 
 
-_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R8, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
+_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R9, _WINDOWS_R8, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
 _WINDOWS_TAGS = {entry["tag"] for entry in _WINDOWS_EDITIONS}
 
 _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (
@@ -1120,7 +1194,7 @@ def _render_single_lang_release(
     lines.append(f"## {'下载安装、升级与 SHA-256 校验' if is_zh else 'Download, Upgrade & SHA-256 Verification'}")
     lines.append("")
     if entry.get("tag") in _WINDOWS_TAGS:
-        lines.extend([_windows_links(lang, entry["tag"]), ""])
+        lines.extend([_windows_links(lang, entry), ""])
     if is_zh:
         lines.append(
             "先备份工程和配置，从托盘停止服务并退出。将下方示例中的文件名换成实际下载的安装包，核对同一版本 SHA256SUMS 中对应的摘要。免安装包请解压到新目录。"
@@ -1280,7 +1354,7 @@ def render_changelog_markdown() -> str:
         en = entry["en"]
         lines.append(f"## [{entry.get('tag', ver)}] - {dt}")
         if entry.get("tag") in _WINDOWS_TAGS:
-            lines.extend(["", _windows_links("zh", entry["tag"])])
+            lines.extend(["", _windows_links("zh", entry)])
         lines.append("")
         lines.append(f"### {_md_escape_inline(zh['title'])}")
         lines.append(f"*{_md_escape_inline(en['title'])}*")

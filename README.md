@@ -10,13 +10,13 @@
 
 把图和生成它的数据、脚本放在一起，返修时随时可以重画。
 
-<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r9"><img alt="Windows v1.0.0-r9" src="https://img.shields.io/badge/Windows-v1.0.0--r9-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r10"><img alt="Windows v1.0.0-r10" src="https://img.shields.io/badge/Windows-v1.0.0--r10-2563eb"></a>
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Linux amd64" src="https://img.shields.io/badge/Linux-amd64-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac 预览版](release/desktop/MACOS.md) · [所有版本](https://github.com/Frrrrred/SCIAuto/releases) · [English](README_EN.md)
+**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac 预览版](release/desktop/MACOS.md) · [所有版本](https://github.com/Frrrrred/SCIAuto/releases) · [English](README_EN.md)
 
-**Windows r9 · 2026-12-17**　工作台打不开或 CC Switch 模型目录为空时，可从下载助手或「设置 → 环境管理」打开「本机连接诊断」。核对实际程序和端口，逐项确认修复，并在同一窗口复测或撤销。[查看诊断与恢复步骤](docs/docker-reproduction.md#loopback)
+**Windows r10 · 2026-12-17**　[SCIAutoMemory 记忆镜像](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1)可单独下载，已有本机服务可继续使用。下载助手仍在本机构建四个核心镜像。[安装记忆服务](docs/hindsight-local.md) · [检查工作台和模型连接](docs/docker-reproduction.md#loopback)
 
 [快速开始](#快速开始) · [工作流](#科研工作流) · [模型与扩展](#模型与扩展) · [安装指南](#安装与配置)
 
@@ -35,7 +35,7 @@
 
 ## 快速开始
 
-1. **打开工作台。** 运行 [Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline.exe)，选择「本机 Python」，核对项目目录。使用内置 Python 时点击「一键配置」，使用已有 Python 3.11+ 时选择解释器并点击「保存并配置」。
+1. **打开工作台。** 运行 [Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline.exe)，选择「本机 Python」，核对项目目录。使用内置 Python 时点击「一键配置」，使用已有 Python 3.11+ 时选择解释器并点击「保存并配置」。
 2. **连接模型。** 在「设置 → 模型服务 · 套餐」中添加服务，或使用本机 Ollama、[CC Switch](#模型与扩展)。
 3. **试跑一次分析。** 在项目对话的「会话选项」里选择「单智能体 · 直接执行」，用下面的虚构数据试一试。
 
@@ -70,9 +70,9 @@ B 组：6, 8, 7, 9, 10
 在对话中切换模型，在设置中查看用量和预算。你也可以导入科研技能，或通过 MCP 连接自己的工具。
 
 <details>
-<summary><strong>多模型协作、技能与 Hindsight 记忆</strong></summary>
+<summary><strong>多模型协作、技能与 SCIAutoMemory</strong></summary>
 
-多模型协作沿用各渠道的访问权限。Hindsight 默认关闭，启用前请核对服务的数据保留和模型调用设置。
+多模型协作沿用各渠道的访问权限。SCIAutoMemory 默认关闭，启用前请核对服务的数据保留和模型调用设置。
 
 **并行分析与审校**
 
@@ -113,32 +113,34 @@ B 组：6, 8, 7, 9, 10
 - 同一会话有至少两条团队成员执行记录时，展开「本会话 · 模型表现」按模型查看各角色的最新记录。成功返回率只统计明确成功和失败的请求，不能替代科研质量评价。Token 仅汇总输入、输出均有实报的记录，已知费用单独小计。
 - 「设置 → 上下文与诊断」展示主会话和子任务已记录的用量。当前进程最多保留每个会话最近 32 路子任务关联、48 轮会话记录和 256 个会话的用量。无选定会话时显示进程最近 24 轮。缓存占比仅使用同时报告输入和缓存的轮次，以缓存读取量除以已含缓存的输入量。曲线最多展示最近 12 轮，缺报或估算处断开。以上统计不作为账单。
 
-**工程记忆与 Hindsight**
+**工程记忆与 SCIAutoMemory**
 
-工程所有者可在「研究记忆 → Hindsight · 管理与监控」启用已运行的[本机 Hindsight 服务](https://github.com/hindsightai/hindsight)。默认关闭，仅连接 `127.0.0.1:8888`。可在启动 SCIAuto 前设置 `SCIAUTO_HINDSIGHT_PORT` 和可选的 `SCIAUTO_HINDSIGHT_API_KEY`。SCIAuto 不会自行安装或启动服务。
+SCIAutoMemory 默认关闭。已有本机服务可直接沿用。首次使用时，在下载助手中选择 SCIAutoMemory，或单独运行 `SCIAuto.exe --download-memory`。下载只会校验并导入 Linux amd64 镜像。按[部署说明](docs/hindsight-local.md)启动服务，确认就绪后由工程所有者在「研究记忆 → SCIAutoMemory · 管理与监控」启用。
 
-点击「记忆 → 研究记忆 → 记忆图谱」按需读取本工程 Bank 的统计和实体共现关系，可搜索、缩放和选中节点查看关联。一次最多展示 80 个实体和 320 条关系，长标签会缩短。共现仅反映服务中保存的记录，可能包含旧版本，不能作为因果证据。使用默认 API 端口且检测到本机控制台时，可点击「打开原生控制台」在系统浏览器访问 `127.0.0.1:9999`。控制台按 Hindsight 自己的权限运行，能切换其他 Bank，SCIAuto 不向它传递密钥。
+SCIAuto 仅访问本机回环地址，默认使用 `127.0.0.1:8888`。自定义连接时，在启动工作台前设置 `SCIAUTO_MEMORY_PORT`，服务需要密钥时同时设置 `SCIAUTO_MEMORY_API_KEY`。旧配置仍受支持。更换端口时需重新核对密钥。
 
-刷新可查看健康状态、文档、事实、待处理和失败操作。每次写入前预览并确认单条已批准的记忆，同条写入会替换服务端旧版本。召回仅展示本地仍有效且版本匹配的记忆，点选后以 `@memory` 加入草稿。盲法和安全模式会阻止发送。Hindsight 可以自行调用云端模型，启用前请核对其配置。停用或删除本地记忆不会清除 Hindsight 中的副本。
+点击「记忆 → 研究记忆 → 记忆图谱」按需读取本工程 Bank 的统计和实体共现关系，可搜索、缩放和选中节点查看关联。一次最多展示 80 个实体和 320 条关系，长标签会缩短。共现仅反映服务中保存的记录，可能包含旧版本，不能作为因果证据。使用默认 API 端口且检测到本机控制台时，可点击「打开原生控制台」在系统浏览器访问 `127.0.0.1:9999`。控制台按 SCIAutoMemory 自己的权限运行，能切换其他 Bank，SCIAuto 不向它传递密钥。
+
+刷新可查看健康状态、文档、事实、待处理和失败操作。每次写入前预览并确认单条已批准的记忆，同条写入会替换服务端旧版本。召回仅展示本地仍有效且版本匹配的记忆，点选后以 `@memory` 加入草稿。盲法和安全模式会阻止发送。SCIAutoMemory 可以自行调用云端模型，启用前请核对其配置。停用或删除本地记忆不会清除 SCIAutoMemory 中的副本。
 
 Docker 桌面版通过已获管理权限的宿主机配对连接本机服务。以下两项需分别开启，重启 SCIAuto 后关闭。
 
 - **自动召回**。先允许工程和具体记忆版本自动引用。检索仅发送本轮经过凭证过滤的至多 512 个字符，附件和历史不参与。服务返回的标识只影响本地记忆的排序，每轮最多自动引用 3 条、共 8192 字节。服务不可用时退回本地检索。请勿在查询中粘贴敏感材料。
 - **允许只读子智能体引用记忆**。普通研究会话中新建且具有完整读取权限的只读子任务，最多获得两条与其角色、目标匹配的本轮自动引用。点名引用、隔离副本、恢复任务及正式材料评审均排除。关闭共享后旧任务无法恢复授权。
 
-明确表达的长期偏好可进入本地候选列表。带可核对文件来源的阴性结果需人工审核。候选不会自动写入 Hindsight。
+明确表达的长期偏好可进入本地候选列表。带可核对文件来源的阴性结果需人工审核。候选不会自动写入 SCIAutoMemory。
 
-**原生 Mental Models（本机 Hindsight 1.1.0）**
+**原生 Mental Models（SCIAutoMemory 1.1.0-r1）**
 
-在 Hindsight 面板选择工程综述、方法与可复现性或证据与分歧。先刷新状态，再预览并确认创建或增量刷新。也可将一个主题设为自动维护，每次授权合计 1–3 次。确认时按需生成，随后由确认写入新记忆或手动推进触发。生成中的变化合并等候，下次推进时再检查。查看状态、核对来源和查看历史均不提交生成。没有定时任务，停用或服务重启即撤销后续授权，已提交的任务仍会在 Hindsight 处理。
+在 SCIAutoMemory 面板选择工程综述、方法与可复现性或证据与分歧。先刷新状态，再预览并确认创建或增量刷新。也可将一个主题设为自动维护，每次授权合计 1–3 次。确认时按需生成，随后由确认写入新记忆或手动推进触发。生成中的变化合并等候，下次推进时再检查。查看状态、核对来源和查看历史均不提交生成。没有定时任务，停用或服务重启即撤销后续授权，已提交的任务仍会在 SCIAutoMemory 处理。
 
-服务会保存版本，面板最多展示最近 10 条有效历史正文。提交后失联时请先在服务端核实是否仍有在途任务，再人工解除暂停。工程内的未决操作编号仅保留到 SCIAuto 服务重启。若服务重启前有在途操作，重新授权前请先核实。Hindsight 可能使用外部模型，Bank 也可能含旧版本。若依据缺少文档标识或本地版本不匹配，生成内容只供查阅。可另行预览并确认深度反思以核对原始证据。
+服务会保存版本，面板最多展示最近 10 条有效历史正文。提交后失联时请先在服务端核实是否仍有在途任务，再人工解除暂停。工程内的未决操作编号仅保留到 SCIAuto 服务重启。若服务重启前有在途操作，重新授权前请先核实。SCIAutoMemory 可能使用外部模型，Bank 也可能含旧版本。若依据缺少文档标识或本地版本不匹配，生成内容只供查阅。可另行预览并确认深度反思以核对原始证据。
 
 **深度反思与长期知识**
 
-1. 在「研究记忆 → Hindsight · 管理与监控」中先预览并确认索引原始记忆。开启「深度反思」，输入一个具体问题，例如“哪些记录支持这项绘图规范，有哪些矛盾，下一步应核对什么？”。
+1. 在「研究记忆 → SCIAutoMemory · 管理与监控」中先预览并确认索引原始记忆。开启「深度反思」，输入一个具体问题，例如“哪些记录支持这项绘图规范，有哪些矛盾，下一步应核对什么？”。
 2. 核对完整问题和工程 Bank 后单独确认。Reflect 可能调用外部模型并计费，服务中可能仍有旧记录。请把输出视为待核假设。来源缺失、版本不符或包含无法追溯的依据时，系统会阻止采用。
-3. 对照来源，编辑并确认后新建本地知识卡，或将本次发现作为已有卡片的新版本。卡片保留问题、正文及来源版本。它不会自动写回 Hindsight，也不会自行成为下一次反思的原始证据。自动引用需要重新授权当前版本。
+3. 对照来源，编辑并确认后新建本地知识卡，或将本次发现作为已有卡片的新版本。卡片保留问题、正文及来源版本。它不会自动写回 SCIAutoMemory，也不会自行成为下一次反思的原始证据。自动引用需要重新授权当前版本。
 4. 在「长期知识」中查看历史、归档或恢复。来源变更后旧结论停止引用。先更新索引，再用原问题重新反思并比较新旧记录。恢复会新建版本，保留原有历史。服务停用后仍可在本地管理卡片。
 
 </details>
@@ -207,7 +209,7 @@ Antigravity 的 [GenAI 和 OpenAI 目录来源不同](https://github.com/farion1
 
 **按需读取技能**　调用 `sciauto_activate_skill` 时可传入 `slug` 和 `outline=true` 查看目录。再用唯一章节标题，或用目录编号（如 `section="#2"`）和同一份目录的 `sourceSha256` 读取章节。章节缺失或有歧义时返回错误和目录。仅传 `slug` 仍可读取全文。读取说明不会授予 MCP 或其他工具的执行权限。
 
-**记忆来源**　启用项目自动记忆后，直接提到已授权的唯一标题可匹配该版本。会话中可查看匹配方式和当前授权状态。输入「本轮不要使用记忆」可跳过本轮自动检索，包括 Hindsight 排序。显式添加的 `@memory:` 引用仍会使用，如需排除请一起移除。Hindsight 默认关闭。
+**记忆来源**　启用项目自动记忆后，直接提到已授权的唯一标题可匹配该版本。会话中可查看匹配方式和当前授权状态。输入「本轮不要使用记忆」可跳过本轮自动检索，包括 SCIAutoMemory 排序。显式添加的 `@memory:` 引用仍会使用，如需排除请一起移除。SCIAutoMemory 默认关闭。
 
 **科研协作**　「请核查统计。另请核查文献。」会给出分工建议。建议本身不会启动子智能体。可手选分工或明确要求并行，执行仍需满足权限。比较单次交付消耗时会计入有用量记录的失败尝试。交付只代表返回了结果，科研结论仍需审核。缺少用量或单价时，请留意比较限制。
 
@@ -217,13 +219,13 @@ Antigravity 的 [GenAI 和 OpenAI 目录来源不同](https://github.com/farion1
 
 | 下载安装包 | 适用场景 |
 | --- | --- |
-| **[Windows x64 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline.exe)** | 首次安装推荐，内含 Python 3.13.17。 |
-| [Windows x64 轻量版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64.exe) | 选择已有的 Python 3.11+。缺少解释器时，可点击「下载并配置」。 |
-| [Windows x64 离线免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | 内含 Python。解压到空目录后运行 `SCIAuto/SCIAuto.exe`。 |
-| [Windows x64 轻量免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-quick.zip) | 使用已有的 Python 3.11+ 或联网配置。解压后运行 `SCIAuto/SCIAuto.exe`。 |
+| **[Windows x64 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline.exe)** | 首次安装推荐，内含 Python 3.13.17。 |
+| [Windows x64 轻量版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64.exe) | 选择已有的 Python 3.11+。缺少解释器时，可点击「下载并配置」。 |
+| [Windows x64 离线免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | 内含 Python。解压到空目录后运行 `SCIAuto/SCIAuto.exe`。 |
+| [Windows x64 轻量免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-quick.zip) | 使用已有的 Python 3.11+ 或联网配置。解压后运行 `SCIAuto/SCIAuto.exe`。 |
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | 需要 Python 3.11+ 和 venv。 |
 
-**[Windows v1.0.0-r9](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r9)** 需要 WebView2。离线版含 Python，可断网配置本机 Python 模式，**不含 Docker 镜像**。首次构建容器通常需要联网，云模型和在线检索也需要网络。[校验 Windows 下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SHA256SUMS)
+**[Windows v1.0.0-r10](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r10)** 需要 WebView2。离线版含 Python，可断网配置本机 Python 模式，**不含 Docker 镜像**。首次构建容器通常需要联网，云模型和在线检索也需要网络。[校验 Windows 下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SHA256SUMS)
 
 **连接远程服务器**　在「主机 → 添加 SSH 主机」粘贴云平台登录命令、SSH 地址或单个 OpenSSH Host 配置，点击「填入表单」，检查地址、端口和用户名，填写别名后保存。例如 `ssh -p 22022 user@vm.example.org` 或 `ssh://user@[2001:db8::2]:22022`。解析不会执行命令、读取本机配置或自动连接。请勿粘贴密码、私钥或令牌。
 
@@ -234,7 +236,7 @@ Antigravity 的 [GenAI 和 OpenAI 目录来源不同](https://github.com/farion1
 
 **使用 M 系列 Mac？** [下载 Apple Silicon 预览版并查看安装说明](release/desktop/MACOS.md)。DMG 自带 Python，把应用拖入「应用程序」即可安装。预览版通过 GitHub Actions 提供，尚未经过 Apple 公证，系统可能阻止打开。
 
-**升级与回退**　先备份工程、渠道设置和 `desktop.env`，从托盘停止服务并退出，再运行新版安装包。免安装版请解压到新目录。回退前先在 r9 中撤销不再使用的回环规则，另存升级后的工作，使用 [Windows v1.0.0-r8](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r8) 和升级前的备份恢复。各修订版安装包同名，务必核对所选标签下的 SHA256SUMS。
+**升级与回退**　先备份工程、渠道设置和 `desktop.env`，从托盘停止服务并退出，再运行新版安装包。免安装版请解压到新目录。回退前先在 r10 中撤销不再使用的回环规则，另存升级后的工作，使用 [Windows v1.0.0-r9](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r9) 和升级前的备份恢复。各修订版安装包同名，务必核对所选标签下的 SHA256SUMS。
 
 **重新安装**　卸载会保留项目和修改过的 Docker 配置 `desktop.env`。只有确认文件来源可信时才选择「是」沿用。选择「否」会停止安装，保留原文件。静默重装如需沿用，请先独立核对该文件的 SHA-256，再传入 `--quiet --keep-desktop-env=<64位十六进制摘要>`。
 
@@ -261,7 +263,7 @@ sciauto
 
 Windows 用户可选择「安装 Docker Desktop」，按提示处理许可和 WSL 2 设置。启动本机 Linux 容器引擎，在「配置 SCIAuto 环境」中选择「Docker 容器」。日常使用可复用已验证的镜像。要重新构建，先等任务结束并备份工程，在向导勾选「从零构建全部四项镜像」，或从「设置 → 环境管理 → 从零构建镜像…」进入向导。
 
-从零构建需要联网获取基础镜像和软件依赖，工作台、文献、科研计算和排版镜像均在本机生成。可同时构建 Hindsight 记忆镜像，服务需单独启动，记忆默认关闭。断网部署请提前备好[同版科研环境包](docs/docker-reproduction.md)，另行准备可选服务。
+从零构建需联网获取基础镜像和依赖，工作台、文献、科研计算和排版镜像均在本机生成。可另行下载 SCIAutoMemory，或在完整构建时勾选本地构建记忆镜像。两种方式都不会自动启动记忆服务。断网部署请提前备好[同版科研环境包](docs/docker-reproduction.md)和可选的记忆镜像。
 
 </details>
 

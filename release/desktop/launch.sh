@@ -33,6 +33,7 @@ cfg_roles=""
 cfg_mirror=""
 source_build=0
 include_hindsight=0
+download_memory=0
 cfg_port="${SCIAUTO_WEB_PORT:-}"
 cfg_library=""
 cfg_python=""
@@ -48,14 +49,15 @@ for arg in "$@"; do
     --open-browser) open_browser=1 ;;
     --defer-build) defer_build=1 ;;
     --build-from-source) source_build=1; action="configure" ;;
-    --include-hindsight) include_hindsight=1 ;;
+    --include-memory|--include-hindsight) include_hindsight=1 ;;
+    --download-memory) download_memory=1 ;;
     --mode=*) cfg_mode="${arg#--mode=}"; [ -n "$action" ] || action="configure" ;;
     --roles=*) cfg_roles="${arg#--roles=}" ;;
     --mirror=*) cfg_mirror="${arg#--mirror=}" ;;
     --port=*) cfg_port="${arg#--port=}" ;;
     --library=*) cfg_library="${arg#--library=}" ;;
     --python=*) cfg_python="${arg#--python=}" ;;
-    *) printf '支持的参数: --configure [--mode=local-python|local-docker] [--roles=...] [--mirror=official|tuna|ustc] [--port=...] [--library=...] [--defer-build | --build-from-source [--include-hindsight]] | --check | --stop | --open-browser\n' >&2; exit 1 ;;
+    *) printf '支持的参数: --configure [--mode=local-python|local-docker] [--roles=...] [--mirror=official|tuna|ustc] [--port=...] [--library=...] [--defer-build | --build-from-source [--include-memory]] | --download-memory | --check | --stop | --open-browser\n' >&2; exit 1 ;;
   esac
 done
 
@@ -190,7 +192,7 @@ run_configure() {
   fi
   set -- -B "$root/local_setup.py" configure --runtime "$root" --state "$state" --mode "$cfg_mode"
   if [ "$source_build" -eq 1 ]; then set -- "$@" --build-from-source; fi
-  if [ "$include_hindsight" -eq 1 ]; then set -- "$@" --include-hindsight; fi
+  if [ "$include_hindsight" -eq 1 ]; then set -- "$@" --include-memory; fi
   [ -z "$cfg_mirror" ] || set -- "$@" --mirror "$cfg_mirror"
   if [ "$source_build" -ne 1 ] || [ ! -f "$profile" ] || [ -n "$cfg_port" ]; then
     set -- "$@" --port "${cfg_port:-$((56543 + $(id -u) % 1000))}"
@@ -206,6 +208,22 @@ run_configure() {
   fi
   "$py_bin" "$@" >> "$log" 2>&1 || fail "本地环境配置失败，详见 $log"
 }
+
+if [ "$download_memory" -eq 1 ]; then
+  for option in "$@"; do
+    case "$option" in
+      --download-memory|--quiet|--configure|--setup|--mode=local-docker|--python=*) ;;
+      *) fail '请单独使用 --download-memory，不能同时构建或修改工作台设置。' ;;
+    esac
+  done
+  py_bin=$(find_python311) || fail '下载 SCIAutoMemory 需要 Python 3.11 或更高版本。'
+  resolve_docker_endpoint
+  exec "$py_bin" -IB "$root/local_setup.py" fetch-memory --runtime "$root" --docker-bin "$docker_bin" --docker-host "$endpoint"
+fi
+
+if [ "$include_hindsight" -eq 1 ] && [ "$source_build" -ne 1 ]; then
+  fail '请在从零构建时使用 --include-memory。'
+fi
 
 if [ "$action" = "configure" ]; then
   run_configure

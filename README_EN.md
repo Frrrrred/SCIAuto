@@ -10,13 +10,13 @@ Check sources, run Python or R, and write your paper in LaTeX or Typst in one pr
 
 Keep the original data and scripts alongside each figure so you can redraw it during peer review.
 
-<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r9"><img alt="Windows v1.0.0-r9" src="https://img.shields.io/badge/Windows-v1.0.0--r9-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r10"><img alt="Windows v1.0.0-r10" src="https://img.shields.io/badge/Windows-v1.0.0--r10-2563eb"></a>
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Linux amd64" src="https://img.shields.io/badge/Linux-amd64-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac preview](release/desktop/MACOS.md#apple-silicon-preview) · [All releases](https://github.com/Frrrrred/SCIAuto/releases) · [中文](README.md)
+**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac preview](release/desktop/MACOS.md#apple-silicon-preview) · [All releases](https://github.com/Frrrrred/SCIAuto/releases) · [中文](README.md)
 
-**Windows r9 · 2026-12-17** adds local connection diagnostics to Setup and **Settings → Environment management**. If the workbench cannot open or the CC Switch catalog is empty, review the actual program and port, approve each repair and retest or undo it in the same window. [Diagnostics and recovery guide in Chinese](docs/docker-reproduction.md#loopback)
+**Windows r10 · 2026-12-17** lets you [download SCIAutoMemory separately](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1) or keep your existing local service. Setup still builds the four core images locally. [Memory setup guide in Chinese](docs/hindsight-local.md) · [Troubleshoot workbench and model connections](docs/docker-reproduction.md#loopback)
 
 [Quick start](#quick-start) · [Workflow](#research-workflow) · [Models](#models-and-tools) · [Install](#installation)
 
@@ -35,7 +35,7 @@ Keep the original data and scripts alongside each figure so you can redraw it du
 
 ## Quick start
 
-1. **Open the workbench.** Run the [Windows offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline.exe), choose **Local Python** and check the project folder. Use **One-click setup** for the bundled Python, or select an existing Python 3.11+ interpreter and choose **Save and configure**.
+1. **Open the workbench.** Run the [Windows offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline.exe), choose **Local Python** and check the project folder. Use **One-click setup** for the bundled Python, or select an existing Python 3.11+ interpreter and choose **Save and configure**.
 2. **Connect a model.** Add a provider in **Settings → Model services**, use a local Ollama model or [connect CC Switch](#models-and-tools).
 3. **Try an analysis.** In your project chat, open **Conversation options**, choose **Single agent** and send the example below.
 
@@ -72,9 +72,9 @@ In this example, group A takes **2 seconds** longer on average. Set aside the 14
 Switch models in chat and track usage and budgets in Settings. Import research skills or connect your own tools via MCP.
 
 <details>
-<summary><strong>Multi-model collaboration, skills and Hindsight memory</strong></summary>
+<summary><strong>Multi-model collaboration, skills and SCIAutoMemory</strong></summary>
 
-Multi-model collaboration respects each channel's permissions. Hindsight is off by default. Check data retention and model settings before enabling it.
+Multi-model collaboration respects each channel's permissions. SCIAutoMemory is off by default. Check data retention and model settings before enabling it.
 
 **Parallel review**
 
@@ -115,31 +115,33 @@ Discovery recognizes a static subset of Cordis configuration and profile package
 - With two or more team execution records, expand **Model performance** in the conversation. The table compares the latest record for each role by model. The success rate counts confirmed returns and failures only. It cannot measure scientific quality. Token totals require reported input and output. Cost subtotals include only known amounts.
 - **Settings → Context and diagnostics** shows recorded parent and child usage. The process retains up to 32 recent child references per chat, 48 rounds per chat and usage for 256 chats. Without a selected chat, the panel covers 24 recent gateway rounds. Cache share divides reported cache reads by inclusive input for rounds reporting both. The last 12 rounds are plotted with gaps for missing or estimated values. These diagnostics cannot replace billing records.
 
-**Project memory and Hindsight**
+**Project memory and SCIAutoMemory**
 
-Project owners can enable a running [local Hindsight service](https://github.com/hindsightai/hindsight) under Research memory → Hindsight. This integration is off by default and uses loopback only. The default port is 8888. Set `SCIAUTO_HINDSIGHT_PORT` and optionally `SCIAUTO_HINDSIGHT_API_KEY` before launching SCIAuto. Installation and startup remain under your control.
+SCIAutoMemory is off by default. If you already run a compatible local service, you can keep using it. For a new installation, select SCIAutoMemory in Setup or run `SCIAuto.exe --download-memory` separately. This verifies and imports the Linux amd64 image. [Start the service](docs/hindsight-local.md) and wait for readiness. The project owner can then enable it under **Research memory → SCIAutoMemory**.
 
-Open **Memory → Research memory → Memory graph** to load the project's bank statistics and entity co-occurrences on demand. Search and select entities, zoom or pan. The graph shows up to 80 entities and 320 links, with shortened labels. Older records may still be present. Co-occurrence alone cannot establish causation. With the default API port and a detected local Hindsight control plane, you can open the native console at `127.0.0.1:9999` in your browser. It uses its own permissions and can switch banks. SCIAuto passes no API key to the browser.
+SCIAuto uses loopback only and defaults to `127.0.0.1:8888`. For a custom endpoint, set `SCIAUTO_MEMORY_PORT` and, if the service requires a key, `SCIAUTO_MEMORY_API_KEY` before launching the workbench. Existing settings still work. Check the key whenever you change the port.
 
-Native Mental Models on local Hindsight 1.1.0 cover project overview, methods and reproducibility, and conflicting evidence. Check status, preview, then confirm a single creation or delta refresh. Optional maintenance of one topic permits 1–3 submissions in total. It checks on confirmation, after an approved memory write, or on manual advancement. Changes arriving during a job wait for the next check. Status, evidence and history reads never trigger generation. No scheduler is installed. Disabling the integration or restarting the SCIAuto service revokes future permission. Submitted jobs can still finish.
+Open **Memory → Research memory → Memory graph** to load the project's bank statistics and entity co-occurrences on demand. Search and select entities, zoom or pan. The graph shows up to 80 entities and 320 links, with shortened labels. Older records may still be present. Co-occurrence alone cannot establish causation. With the default API port and a detected local SCIAutoMemory control plane, you can open the native console at `127.0.0.1:9999` in your browser. It uses its own permissions and can switch banks. SCIAuto passes no API key to the browser.
 
-History shows up to ten prior versions. After a lost receipt, check the Hindsight service before manually clearing the pause. Pending operation IDs live only until the SCIAuto service restarts. Check for unfinished jobs before opting back in. Hindsight may call external models and retain older facts. Missing document IDs or unmatched source revisions block adoption. A separately approved Reflect query can help check the evidence.
+Native Mental Models on SCIAutoMemory 1.1.0-r1 cover project overview, methods and reproducibility, and conflicting evidence. Check status, preview, then confirm a single creation or delta refresh. Optional maintenance of one topic permits 1–3 submissions in total. It checks on confirmation, after an approved memory write, or on manual advancement. Changes arriving during a job wait for the next check. Status, evidence and history reads never trigger generation. No scheduler is installed. Disabling the integration or restarting the SCIAuto service revokes future permission. Submitted jobs can still finish.
 
-Refresh to see readiness, documents, facts, pending operations and failures. Preview and confirm each approved note before indexing it. Re-indexing replaces that document in Hindsight. Recall lists only current, approved local versions. Select a result to add an `@memory` reference to the draft. Blinding and safe mode block requests. Check whether Hindsight calls external models. Disabling it or removing a local memory leaves the service copy intact.
+History shows up to ten prior versions. After a lost receipt, check the SCIAutoMemory service before manually clearing the pause. Pending operation IDs live only until the SCIAuto service restarts. Check for unfinished jobs before opting back in. SCIAutoMemory may call external models and retain older facts. Missing document IDs or unmatched source revisions block adoption. A separately approved Reflect query can help check the evidence.
+
+Refresh to see readiness, documents, facts, pending operations and failures. Preview and confirm each approved note before indexing it. Re-indexing replaces that document in SCIAutoMemory. Recall lists only current, approved local versions. Select a result to add an `@memory` reference to the draft. Blinding and safe mode block requests. Check whether SCIAutoMemory calls external models. Disabling it or removing a local memory leaves the service copy intact.
 
 Docker Desktop installations use the paired host with management permission to reach the local service. Two separate opt-ins reset when SCIAuto restarts.
 
 - **Automatic recall** requires automatic use of the project and each note version. The service receives up to 512 characters of the current draft after credential filtering. Attachments and history are excluded. Returned identifiers rank authorized local notes, up to three notes and 8192 bytes per turn. Local search remains available during outages. Keep sensitive data out of queries.
 - **Read-only agent sharing** allows new agents with full read access in ordinary research chats to use up to two automatically selected notes matching their role and objective. Explicit mentions, sandbox copies, resumed agents and formal input reviews are excluded. Re-enabling sharing does not restore old grants.
 
-Explicit long-term preferences can become local memory candidates. Negative findings with verifiable file sources require human review. Candidates never trigger automatic writes to Hindsight.
+Explicit long-term preferences can become local memory candidates. Negative findings with verifiable file sources require human review. Candidates never trigger automatic writes to SCIAutoMemory.
 
 **Deep reflection and long-term knowledge**
 
-1. In Research memory → Hindsight, preview and approve individual notes for indexing. Open deep reflection and ask a specific question about evidence, conflicting observations or follow-up checks.
+1. In Research memory → SCIAutoMemory, preview and approve individual notes for indexing. Open deep reflection and ask a specific question about evidence, conflicting observations or follow-up checks.
 2. Review the complete question and bank before confirming. Reflect may incur external model charges and draw on older records. Treat the answer as a hypothesis. Missing references, unsupported evidence or mismatched local versions prevent adoption.
 3. Verify and edit the proposal before saving a new local knowledge card or updating an existing one. Each revision retains its question, reviewed text and source versions. Cards are excluded from indexing to prevent circular evidence. Automatic use requires a separate grant for each revision.
-4. Open long-term knowledge to inspect history, archive or restore. A changed source invalidates its dependent card. Update the indexed note, repeat the question and compare revisions. Restoring appends a new revision. Local history remains available with Hindsight disabled.
+4. Open long-term knowledge to inspect history, archive or restore. A changed source invalidates its dependent card. Update the indexed note, repeat the question and compare revisions. Restoring appends a new revision. Local history remains available with SCIAutoMemory disabled.
 
 </details>
 
@@ -209,7 +211,7 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 **Reading skills on demand.** Call `sciauto_activate_skill` with `slug` and `outline=true` to list headings. Select a unique heading by title, or send its number (e.g. `section="#2"`) with the outline's `sourceSha256`. A missing or ambiguous heading returns an error and the outline. Send only `slug` for the full instructions. Reading instructions grants no MCP or other tool permissions.
 
-**Memory sources.** With project auto-recall enabled, a unique title can match an authorized note version. The conversation shows the selection method and current consent status. “Do not use memory” skips automatic retrieval and Hindsight ranking for that turn. Remove any explicit `@memory:` references separately. Hindsight stays off by default.
+**Memory sources.** With project auto-recall enabled, a unique title can match an authorized note version. The conversation shows the selection method and current consent status. “Do not use memory” skips automatic retrieval and SCIAutoMemory ranking for that turn. Remove any explicit `@memory:` references separately. SCIAutoMemory stays off by default.
 
 **Research teams.** A request to review statistics and literature can suggest a division of work. A suggestion alone does not start subagents. Select assignments or explicitly request parallel work, subject to permissions. Usage per delivery includes metered failed attempts. A delivered result still needs scientific review. Check for missing usage or prices before comparing costs.
 
@@ -219,13 +221,13 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 | Download | When to use it |
 | --- | --- |
-| **[Windows x64 offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline.exe)** | Recommended for first use. Includes Python 3.13.17. |
-| [Windows x64 lightweight installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64.exe) | Select an existing Python 3.11+ interpreter. If none is available, choose **Download and configure** to fetch one. |
-| [Windows x64 offline portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | Includes Python. Extract to an empty folder and run `SCIAuto/SCIAuto.exe`. |
-| [Windows x64 lightweight portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-quick.zip) | Use Python 3.11+ or download it during setup. Extract and run `SCIAuto/SCIAuto.exe`. |
+| **[Windows x64 offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline.exe)** | Recommended for first use. Includes Python 3.13.17. |
+| [Windows x64 lightweight installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64.exe) | Select an existing Python 3.11+ interpreter. If none is available, choose **Download and configure** to fetch one. |
+| [Windows x64 offline portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | Includes Python. Extract to an empty folder and run `SCIAuto/SCIAuto.exe`. |
+| [Windows x64 lightweight portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-quick.zip) | Use Python 3.11+ or download it during setup. Extract and run `SCIAuto/SCIAuto.exe`. |
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | Requires Python 3.11+ and venv. |
 
-**[Windows v1.0.0-r9](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r9)** requires WebView2. The offline package includes Python for local setup without internet access. It **does not include Docker images**. The first container build usually requires a connection. Cloud models and online searches still need a connection. [Verify the Windows files](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SHA256SUMS)
+**[Windows v1.0.0-r10](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r10)** requires WebView2. The offline package includes Python for local setup without internet access. It **does not include Docker images**. The first container build usually requires a connection. Cloud models and online searches still need a connection. [Verify the Windows files](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SHA256SUMS)
 
 **Connecting over SSH?** Windows r7 removed Slurm integration. Existing jobs never turn into SSH commands automatically. In Hosts, add a host and paste a login command such as `ssh -p 22022 user@vm.example.org`, a URI such as `ssh://user@[2001:db8::2]:22022`, or a single OpenSSH Host block. Fill the form, review the fields, choose an alias and save. Parsing never runs a command or loads your SSH config. Keep passwords, keys and tokens out of this field.
 
@@ -236,7 +238,7 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 **Using an Apple Silicon Mac?** [Get the preview and installation guide](release/desktop/MACOS.md#apple-silicon-preview). The DMG includes Python. Drag SCIAuto into Applications to install it. Preview builds are available through GitHub Actions and have yet to be notarized by Apple, so macOS may block them.
 
-**Upgrade or roll back.** Back up projects, provider settings and `desktop.env`. Stop the service and exit from the tray before running the installer. Extract portable ZIPs to a new folder. To roll back, remove unneeded loopback rules in r9, keep new work separately and restore [Windows v1.0.0-r8](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r8) with the pre-upgrade backup. Installer names are unchanged across revisions. Verify each file against SHA256SUMS for the chosen tag.
+**Upgrade or roll back.** Back up projects, provider settings and `desktop.env`. Stop the service and exit from the tray before running the installer. Extract portable ZIPs to a new folder. To roll back, remove unneeded loopback rules in r10, keep new work separately and restore [Windows v1.0.0-r9](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r9) with the pre-upgrade backup. Installer names are unchanged across revisions. Verify each file against SHA256SUMS for the chosen tag.
 
 **Reinstalling?** Uninstalling preserves projects and any edited Docker settings in `desktop.env`. Choose **Yes** to reuse that file only if you trust its source. **No** stops the installation and keeps the file intact. For an unattended reinstall, independently verify the file’s SHA-256 before passing `--quiet --keep-desktop-env=<64-hex-digit-digest>`.
 
@@ -263,7 +265,7 @@ In Local Python mode on Windows or Apple Silicon Mac, open **Settings → Enviro
 
 On Windows, choose **Install Docker Desktop** and follow the license and WSL 2 prompts. Start the local Linux container engine and select **Docker containers** in **Configure SCIAuto Environment**. Normal setup reuses verified images. To rebuild, finish active tasks, back up your projects and choose **Build all four images from scratch** in the wizard. You can also open the wizard from **Settings → Environment → Build images from scratch**.
 
-The clean build downloads base layers and dependencies, then builds the workbench, literature tools, science runner and typesetter locally. You can include a Hindsight image. Start that service separately and opt into memory when ready. For disconnected computers, prepare a [matching research environment bundle](docs/docker-reproduction.md) in advance and transfer optional services separately.
+The clean build downloads base layers and dependencies, then builds the workbench, literature tools, science runner and typesetter locally. You can download SCIAutoMemory separately or build it during a full rebuild. Both options leave startup and activation to you. For offline installation, transfer a [matching research environment bundle](docs/docker-reproduction.md) and the optional memory image separately.
 
 </details>
 

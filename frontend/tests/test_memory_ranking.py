@@ -108,6 +108,9 @@ class Ranking(TestCase):
         self.rank.return_value = [identity(other)]
         self.local.return_value = ([one],"")
         for prompt in ("本轮不要使用记忆，复算仪器标定规则。", "请不要调用 Hindsight，检查实验。",
+                       "本轮不要使用SCIAutoMemory，复算仪器标定规则。", "不要检索 SCIAutoMemory。",
+                       "Do not use SCIAutoMemory.", "Don't query sciautomemory.", "Never access Hindsight.",
+                       "Don't call SCIAutoMemory.", "Do not invoke Hindsight.",
                        "Do not use memory for this request.", "Recompute without recalling memories."):
             self.assertEqual(self.select(prompt), [], prompt)
         self.rank.assert_not_called()

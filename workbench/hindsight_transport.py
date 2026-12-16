@@ -1,4 +1,4 @@
-"""A fixed, local Hindsight API. No arbitrary proxy paths or remote prose cross the pair."""
+"""A fixed, local SCIAutoMemory API. No arbitrary proxy paths or remote prose cross the pair."""
 from contextlib import contextmanager, nullcontext
 from http.client import HTTPConnection, HTTPException
 import json
@@ -14,19 +14,41 @@ class Upstream(DomainError):
         super().__init__("hindsight_upstream", message, http_status=502)
 
 
+_DEFAULT_PORT = "8888"
+_PORT = "SCIAUTO_MEMORY_PORT"
+_KEY = "SCIAUTO_MEMORY_API_KEY"
+_OLD_PORT = "SCIAUTO_HINDSIGHT_PORT"
+_OLD_KEY = "SCIAUTO_HINDSIGHT_API_KEY"
+
+
 def port():
-    port = os.environ.get("SCIAUTO_HINDSIGHT_PORT", "8888")
-    if not (port.isascii() and port.isdecimal() and len(port) <= 5 and 1024 <= int(port) <= 65535):
-        raise DomainError("hindsight_port", "请将 SCIAUTO_HINDSIGHT_PORT 配置为 1024 至 65535 的本机端口")
-    return int(port)
+    name = _PORT if _PORT in os.environ else _OLD_PORT
+    value = os.environ.get(name, _DEFAULT_PORT)
+    if not (value.isascii() and value.isdecimal() and len(value) <= 5 and 1024 <= int(value) <= 65535):
+        raise DomainError("hindsight_port", f"请将 {name} 配置为 1024 至 65535 的本机端口")
+    return int(value)
 
 
-def _headers():
+def _credential(target):
+    # Never forward an existing credential when a migration changes the destination.
+    if _KEY in os.environ:
+        key = os.environ[_KEY].strip()
+        if key and _PORT not in os.environ and target != int(_DEFAULT_PORT):
+            raise Upstream("请同时设置 SCIAUTO_MEMORY_PORT，确认 SCIAutoMemory 密钥的目标端口")
+        return key
+    if _PORT in os.environ and os.environ.get(_OLD_PORT, _DEFAULT_PORT) != str(target):
+        return ""
+    return os.environ.get(_OLD_KEY, "").strip()
+
+
+def _headers(target):
+    if target != port():
+        raise Upstream("SCIAutoMemory 连接端口已更改，请重新检查连接")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    key = os.environ.get("SCIAUTO_HINDSIGHT_API_KEY", "").strip()
+    key = _credential(target)
     if key:
         if not key.isascii() or not key.isprintable():
-            raise Upstream("Hindsight 本机认证配置无效")
+            raise Upstream("SCIAutoMemory 本机认证配置无效")
         headers["Authorization"] = "Bearer " + key
     return headers
 
@@ -38,7 +60,7 @@ def _ready(raw):
         obj = raw.decode("ascii", "replace")
     status = obj.get("status") if isinstance(obj, dict) else obj
     if not isinstance(status, str) or status.strip().lower() not in ("ready", "ok", "healthy"):
-        raise Upstream("Hindsight 服务尚未就绪，请检查本机服务与数据库")
+        raise Upstream("SCIAutoMemory 服务尚未就绪，请检查本机服务与数据库")
     return True
 
 
@@ -46,12 +68,12 @@ def _read(response, missing_ok, ready, *, history=False):
     if response.status == 404 and missing_ok:
         return None
     if response.status in (401, 403):
-        raise Upstream("Hindsight 未授权，请检查本机服务认证")
+        raise Upstream("SCIAutoMemory 未授权，请检查本机服务认证")
     if response.status != 200:
-        raise Upstream(f"Hindsight 请求失败（HTTP {response.status}），请核对服务状态")
+        raise Upstream(f"SCIAutoMemory 请求失败（HTTP {response.status}），请核对服务状态")
     raw = response.read(2**20 + 1)
     if len(raw) > 2**20:
-        raise Upstream("Hindsight 响应过大")
+        raise Upstream("SCIAutoMemory 响应过大")
     return _ready(raw) if ready else _decode(raw, list if history else dict)
 
 
@@ -61,7 +83,7 @@ def _decode(raw, expected):
     except (ValueError, RecursionError):
         data = None
     if not isinstance(data, expected):
-        raise Upstream("Hindsight 返回的数据格式无效")
+        raise Upstream("SCIAutoMemory 返回的数据格式无效")
     return data
 
 
@@ -76,9 +98,9 @@ def _connection(port, op):
     except PermissionError:
         raise
     except TimeoutError:
-        raise Upstream("Hindsight 请求超时" + hint) from None
+        raise Upstream("SCIAutoMemory 请求超时" + hint) from None
     except (HTTPException, OSError):
-        raise Upstream("Hindsight 不可用，请检查本机服务和端口。本地记忆仍可用" + hint) from None
+        raise Upstream("SCIAutoMemory 不可用，请检查本机服务和端口。本地记忆仍可用" + hint) from None
     finally:
         conn.close()
 
@@ -141,7 +163,7 @@ def _validate_item(data):
 def _results(data):
     rows = data.get("results")
     if not isinstance(rows, list):
-        raise Upstream("Hindsight 未返回有效的召回列表")
+        raise Upstream("SCIAutoMemory 未返回有效的召回列表")
     return [{"document_id":row["document_id"], "metadata":_metadata(row)} for row in rows
             if isinstance(row, dict) and _valid_id(row.get("document_id")) and _metadata(row)][:256]
 
@@ -156,19 +178,19 @@ def _reflection(data, bank):
     # Only the proposed synthesis may cross the bridge as prose. No raw fact, trace or attachment.
     answer = data.get("text")
     if data.get("bank_id", bank) != bank or not isinstance(answer, str) or not 0 < len(answer.strip()) <= 8000:
-        raise Upstream("Hindsight 未返回可审阅的反思结果")
+        raise Upstream("SCIAutoMemory 未返回可审阅的反思结果")
     based = data.get("based_on") or {}
     facts = based.get("memories", []) if isinstance(based, dict) else None
     if not isinstance(facts, list) or len(facts) > 256:
-        raise Upstream("Hindsight 反思来源格式无效或超出上限")
+        raise Upstream("SCIAutoMemory 反思来源格式无效或超出上限")
     refs = _results({"results":facts})
     unsupported = len(facts) - len(refs) + sum(bool(based.get(k)) for k in ("mental_models", "directives"))
     return dict(text=answer.strip(), results=refs, unmatched=unsupported, usage=_usage(data))
 
 
-def _project(op, data, bank):
+def _project(op, data, bank, target):
     if op == "ready":
-        return {"ready": True, "port": port()}
+        return {"ready": True, "port": target}
     if op in ("recall", "auto"):
         return {"results": _results(data)}
     if op == "reflect":
@@ -176,7 +198,7 @@ def _project(op, data, bank):
     if data is None and op == "stats":
         return {"stats": None}
     if not isinstance(data, dict) or data.get("bank_id") != bank:
-        raise Upstream("Hindsight 返回的工程与请求不一致")
+        raise Upstream("SCIAutoMemory 返回的工程与请求不一致")
     if op == "stats":
         return {"stats": _stats(data, bank)}
     return _retained(data, bank)
@@ -188,22 +210,23 @@ def _stats(data, bank):
     stats = dict(documents=data.get("total_documents"), facts=data.get("total_nodes"),
                  pending=data.get("pending_operations"), failed=data.get("failed_operations"))
     if data.get("bank_id") != bank or not all(type(n) is int and n >= 0 for n in stats.values()):
-        raise Upstream("Hindsight 工程统计与预期不符")
+        raise Upstream("SCIAutoMemory 工程统计与预期不符")
     return stats
 
 
 def _retained(data, bank):
     if not (data.get("success") is True and data.get("async") is False
             and type(data.get("items_count")) is int and data["items_count"] == 1 and data.get("bank_id") == bank):
-        raise Upstream("Hindsight 未确认当前工程的写入结果，请先刷新状态")
+        raise Upstream("SCIAutoMemory 未确认当前工程的写入结果，请先刷新状态")
     return {"retained": True}
 
 
 def _exchange(op, path, payload, send_scope, *, bound_port=None):
     body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
-    with _connection(bound_port or port(), op) as conn:
+    target = bound_port or port()
+    with _connection(target, op) as conn:
         with send_scope():
-            conn.request("POST" if body else "GET", path, body, _headers())
+            conn.request("POST" if body else "GET", path, body, _headers(target))
         conn.sock.settimeout({"retain":60, "recall":15, "auto":3, "reflect":90,
                               "mm_create":15, "mm_refresh":15}.get(op, 5))
         with conn.getresponse() as response:
@@ -226,4 +249,6 @@ def request(op, bank, data, *, send_scope=nullcontext):
     base = "/v1/default/banks/" + bank
     path = {"ready":"/health/ready", "stats":base+"/stats", "retain":base+"/memories",
             "reflect":base+"/reflect"}.get(op, base+"/memories/recall")
-    return _project(op, _exchange(op, path, payload, send_scope), bank)
+    target = port()
+    reply = _exchange(op, path, payload, send_scope, bound_port=target)
+    return _project(op, reply, bank, target)

@@ -111,6 +111,21 @@ class LocalRebuild(unittest.TestCase):
         self.invoke()
         self.assertEqual(len([cmd for cmd in self.commands if 'build' in cmd]),4)
 
+    def test_source_build_tag_separate_from_download(self):
+        self.manifest["hindsightImage"] = "local/sciautomemory:1.1.0-source"
+        (self.root/"components.json").write_text(json.dumps(self.manifest))
+        profile = self.invoke("--include-memory")
+        self.assertEqual(profile["hindsightImage"], self.manifest["hindsightImage"])
+        self.assertEqual(len([cmd for cmd in self.commands if "build" in cmd]),5)
+        self.assertNotIn(setup.MEMORY_TAG, [arg for cmd in self.commands for arg in cmd])
+
+    def test_source_build_cannot_target_downloaded_tag(self):
+        self.manifest["hindsightImage"] = setup.MEMORY_TAG
+        (self.root/"components.json").write_text(json.dumps(self.manifest))
+        with self.assertRaises(ValueError):
+            self.invoke("--include-memory")
+        self.assertEqual(self.commands, [])
+
     def test_bad_recipe_aborts_before_build(self):
         (self.root/'docker-recipe/Dockerfile.hindsight').write_text('wrong')
         with self.assertRaises(ValueError):

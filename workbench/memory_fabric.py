@@ -1015,7 +1015,7 @@ class MemoryFabric:
         return {"ok": True, "updated": len(updated_ids), "updatedIds": updated_ids}
 
     def search(self, query: str, *, only_approved: bool = True, limit: int = 8, record_access: bool = True) -> list[dict]:
-        """4-Way Reciprocal Rank Fusion (`RRF`) + Causal Polarity Reranker (`Hindsight` / `memory_rank`):
+        """4-Way Reciprocal Rank Fusion (`RRF`) + Causal Polarity Reranker (`memory_rank`):
         Fuses (1) BM25 Lexical, (2) Character-Trigram Dense Cosine, (3) Entity/Causal Stance (`soft_rerank_passages`),
         and (4) Temporal Recency + Recall Frequency.
         """
@@ -1114,7 +1114,7 @@ class MemoryFabric:
             )
             neg_boost = 0.25 if it["claim_type"] == "negative_result" else 0.0
             acc_n = int((recall_counts.get(mid) or {}).get("count") or 0)
-            # Access weighting (Hindsight): frequently recalled memories win among near-equal matches.
+            # Access weighting: frequently recalled memories win among near-equal matches.
             total_score = round(bm25_scores[idx] + 10.0 * rrf + neg_boost + 0.15 * math.log1p(acc_n), 4)
             scored.append(
                 {

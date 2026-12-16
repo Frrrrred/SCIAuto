@@ -58,6 +58,10 @@ internal static partial class Desktop {
             host.SelectedIndex = 1;
             Require(apply.Text.Contains("下载") && host.Text.Contains("python.org"), "No explicit download offer");
             Require(find("dockerBundle").Enabled, "Offline import missing");
+            var download = find("downloadMemory");
+            Require(download.Visible && download.Enabled && download.Text.Contains("SCIAutoMemory"),
+                    "Independent memory download missing");
+            Require(find("dockerHindsight").Right < download.Left, "Memory download covers local build");
             Require(find("dockerSettings").Bottom < find("projectSettings").Top, "Clipped settings");
         }
         Require(!Directory.Exists(stateDir), "Preview wrote local state");
@@ -86,6 +90,7 @@ internal static partial class Desktop {
         TestOfflineWizard();
         TestHostBridge(python);
         TestImageImport(python);
+        TestMemoryDownload(python);
         TestSourceCommands(manifest);
         TestAcceptanceCommand(python);
         TestLegacyAutoPython();
@@ -200,6 +205,46 @@ print(json.dumps(dict(action='import',sha256=arg('--sha256'),roles=roles)))");
         Console.WriteLine("READY");
     }
 
+    static void TestMemoryDownload(string python) {
+        string profile = Path.Combine(stateDir, "setup-profile.json");
+        WriteJson(profile, new { mode = "local-docker", roles = new[] {"workbench", "science"} });
+        string before = Digest(profile);
+        foreach (var incompatible in new[] { "--build-from-source", "--include-memory", "--include-hindsight",
+                "--mode=local-python", "--defer-build", "--url=https://example.invalid" }) {
+            try {
+                DownloadMemoryCommand(new[] { "--download-memory", "--quiet", incompatible }, true);
+                throw new Exception("Conflicting memory download option accepted");
+            } catch (ArgumentException) { }
+        }
+        var manifest = new Dictionary<string, object>();
+        string fixture = @"import json, sys
+from pathlib import Path
+def arg(key):return sys.argv[sys.argv.index(key)+1]
+assert sys.flags.isolated and sys.flags.no_site and sys.flags.utf8_mode
+assert len(sys.argv)==8 and sys.argv[1]=='fetch-memory'
+assert Path(arg('--runtime'))==Path(__file__).parent
+assert arg('--docker-host')=='npipe:////./pipe/test' and arg('--docker-bin')=='test docker.exe'
+";
+        Action fetch = () => FetchMemoryImage(python, manifest, "test docker.exe", "npipe:////./pipe/test");
+        foreach (var response in new[] {"{}", "{'ok':False,'image':'local/sciautomemory:1.1.0-r1'}",
+                                        "{'ok':True,'image':'unverified:latest'}"}) {
+            File.WriteAllText(Setup,fixture+"print(json.dumps("+response+"))");
+            manifest["localSetupSHA256"] = Digest(Setup);
+            try { fetch(); throw new Exception("Misreported a memory import"); }
+            catch (InvalidDataException) { }
+        }
+        File.WriteAllText(Setup,fixture+"print(json.dumps(dict(ok=True,image='local/sciautomemory:1.1.0-r1')))");
+        try { fetch(); throw new Exception("Ran an unverified download helper"); }
+        catch (InvalidDataException) { }
+        manifest["localSetupSHA256"] = Digest(Setup);
+        fetch();
+        File.WriteAllText(Setup,"raise SystemExit(2)");
+        manifest["localSetupSHA256"] = Digest(Setup);
+        try { fetch(); throw new Exception("Ignored failed memory fetch"); }
+        catch (IOException) { }
+        Require(before == Digest(profile), "Download changed deployments");
+    }
+
     static void TestSourceCommands(Dictionary<string,object> manifest) {
         var recipeDir = Directory.CreateDirectory(Path.Combine(root, "docker-recipe")).FullName;
         foreach (var role in CanonicalRoles) {
@@ -245,6 +290,12 @@ print(json.dumps(dict(action='import',sha256=arg('--sha256'),roles=roles)))");
         var old = LocalImageBuilds(new List<string>{"workbench"},manifest,Mirrors["official"],options).Single();
         Require(!old.Arguments.Contains("--no-cache"), "Normal builds should still reuse layers");
         options.FromSource = options.Hindsight = true;
+        manifest["hindsightImage"]="local/sciautomemory:1.1.0-source";
+        Require(LocalImageBuilds(plan,manifest,Mirrors["official"],options).Last().Tag=="local/sciautomemory:1.1.0-source",
+                "SCIAutoMemory local build missing");
+        manifest["hindsightImage"]=MemoryImage;
+        try { LocalImageBuilds(plan,manifest,Mirrors["official"],options).ToList(); throw new Exception("Replaced download tag"); }
+        catch (InvalidDataException) {}
         manifest["hindsightImage"]="vectorize/hindsight:latest";
         try { LocalImageBuilds(plan,manifest,Mirrors["official"],options).ToList(); throw new Exception("Foreign tag accepted"); }
         catch (InvalidDataException) {}
@@ -344,7 +395,8 @@ assert arg('--roles')=='workbench,paper,science,typesetter' and arg('--port')=='
             foreach (string role in new [] {"dockerPaper","dockerScience","dockerTypesetter"})
                 Require(check(role).Checked && !check(role).Enabled, "Partial build selectable in full mode");
             check("dockerHindsight").Checked = true;
-            Require(find("dockerPrerequisites").Text.Contains("Hindsight"), "Missing scope disclosure");
+            Require(find("dockerPrerequisites").Text.Contains("SCIAutoMemory"), "Missing scope disclosure");
+            Require(!find("downloadMemory").Enabled, "Download allowed during explicit memory build");
             Require(find("dockerPrerequisites").Bottom < find("dockerBundle").Top, "Source settings overlap");
             var body = (Panel)find("setupBody");
             Require(!body.HorizontalScroll.Visible, "Docker wizard unnecessarily scrolls sideways");
@@ -360,6 +412,7 @@ assert arg('--roles')=='workbench,paper,science,typesetter' and arg('--port')=='
             motion.Visible = false;
             check("dockerFromSource").Checked = false;
             Require(!check("dockerHindsight").Checked && !check("dockerHindsight").Enabled, "Hindsight leaked into incremental");
+            Require(find("downloadMemory").Enabled, "Memory download requires a rebuild");
             Require(check("dockerPaper").Checked && !check("dockerScience").Checked && !check("dockerTypesetter").Checked,
                     "Original component choices lost");
             Require(find("dockerBundle").Enabled && check("buildNow").Enabled, "Other modes lost");

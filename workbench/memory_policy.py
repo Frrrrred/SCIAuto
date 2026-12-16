@@ -155,7 +155,7 @@ def _source_status(source, version, settings):
     consent = "explicit" if explicit else "unknown"
     if not explicit and settings is not None:
         consent = "active" if status=="current" and valid(settings,source) else "inactive"
-    label = {"explicit":"本轮点名","title":"本地标题匹配","hindsight":"Hindsight 排序"}.get(selection,"本地检索")
+    label = {"explicit":"本轮点名","title":"本地标题匹配","hindsight":"SCIAutoMemory 排序"}.get(selection,"本地检索")
     if status != "current":
         label += " · 版本已更新" if status=="superseded" else " · 来源已不可用"
     elif consent=="inactive":

@@ -6,6 +6,52 @@
 
 ---
 
+## [v1.0.0-r10] - 2026-12-17
+
+[离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SHA256SUMS) · [单独下载 SCIAutoMemory](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1)
+
+### SCIAuto v1.0.0-r10 — 单独安装 SCIAutoMemory
+*SCIAuto v1.0.0-r10 — Install SCIAutoMemory separately*
+
+> 按需下载记忆镜像，四个核心科研镜像继续在本机构建。已有本机记忆服务可以继续使用。
+
+#### 核心亮点 (Highlights)
+
+- 在下载助手或环境管理中选择 SCIAutoMemory，也可单独运行 SCIAuto.exe --download-memory。导入前核对文件大小与 SHA-256，导入后核对镜像 ID。
+- Docker 环境中的工作台、文献、科研计算和排版镜像仍由本机生成。记忆镜像的下载和本地构建使用不同标签。
+- 记忆默认关闭。导入镜像不会启动服务、复制记忆或写入现有数据库。请先单独启动服务，再由工程所有者确认启用。
+- 工作台、记忆图谱和长期知识面板统一使用 SCIAutoMemory 名称。旧工程可沿用原来的 Bank 和连接配置。
+
+#### 关键能力演进（痛点 → 机制 → 可核对收益）
+
+1. **按需获取记忆服务**
+   - **科研痛点**：只想添加记忆服务时，重新构建科研环境会占用额外时间。
+   - **核心机制**：单独下载 Linux amd64 镜像并校验身份。
+   - **可核对结果**：四个核心组件无需重建，用户自行决定何时启动记忆服务。
+2. **保留原有记忆**
+   - **科研痛点**：更换服务时，连接到空白卷可能让已有记录看似丢失。
+   - **核心机制**：先核对已有容器、数据卷和工程 Bank，再决定是否切换。
+   - **可核对结果**：升级工作台不需要迁移记忆库。
+
+#### 实测基线 (Measured Baseline)
+
+| 实测场景 | 优化前 / 传统方案 | 当前实测表现 | 关键变化 |
+| :--- | :--- | :--- | :--- |
+| Windows 下载目录 | r9 的 4 个安装文件和校验清单 | r10 保留 4 个安装文件和校验清单 | **记忆镜像独立发布** |
+| 完整科研环境 | 4 个核心 Docker 组件 | 仍为 4 个核心组件 | **记忆服务可选** |
+
+#### 安全加固、数据保护与溯源保证 (Security, Data Protection & Provenance)
+
+- 默认 API 地址为 127.0.0.1:8888。使用自定义端口时，请同时核对访问密钥。需要调用外部模型时，先核对费用和数据去向。
+- 升级前备份工程、渠道设置、desktop.env 和记忆数据卷。回退时另存新增工作，用 r9 与升级前备份恢复。
+
+#### 适用边界与已知限制 (Scope & Limitations)
+
+- 独立镜像适用于 Linux amd64 容器引擎。Windows 需使用 Docker Desktop 的 Linux 容器模式和可用的宿主 Python。
+- 记忆镜像不包含个人账户、数据库内容或模型密钥。健康检查通过后，还需单独验证记忆写入和召回。
+
+---
+
 ## [v1.0.0-r9] - 2026-12-17
 
 [离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/SHA256SUMS)

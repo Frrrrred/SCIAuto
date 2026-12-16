@@ -176,6 +176,7 @@ class LocalSetupInstallerTest(unittest.TestCase):
             )
             self.assertEqual(manifest["installerMode"], "local-self-configuring")
             published = json.loads((out_dir / "components.json").read_bytes())
+            self.assertEqual(published["hindsightImage"], "local/sciautomemory:1.1.0-source")
             wheel_data = (out_dir / published["wheel"]).read_bytes()
             self.assertEqual(published["wheelSHA256"], hashlib.sha256(wheel_data).hexdigest())
             self.assertEqual(published["wheelBytes"], len(wheel_data))

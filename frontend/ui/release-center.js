@@ -33,7 +33,7 @@ function maybePortal(vnode, anchorEl) {
   return vnode;
 }
 
-const WINDOWS_TAG = "v1.0.0-r9";
+const WINDOWS_TAG = "v1.0.0-r10";
 const WINDOWS_DOWNLOADS = [
   {"name": "SCIAuto-1.0.0-windows-x64-offline.exe", "zh": "离线安装包（含 Python）", "en": "Offline installer with Python"},
   {"name": "SCIAuto-1.0.0-windows-x64.exe", "zh": "轻量安装包", "en": "Lightweight installer"},
@@ -69,23 +69,23 @@ const OFFLINE_FALLBACK_PAYLOAD = {
       date: "2026-12-17",
       channel: "stable",
       zh: {
-        title: "SCIAuto v1.0.0-r9 — 检查和修复 Windows 回环连接",
-        tagline: "工作台打不开或聚合模型目录为空时，在下载助手或环境管理中打开「本机连接诊断」。",
+        title: "SCIAuto v1.0.0-r10 — 单独安装 SCIAutoMemory",
+        tagline: "按需下载记忆镜像，四个核心科研镜像继续在本机构建。已有本机记忆服务可以继续使用。",
         highlights: [
-          "按实际进程和端口检查本机聚合代理、宿主配对服务、Python 工作台和 Docker 工作台映射。配对服务已退出时，可确认使用专用 Python 进行临时自检。",
-          "仅为连接失败且身份可核验的服务提供修复。每次确认后只允许一个程序的一个 TCP 端口，源地址和目标地址都限定为 127.0.0.1。",
-          "写入后从管理员辅助进程和桌面程序复测。验证失败时尝试自动回退，服务停止后也可在原窗口撤销已保存规则。",
-          "Docker 宿主配对服务优先复用已确认端口。若端口被占用，系统会分配新端口，原规则范围保持不变。",
+          "在下载助手或环境管理中选择 SCIAutoMemory，也可单独运行 SCIAuto.exe --download-memory。导入前核对文件大小与 SHA-256，导入后核对镜像 ID。",
+          "Docker 环境中的工作台、文献、科研计算和排版镜像仍由本机生成。记忆镜像的下载和本地构建使用不同标签。",
+          "记忆默认关闭。导入镜像不会启动服务、复制记忆或写入现有数据库。请先单独启动服务，再由工程所有者确认启用。",
+          "工作台、记忆图谱和长期知识面板统一使用 SCIAutoMemory 名称。旧工程可沿用原来的 Bank 和连接配置。",
         ],
       },
       en: {
-        title: "SCIAuto v1.0.0-r9 — Diagnose and repair Windows loopback connections",
-        tagline: "If the workbench fails to open or the model catalog is empty, open Local connection diagnostics in Setup or Environment management.",
+        title: "SCIAuto v1.0.0-r10 — Install SCIAutoMemory separately",
+        tagline: "Download the optional memory image and build the four core research images locally. Existing local memory services can stay in use.",
         highlights: [
-          "Check the actual processes and ports for the local aggregation proxy, the pairing bridge, the Python workbench and the Docker workbench mapping. If pairing has stopped, you can approve a temporary test with the dedicated Python runtime.",
-          "For each failed connection with a verified listener, review and approve one executable and one TCP port. Both addresses are restricted to 127.0.0.1.",
-          "The elevated helper and desktop app retest the connection. Failed verification triggers a rollback attempt. You can also remove a saved rule after the service stops.",
-          "The Docker pairing bridge tries to reuse the approved port. If it is busy, Windows assigns another port and the existing rule stays unchanged.",
+          "Choose SCIAutoMemory in Setup or Environment management, or run SCIAuto.exe --download-memory on its own. Setup checks the archive size and SHA-256 before import and verifies the image ID afterward.",
+          "Docker still builds the workbench, literature tools, science runner and typesetter locally. The downloaded memory image and the local build use separate tags.",
+          "Memory is off by default. Importing the image does not start a service, copy memories or write to your database. Start the service separately before enabling it as the project owner.",
+          "The workbench, memory graph and long-term knowledge panel now use the name SCIAutoMemory. Existing projects can keep their banks and connection settings.",
         ],
       },
     },

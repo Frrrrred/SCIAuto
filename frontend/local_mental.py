@@ -1,4 +1,4 @@
-"""Bounded, session-only maintenance of three native Hindsight Mental Models."""
+"""Bounded, session-only maintenance of three native SCIAutoMemory Mental Models."""
 from dataclasses import dataclass, field
 import secrets
 import time
@@ -228,7 +228,7 @@ class Models:
             with self.lock:
                 if self.charged and getattr(exc, "code", "") != "mental_not_sent":
                     self.task.status = "uncertain"
-                    self.task.notice = "提交结果未确认。已暂停，请先在 Hindsight 核实，勿重复提交。"
+                    self.task.notice = "提交结果未确认。已暂停，请先在 SCIAutoMemory 核实，勿重复提交。"
                 if self._active() is self.grant:
                     self._stop()
             raise

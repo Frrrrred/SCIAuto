@@ -168,6 +168,16 @@ def _macos_cc_switch_binary() -> str:
     return _bundle_executable(Path.home() / "Applications" / app) or _bundle_executable(_MACOS_APPLICATIONS / app)
 
 
+def _windows_install_candidates():
+    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+    if local.is_absolute():
+        yield local / "Programs/CC Switch/cc-switch.exe"
+    for key in ("ProgramFiles", "ProgramFiles(x86)"):
+        root = Path(os.environ.get(key) or "")
+        if root.is_absolute():
+            yield root / "CC Switch/cc-switch.exe"
+
+
 def detect_cc_switch_binary() -> str:
     env_exe = os.environ.get("SCIAUTO_CC_SWITCH_EXE", "").strip()
     if env_exe and Path(env_exe).is_file():
@@ -186,11 +196,7 @@ def detect_cc_switch_binary() -> str:
                 return imgs[0]
         except (ImportError, OSError, ValueError, RuntimeError):
             pass
-        for cand in (
-            Path("D:/System Management/CC Switch/cc-switch.exe"),
-            Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "Programs/CC Switch/cc-switch.exe",
-            Path("C:/Program Files/CC Switch/cc-switch.exe"),
-        ):
+        for cand in _windows_install_candidates():
             if cand.is_file():
                 return str(cand.resolve())
     return ""

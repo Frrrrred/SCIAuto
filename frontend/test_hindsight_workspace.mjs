@@ -40,6 +40,9 @@ test("graph opens on demand inside the rail and supports keyboard-accessible ent
   assert.deepEqual(calls,[["p1","status"],["p1","graph"]]);
   assert.ok(find("role","dialog"));
   assert.match(box.textContent,/合成课题/);
+  assert.match(box.textContent,/SCIAutoMemory · 记忆图谱/);
+  assert.match(pick("console").attrs.title,/SCIAutoMemory/);
+  assert.doesNotMatch(box.textContent,/Hindsight/);
   assert.match(box.textContent,/3\s*\/\s*15/);
   assert.equal(pick("console").attrs.href,"http://127.0.0.1:9999/banks/"+bank+"?view=entities");
   assert.equal(pick("console").attrs.target,"_blank");

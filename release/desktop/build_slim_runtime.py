@@ -493,7 +493,7 @@ def populate_slim_runtime_dir(
         "environmentBundleSHA256": sha256_file(out_dir / "environment_bundle.py"),
         "installationCheckSHA256": sha256_file(out_dir / "installation_check.py"),
         "hindsightRecipeSHA256": dockerfile_shas["docker-recipe/Dockerfile.hindsight"],
-        "hindsightImage": "local/sciauto-hindsight:1.1.0",
+        "hindsightImage": "local/sciautomemory:1.1.0-source",
         "unixLauncherSHA256": sha256_file(out_dir / "launch.sh"),
         "installRuntimeSHA256": sha256_file(out_dir / "install_runtime.py"),
         "dockerignoreSHA256": sha256_file(out_dir / ".dockerignore"),

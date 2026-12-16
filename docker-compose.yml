@@ -190,10 +190,10 @@ services:
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=512m
 
-  sciauto-hindsight:
+  sciautomemory:
     profiles: ["memory"]
     pull_policy: never
-    image: local/sciauto-hindsight:1.1.0
+    image: local/sciautomemory:1.1.0-source
     build:
       context: ./release/desktop
       dockerfile: Dockerfile.hindsight
@@ -226,6 +226,7 @@ networks:
 
 volumes:
   sciauto_packages: {}
+  # Existing deployments must reuse the original database volume.
   sciauto_hindsight: {}
   sciauto_projects:
     name: ${SCIAUTO_PROJECTS_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_projects}

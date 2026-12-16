@@ -1,4 +1,4 @@
-"""Opt-in Hindsight ranking of current project memory. No remote text enters a turn."""
+"""Opt-in SCIAutoMemory ranking of current project memory. No remote text enters a turn."""
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -121,15 +121,15 @@ def _rank(bank, rows, results):
 def _owner(lib, project, lease):
     project.check(lease, "manage")
     if project.path == lib.personal_path or project.path.name.startswith(".personal-") or lease.sid != project.owner:
-        raise PermissionError("仅允许工程所有者管理 Hindsight")
+        raise PermissionError("仅允许工程所有者管理 SCIAutoMemory")
 
 
 def _guard(lib, project, lease):
     _owner(lib, project, lease)
     if process_monitor.is_safe_mode(lib) or hooks._is_workspace_emergency_locked(project.path, under_lock=True):
-        raise _blocked("安全模式或应急锁已暂停 Hindsight")
+        raise _blocked("安全模式或应急锁已暂停 SCIAutoMemory")
     if provenance.ProvenanceLedger(project.path).list_blind_locks():
-        raise _blocked("盲法保护期间暂停 Hindsight")
+        raise _blocked("盲法保护期间暂停 SCIAutoMemory")
 
 
 def _identity_of_host(pair):
@@ -139,9 +139,9 @@ def _identity_of_host(pair):
 def _current(lib, project, lease, bank, session):
     _guard(lib, project, lease)
     if session is None or lib.hindsight_sessions.get(bank) is not session:
-        raise _blocked("请重新启用本工程 Hindsight")
+        raise _blocked("请重新启用本工程 SCIAutoMemory")
     if session.pairing != _identity_of_host(_pair(lib)) or (not session.host and session.port != transport.port()):
-        raise _blocked("Hindsight 服务位置变化，请重新启用")
+        raise _blocked("SCIAutoMemory 服务位置变化，请重新启用")
 
 
 def _exchange(lib, session, op, bank, data, send_scope):
@@ -151,13 +151,13 @@ def _exchange(lib, session, op, bank, data, send_scope):
             raise transport.Upstream("请连接已获管理授权的宿主机，原生记忆仍可用")
         return transport.request(op, bank, data, send_scope=send_scope)
     if not session.host:
-        raise _blocked("配对已变化，请重新启用本工程 Hindsight")
+        raise _blocked("配对已变化，请重新启用本工程 SCIAutoMemory")
     try:
         return pair.hindsight(op, bank, data, send_scope=send_scope)
     except DomainError:
         raise
     except (OSError, ValueError, HTTPException):
-        raise transport.Upstream("Hindsight 宿主桥不可用，请检查配对和服务，原生记忆仍可用") from None
+        raise transport.Upstream("SCIAutoMemory 宿主桥不可用，请检查配对和服务，原生记忆仍可用") from None
 
 
 def _check_preview(review, data, project, lease, bank):

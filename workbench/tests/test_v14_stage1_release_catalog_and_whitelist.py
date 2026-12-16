@@ -21,8 +21,8 @@ class TestV14Stage1ReleaseCatalogAndWhitelist(unittest.TestCase):
 
         payload = catalog.build_release_center_payload()
         self.assertEqual(payload["productVersion"], "1.0.0")
-        self.assertEqual(payload["releases"][0]["tag"], "v1.0.0-r9")
-        self.assertEqual(catalog.get_release("v1.0.0-r9"), payload["releases"][0])
+        self.assertEqual(payload["releases"][0]["tag"], "v1.0.0-r10")
+        self.assertEqual(catalog.get_release("v1.0.0-r10"), payload["releases"][0])
         self.assertEqual(sum(row["version"] == "1.0.0" for row in payload["releases"]), 1)
         self.assertNotIn("tag", catalog.get_release("0.9.5"))
         filenames = ["SCIAuto-1.0.0-windows-x64" + suffix for suffix in
@@ -31,7 +31,11 @@ class TestV14Stage1ReleaseCatalogAndWhitelist(unittest.TestCase):
         notes = catalog.render_github_release_markdown(deliverables=assets)
         log = catalog.render_changelog_markdown()
         self.assertIn("2026-12-09", log)
-        for revision in (8, 7, 6, 5, 4):
+        memory_url = "https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1"
+        current, history = log.split("## [v1.0.0-r9]", 1)
+        self.assertIn(memory_url, current)
+        self.assertNotIn(memory_url, history)
+        for revision in (9, 8, 7, 6, 5, 4):
             older = f"v1.0.0-r{revision}"
             self.assertLess(log.index(f"## [v1.0.0-r{revision+1}]"), log.index(f"## [{older}]"))
             self.assertEqual(catalog.get_release(older)["tag"], older)
@@ -39,20 +43,22 @@ class TestV14Stage1ReleaseCatalogAndWhitelist(unittest.TestCase):
         self.assertIn("多渠道模型发现", catalog.get_release("v1.0.0-r5")["zh"]["title"])
         self.assertIn("直连配置", catalog.get_release("v1.0.0-r6")["zh"]["title"])
         self.assertEqual(payload["releases"][0]["date"], "2026-12-17")
-        self.assertIn("回环", payload["releases"][0]["zh"]["title"])
-        self.assertIn("loopback", payload["releases"][0]["en"]["title"])
+        self.assertIn("回环", catalog.get_release("v1.0.0-r9")["zh"]["title"])
+        self.assertIn("loopback", catalog.get_release("v1.0.0-r9")["en"]["title"])
+        for lang in ("zh", "en"):
+            self.assertIn("SCIAutoMemory", payload["releases"][0][lang]["title"])
         self.assertIn("聚合", catalog.get_release("v1.0.0-r8")["zh"]["title"])
         self.assertIn("实时对话", catalog.get_release("v1.0.0-r7")["zh"]["title"])
         self.assertIn("streaming chat", catalog.get_release("v1.0.0-r7")["en"]["title"])
         self.assertIn("从零构建", catalog.get_release("v1.0.0-r8")["zh"]["title"])
         self.assertIn("from scratch", catalog.get_release("v1.0.0-r8")["en"]["title"])
         for text in catalog.parse_bilingual_release_markdown(notes).values():
-            for topic in ("desktop.env", "127.0.0.1", "TCP", "Docker", "Python", "r8"):
+            for topic in ("desktop.env", "127.0.0.1", "Docker", "Python", "r9", "--download-memory", "SCIAutoMemory", "sciautomemory-v1.1.0-r1"):
                 self.assertIn(topic, text)
-            self.assertNotIn("v1.0.0-r8/", text)
+            self.assertNotIn("v1.0.0-r9/", text)
             for name in filenames:
                 self.assertIn("a" * 64 + "  " + name, text)
-                link = "https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r9/" + name
+                link = "https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/" + name
                 self.assertIn(link, text)
                 self.assertIn(link, log)
 

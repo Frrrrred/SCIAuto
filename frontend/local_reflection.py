@@ -1,4 +1,4 @@
-"""Owner-reviewed Hindsight proposals. Only a confirmed local revision survives restart."""
+"""Owner-reviewed SCIAutoMemory proposals. Only a confirmed local revision survives restart."""
 from dataclasses import dataclass
 import secrets
 import time

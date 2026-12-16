@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack, contextmanager
 import hashlib
+from http.client import HTTPException
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener
 import zipfile
 
 CANONICAL_ROLES = ("workbench", "paper", "science", "typesetter")
@@ -854,11 +856,106 @@ def _checked_artifact(runtime, relative, expected):
     return path
 
 
+# This is a public release of the empty memory service, separate from the four
+# application images. Pins belong in the installer, never in a downloaded index.
+MEMORY_TAG = "local/sciautomemory:1.1.0-r1"
+MEMORY_URL = ("https://github.com/Frrrrred/SCIAuto/releases/download/sciautomemory-v1.1.0-r1/"
+              "SCIAutoMemory-1.1.0-r1-linux-amd64.tar.gz")
+MEMORY_SIZE = 727231036
+MEMORY_SHA256 = "f4031994cc09f74d5f66f80256194eef721580d30bd403a5202ef6d1fee0ba9e"
+MEMORY_IMAGE_ID = "sha256:c78a03a77e5a0697e840a99c8940948357b4c909a09b5094ef05534cf06cefa6"
+# Docker Engine may identify the same exported image by its config or OCI manifest.
+MEMORY_ALTERNATE_IDS = ("sha256:404327a045632e53d38ee415f08f75ba6224c26f77032f6cebee6e346ac33430",)
+
+
+class _ReleaseRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        if target.scheme != "https" or target.netloc.lower() not in (
+                "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"):
+            raise ValueError("SCIAutoMemory 下载跳转到了未授权的地址。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _memory_download(output):
+    if shutil.disk_usage(tempfile.gettempdir()).free < MEMORY_SIZE + (512 << 20):
+        raise ValueError("临时目录空间不足，请先腾出空间再下载 SCIAutoMemory。")
+    digest = hashlib.sha256()
+    remaining = MEMORY_SIZE
+    try:
+        with build_opener(_ReleaseRedirect()).open(MEMORY_URL, timeout=90) as reply:
+            while chunk := reply.read(min(1 << 20, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("SCIAutoMemory 下载大小超出预期。")
+                digest.update(chunk)
+                output.write(chunk)
+    except (OSError, HTTPException):
+        raise ValueError("SCIAutoMemory 下载失败，请检查 GitHub 连接和临时空间后重试。") from None
+    if remaining or digest.hexdigest() != MEMORY_SHA256:
+        raise ValueError("SCIAutoMemory 下载不完整或 SHA-256 不匹配，已取消导入。")
+    output.seek(0)
+
+
+def _memory_engine(args):
+    if not args.docker_host:
+        raise ValueError("请指定本机 Docker 引擎。")
+    manifest = json.loads((args.runtime / "components.json").read_bytes())
+    if manifest["platform"] != "linux/amd64":
+        raise ValueError("SCIAutoMemory 下载包仅支持 Linux x64 引擎，其他架构请在本地构建。")
+    _checked_artifact(Path(__file__).resolve().parent, "environment_bundle.py", manifest["environmentBundleSHA256"])
+    if __package__:
+        from .environment_bundle import Docker
+    else:
+        # The packaged interpreter uses -I and does not include the script directory.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from environment_bundle import Docker
+    return Docker(args.docker_bin, args.docker_host, "linux/amd64")
+
+
+def _memory_present(engine, ids):
+    current = engine.inspect(MEMORY_TAG)
+    if current is None:
+        return False
+    if current.id not in ids or current.platform != "linux/amd64":
+        raise ValueError("已有同名 SCIAutoMemory 镜像与发行版不符，已停止以保留原有镜像。")
+    return True
+
+
+def _memory_import(engine, ids):
+    # The pinned archive was saved by ID without a tag. It cannot replace a
+    # running installation's tag during load. Re-check before assigning our tag.
+    with tempfile.TemporaryFile() as archive:
+        _memory_download(archive)
+        if _memory_present(engine, ids):
+            return
+        engine.load(lambda writer: shutil.copyfileobj(archive, writer, 1 << 20))
+    for ident in ids:
+        image = engine.inspect(ident)
+        if image and image.id in ids and image.platform == "linux/amd64":
+            if not _memory_present(engine, ids):
+                engine.tag(image.id, MEMORY_TAG)
+            if _memory_present(engine, ids):
+                return
+    raise ValueError("SCIAutoMemory 导入后未能核实镜像身份或平台。")
+
+
+def _fetch_memory(args):
+    ids = (MEMORY_IMAGE_ID, *MEMORY_ALTERNATE_IDS)
+    if (MEMORY_SIZE <= 0 or not re.fullmatch("[a-f0-9]{64}", MEMORY_SHA256)
+            or not all(re.fullmatch("sha256:[a-f0-9]{64}", ident) for ident in ids)):
+        raise ValueError("本版安装包中缺少 SCIAutoMemory 的已验证发布信息。")
+    engine = _memory_engine(args)
+    if not _memory_present(engine, ids):
+        _memory_import(engine, ids)
+    return {"ok": True, "image": MEMORY_TAG}
+
+
 def _build_input(runtime, manifest, role):
     if role == "hindsight":
         tag = manifest.get("hindsightImage", "")
-        if not re.fullmatch(r"local/sciauto-hindsight:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}", tag):
-            raise ValueError("缺少本地 Hindsight 镜像标识或标识无效。")
+        if not re.fullmatch(r"local/(?:sciautomemory:1\.1\.0-source|sciauto-hindsight:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80})", tag):
+            raise ValueError("缺少本地 SCIAutoMemory 镜像标识或标识无效。")
         digest = manifest.get("hindsightRecipeSHA256")
         return tag, _checked_artifact(runtime, "docker-recipe/Dockerfile.hindsight", digest), digest
     recipe = runtime / ROLE_DOCKERFILE[role]
@@ -959,7 +1056,7 @@ def provision_local_docker_env(
         _require_same_profile(prior, _upgrade[0])
     manifest = _verified_docker_manifest(runtime_dir)
     if include_hindsight and not build_from_source:
-        raise ValueError("Hindsight 仅适用于显式的本地完整构建。")
+        raise ValueError("仅在从零构建时可同时构建 SCIAutoMemory。")
     if build_from_source and (not build_now or _upgrade or roles is not None):
         raise ValueError("从零构建将立即构建全部组件，不能同时指定组件或延迟构建。")
     norm_roles = list(CANONICAL_ROLES) if build_from_source else _configured_roles(prior, roles)
@@ -1737,7 +1834,7 @@ def _configure_runtime(args, state_dir: Path):
         return result
     if args.build_from_source or args.include_hindsight:
         if args.mode != "local-docker" or not args.build_from_source:
-            raise ValueError("请在 Docker 模式选择从零构建后再添加 Hindsight。")
+            raise ValueError("请在 Docker 模式选择从零构建后再添加 SCIAutoMemory。")
         prior = _profile_snapshot(state_dir / "setup-profile.json") or {}
         prefs = _docker_preferences(prior)
         endpoint = args.docker_host or os.environ.get("DOCKER_HOST")
@@ -1789,13 +1886,19 @@ def _cli() -> int:
     p_cfg.add_argument("--mirror")
     p_cfg.add_argument("--port", type=int)
     p_cfg.add_argument("--build-from-source", action="store_true")
-    p_cfg.add_argument("--include-hindsight", action="store_true")
+    p_cfg.add_argument("--include-memory", dest="include_hindsight", action="store_true")
+    p_cfg.add_argument("--include-hindsight", action="store_true", help=argparse.SUPPRESS)
     p_cfg.add_argument("--projects-dir", type=Path, default=None)
     p_cfg.add_argument("--python", type=Path, default=None)
     p_cfg.add_argument("--venv-dir", type=Path, default=None)
     p_cfg.add_argument("--defer-build", action="store_true")
     p_cfg.add_argument("--docker-bin", default="docker")
     p_cfg.add_argument("--docker-host", default=None)
+
+    p_mem = sub.add_parser("fetch-memory")
+    p_mem.add_argument("--runtime", type=Path, required=True)
+    p_mem.add_argument("--docker-bin", default="docker")
+    p_mem.add_argument("--docker-host", required=True)
 
     p_start = sub.add_parser("start-python")
     p_start.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, required=True)
@@ -1835,6 +1938,13 @@ def _cli() -> int:
     p_run_hp.add_argument("--wheel-sha256")
 
     args = parser.parse_args()
+    if args.cmd == "fetch-memory":
+        try:
+            print(json.dumps(_fetch_memory(args)))
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+            print(str(exc) if isinstance(exc, ValueError) else "SCIAutoMemory 导入失败，请检查安装包和本机 Docker。", file=sys.stderr)
+            return 1
+        return 0
     if args.cmd == "discover-python":
         args.func(args)
         return 0

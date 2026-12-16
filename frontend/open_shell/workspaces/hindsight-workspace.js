@@ -17,7 +17,7 @@ function consoleLink(data) {
   const path = data.stats ? "/banks/"+data.bank+"?view=entities" : "/dashboard";
   return h("a", { "data-hindsight":"console", className:"hs-action",
     href:"http://127.0.0.1:9999"+path, target:"_blank", rel:"noopener noreferrer",
-    referrerPolicy:"no-referrer", title:"在系统浏览器打开 Hindsight，原生控制台可切换其他 Bank" },
+    referrerPolicy:"no-referrer", title:"在系统浏览器打开 SCIAutoMemory，原生控制台可切换其他 Bank" },
     "打开原生控制台", h("span",{"aria-hidden":"true"},"↗"));
 }
 
@@ -43,7 +43,7 @@ function useGraph({ pid, request, onStatus }) {
       const data = await rpc("graph");
       if (seq !== version.current) return;
       if (!sameBank(status,data))
-        throw new Error("当前工程的 Hindsight 连接已变化，请重新检测。");
+        throw new Error("当前工程的 SCIAutoMemory 连接已变化，请重新检测。");
       onStatus(status);
       set({status, data, at:new Date().toLocaleTimeString()});
     } catch (error) {
@@ -59,7 +59,7 @@ function useGraph({ pid, request, onStatus }) {
 }
 
 function graphError(error) {
-  return error?.message || "暂时无法获取本工程图谱，请检查 Hindsight 服务。";
+  return error?.message || "暂时无法获取本工程图谱，请检查 SCIAutoMemory 服务。";
 }
 
 // Fixed seeds, fixed iteration count. A layout never adds an edge or merges two labels.
@@ -293,13 +293,13 @@ function Dashboard({state,load}) {
   const {loading,error,status,data}=state;
   if(loading) return h(Empty,{title:"正在检查本工程的记忆库…"});
   if(error) return h(Empty,{title:"未能读取记忆图谱",description:error,alert:true});
-  if(!status.enabled) return h(Empty,{title:"本工程尚未启用 Hindsight",
+  if(!status.enabled) return h(Empty,{title:"本工程尚未启用 SCIAutoMemory",
     description:"启用后将从本机服务读取本工程的统计和实体关系。不会自动写入对话或工程文件。",
     action:act("visual-enable","为本工程启用并查看图谱",()=>load("enable"))});
-  if(!data) return h(Empty,{title:"本机 Hindsight 尚未连接",
+  if(!data) return h(Empty,{title:"本机 SCIAutoMemory 尚未连接",
     description:"请确认服务已运行、宿主已配对，然后刷新连接。"});
   if(!data.stats) return h(Empty,{title:"本工程的记忆库尚未建立",
-    description:"请先在 Hindsight 管理中预览并确认写入一条已批准的记忆。"});
+    description:"请先在 SCIAutoMemory 管理中预览并确认写入一条已批准的记忆。"});
   return h(Available,{data});
 }
 
@@ -319,7 +319,7 @@ export function HindsightWorkspace(props) {
   const {status,data,at,loading}=state;
   const external=consoleLink(data);
   const refresh=()=>load(status?.enabled && status.connected!==true ? "monitor":"status");
-  const modal=h(ModalDialog,{open:true,title:"Hindsight · 记忆图谱",subtitle:props.title,
+  const modal=h(ModalDialog,{open:true,title:"SCIAutoMemory · 记忆图谱",subtitle:props.title,
     dataAttr:"data-hindsight-workspace",maxWidth:"78rem",onClose:props.onClose,
     headerExtra:h(React.Fragment,null,
       act("visual-refresh","刷新图谱",refresh,h(RefreshSvg,{className:"size-3.5"}),!!loading),external),

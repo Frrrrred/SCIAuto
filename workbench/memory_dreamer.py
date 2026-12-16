@@ -1,6 +1,6 @@
 """Non-Blocking `Dreaming` Consolidator, `Observations` Proof-Count Synthesis & Office-Hours Privacy Gate (`workbench/memory_dreamer.py`).
 
-Implements Hindsight (`Observations` + `Reflect`) + Anthropic `Dreaming` + gstack Office-Hours Privacy Gate:
+Implements SCIAutoMemory (`Observations` + `Reflect`) + Anthropic `Dreaming` + gstack Office-Hours Privacy Gate:
 1. `run_post_turn_dream_consolidation`: syncs human `.md` edits, refreshes provenance validity, audits doc-rot,
    and synthesizes proof-counted `Observations` summaries across approved memories without blocking live turns.
 2. `reflect_memories`: dispositions-aware synthesis (`skepticism`, `literalism`, `empathy`) over 4-way RRF recall hits,

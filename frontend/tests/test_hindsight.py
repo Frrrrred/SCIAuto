@@ -227,7 +227,7 @@ class Hindsight(TestCase):
         self.api.reply = lambda *_: (403, {"detail": "do-not-expose"})
         code, body = request("monitor")
         self.assertEqual(code, 502)
-        self.assertIn("Hindsight", body["error"])
+        self.assertIn("SCIAutoMemory", body["error"])
         self.assertNotIn("do-not-expose", str(body))
         self.assertNotIn("synthetic-key", str(body))
 

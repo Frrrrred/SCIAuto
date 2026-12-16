@@ -749,6 +749,51 @@ internal static partial class Desktop {
             throw new InvalidDataException("无法核对环境包导入回执，未启动联网构建。");
     }
 
+    const string MemoryImage = "local/sciautomemory:1.1.0-r1";
+
+    static bool ConfirmMemoryDownload(IWin32Window owner, bool downloadPython) {
+        string details = "从 SCIAuto 的 GitHub 发布页单独下载 SCIAutoMemory（Linux x64），核对 SHA-256 后导入本机 Docker。" +
+            "\n\n镜像标签  " + MemoryImage +
+            (downloadPython ? "\n将先从 python.org 下载 SCIAuto 专用 Python。" : "") +
+            "\n\n不会构建工作台镜像、保存向导设置、启动记忆服务或访问已有记忆。";
+        return MessageBox.Show(owner, details, "下载 SCIAutoMemory", MessageBoxButtons.OKCancel,
+            MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.OK;
+    }
+
+    // This independent action is also available while an existing workbench is open.
+    static void DownloadMemory(string selection) {
+        string docker = FindDocker(true);
+        FetchMemoryImage(selection, ReadJson(Path.Combine(root, "components.json")), docker, VerifyLocalDockerEngine(docker));
+    }
+
+    static int DownloadMemoryCommand(string[] args, bool quiet) {
+        if (args.Any(a => a != "--download-memory" && a != "--quiet" && a != "--configure" && a != "--setup" &&
+                    a != "--mode=local-docker" && !a.StartsWith("--python=", StringComparison.Ordinal)))
+            throw new ArgumentException("请单独使用 --download-memory，不能同时构建或修改工作台设置。");
+        string py = args.SingleOrDefault(a => a.StartsWith("--python=", StringComparison.Ordinal));
+        string profile = Path.Combine(stateDir, "setup-profile.json");
+        string selection = py != null ? py.Substring("--python=".Length).Trim() :
+            File.Exists(profile) ? SelectedHostPython(ReadJson(profile)) : "";
+        if (!quiet && !ConfirmMemoryDownload(null, false)) return 1;
+        DownloadMemory(selection);
+        if (!quiet) MessageBox.Show("已导入 " + MemoryImage + "，未启动服务。", "SCIAutoMemory");
+        return 0;
+    }
+
+    static void FetchMemoryImage(string selection, Dictionary<string, object> manifest, string docker, string endpoint) {
+        VerifyHelper(manifest, Setup, "localSetupSHA256");
+        string python = HostPython(selection, allowBundled: true);
+        if (python == null) throw new IOException(MissingHostPython);
+        string output = RunPythonTool(python, new[] { "-ISB", "-X", "utf8", Setup, "fetch-memory",
+            "--runtime", root, "--docker-host", endpoint, "--docker-bin", docker },
+            "fetch-memory", "SCIAutoMemory 下载或导入失败", null);
+        var receipt = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(output);
+        object ok, image;
+        if (receipt == null || !receipt.TryGetValue("ok", out ok) || !Equals(ok, true) ||
+            !receipt.TryGetValue("image", out image) || !Equals(image, MemoryImage))
+            throw new InvalidDataException("未能确认 SCIAutoMemory 镜像已正确导入，请检查本机镜像列表。");
+    }
+
     sealed class ActiveServiceException : InvalidOperationException {
         internal ActiveServiceException() : base(
             "当前服务仍在运行，设置未更改。请等待任务完成，在托盘选择「停止服务并退出」，" +
@@ -901,7 +946,7 @@ internal static partial class Desktop {
         internal string[] Arguments;
     }
 
-    // Verify every selected recipe before starting the first download. Hindsight
+    // Verify every selected recipe before starting the first download. SCIAutoMemory
     // has a private local tag, and never participates in the workbench Compose stack.
     static IEnumerable<ImageBuild> LocalImageBuilds(List<string> pending, Dictionary<string,object> manifest,
                                                      string[] mirrors, DockerOptions options) {
@@ -918,8 +963,9 @@ internal static partial class Desktop {
                 command.AddRange(new[]{"--build-arg","APT_MIRROR=" + mirrors[0],
                     "--build-arg","PYPI_MIRROR=" + mirrors[1],
                     "--build-arg","SOURCE_COMMIT=" + Convert.ToString(manifest["applicationCommit"])});
-                if (!Regex.IsMatch(tag, @"\Alocal/sciauto-hindsight:[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\z"))
-                    throw new InvalidDataException("Hindsight 本地镜像标签无效。");
+                if (tag != "local/sciautomemory:1.1.0-source" &&
+                    !Regex.IsMatch(tag, @"\Alocal/sciauto-hindsight:[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\z"))
+                    throw new InvalidDataException("SCIAutoMemory 本地镜像标签无效。");
             } else {
                 string version = Convert.ToString(manifest["version"]);
                 tag = DockerTag(role,version);
@@ -1500,10 +1546,13 @@ internal static partial class Desktop {
         var selectAll = button("dockerAll", "完整科研环境", box(panelWidth - 144, 8, 126, 30), false);
         selectAll.Click += (s,e) => { cbPaper.Checked = cbSci.Checked = cbTs.Checked = true; };
         var sourceBuild = check("dockerFromSource", "从零构建全部四项镜像（不复用构建缓存）", 130, false);
-        var hindsight = check("dockerHindsight", "同时构建 Hindsight 记忆镜像（不启动服务）", 159, false);
+        var hindsight = check("dockerHindsight", "同时在本机构建记忆镜像", 159, false);
+        var downloadMemory = button("downloadMemory", "下载 SCIAutoMemory…", box(panelWidth - 208, 157, 190, 30), false);
+        hindsight.Width = px(fieldWidth - 200);
         hindsight.Enabled = false;
         tips.SetToolTip(sourceBuild, "按本机安装包提供的配方构建。需联网下载基础层与依赖，不清空现有镜像缓存。");
-        tips.SetToolTip(hindsight, "额外构建本地镜像。不会读取记忆、更改已有 Hindsight 容器或开启记忆。");
+        tips.SetToolTip(hindsight, "额外构建 SCIAutoMemory 镜像。不会读取记忆、更改已有容器或启动服务。");
+        tips.SetToolTip(downloadMemory, "仅下载并校验 SCIAutoMemory 镜像，无需重建工作台。");
         var mirrorCombo = new ComboBox {
             Name = "buildMirror", AccessibleName = "构建软件源", Bounds = box(114, 194, panelWidth - 132, 30),
             DropDownStyle = ComboBoxStyle.DropDownList, BackColor = field, ForeColor = ink, FlatStyle = FlatStyle.Flat,
@@ -1555,7 +1604,7 @@ internal static partial class Desktop {
         cbBuildNow.Width = px(fieldWidth - 138);
         dockerPanel.Controls.AddRange(new Control[] { cbWb,
             label("科研工作台（必选）", box(36, 11, fieldWidth - 156, 26), muted),
-            cbPaper, cbSci, cbTs, selectAll, sourceBuild, hindsight, sourceLabel, mirrorCombo, hash, cbBuildNow, bundle,
+            cbPaper, cbSci, cbTs, selectAll, sourceBuild, hindsight, downloadMemory, sourceLabel, mirrorCombo, hash, cbBuildNow, bundle,
             label("宿主连接", box(18, 235, 92, 26), muted), host, hostBrowse, prerequisites });
         body.Controls.AddRange(new Control[] { pyPanel, dockerPanel });
 
@@ -1713,8 +1762,9 @@ internal static partial class Desktop {
             if (python) refreshPythonOffer();
             else {
                 bool importing = bundleDir != null;
+                downloadMemory.Enabled = !importing && !hindsight.Checked;
                 prerequisites.Text = importing ? "请粘贴导出者独立提供的清单 SHA-256。只补缺失镜像，不联网构建。" :
-                    sourceBuild.Checked ? (hindsight.Checked ? "含 Hindsight，需额外下载依赖。" : "") +
+                    sourceBuild.Checked ? (hindsight.Checked ? "含 SCIAutoMemory，需额外下载依赖。" : "") +
                     "联网下载基础层和依赖。首次启动用宿主 Python 验收工作台和配对。" :
                     "首次构建需要联网，也可导入同版环境包。连接本机模型需宿主 Python。";
                 tips.SetToolTip(prerequisites, prerequisites.Text);
@@ -1870,10 +1920,20 @@ internal static partial class Desktop {
             form.DialogResult = DialogResult.Cancel;
             form.Close();
         };
-        btnApply.Click += async (s, e) => {
+        Action restoreWizard = () => {
+            busy = false;
+            ticker.Stop();
+            showProgress(false);
+            progressBar.Style = ProgressBarStyle.Blocks;
+            modes.Enabled = common.Enabled = btnApply.Enabled = btnCancel.Enabled = true;
+            syncModeUi();
+        };
+        EventHandler apply = async (s, e) => {
             if (busy) return;
+            bool memoryOnly = s == downloadMemory;
             bool usePy = rbPython.Checked;
             bool fetch = !usePy && downloadHost();
+            if (memoryOnly && (usePy || !downloadMemory.Enabled || !ConfirmMemoryDownload(form, fetch))) return;
             string chosenPy = selectedPython();
             string archive = ManagedPython.IsArchive(chosenPy) ? chosenPy : null;
             bool prepare = archive != null || (chosenPy.Length == 0 && (usePy || bundledHost || fetch));
@@ -1889,9 +1949,9 @@ internal static partial class Desktop {
             if (cbTs.Checked) roles.Add("typesetter");
             var options = new DockerOptions { Bundle = bundleDir, Expected = hash.Text.Trim(), Phase = report,
                 FromSource = !usePy && sourceBuild.Checked, Hindsight = !usePy && hindsight.Checked };
-            if (options.FromSource) {
+            if (!memoryOnly && options.FromSource) {
                 string details = "将在本机从零构建工作台、文献、计算与排版镜像。" +
-                    (options.Hindsight ? "\n另建 Hindsight 镜像，不启动服务或访问记忆。" : "") +
+                    (options.Hindsight ? "\n另建 SCIAutoMemory 镜像，不启动服务或访问记忆。" : "") +
                     "\n\n将联网下载基础层和依赖，可能需要数 GB。构建不会清空已有缓存。" +
                     (fetch ? "\n将从 python.org 下载 SCIAuto 专用 Python。" : "") +
                     "\n镜像校验后更新本机标签，首次启动时运行合成数据验收。";
@@ -1913,8 +1973,9 @@ internal static partial class Desktop {
             modes.Enabled = common.Enabled = pyPanel.Enabled = dockerPanel.Enabled = false;
             btnApply.Enabled = btnCancel.Enabled = false;
             showProgress(true);
+            if (memoryOnly) title.Text = "正在导入 SCIAutoMemory";
             phase = usePy ? "正在准备 Python 环境…" : options.Importing ? "正在校验并导入环境包…" :
-                buildNow ? "正在准备容器…" : "正在保存设置…";
+                memoryOnly ? "正在准备记忆镜像…" : buildNow ? "正在准备容器…" : "正在保存设置…";
             watch.Restart();
             ticker.Start();
             updateWait();
@@ -1931,7 +1992,7 @@ internal static partial class Desktop {
                         try {
                             var percent = localOnly ? null : transfer(request);
                             chosenPy = await Task.Run(() => {
-                                GuardRunningConfiguration(usePy ? "local-python" : "local-docker", chosenPort, IsLoopbackPortListening);
+                                if (!memoryOnly) GuardRunningConfiguration(usePy ? "local-python" : "local-docker", chosenPort, IsLoopbackPortListening);
                                 return ManagedPython.Prepare(root, stateDir, report, localOnly, archive, request.Token, percent);
                             });
                             request.Token.ThrowIfCancellationRequested();
@@ -1941,6 +2002,18 @@ internal static partial class Desktop {
                             btnCancel.Text = "取消";
                         }
                     }
+                }
+                if (memoryOnly) {
+                    report("正在下载、校验并导入 SCIAutoMemory 镜像…");
+                    await Task.Run(() => DownloadMemory(chosenPy));
+                    if (form.IsDisposed) return;
+                    restoreWizard();
+                    appendLog("已核验镜像  " + MemoryImage);
+                    showStatus("记忆镜像已导入，未启动服务", false);
+                    MessageBox.Show(form, "SCIAutoMemory 镜像已导入本机 Docker。\n" + MemoryImage +
+                        "\n\n请按部署说明启动服务，再到「研究记忆」中选择是否启用。工作台配置保持不变。",
+                        "SCIAutoMemory", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
                 }
                 await Task.Run(() => {
                     if (usePy) {
@@ -1963,15 +2036,8 @@ internal static partial class Desktop {
                 form.Close();
             } catch (Exception ex) {
                 if (form.IsDisposed) return;
-                busy = false;
-                ticker.Stop();
-                showProgress(false);
-                progressBar.Style = ProgressBarStyle.Blocks;
-                modes.Enabled = common.Enabled = btnApply.Enabled = btnCancel.Enabled = true;
-                pyPanel.Enabled = usePy;
-                dockerPanel.Enabled = !usePy;
                 retryDownload = ex is ManagedPython.DownloadFailure;
-                syncModeUi();
+                restoreWizard();
                 if (ex is OperationCanceledException) {
                     appendLog("已取消下载，设置未更改。");
                     showStatus("下载已取消，可重新配置", false);
@@ -1982,11 +2048,14 @@ internal static partial class Desktop {
                     MessageBox.Show(form, ex.Message, "工作台设置", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
-                appendLog("配置失败  " + ex.Message);
-                showStatus(retryDownload ? "下载中断，可重试或选择本地 ZIP" : "配置失败，请查看日志后重试", true);
+                appendLog((memoryOnly ? "记忆镜像导入失败  " : "配置失败  ") + ex.Message);
+                showStatus(memoryOnly ? "记忆镜像导入失败，请查看日志" :
+                    retryDownload ? "下载中断，可重试或选择本地 ZIP" : "配置失败，请查看日志后重试", true);
                 if (!expanded) logToggle.PerformClick();
             }
         };
+        btnApply.Click += apply;
+        downloadMemory.Click += apply;
         return form;
     }
 
@@ -4152,6 +4221,7 @@ internal static partial class Desktop {
             }
             currentTrayKey = trayKey;
 
+            if (args.Contains("--download-memory")) return DownloadMemoryCommand(args, quiet);
             if (traySelfTest) return RunTraySelfTest(trayKey);
             if (windowSelfTest) return RunWindowSelfTest(devTools);
 
@@ -4170,7 +4240,7 @@ internal static partial class Desktop {
                 int port = (int)DefaultUserPort();
                 bool deferBuild = args.Any(a => a == "--defer-build");
                 bool fromSource = args.Contains("--build-from-source");
-                bool hindsight = args.Contains("--include-hindsight");
+                bool hindsight = args.Contains("--include-memory") || args.Contains("--include-hindsight");
                 if (fromSource) { mirror = null; port = 0; }
                 foreach (string a in args) {
                     if (a.StartsWith("--mode=")) mode = a.Substring("--mode=".Length).Trim();

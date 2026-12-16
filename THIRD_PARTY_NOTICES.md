@@ -34,7 +34,9 @@ When a user selects local Docker deployment in the SCIAuto Setup Wizard, isolate
 | **Pandas** (`2.2.3`), **SymPy** (`1.14.0`), **pypdf** (`5.4.0`) | Scientific Python Ecosystem | BSD-3-Clause (`site-packages/*.dist-info/`) | Tabular analysis, symbolic math, and PDF verification |
 | **Debian 13 System Packages & R Runtime** (`r-base 4.5.0-3`, `bash 5.2.37-2`, `gcc-14`/`libgfortran5 14.2.0-19`, etc.) | Debian Project & Upstream Authors | Respective upstream licenses (`GPL-2.0+`, `GPL-3.0+`, `LGPL-2.1+`, `BSD`, `MIT`, `Apache-2.0`, etc.; invoked solely as isolated OS processes/system libraries, never linked into SCIAuto MIT code). Full copyright files reside at `/usr/share/doc/*/copyright`; exact binary-to-source mappings (348 binary packages to 275 source package versions) and corresponding source retrieval instructions are provided in `THIRD_PARTY_SOURCES.json`. | Base OS & statistical runtime across the four isolated OCI roles |
 | `Xenova/bge-small-zh-v1.5` | BAAI / Xenova ONNX | MIT | Optional user-supplied semantic memory weights (`workbench/memory_weights/source.json`; defaults to local character-trigram cosine when absent) |
-| **Hindsight** (`hindsight-api-slim`, `@vectorize-io/hindsight-control-plane`) | `vectorize-io/hindsight` | MIT | Optional local build of API and control plane. See [build sources](docs/hindsight-local.md). No application image, credentials or weights in the installer. |
+| **SCIAutoMemory** · Hindsight API and control plane 1.1.0 | [Vectorize AI](https://github.com/vectorize-io/hindsight/tree/v1.1.0) | MIT | Optional [separate image](docs/hindsight-local.md). SCIAuto packages a local service and modifies console labels. The installer does not bundle model weights, account data or images. |
+| BGE Small English v1.5 | [BAAI](https://huggingface.co/BAAI/bge-small-en-v1.5) | MIT | SCIAutoMemory offline embedding weights |
+| MS MARCO MiniLM L6 v2 | [cross-encoder](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L-6-v2) | Apache-2.0 | SCIAutoMemory offline reranking weights |
 
 ### Tectonic `0.17.0` MIT License Notice
 

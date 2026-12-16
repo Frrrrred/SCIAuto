@@ -122,7 +122,7 @@ function HindsightPermissions({ panel, busy, change }) {
   }
   return h("div", { className:"space-y-2 border-t border-b py-2" },
     toggle("auto", "自动召回", panel.autoRecall === true,
-      "发送本轮脱敏文本（最多 512 字）供 Hindsight 检索。仅引用已授权的本地记忆，不自动写入。"),
+      "发送本轮脱敏文本（最多 512 字）供 SCIAutoMemory 检索。仅引用已授权的本地记忆，不自动写入。"),
     toggle("share", "允许只读子智能体引用记忆", panel.shareWithAgents === true,
       "仅在普通研究会话中，具备完整读取权限的只读子智能体可使用本轮已授权且自动引用的本地记忆。/goal 的独立分析与审校不共享。"));
 }
@@ -164,7 +164,7 @@ function HindsightActions({ rows, busy, call, button, onInsertPrompt, invalidate
   }
   return h("div", { className: "space-y-2" },
     h("div", { className: "flex items-center gap-1" },
-      h("input", { className: hindsightInput, "aria-label": "发送至 Hindsight 的查询", "data-hindsight": "query",
+      h("input", { className: hindsightInput, "aria-label": "发送至 SCIAutoMemory 的查询", "data-hindsight": "query",
         maxLength: 512, disabled: busy, value: query, placeholder: "搜索已索引的记忆",
         onInput: e => { setQuery(e.target.value); setHits(null); } }),
       button("recall", "查询", recall, !query.trim())),
@@ -179,7 +179,7 @@ function HindsightActions({ rows, busy, call, button, onInsertPrompt, invalidate
         rows.map(row => h("option", { key: row.filename, value: row.filename }, row.title))),
       button("preview", "预览写入", prepare)),
     activeReview && h("div", { className: "space-y-1" },
-      h("p", null, "将发送以下标题、正文及版本摘要，替换 Hindsight 中同条记忆的旧文档及其记忆单元。确认在两分钟内有效。"),
+      h("p", null, "将发送以下标题、正文及版本摘要，替换 SCIAutoMemory 中同条记忆的旧文档及其记忆单元。确认在两分钟内有效。"),
       h("pre", { className: reviewText }, preview.content),
       button("retain", "确认写入这一条", retain), button("cancel", "取消", () => review(null))),
     notice && h("p", { role: "status" }, notice));
@@ -395,7 +395,7 @@ function ModelPermission({ data, tools }) {
   if (preview) return h("div",{ className:"space-y-1 break-words" },
     h("strong",null,limit ? "自动维护 · 最多 "+limit+" 次" : "仅"+action+"一次"),
     limit>0 && data.activeTopic && h("p",null,"本次授权将替换正在自动维护的主题「"+modelTopics[data.activeTopic]+"」。"),
-    h("p",null,"工程 Bank "+preview.bank+" 可能包含旧版本。Hindsight 可能调用外部模型并计费。"),
+    h("p",null,"工程 Bank "+preview.bank+" 可能包含旧版本。SCIAutoMemory 可能调用外部模型并计费。"),
     h("p",{ className:reviewText },preview.content),
     h("div",{ className:actionRow },
       button("mm_cancel","取消",()=>review(null)),
@@ -430,7 +430,7 @@ function ReconcileModel({ topic, tools }) {
   const { button, updateTopic } = tools;
   if (!checking) return button("mm_check","手动对账",()=>check(true));
   return h("div",{className:"space-y-1"},
-    h("p",null,"请先在 Hindsight 核实任务状态。仅在已核实无在途任务时确认。对账只清除未决提示，不会撤销或重复提交，也不会调用模型。后续生成需重新授权。"),
+    h("p",null,"请先在 SCIAutoMemory 核实任务状态。仅在已核实无在途任务时确认。对账只清除未决提示，不会撤销或重复提交，也不会调用模型。后续生成需重新授权。"),
     h("div",{className:actionRow},
       button("mm_check_cancel","取消",()=>check(false)),
       button("mm_reconcile","已核实无在途任务，确认对账",()=>updateTopic(topic,"mm_reconcile",{confirmed:true}))));
@@ -545,7 +545,7 @@ function useHindsight(pid, request) {
         if (["monitor","recall","retain","reflect"].includes(action)) reset({ ...panel, connected:null, notice:"" });
         throw err;
       }
-    }, "Hindsight 服务不可用，本地记忆仍可用", after, false);
+    }, "SCIAutoMemory 服务不可用，本地记忆仍可用", after, false);
   }
   function reset(next) {
     setPanel(next);
@@ -571,9 +571,9 @@ function HindsightPanel({ pid, title, rows, request, onInsertPrompt, onMutated, 
     return h("button", { type: "button", "data-hindsight": action, disabled: busy || disabled,
       className: hindsightButtonClass(busy || disabled), "aria-expanded":expanded, onClick }, label);
   }
-  return h("section", { className: "mt-2 space-y-2 rounded-xl border border-border/60 p-2 text-xs", "aria-label": "Hindsight 记忆管理" },
+  return h("section", { className: "mt-2 space-y-2 rounded-xl border border-border/60 p-2 text-xs", "aria-label": "SCIAutoMemory 记忆管理" },
     h("div", { className: "flex flex-wrap items-center justify-between gap-1" },
-      button("open", panel ? "收起 Hindsight" : "Hindsight · 管理与监控",
+      button("open", panel ? "收起 SCIAutoMemory" : "SCIAutoMemory · 管理与监控",
         () => panel ? close() : change("status")),
       HindsightWorkspace && button("visualize", "记忆图谱", () => setVisual(true), false, visual),
       busy && h("span", { role: "status" }, "处理中…")),
@@ -582,7 +582,7 @@ function HindsightPanel({ pid, title, rows, request, onInsertPrompt, onMutated, 
     error && h("p", { role: "alert" }, error),
     panel && h("div", { className: "space-y-2" },
       h(HindsightStatus, { panel, report }),
-      h("p", { className: "text-muted-foreground" }, "Hindsight 可能调用外部模型。停用或删除本地记忆后，服务仍保留已发送的副本。"),
+      h("p", { className: "text-muted-foreground" }, "SCIAutoMemory 可能调用外部模型。停用或删除本地记忆后，服务仍保留已发送的副本。"),
       h("div", { className: "flex flex-wrap items-center gap-1" },
         panel.enabled ? button("disable", "停用", () => change("disable"))
           : button("enable", "为本工程启用并检测", () => change("enable")),

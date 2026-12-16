@@ -6,10 +6,15 @@ from . import hindsight_transport as wire
 NODES = 80
 EDGES = 320
 LABEL = 64
+_CONSOLE_TITLES = (
+    b"<title>SCIAutoMemory</title>",
+    b"<title>SCIAutoMemory Control Plane</title>",
+    b"<title>Hindsight Control Plane</title>",  # Existing local installations.
+)
 
 
 def _invalid():
-    raise wire.Upstream("Hindsight 图谱格式无效或不属于当前工程")
+    raise wire.Upstream("SCIAutoMemory 图谱格式无效或不属于当前工程")
 
 
 def _number(value, minimum=0):
@@ -154,7 +159,8 @@ def _console(send_scope):
                 mime = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
                 if response.status != 200 or mime != "text/html":
                     return False
-                return b"<title>Hindsight Control Plane</title>" in response.read(128*1024)
+                page = response.read(128*1024)
+                return any(title in page for title in _CONSOLE_TITLES)
     except (wire.Upstream, OSError):
         return False
 

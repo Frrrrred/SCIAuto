@@ -70,12 +70,15 @@ function panel(t) {
 test("memory rail sends one reviewed version only and exposes bank health, pending and failed operations", async t => {
   const { elem, click, requests, box, drafts } = panel(t);
   assert.equal(requests.length, 0);
+  assert.match(elem("open").textContent,/SCIAutoMemory/);
   await click("open");
   assert.match(box.textContent, /未启用/);
   assert.equal(elem("retain"), undefined);
   await click("enable");
   assert.deepEqual(requests.map(r => r.args.action), ["status","enable"]);
   assert.match(box.textContent, /已启用.*已连通.*宿主机/);
+  assert.match(elem("query").attrs["aria-label"], /SCIAutoMemory/);
+  assert.doesNotMatch(box.textContent, /Hindsight/);
   await click("monitor");
   assert.match(box.textContent, /文档 2.*事实 5.*待处理 1.*失败 3/);
   await click("preview");
@@ -201,7 +204,7 @@ test("an interrupted retain cannot be replayed and requires a fresh health check
   assert.equal(requests.filter(r=>r.args.action==="retain").length, 1);
 });
 
-test("stale or switched project cannot apply hits or carry over Hindsight previews", async t => {
+test("stale or switched project cannot apply hits or carry over SCIAutoMemory previews", async t => {
   const { elem, click, render, responses, box, note } = panel(t);
   await click("open");
   await click("enable");

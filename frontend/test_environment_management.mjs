@@ -397,7 +397,7 @@ for (const container of [false,true]) {
     const build=()=>v.find("data-configure-environment","docker-build");
     await v.click(v.card("docker"));
     assert.deepEqual(invoked,[]);
-    assert.match(v.details().textContent,/工作台.*文献.*计算.*排版.*Hindsight/);
+    assert.match(v.details().textContent,/工作台.*文献.*计算.*排版.*SCIAutoMemory 镜像可单独获取/);
     assert.match(build().textContent,/从零构建/);
     const button=build();
     button.fire("click"); button.fire("click"); await tick();
@@ -412,7 +412,7 @@ for (const container of [false,true]) {
     assert.ok(!build().disabled);
     const receipt=v.find("aria-label","本地镜像构建").all().find(n=>n.attrs.role==="status");
     assert.match(receipt.textContent,/重启.*重新检测/);
-    assert.doesNotMatch(v.details().textContent,/镜像已就绪|Hindsight 已启动/);
+    assert.doesNotMatch(v.details().textContent,/镜像已就绪|SCIAutoMemory 已启动|Hindsight/);
     assert.deepEqual(invoked,[["docker-build"]]);
   });
 }
@@ -424,7 +424,8 @@ test("local image build · inert, fixed CLI fallback on browser, older and non-W
   await v.click(v.card("docker"));
   const win=globalThis.sciautoDesktop;
   for(const bridge of [win,{...win,supportsLocalImageBuild:"true"},
-      {...win,platform:"darwin",supportsLocalImageBuild:true},{platform:"win32",supportsLocalImageBuild:true},undefined]){
+      {...win,platform:"darwin",supportsLocalImageBuild:true},{platform:"win32",supportsLocalImageBuild:true},
+      {platform:"linux"},undefined]){
     globalThis.sciautoDesktop=bridge;
     await v.render();
     assert.ok(!v.find("data-configure-environment","docker-build"));
@@ -432,8 +433,19 @@ test("local image build · inert, fixed CLI fallback on browser, older and non-W
     assert.match(fallback.textContent,/宿主机.*停止.*--state/);
     const command=fallback.all().find(n=>n.tagName==="CODE").textContent;
     assert.match(command,/local_setup\.py configure --runtime \. --mode local-docker --build-from-source$/);
-    assert.doesNotMatch(command,/bogus|--include-hindsight/);
-    assert.match(fallback.textContent,/--include-hindsight/);
+    assert.doesNotMatch(command,/bogus|--(?:include|download)-memory/);
+    assert.match(fallback.textContent,/SCIAutoMemory.*--include-memory/);
+    const platform=bridge?.platform || sample.platform;
+    if (platform==="darwin") {
+      assert.doesNotMatch(fallback.textContent,/--download-memory|fetch-memory|Windows|SCIAuto\.exe/);
+    } else if (platform==="win32") {
+      assert.match(fallback.textContent,/SCIAuto\.exe --download-memory/);
+      assert.doesNotMatch(fallback.textContent,/fetch-memory|--quiet/);
+    } else {
+      assert.match(fallback.textContent,/Linux.*amd64.*local_setup\.py fetch-memory --runtime \./);
+      assert.doesNotMatch(fallback.textContent,/SCIAuto\.exe/);
+    }
+    assert.doesNotMatch(fallback.textContent,/hindsight/i);
   }
   assert.deepEqual(invoked,[]);
 });

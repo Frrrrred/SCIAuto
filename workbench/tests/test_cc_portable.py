@@ -3,10 +3,23 @@ from contextlib import closing
 import json
 import os
 import sqlite3
+from pathlib import Path
+from unittest import TestCase
 from unittest.mock import patch
 
 from workbench import cc_switch_client as cc
 from workbench.tests.test_cc_published_channels import AggregationFixture
+
+
+class InstallLocations(TestCase):
+    def test_fallback_paths_belong_to_the_current_profile(self):
+        profile = Path.home().resolve()
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(profile / "Apps"),
+                                     "ProgramFiles": str(profile / "Software")}, clear=True):
+            self.assertEqual(list(cc._windows_install_candidates()), [
+                profile / "Apps/Programs/CC Switch/cc-switch.exe",
+                profile / "Software/CC Switch/cc-switch.exe",
+            ])
 
 
 class PortableDiscovery(AggregationFixture):

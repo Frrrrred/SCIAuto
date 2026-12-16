@@ -1,4 +1,4 @@
-"""SCIAuto's fixed, manually refreshed Hindsight 1.1.0 mental models."""
+"""SCIAuto's fixed, manually refreshed SCIAutoMemory 1.1.0 mental models."""
 from datetime import datetime
 import re
 
@@ -67,14 +67,14 @@ def _time(value):
             return value
         except ValueError:
             pass
-    raise wire.Upstream("Hindsight 返回的模型时间无效")
+    raise wire.Upstream("SCIAutoMemory 返回的模型时间无效")
 
 
 def _content(value):
     if value is None:
         return ""
     if not isinstance(value, str) or len(value) > 8000 or "\0" in value:
-        raise wire.Upstream("Hindsight 返回的模型正文格式无效或过长")
+        raise wire.Upstream("SCIAutoMemory 返回的模型正文格式无效或过长")
     return value.strip()
 
 
@@ -87,12 +87,12 @@ def _references(response):
     # A fact id or similar text cannot prove a match to an authorized local version.
     groups = response.get("based_on") or {}
     if not isinstance(groups, dict):
-        raise wire.Upstream("Hindsight 模型依据格式无效")
+        raise wire.Upstream("SCIAutoMemory 模型依据格式无效")
     candidates = []
     count = sum(bool(response.get(k)) for k in ("mental_models", "directives"))
     for group, values in groups.items():
         if not isinstance(values, list):
-            raise wire.Upstream("Hindsight 模型依据列表无效")
+            raise wire.Upstream("SCIAutoMemory 模型依据列表无效")
         count += len(values)
         if group in ("world", "experience", "memories"):
             candidates.extend(fact for fact in values if _eligible_fact(fact))
@@ -104,7 +104,7 @@ def _model(row):
     stale = row.get("is_stale")
     response = row.get("reflect_response") or {}
     if (stale is not None and type(stale) is not bool) or not isinstance(response, dict):
-        raise wire.Upstream("Hindsight 模型状态格式无效")
+        raise wire.Upstream("SCIAutoMemory 模型状态格式无效")
     refs, unmatched = _references(response)
     return dict(content=_content(row.get("content")), stale=stale, updated=_time(row.get("last_refreshed_at")),
                 failed=_time(row.get("last_refresh_failed_at")), results=refs, unmatched=unmatched,
@@ -115,9 +115,9 @@ def _history(rows, bank, spec):
     versions = []
     for row in rows:
         if not isinstance(row, dict) or row.get("bank_id", bank) != bank:
-            raise wire.Upstream("Hindsight 历史格式无效")
+            raise wire.Upstream("SCIAutoMemory 历史格式无效")
         if row.get("mental_model_id", spec["id"]) != spec["id"]:
-            raise wire.Upstream("Hindsight 返回的历史不属于当前主题")
+            raise wire.Upstream("SCIAutoMemory 返回的历史不属于当前主题")
         if row.get("kind") == "refresh_failed":
             continue
         content = _content(row.get("previous_content"))
@@ -133,23 +133,23 @@ def _operation(row, bank, spec, operation):
     if row is None:
         return {"status": "not_found"}
     if row.get("operation_id") != operation or row.get("bank_id", bank) != bank:
-        raise wire.Upstream("Hindsight 返回的操作与请求不符")
+        raise wire.Upstream("SCIAutoMemory 返回的操作与请求不符")
     status = row.get("status")
     if status == "not_found":
         return {"status": status}
     if row.get("operation_type") != "refresh_mental_model" or row.get("mental_model_id") != spec["id"]:
-        raise wire.Upstream("Hindsight 返回的操作不属于当前主题")
+        raise wire.Upstream("SCIAutoMemory 返回的操作不属于当前主题")
     if not isinstance(status, str) or status not in _STATUS:
-        raise wire.Upstream("Hindsight 返回的操作状态无效")
+        raise wire.Upstream("SCIAutoMemory 返回的操作状态无效")
     return {"status": _STATUS[status]}
 
 
 def _submitted(row, bank, spec, create):
     model_id = row.get("mental_model_id", None if create else spec["id"])
     if model_id != spec["id"] or (not create and row.get("status") != "queued"):
-        raise wire.Upstream("Hindsight 未确认当前主题的提交，请先刷新状态")
+        raise wire.Upstream("SCIAutoMemory 未确认当前主题的提交，请先刷新状态")
     if not _is_uuid(row.get("operation_id")) or row.get("bank_id", bank) != bank:
-        raise wire.Upstream("Hindsight 未确认操作编号，请先刷新状态，避免重复提交")
+        raise wire.Upstream("SCIAutoMemory 未确认操作编号，请先刷新状态，避免重复提交")
     return {"operation": row["operation_id"]}
 
 

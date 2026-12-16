@@ -1,31 +1,95 @@
-# 构建与启用本机 Hindsight
+# 安装和启用 SCIAutoMemory
 
-Windows r8 安装助手和「设置 → 环境管理 → Docker → 从零构建镜像」共用一个向导。选中「同时构建 Hindsight 记忆镜像」会生成 `local/sciauto-hindsight:1.1.0`。默认不开启记忆，构建完成后不会启动服务、复用别人的存储卷或迁移已有 Bank。已在使用本地服务的用户可以跳过此步骤。全量重建需要联网和额外的磁盘空间。
+SCIAutoMemory 是独立的本机记忆服务。工作台默认关闭记忆。首次安装按下方三种方式任选一种取得镜像，再单独启动服务。已有兼容服务的用户可直接跳到[连接工作台](#connect)，无需创建新数据库。
 
-## 镜像包含的内容
+**升级前先核对数据卷。** 在 Docker 中确认现用容器、卷和 Bank，单独备份数据。使用空卷会看到一个空库。不要把旧库或个人凭据打进镜像，也不要让两个实例同时写入同一数据库。
 
-构建使用与工作台相同的固定摘要 Python 基础镜像。安装包提供配方，本机下载和安装以下组件。
+## 方式一　用下载助手导入
 
-- [Hindsight API 1.1.0](https://pypi.org/project/hindsight-api-slim/1.1.0/) 与 [pg0-embedded](https://pypi.org/project/pg0-embedded/0.18.1/) 提供 API 和本地数据库。
-- [Hindsight Control Plane](https://www.npmjs.com/package/@vectorize-io/hindsight-control-plane/v/1.1.0) 提供原生可视化界面。
-- [BGE Small](https://huggingface.co/BAAI/bge-small-en-v1.5) 与 [MiniLM](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L-6-v2) 用于本地 CPU 向量化和重排。配方锁定模型版本和权重摘要。模型主要面向英语，中文语料应另外评估检索质量。
-
-保留本机部署的回环端口、独立数据库卷、1 GiB 共享内存和单并发设置。发布包不包含账户、登录目录、个人模型绑定、现有记忆或访问密钥。生成式模型默认关闭。需要生成、抽取和反思时，由用户独立选择可用模型并核对数据去向，详见 [Hindsight 服务说明](https://hindsight.vectorize.io/1.1/developer/services)。健康检查通过仅说明服务可用。
-
-## 启动独立实例
-
-先确认 8888 和 9999 未被占用。如已有同名容器、同名卷或正在使用的服务，请先检查用途并保留备份。以下示例面向新安装，使用独立容器与卷，不会拉取应用镜像。
+Windows r10 安装后，确认 Docker Desktop 已切换到 Linux x64 容器引擎，且宿主 Python 可用。在下载助手或「设置 → 环境管理」的 Docker 配置向导中选择「下载 SCIAutoMemory」，核对来源并确认。也可在发行目录的 PowerShell 中单独运行以下命令。
 
 ```powershell
-docker run --detach --pull=never --name sciauto-hindsight-local --restart=no --shm-size=1g `
-  --publish 127.0.0.1:8888:8888 --publish 127.0.0.1:9999:9999 `
-  --env HINDSIGHT_API_LLM_MAX_CONCURRENT=1 --env HINDSIGHT_API_WORKER_ID=sciauto-local `
-  --volume sciauto-hindsight-local-data:/home/hindsight/.pg0 local/sciauto-hindsight:1.1.0
-docker inspect --format '{{.State.Health.Status}}' sciauto-hindsight-local
+.\SCIAuto.exe --download-memory
 ```
 
-首次启动要初始化数据库和模型。等容器状态为 `healthy`，检查 [API 就绪状态](http://127.0.0.1:8888/health/ready) 和 [本机控制台](http://127.0.0.1:9999/)。再在「研究记忆」中确认本机服务地址、Bank 与使用范围后按需启用。工作台使用宿主桥接访问回环服务。不要把服务暴露到公网上。
+使用带有 `local_setup.py`、`components.json` 和 `environment_bundle.py` 的新版发行目录时，在 Linux amd64 主机上也可调用同一导入程序。下例使用本机 Docker 默认套接字。
 
-停止时使用 `docker stop sciauto-hindsight-local`，恢复时使用 `docker start sciauto-hindsight-local`。升级前先检查版本和卷备份。重建镜像不会改变正在运行的容器，保留旧容器和原卷可供回退。不要让两个实例同时写入同一数据库目录。
+```bash
+python3 -ISB ./local_setup.py fetch-memory --runtime "$PWD" --docker-host unix:///var/run/docker.sock
+```
 
-源码用户也可以从仓库根目录执行 `docker compose --profile memory build --no-cache sciauto-hindsight`，然后执行 `docker compose --profile memory up -d --no-build --pull never sciauto-hindsight`。此方式使用独立的 Compose 卷，和上面的单容器启动方式任选其一。
+助手按内置版本和 SHA-256 校验下载包，再核实镜像 ID 和平台，目标标签为 `local/sciautomemory:1.1.0-r1`。已有匹配镜像会直接复用。如同名镜像身份不符，先检查来源及现有容器，再决定如何保留两个版本。下载和导入不重建四个科研组件，也不会自动启动记忆服务。
+
+## 方式二　手动校验及离线导入
+
+从 [SCIAutoMemory 1.1.0-r1 独立发布页](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1) 下载以下三个文件，放在同一个空目录。工作台安装包与记忆镜像各有自己的校验清单。
+
+- `SCIAutoMemory-1.1.0-r1-linux-amd64.tar.gz`
+- `SHA256SUMS`
+- `IMAGE-ID.txt`
+
+确认 Docker 当前连接的是本机 Linux amd64 引擎。压缩包按镜像 ID 导出，不附带标签。在下载目录中运行以下 PowerShell 脚本。它会检查两个文件的摘要，并在导入前和打标签前检查名称冲突。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$file = 'SCIAutoMemory-1.1.0-r1-linux-amd64.tar.gz'
+$tag = 'local/sciautomemory:1.1.0-r1'
+$checks = Get-Content -LiteralPath .\SHA256SUMS
+foreach ($name in @($file, 'IMAGE-ID.txt')) {
+    $hash = (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ("$hash  $name" -notin $checks) { throw "摘要不符 $name" }
+}
+$id = (Get-Content -Raw -LiteralPath .\IMAGE-ID.txt).Trim()
+if ($id -cnotmatch '^sha256:[0-9a-f]{64}$') { throw '镜像 ID 格式错误' }
+function Assert-MemoryTagFree {
+    $existing = docker image ls --quiet $tag
+    if ($LASTEXITCODE -ne 0 -or $existing) { throw '请检查 Docker 与已有镜像，停止导入。' }
+}
+Assert-MemoryTagFree
+docker image load --input $file
+if ($LASTEXITCODE -ne 0) { throw '镜像导入失败' }
+$actual = docker image inspect $id --format '{{.Id}} {{.Os}}/{{.Architecture}}'
+if ($LASTEXITCODE -ne 0 -or $actual -ne "$id linux/amd64") { throw '镜像身份或平台不符' }
+Assert-MemoryTagFree
+docker image tag $id $tag
+if ($LASTEXITCODE -ne 0) { throw '未能添加镜像标签' }
+```
+
+如果当前引擎报告不同格式的 ID，请停止手工导入，使用支持该版本的下载助手核对。不要猜测镜像 ID，也不要覆盖现有标签。
+
+## 方式三　在本机构建
+
+从零构建四个核心镜像时，可同时勾选本地构建 SCIAutoMemory。命令行用户可以在[完整构建命令](docker-reproduction.md)后追加 `--include-memory`。旧参数 `--include-hindsight` 仍可使用。本地构建需要额外网络流量和磁盘空间，生成的镜像使用独立标签 `local/sciautomemory:1.1.0-source`。
+
+源码用户也可在仓库根目录执行 `docker compose --profile memory build --no-cache sciautomemory`。检查数据库卷和端口后，使用 `docker compose --profile memory up -d --no-build --pull never sciautomemory` 启动。此方式沿用原 Compose 项目的卷标识。更换项目名或目录后请重新核对卷映射。
+
+## 启动单个新实例
+
+使用 Compose 或已有服务时请跳过此步骤。以下示例仅用于新安装。先确认本机 8888 与 9999 端口空闲、容器和数据卷名称未被使用。将新建独立数据卷，服务只绑定本机回环地址。本地构建的用户请将命令末尾的标签换成 `local/sciautomemory:1.1.0-source`。
+
+```powershell
+docker run --detach --pull=never --name sciautomemory-local --restart=no --shm-size=1g `
+  --publish 127.0.0.1:8888:8888 --publish 127.0.0.1:9999:9999 `
+  --env HINDSIGHT_API_LLM_MAX_CONCURRENT=1 --env HINDSIGHT_API_WORKER_ID=sciauto-local `
+  --volume sciautomemory-local-data:/home/hindsight/.pg0 local/sciautomemory:1.1.0-r1
+docker inspect --format '{{.State.Health.Status}}' sciautomemory-local
+```
+
+首次启动需要初始化数据库和模型。等容器状态为 `healthy`，检查 [API 就绪状态](http://127.0.0.1:8888/health/ready) 和 [本机控制台](http://127.0.0.1:9999/)。此实例可用 `docker stop sciautomemory-local` 停止，用 `docker start sciautomemory-local` 恢复。回退时先停止新服务，核对原容器和原卷，保留升级后的工作，再恢复原服务。
+
+<a id="connect"></a>
+
+## 连接工作台
+
+1. 默认 API 为 `127.0.0.1:8888`。自定义连接时，在启动工作台前设置宿主环境变量 `SCIAUTO_MEMORY_PORT`，需要认证时同时设置 `SCIAUTO_MEMORY_API_KEY`。服务端的实际监听地址和身份认证需另行配置。Docker 工作台通过宿主配对访问本机服务。
+2. 旧版 `SCIAUTO_HINDSIGHT_PORT` 与 `SCIAUTO_HINDSIGHT_API_KEY` 仍受支持。新变量优先。切换到不同端口时不会沿用旧端口的密钥。显式设置空的新密钥会停用旧密钥。建议一起迁移端口与密钥。
+3. 工程所有者在「研究记忆 → SCIAutoMemory」核对服务和 Bank，按需启用。控制台可管理其他 Bank，请勿对外公开端口。工作台不会把密钥传给浏览器。
+4. 就绪检查只证明服务可访问。生成式模型默认关闭。需要抽取、反思或生成知识模型时，请先配置服务端模型，核对费用和数据去向。使用空白测试 Bank 和非敏感样例，分别检查写入、召回和反思结果，再处理科研数据。
+
+## 上游组件及兼容性
+
+SCIAutoMemory 是 SCIAuto 对开源记忆服务的独立封装。上游包名、容器内 `HINDSIGHT_API_*` 变量和数据目录保留原名。镜像不含使用者的账户、登录目录、个人模型绑定、记忆库内容或访问密钥。
+
+- [Hindsight API 1.1.0](https://pypi.org/project/hindsight-api-slim/1.1.0/) 与 [pg0-embedded](https://pypi.org/project/pg0-embedded/0.18.1/) 提供接口和本机数据库。模型与服务参数参见[上游文档](https://hindsight.vectorize.io/1.1/developer/services)。
+- [Hindsight Control Plane 1.1.0](https://www.npmjs.com/package/@vectorize-io/hindsight-control-plane/v/1.1.0) 提供原生可视化界面。
+- [BGE Small](https://huggingface.co/BAAI/bge-small-en-v1.5) 与 [MiniLM](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L-6-v2) 在 CPU 上完成向量化和重排。模型主要面向英语，中文语料应单独评估检索质量。
