@@ -84,6 +84,8 @@ class ClaimLinks(TestCase):
         rival = dict(self.docs[0]["attachments"][0],id="4"*32)
         ambiguous = dict(self.docs[0],attachments=[*self.docs[0]["attachments"],rival])
         self.assertEqual(self.links(manuscripts=[ambiguous]),([],True))
+        outside = dict(self.docs[0], attachments=[dict(self.docs[0]["attachments"][0], ambiguous=True)])
+        self.assertEqual(self.links(manuscripts=[outside]), ([], True))
         for limit in ("ARCHIVE_LIMIT","MAX_RESPONSE","MAX_SNAPSHOT","MAX_PROOF"):
             with self.subTest(limit=limit), patch.object(local_claim_links,limit,1):
                 self.assertEqual(self.links(),([],True))

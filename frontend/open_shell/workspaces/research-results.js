@@ -75,7 +75,7 @@ function matches(doc) {
 function needsReview(doc,plots) {
   return doc.numericReview?.unlinked>0 || doc.numericReview?.partial ||
     matches(doc).size<doc.attachments.length ||
-    doc.attachments.some(a=>plots.get(a.id).affected || plots.get(a.id).version!==a.version) ||
+    doc.attachments.some(a=>a.ambiguous || plots.get(a.id).affected || plots.get(a.id).version!==a.version) ||
     doc.bibliography.some(b=>b.rev && b.rev!==b.latest);
 }
 
@@ -247,7 +247,7 @@ function NumericStatus({summary,revise,claims}) {
 
 function attachmentVersion(a,plot,counts) {
   return (plot.version!==a.version?" · 历史图版 ":" · 当前图版 ")+a.version.slice(0,8)+
-    (counts.get(a.name)>1?" · 多个匹配":"");
+    (a.ambiguous || counts.get(a.name)>1?" · 多个匹配，需核对来源":"");
 }
 
 function Pages({items,label,render}) {
@@ -370,17 +370,20 @@ function DataView({data,show,revise,selected="",choose}) {
 
 function Row({entry,papers,open,show,revise,selected,choose}) {
   const {flow,data,status,attention}=entry;
+  const scan=data?.attachmentScan;
   return h("article",{className:"sciauto-rail-card space-y-2 text-xs break-words"},
     h("div",{className:"flex flex-wrap items-center justify-between gap-2"},
       h("strong",{className:"text-sm"},flow.objective || flow.id),task("打开流程",()=>open(flow.id))),
     h("p",{className:attention?"text-destructive":muted},status),
     data && h("p",{className:muted},flow.id+" · "+new Date(data.checkedAt).toLocaleString("zh-CN")+
       " · "+data.figures.length+" 张图 · "+data.manuscripts.length+" 份已保存稿件"),
+    scan?.total>0 && h("p",{className:muted},"已核对图件版本 "+scan.checked+" / "+scan.total+" · "+scan.batches+" 批"+
+      (scan.checked<scan.total?" · 待核对 "+(scan.total-scan.checked):"")),
     data?.changes.map((item,i)=>h("p",{key:i},item.path+
       (item.status==="missing"?" 缺失":" 与原始执行记录不同")+" · "+item.node)),
     data && (papers ? (data.manuscripts.length?data.manuscripts.map(doc=>
       h(Document,{key:doc.kind,doc,figures:data.figures,bindings:data.bindings,show,revise})):
-      h("p",{className:muted},"未匹配到已保存的稿件附件。")):h(DataView,{data,show,revise,selected,choose})));
+      h("p",{className:muted},data.partial?"核对未完成，尚不能排除附件关联。":"未匹配到已保存的稿件附件。")):h(DataView,{data,show,revise,selected,choose})));
 }
 
 function Controls({state}) {

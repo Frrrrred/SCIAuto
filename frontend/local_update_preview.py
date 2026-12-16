@@ -39,30 +39,15 @@ def _figure(saved, current):
                 oldSha256=chart["figureSha256"], newSha256=candidate, status=status, notice=notice)
 
 
-def _index(db, chat, current, charts):
-    # A chart from a different dataset can have the same bytes. Check the whole visible
-    # conversation before trusting a match, including older versions of other charts.
-    visible = db.execute(f"""SELECT f.id,v.version FROM data_figures f JOIN vector_images v ON v.id=f.id
-        WHERE f.chat=? {plots.visible_condition(db)} ORDER BY f.id LIMIT ?""",
-                         (chat, impact.MAX_VERSIONS + 1)).fetchall()
-    if len(visible) > impact.MAX_VERSIONS:
-        return {}, True
-    remaining = impact.MAX_VERSIONS - len(visible)
-    for row in visible:
-        count, = db.execute("SELECT COUNT(*) FROM plot_edits WHERE image=?", (row["id"],)).fetchone()
-        remaining -= count
-        if remaining < 0:
-            return {}, True
-    versions, partial = impact._versions(db, visible)
+def _index(versions, current, charts):
     matches = defaultdict(set)
     for digest, entries in versions.items():
-        for item in entries:
-            matches[digest.hex()].add((item["id"], item["version"]))
+        matches[digest.hex()].update(entries)
     for key in current:
         chart = charts[key]
         if chart["newSha256"]:
             matches[chart["newSha256"]].add((key, None))
-    return matches, partial
+    return matches
 
 
 def _attachment_status(chart, sha, versions):
@@ -95,20 +80,13 @@ def _attachment(name, sha, matches, current, charts):
         return dict(id=key, status=status, notice=notice)
 
 
-def _manuscripts(db, chat, current, charts):
+def _manuscripts(db, chat, current, charts, progress):
     if not current or not turns.exists(db, "manuscript_packages"):
         return [], False
-    matches, partial = _index(db, chat, current, charts)
-    if partial:
-        return [], True
+    saved, versions, partial = impact.attachment_index(db, chat, progress)
+    matches = _index(versions, current, charts)
     docs = []
-    for kind, rev in db.execute("""SELECT kind,MAX(rev) FROM manuscripts
-            WHERE chat=? AND kind IN ('typ','tex') GROUP BY kind ORDER BY kind""", (chat,)):
-        try:
-            hashes, _ = impact._attachment_hashes(db, chat, kind, rev)
-        except (ValueError, KeyError, AttributeError, TypeError, RecursionError):
-            partial = True
-            continue
+    for kind, rev, hashes, _ in saved:
         attachments = []
         for name, digest in sorted(hashes.items()):
             link = _attachment(name, digest.hex(), matches, current, charts)
@@ -132,6 +110,14 @@ def preview(db, chat, result):
     current = {item["id"]: item for item in compare.metadata(snapshot)}
     saved = {item["id"]: item for item in result["comparison"]["figures"]}
     charts = {key: _figure(saved.get(key), current.get(key)) for key in sorted(saved.keys() | current.keys())}
-    docs, partial = ([], True) if snapshot["partial"] else _manuscripts(db, chat, current, charts)
+    for item in result["comparison"].get("deferredFigures", ()):
+        chart = charts.get(item["id"])
+        if chart and chart["status"] == "unavailable":
+            chart["notice"] = "候选图可在对比页分批核查，不参与自动替换。"
+    progress = {}
+    docs, partial = ([], True) if snapshot["partial"] else _manuscripts(db, chat, current, charts, progress)
     incomplete = any(item["status"] in ("unavailable", "missing") for item in charts.values())
-    return dict(figures=list(charts.values()), manuscripts=docs, partial=partial or incomplete)
+    view = dict(figures=list(charts.values()), manuscripts=docs, partial=partial or incomplete)
+    if progress:
+        view["attachmentScan"] = progress
+    return view

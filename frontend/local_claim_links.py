@@ -86,8 +86,9 @@ def _snapshot(db, chat, doc, proof, *, latest=True):
 
 def _chart(db, scope, proof, update, doc, figures):
     image, version = update["figureId"],update["version"]
-    links = [(a["id"],a["version"]) for a in doc["attachments"] if a["name"]==update["target"]]
-    if links!=[(image,version)] or (image,update["dataPath"]) not in figures:
+    links = [(a["id"],a["version"],a.get("ambiguous", False))
+             for a in doc["attachments"] if a["name"]==update["target"]]
+    if links!=[(image,version,False)] or (image,update["dataPath"]) not in figures:
         raise ValueError
     item = db.execute("""SELECT l.parent,l.image,l.version,l.sha,f.source FROM workflow_chart_versions l
         JOIN data_figures f ON l.image=f.id WHERE l.adoption=? AND l.original=? AND f.chat=?""",

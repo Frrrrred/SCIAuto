@@ -46,6 +46,24 @@ async function desk(t,{rows=[flow()],check=graph,source=sourceReply,writable=fal
   return {...v,calls,click,action,render,request,text:()=>v.box.textContent,settle};
 }
 
+test("progress, ambiguous sources and incomplete attachment checks remain distinct",async t=>{
+  const ui=await desk(t,{rows:[flow(),flow("later")],check:id=>{
+    const data=graph(id), row=data.impact;
+    if(id==="series"){
+      row.attachmentScan={checked:513,total:513,batches:2};
+      row.manuscripts[0].attachments=[{...attachment,ambiguous:true}];
+    }else{
+      row.partial=true; row.bindings=[]; row.manuscripts=[];
+      row.attachmentScan={checked:510,total:513,batches:1};
+    }
+    return data;
+  }});
+  await ui.click("核对本页成果");
+  assert.match(ui.text(),/513 \/ 513.*2 批/);
+  assert.match(ui.text(),/多个匹配/);
+  assert.match(ui.text(),/510 \/ 513.*待核对 3/);
+});
+
 test("dependency issues in the results list explain why figures must be checked",async t=>{
   const check=id=>{
     const view=graph(id);

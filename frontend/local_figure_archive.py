@@ -57,14 +57,20 @@ def save_edit(db, image, child, parent, baseline, svg):
                (image, child, parent, packed(archive.edit_source(baseline, svg))))
 
 
-def version_list(db, image, head, *, metadata_only=False):
-    edits = [r[0] for r in db.execute("SELECT version FROM plot_edits WHERE image=? ORDER BY rowid", (image,))]
+def initial_record(db, image, head, edits, *, metadata_only=False):
+    """Only the first edit is needed to recover the initial identity in legacy archives."""
     fields = "initial" if metadata_only else "*"
     program = db.execute(f"SELECT {fields} FROM plot_version_programs WHERE image=?", (image,)).fetchone() if turns.exists(db,"plot_version_programs") else None
     initial = program["initial"] if program else archive.initial_version(image, head, edits)
     if not program and edits and turns.exists(db,"plot_edit_sources"):
         first=db.execute("SELECT parent FROM plot_edit_sources WHERE image=? AND version=?",(image,edits[0])).fetchone()
         if first:initial=first[0]
+    return program, initial
+
+
+def version_list(db, image, head, *, metadata_only=False):
+    edits = [r[0] for r in db.execute("SELECT version FROM plot_edits WHERE image=? ORDER BY rowid", (image,))]
+    program, initial = initial_record(db, image, head, edits, metadata_only=metadata_only)
     ids = [initial, *edits]
     if ids[-1] != head:
         raise ValueError("图件编辑历史与当前版本不符")

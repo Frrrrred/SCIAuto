@@ -2,6 +2,7 @@
 import base64
 from collections import defaultdict
 import hashlib
+from itertools import chain, islice
 import json
 from os.path import normcase
 
@@ -13,6 +14,7 @@ import local_manuscript_package as packages
 
 FIGURE_BATCH = 100
 MAX_VERSIONS = 512
+MAX_MATCHES = 512
 MAX_BYTES = 16 << 20
 MAX_WORKFLOWS = 32
 CHECKPOINT_BYTES = 32 << 20
@@ -92,32 +94,69 @@ def _figures(db, chat, trace, links):
     return figures, partial
 
 
-def _versions(db, figures):
-    by_hash = defaultdict(list)
-    remaining, limit = MAX_BYTES, MAX_VERSIONS
-    for figure in figures:
-        image = figure["id"]
-        try:
-            _, initial, versions = local_figure_archive.version_list(db, image, figure["version"], metadata_only=True)
-        except ValueError:
-            return by_hash, True
-        for item in reversed(versions):
-            if not limit:
-                return by_hash, True
-            limit -= 1
-            version = item["version"]
-            if version == initial:
-                row = db.execute("""SELECT initial_svg FROM data_figures WHERE id=?
-                    AND length(CAST(initial_svg AS BLOB))<=?""", (image, remaining)).fetchone()
-            else:
-                row = db.execute("""SELECT svg FROM plot_edits WHERE image=? AND version=?
-                    AND length(CAST(svg AS BLOB))<=?""", (image, version, remaining)).fetchone()
-            if not row:
-                return by_hash, True
-            svg = row[0].encode()
-            remaining -= len(svg)
-            by_hash[hashlib.sha256(svg).digest()].append(dict(id=image, version=version))
-    return by_hash, False
+def _history(db, image, head, size):
+    edits = db.execute("""SELECT version,length(CAST(svg AS BLOB)) FROM plot_edits
+                          WHERE image=? ORDER BY rowid""", (image,))
+    first = list(islice(edits, 1))
+    _, initial = local_figure_archive.initial_record(
+        db, image, head, [row[0] for row in first], metadata_only=True)
+    version = initial
+    yield image, version, size, True
+    for version, size in chain(first, edits):
+        if not version or version == initial:
+            raise ValueError("图件编辑版本冲突")
+        yield image, version, size, False
+    if version != head:
+        raise ValueError("图件编辑历史与当前版本不符")
+
+
+def _history_rows(db, visible):
+    rows = db.execute(f"""SELECT f.id,v.version,length(CAST(f.initial_svg AS BLOB))
+                          {visible[0]} ORDER BY f.rowid DESC""", visible[1])
+    for image, head, size in rows:
+        yield from _history(db, image, head, size)
+
+
+def _digest(db, image, version, size, initial):
+    if initial:
+        row = db.execute("SELECT CAST(initial_svg AS BLOB) FROM data_figures WHERE id=?", (image,))
+    else:
+        row = db.execute("SELECT CAST(svg AS BLOB) FROM plot_edits WHERE image=? AND version=?", (image, version))
+    data, = row.fetchone()
+    if len(data) != size:
+        raise ValueError("图件核对期间版本已变化")
+    return hashlib.sha256(data).digest()
+
+
+def _versions(db, chat, wanted, progress):
+    # Keep one authorized read transaction. Only hashes present in the latest
+    # attachments need candidate lists, but every visible source can disprove uniqueness.
+    visible = (f"""FROM data_figures f JOIN vector_images v ON v.id=f.id
+                 WHERE f.chat=? {local_data_figures.visible_condition(db)}""", (chat,))
+    total, = db.execute(f"""SELECT COALESCE(SUM(1+(SELECT COUNT(*) FROM plot_edits WHERE image=f.id)),0)
+                            {visible[0]}""", visible[1]).fetchone()
+    progress.update(checked=0, total=total, batches=0)
+    matches = defaultdict(list)
+    left = remaining = found = 0
+    try:
+        for image, version, size, initial in _history_rows(db, visible):
+            if not 0 < size <= MAX_BYTES or not version:
+                return {}, True
+            if not left or remaining < size:
+                left, remaining = MAX_VERSIONS, MAX_BYTES
+                progress["batches"] += 1
+            digest = _digest(db, image, version, size, initial)
+            remaining -= size
+            left -= 1
+            if digest in wanted:
+                if found >= MAX_MATCHES:
+                    return {}, True
+                matches[digest].append((image, version))
+                found += 1
+            progress["checked"] += 1
+    except (ValueError, TypeError, AttributeError):
+        return {}, True
+    return matches, False
 
 
 def _bib(db, name, source):
@@ -145,28 +184,41 @@ def _attachment_hashes(db, chat, kind, rev):
     return hashes, bib
 
 
-def _manuscripts(db, chat, figures, *, only_kind=None):
-    if not figures or not turns.exists(db, "manuscript_packages"):
-        return [], False
-    docs, partial, versions = [], False, None
+def attachment_index(db, chat, progress, *, only_kind=None):
+    docs, partial = [], False
     for kind, rev in db.execute("""SELECT kind,MAX(rev) FROM manuscripts
-            WHERE chat=? AND kind IN ('typ','tex') GROUP BY kind""", (chat,)):
-        if only_kind is not None and kind!=only_kind:
+            WHERE chat=? AND kind IN ('typ','tex') GROUP BY kind ORDER BY kind""", (chat,)):
+        if only_kind is not None and kind != only_kind:
             continue
         try:
             hashes, bib = _attachment_hashes(db, chat, kind, rev)
-        except (KeyError, ValueError, AttributeError, TypeError):
+        except (KeyError, ValueError, AttributeError, TypeError, RecursionError):
             partial = True
             continue
-        if not hashes:
-            continue
-        if versions is None:
-            versions, truncated = _versions(db, figures)
-            partial |= truncated
-        links = [dict(name=name, **match) for name, sha in hashes.items() for match in versions.get(sha, ())]
+        if hashes:
+            docs.append((kind, rev, hashes, bib))
+    if not docs:
+        return [], {}, partial
+    wanted = {sha for _, _, hashes, _ in docs for sha in hashes.values()}
+    versions, incomplete = _versions(db, chat, wanted, progress)
+    if incomplete:
+        return [], {}, True
+    return docs, versions, partial
+
+
+def _manuscripts(db, chat, figures, progress=None, *, only_kind=None):
+    if not figures or not turns.exists(db, "manuscript_packages"):
+        return [], False
+    targets = {figure["id"] for figure in figures}
+    saved, versions, partial = attachment_index(db, chat, {} if progress is None else progress, only_kind=only_kind)
+    docs = []
+    for kind, rev, hashes, bib in saved:
+        candidates = (dict(name=name, id=image, version=version, ambiguous=len(versions[sha])>1)
+                      for name, sha in hashes.items() for image, version in versions.get(sha, ()) if image in targets)
+        links = list(islice(candidates, MAX_MATCHES+1))
         if links:
-            docs.append(dict(kind=kind, rev=rev, attachments=links[:MAX_VERSIONS], bibliography=bib))
-            partial |= len(links) > MAX_VERSIONS
+            docs.append(dict(kind=kind, rev=rev, attachments=links[:MAX_MATCHES], bibliography=bib))
+            partial |= len(links) > MAX_MATCHES
     return docs, partial
 
 
@@ -182,7 +234,8 @@ def associated_results(project, lease, jobs, chat, evidence, trace):
         confirmed = set()
         links, partial = _adopted_links(db, check, chat, evidence, trace, confirmed)
         figures, omitted = _figures(db, chat, trace, links)
-        docs, incomplete = _manuscripts(db, chat, figures)
+        progress = {}
+        docs, incomplete = _manuscripts(db, chat, figures, progress)
         bindings, uncertain = local_claim_links.for_manuscripts(
             db, chat, evidence["workflowId"], evidence["workflowRevision"], docs, figures)
     legacy = any(row["inputs"] is None for row in trace["rows"])
@@ -199,7 +252,7 @@ def associated_results(project, lease, jobs, chat, evidence, trace):
     return dict(workflowId=evidence["workflowId"], workflowRevision=evidence["workflowRevision"],
                 checkedAt=evidence["checkedAt"], changes=trace["changes"], changedNodes=trace["changedNodes"],
                 figures=figures, manuscripts=docs, partial=partial or omitted or incomplete or legacy or uncertain,
-                pendingNodes=pending, steps=steps, bindings=bindings)
+                pendingNodes=pending, steps=steps, bindings=bindings, attachmentScan=progress)
 
 
 def _checkpoint_names(project, full):

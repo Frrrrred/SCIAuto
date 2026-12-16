@@ -102,7 +102,7 @@ function Updates({data,figures,FigureDiff}) {
     data.manuscripts.map(doc=>h("div",{key:doc.kind},
       h("strong",null,(doc.kind==="typ"?"Typst":"LaTeX")+" v"+doc.rev),
       doc.attachments.map(a=>h("p",{key:a.name},a.name+(a.id?" · 图 "+a.id.slice(0,8):"")+" · "+a.notice)))),
-    !data.manuscripts.length && h("p",null,"未匹配到已保存稿件中的相关 SVG 附件。"),
+    !data.partial && !data.manuscripts.length && h("p",null,"未匹配到已保存稿件中的相关 SVG 附件。"),
     data.partial && h("p",{role:"status"},"部分图件或附件无法核对，请手动复查。"),
     h("p",{className:"text-muted-foreground"},"仅核对本会话最新保存稿件的附件。正文引用、未保存编辑与 PDF 需另行检查。"));
 }

@@ -173,15 +173,91 @@ class UpdatePreview(TestCase):
         with patch.object(compare, "MAX_FIGURES", 0):
             self.assertTrue(self.read(added)["partial"])
 
-    def test_an_incomplete_history_does_not_assert_a_positive_match(self):
+    def test_history_crosses_batches_and_checks_the_complete_archive(self):
         self.save({"head.svg": self.edit()})
         with patch("local_research_impact.MAX_VERSIONS", 2):
-            self.assertFalse(self.read(self.compare())["partial"])
-        with patch("local_research_impact.MAX_VERSIONS", 1), patch(
-                "local_research_impact._versions", side_effect=AssertionError("over-budget history read")):
+            whole = self.read(self.compare())
+        with patch("local_research_impact.MAX_VERSIONS", 1):
             view = self.read(self.compare())
+        self.assertFalse(view["partial"])
+        self.assertEqual(view["manuscripts"], whole["manuscripts"])
+        self.assertEqual(view["attachmentScan"]["batches"], 2)
+        self.db.execute("UPDATE plot_edits SET version=?", ("e"*32,))
+        view = self.read(self.compare())
         self.assertTrue(view["partial"])
         self.assertEqual(view["manuscripts"], [])
+        import local_research_impact as impact
+        self.assertEqual(impact._versions(self.db, "scope", set(), {}), ({}, True))
+
+    def test_oversized_or_incomplete_history_discards_earlier_positive_matches(self):
+        import local_research_impact as impact
+        wanted = {bytes.fromhex(plots.digest(self.svg.encode()))}
+        def scan(limit):
+            progress = {}
+            with patch.object(impact, "MAX_BYTES", limit):
+                versions, partial = impact._versions(self.db, "scope", wanted, progress)
+            return versions, partial, progress["batches"]
+        self.edit()
+        size = len(self.svg.encode())
+        self.assertEqual(scan(2 * size)[1:], (False, 1))
+        self.assertEqual(scan(size)[1:], (False, 2))
+        self.assertEqual(scan(size - 1)[:2], ({}, True))
+        for bad in (self.svg + "x", ""):
+            self.db.execute("UPDATE plot_edits SET svg=?", (bad,))
+            self.assertEqual(scan(size)[:2], ({}, True))
+        self.db.execute("UPDATE plot_edits SET svg=?", (self.svg,))
+        with patch.object(impact, "MAX_MATCHES", 1):
+            self.assertEqual(scan(size)[:2], ({}, True))
+
+    def test_513_versions_over_16_mib_match_only_saved_bytes_in_both_views(self):
+        import local_research_impact as impact
+        self.edit()
+        edits = [(IMAGE, f"{i:032x}", f"<svg>{i}" + " " * 33000 + "</svg>") for i in range(511)]
+        edits[-1] = (IMAGE, edits[-1][1], self.svg.replace("#2563a5", "#bb3300"))
+        self.db.executemany("INSERT INTO plot_edits VALUES(?,?,?)", edits)
+        self.db.execute("UPDATE vector_images SET version=?,svg=?", edits[-1][1:])
+        self.save({"early.svg":self.old, "late.svg":base64.b64encode(edits[-1][2].encode()).decode(),
+                   "other.svg":"YWJj"})
+        result = self.compare()
+        view = self.read(result)
+        self.assertFalse(view["partial"])
+        self.assertEqual(view["attachmentScan"]["checked"], 513)
+        self.assertEqual(view["attachmentScan"]["total"], 513)
+        self.assertEqual(view["attachmentScan"]["batches"], 2)
+        self.assertEqual([a["name"] for a in view["manuscripts"][0]["attachments"]], ["early.svg","late.svg"])
+        progress = {}
+        docs, partial = impact._manuscripts(self.db, "scope", result["comparison"]["figures"], progress)
+        self.assertFalse(partial)
+        expected = {"early.svg": self.result["comparison"]["figures"][0]["version"], "late.svg": edits[-1][1]}
+        self.assertEqual({a["name"]:a["version"] for a in docs[0]["attachments"]}, expected)
+        self.assertFalse(any(a["ambiguous"] for a in docs[0]["attachments"]))
+        self.assertEqual(progress, view["attachmentScan"])
+
+    def test_ambiguity_from_another_dataset_beyond_a_batch_is_visible_but_not_linked(self):
+        import local_research_impact as impact
+        other = "d"*32
+        self.db.execute("INSERT INTO vector_images SELECT ?,prompt,version,svg FROM vector_images", (other,))
+        self.db.execute("""INSERT INTO data_figures SELECT ?,chat,source,json_set(recipe,'$.path','other.csv'),
+                           stats,initial_svg FROM data_figures""", (other,))
+        self.save({"renamed.svg":self.old})
+        with patch.object(impact, "MAX_VERSIONS", 1):
+            docs, partial = impact._manuscripts(self.db, "scope", self.result["comparison"]["figures"])
+            view = self.read()
+        self.assertFalse(partial)
+        link, = docs[0]["attachments"]
+        self.assertEqual(link["id"], IMAGE)
+        self.assertTrue(link["ambiguous"])
+        self.assertNotIn(other, json.dumps(docs))
+        self.assertEqual(view["manuscripts"][0]["attachments"][0]["status"], "ambiguous")
+
+    def test_deferred_candidate_cannot_replace_an_attachment(self):
+        self.save({"entry.svg": self.old})
+        data = self.result["comparison"]
+        data["deferredFigures"], data["figures"] = data["figures"], []
+        view = self.read()
+        self.assertTrue(view["partial"])
+        self.assertIn("分批",view["figures"][0]["notice"])
+        self.assertEqual(view["manuscripts"][0]["attachments"][0]["status"], "unavailable")
 
     def test_bad_or_oversized_package_cannot_reveal_an_older_revision(self):
         self.save({"saved.svg": self.old})

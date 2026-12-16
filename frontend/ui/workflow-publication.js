@@ -226,7 +226,7 @@ function LinkedWork({data,FigureDiff,selected,setSelected,adopt,busy,compile}) {
     !data.figures.length && h("p",null,"本次采用未关联可更新的图件。"),
     data.partial && h("p",{role:"status"},"部分图件或附件无法核对，请手动复查。"),
     data.manuscripts.map(doc=>h(Paper,{key:doc.kind+doc.rev,doc,charts:data.figures,busy:busy || !!selected,compile})),
-    !data.manuscripts.length && h("p",null,"没有匹配的已保存稿件附件。"));
+    !data.partial && !data.manuscripts.length && h("p",null,"没有匹配的已保存稿件附件。"));
 }
 
 function usePublication(row,query) {
