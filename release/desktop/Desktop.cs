@@ -693,7 +693,17 @@ internal static partial class Desktop {
 
     static string hostPairWarning;
     const string MissingHostPython = "未找到宿主 Python 3.11+。请在 Docker 设置中选择解释器或配置专用版。";
-    const string PairHelp = "模型配对未就绪。请检查 Python 3.11+、Windows PowerShell 和 .NET 证书支持或已有 OpenSSL，以及 host-pair.log。";
+    const string PairHelp = "模型配对未就绪。请检查本机 127.0.0.1 回环连接、Python 3.11+、Windows PowerShell 和 .NET 证书支持或已有 OpenSSL，以及 host-pair.log。";
+
+    static bool RequiresHostPair(Dictionary<string,object> profile) {
+        return (profile.ContainsKey("hostPairDir") && !String.IsNullOrWhiteSpace(Convert.ToString(profile["hostPairDir"]))) ||
+               (profile.ContainsKey("requireHostPair") && Equals(profile["requireHostPair"],true));
+    }
+
+    static void GuardHostPair(Dictionary<string,object> previous, bool fromSource, string mount) {
+        if ((fromSource || RequiresHostPair(previous)) && String.IsNullOrWhiteSpace(mount))
+            throw new IOException(PairHelp + " 已保留原配置，请恢复配对后重试。");
+    }
 
     static string TryEnsureHostPairMount(string selection, Action<string> log) {
         hostPairWarning = null;
@@ -1051,7 +1061,7 @@ internal static partial class Desktop {
             Directory.CreateDirectory(stateDir);
             string localDistDir = buildNow ? ResolveStaticDist() : null;
             string hostPairDir = buildNow ? TryEnsureHostPairMount(options.Python, log) : null;
-            if (options.FromSource && String.IsNullOrEmpty(hostPairDir)) throw new IOException(PairHelp);
+            if (buildNow) GuardHostPair(previous, options.FromSource, hostPairDir);
             string composePath = Path.Combine(stateDir, "compose.active.json");
             var composeObj = BuildLocalComposeObject(roles, version, port, localDistDir, hostPairDir);
             var imageTags = new Dictionary<string, string>();
@@ -1078,7 +1088,7 @@ internal static partial class Desktop {
             if (prior != null)
                 foreach (var entry in prior)
                     if (!profile.ContainsKey(entry.Key)) profile.Add(entry.Key, entry.Value);
-            if (options.FromSource) profile["requireHostPair"] = true;
+            if (options.FromSource || RequiresHostPair(previous)) profile["requireHostPair"] = true;
             if (options.Hindsight) profile["hindsightImage"] = manifest["hindsightImage"];
             else if (previous.ContainsKey("hindsightImage")) profile["hindsightImage"] = previous["hindsightImage"];
             ComposeMatches(composePath, composeObj, previous);
@@ -3986,8 +3996,7 @@ internal static partial class Desktop {
     static void VerifyInstallation(string path, Dictionary<string,object> profile, Dictionary<string,object> manifest,
                                    List<string> roles, int port, string docker, string endpoint, bool verify) {
         if (!verify && !profile.ContainsKey("pendingAcceptance")) return;
-        bool pair = (profile.ContainsKey("hostPairDir") && !String.IsNullOrWhiteSpace(Convert.ToString(profile["hostPairDir"]))) ||
-                    (profile.ContainsKey("requireHostPair") && Equals(profile["requireHostPair"],true));
+        bool pair = RequiresHostPair(profile);
         string python = HostPython(SelectedHostPython(profile), allowBundled:true);
         if (python == null) {
             if (verify || pair) throw new IOException(MissingHostPython);
@@ -4036,6 +4045,7 @@ internal static partial class Desktop {
         string recordedPair = profile.ContainsKey("hostPairDir") ? Convert.ToString(profile["hostPairDir"]) : "";
         string latestPair = needBuild ? recordedPair : TryEnsureHostPairMount(SelectedHostPython(profile), null);
         if (String.IsNullOrWhiteSpace(latestPair)) latestPair = null;
+        GuardHostPair(profile, false, latestPair);
         bool pairChanged = !String.Equals(recordedPair ?? "", latestPair ?? "", StringComparison.OrdinalIgnoreCase);
         if (pairChanged) profile["hostPairDir"] = latestPair ?? "";
         // An interrupted write can leave any generated service or mount from a different profile.

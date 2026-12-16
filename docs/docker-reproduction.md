@@ -84,6 +84,28 @@ if ($check.ExitCode -ne 0) { throw "环境验收未通过，请打开工作台�
 
 **模型列表为空时**，在「设置 → 模型服务 · 套餐 → CC Switch」点「检测并同步」。看到配对权限不足时，用安装 SCIAuto 的账户重新配置运行环境。若证书或配对已失效，重启工作台并重新检查。请勿复制其他主机的配对文件或放宽整个目录的权限。宿主桥可用后，再核对对应应用的聚合是否生效、实际代理端口、授权和已发布模型。目录检测可能由 CC Switch 转发给上游。发送测试消息可能产生费用。
 
+### 本机端口在监听，但模型列表仍为空
+
+在 Windows 上，Docker 首页可以打开，只能说明工作台的端口映射可用。宿主配对和 CC Switch 还依赖本机程序之间的回环通信。先核对 CC Switch 当前启用的聚合应用和实际监听端口。默认端口不适用于所有主机。
+
+以下 PowerShell 片段只在本机临时监听一个随机回环端口，连接自身，结束后释放端口。它不会接触模型、配置或账户。
+
+~~~powershell
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$client = [Net.Sockets.TcpClient]::new()
+try {
+    $listener.Start()
+    $connecting = $client.ConnectAsync([Net.IPAddress]::Loopback, $listener.LocalEndpoint.Port)
+    if ($connecting.Wait(3000) -and $client.Connected) { '回环连接成功' }
+    else { '回环连接超时' }
+} finally {
+    $client.Dispose()
+    $listener.Stop()
+}
+~~~
+
+若自测超时或连接失败，请先排查系统回环通信。仅凭这个现象无法确定是哪个网络组件导致，不建议关闭防火墙或更改凭据。若自测正常，再检查配对服务和聚合应用的模型目录。普通安装可以不启用宿主桥。从零构建和升级已配对的环境时，如果配对无法建立，先恢复配对再重试，避免覆盖原配置。
+
 ## 升级与回退
 
 升级前保留旧安装包、对应环境包及配置备份，单独备份工程。等任务结束后，在托盘选择「停止服务并退出」。摘要不符时重新核对来源或重新传输。已有同名镜像冲突时保留原环境，在空白引擎验证新包。若需回退，请使用原安装包及匹配的旧镜像和配置，核对工程后再恢复工作，不要清空 Docker 卷。

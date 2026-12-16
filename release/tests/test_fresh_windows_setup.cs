@@ -249,6 +249,16 @@ print(json.dumps(dict(action='import',sha256=arg('--sha256'),roles=roles)))");
     }
 
     static void TestAcceptanceCommand(string python) {
+        var prior = new Dictionary<string,object>();
+        GuardHostPair(prior, false, null);
+        foreach (string reason in new [] { "clean", "requireHostPair", "hostPairDir" }) {
+            prior.Clear();
+            if (reason == "requireHostPair") prior[reason] = true;
+            if (reason == "hostPairDir") prior[reason] = "existing";
+            GuardHostPair(prior, reason == "clean", "mounted");
+            try { GuardHostPair(prior, reason == "clean", null); throw new Exception("Dropped required pair " + reason); }
+            catch (IOException) {}
+        }
         string checker = Path.Combine(root, "installation_check.py");
         project = "sciauto-desktop-a5b02c70e8ab";
         var manifest = new Dictionary<string,object>();
