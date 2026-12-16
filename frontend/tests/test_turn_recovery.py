@@ -28,6 +28,158 @@ class TurnRecoveryTests(TestCase):
     def pending(self):
         return self.lib.conversation(self.pid, self.chat)["pendingTurn"]
 
+    def interrupted(self, home=False, *, track=True):
+        def interrupt(task, stack):
+            task.receipt.write_attempted = True
+            raise OSError("lost response")
+        self.model.side_effect = interrupt
+        if home:
+            result = self.lib.start_home_turn(self.pid, self.version, TARGET_MODEL, self.intent, "问题",
+                                              None, [], self.options, track_receipt=track)
+            self.chat = result["id"]
+        else:
+            result = self.send(track=track)
+        self.model.side_effect = None
+        self.assertEqual(result["status"], "unknown")
+        return next(iter(self.lib.uncertain))
+
+    def test_interrupted_first_message_can_be_released_without_replay(self):
+        job = self.interrupted(home=True)
+        view = self.lib.conversation(self.pid, self.chat)
+        self.assertEqual(view["messages"], [])
+        self.assertIsNone(view["stopId"])
+        self.assertEqual(view.get("unconfirmedJob"), job)
+        summary = next(c for c in self.lib.open(self.pid)["chats"] if c["id"] == self.chat)
+        self.assertEqual(summary["active"], "unknown")
+        with self.assertRaises(Busy):
+            self.lib.ack_home_turn(self.pid, self.chat, self.intent)
+        released = self.lib.release_unconfirmed_turn(self.pid, self.chat, job)
+        self.assertEqual(released, dict(project=self.pid, chat=self.chat, job=job, released=True,
+                                        homeIntent=self.intent))
+        self.assertFalse(self.lib.uncertain)
+        self.assertFalse(self.lib.open(self.pid)["pendingHome"])
+        self.assertIsNone(self.lib.conversation(self.pid, self.chat)["active"])
+        self.assertEqual(self.lib.home_status(self.pid, self.intent)["status"], "stopped")
+        self.assertEqual(self.lib.start_home_turn(self.pid, self.version, TARGET_MODEL, self.intent, "问题",
+                                                  None, [], self.options, track_receipt=True)["status"], "stopped")
+        self.model.assert_called_once()
+        self.assertEqual(self.send("b")["status"], "done")
+
+    def test_shutdown_never_waits_for_its_own_gateway_or_confirms_on_behalf_of_user(self):
+        from dataclasses import replace
+        from workbench.identity import current_process
+        catalog = self.lib.manager.catalogue(self.lib.endpoint)
+        self.lib.manager.catalogue = lambda endpoint: replace(catalog, process=current_process())
+        self.version = self.lib.models(self.pid, self.chat)["version"]
+        job = self.interrupted()
+        with patch("local_backend.time.sleep", side_effect=AssertionError("waiting for self")), patch("builtins.print"):
+            self.lib.wait_for_exit()
+        self.assertFalse(self.lib.uncertain)
+        self.assertEqual(self.lib.conversation(self.pid, self.chat)["unconfirmedJob"], job)
+        self.assertEqual(self.pending()["intent"], self.intent)
+
+    def test_transaction_failure_keeps_held_owner_and_pending_receipt(self):
+        job = self.interrupted()
+        with patch("workbench.turn_permission.settle", side_effect=RuntimeError("rollback")):
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                self.lib.release_unconfirmed_turn(self.pid, self.chat, job)
+        self.assertEqual(self.pending()["intent"], self.intent)
+        self.assertIn(job, self.lib.uncertain)
+        self.assertEqual(self.lib.release_unconfirmed_turn(self.pid, self.chat, job)["turnIntent"], self.intent)
+
+    def test_manager_cleanup_error_cannot_resurrect_a_committed_release(self):
+        job = self.interrupted()
+        jobs, _ = self.lib.uncertain[job]
+        def broken_close():
+            raise OSError("close failed")
+        jobs._owners[job].callback(broken_close)
+        with self.assertLogs("workbench.jobs", level="WARNING"):
+            self.assertTrue(self.lib.release_unconfirmed_turn(self.pid, self.chat, job)["released"])
+        self.assertFalse(self.lib.uncertain)
+        self.assertFalse(jobs.outstanding())
+        self.assertIsNone(self.pending())
+        self.assertEqual(self.send()["status"], "stopped")
+
+    def test_unexpected_adapter_error_is_raised_without_leaving_a_phantom_worker(self):
+        def broken_adapter(task, stack):
+            task.receipt.write_attempted = True
+            raise TypeError("bad provider frame")
+        self.model.side_effect = broken_adapter
+        with self.assertRaisesRegex(TypeError, "bad provider frame"):
+            self.send()
+        state = self.lib.conversation(self.pid, self.chat)
+        self.assertEqual(state["active"], "unknown")
+        self.assertIsNone(state["stopId"])
+        self.assertTrue(self.lib.release_unconfirmed_turn(self.pid, self.chat, state["unconfirmedJob"])["released"])
+        self.model.side_effect = TypeError("before writing")
+        with self.assertRaisesRegex(TypeError, "before writing"):
+            self.send("b")
+        self.assertEqual(self.lib.turn_status(self.pid, self.chat, "b"*32)["status"], "failed")
+        self.assertFalse(self.lib.uncertain)
+
+    def test_release_is_bound_to_exact_job_and_does_not_remove_other_receipts(self):
+        job = self.interrupted()
+        other = self.lib.new_chat(self.pid)["id"]
+        for chat, token in [(other, job), (self.chat, "e"*32)]:
+            with self.assertRaises(Busy):
+                self.lib.release_unconfirmed_turn(self.pid, chat, token)
+        self.assertIsNotNone(self.pending())
+        self.assertIn(job, self.lib.uncertain)
+        released = self.lib.release_unconfirmed_turn(self.pid, self.chat, job)
+        self.assertEqual(released["turnIntent"], self.intent)
+        self.assertNotIn("homeIntent", released)
+        self.assertIsNone(self.pending())
+        self.assertEqual(self.send()["status"], "stopped")
+        self.model.assert_called_once()
+        self.assertEqual(self.send("b")["status"], "done")
+        with self.assertRaises(Busy):
+            self.lib.release_unconfirmed_turn(self.pid, self.chat, job)
+        self.assertEqual(self.pending()["intent"], "b"*32)
+        with self.lib.lane_reader(self.pid) as (p, _, _), p.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM changes WHERE event='released_unknown_turn' AND subject=?",
+                                        (job,)).fetchone()[0], 1)
+
+    def test_other_live_owner_active_job_and_old_grant_fail_closed(self):
+        job = self.interrupted(track=False)
+        other = fixture_library(self.root)
+        with self.assertRaises(Busy):
+            other.release_unconfirmed_turn(self.pid, self.chat, job)
+        for state in ["queued", "armed", "sent", "done", "failed", "stopped"]:
+            with self.lib.lane_reader(self.pid) as (p, _, _), p.transaction(write=True) as db:
+                db.execute("UPDATE jobs SET status=?", (state,))
+            with self.assertRaises(Busy):
+                self.lib.release_unconfirmed_turn(self.pid, self.chat, job)
+        with self.lib.lane_reader(self.pid) as (p, _, _), p.transaction(write=True) as db:
+            db.execute("UPDATE jobs SET status='unknown',generation=generation-1")
+        self.assertNotIn("unconfirmedJob", self.lib.conversation(self.pid, self.chat))
+        with self.assertRaises(Busy):
+            self.lib.release_unconfirmed_turn(self.pid, self.chat, job)
+        self.assertIn(job, self.lib.uncertain)
+
+    def test_restart_requires_proven_exit_and_preserves_unpublished_reply(self):
+        import subprocess
+        import sys
+
+        job = self.interrupted(track=False)
+        self.lib = fixture_library(self.root)
+        with self.lib.lane_reader(self.pid) as (p, _, _), p.transaction(write=True) as db:
+            db.execute("UPDATE jobs SET owner_birth=NULL")
+        with self.assertRaises(Busy):
+            self.lib.release_unconfirmed_turn(self.pid, self.chat, job)
+        exited = subprocess.check_output([sys.executable, "-B", "-c",
+            "from workbench.identity import current_process; print(*current_process())"], text=True)
+        with self.lib.lane_reader(self.pid) as (p, _, _), p.transaction(write=True) as db:
+            db.execute("UPDATE jobs SET owner_pid=?,owner_birth=?", tuple(map(int, exited.split())))
+            db.execute("CREATE TABLE finished_research(job TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO finished_research VALUES(?)", (job,))
+        with self.assertRaises(Busy):
+            self.lib.release_unconfirmed_turn(self.pid, self.chat, job)
+        with self.lib.lane_reader(self.pid) as (p, _, _), p.transaction(write=True) as db:
+            db.execute("DELETE FROM finished_research")
+        self.assertEqual(self.lib.release_unconfirmed_turn(self.pid, self.chat, job),
+                         dict(project=self.pid, chat=self.chat, job=job, released=True))
+        self.assertEqual(self.send("d")["status"], "done")
+
     def test_an_unconfirmed_turn_survives_restart_and_blocks_a_fresh_identifier(self):
         self.assertIsNone(self.pending())
         self.assertEqual(self.lib.turn_status(self.pid, self.chat, self.intent), {})

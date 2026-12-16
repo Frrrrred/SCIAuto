@@ -278,6 +278,7 @@ class DesktopApi:
     set_options = _chat_rpc(_lib_call("local_turns", "options"), "version", "model", "options", route="options")
     turn_status = _chat_rpc(_proj_call("local_turns", "turn_status"), "intent")
     ack_turn = _chat_rpc(_proj_call("local_turns", "ack_turn"), "intent")
+    release_unconfirmed_turn = _chat_rpc(_lib_call("local_turns", "release_unconfirmed_turn"), "job")
     create_member = _rpc(_lib_call("local_upload", "create_member"), "project", "folder", "name", "kind", "text")
     upload_member = _rpc(_lib_call("local_upload", "upload"), "project", "folder", "name", "encoded")
 

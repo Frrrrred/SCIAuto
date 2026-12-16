@@ -110,6 +110,68 @@ def ack_turn(project, lease, chat, intent):
     return {"acknowledged": True}
 
 
+def _release_receipts(db, lease, chat, job):
+    """Retire reminders for this submission only. Keep both idempotency records."""
+    released = {}
+    if turns.exists(db, "turn_pending"):
+        row = db.execute("SELECT intent FROM turn_pending WHERE job=?", (job,)).fetchone()
+        if row:
+            released["turnIntent"] = row[0]
+            db.execute("DELETE FROM turn_pending WHERE job=?", (job,))
+    if local_home._pending(db, chat):
+        row = db.execute("SELECT intent FROM home_submissions WHERE chat=? AND actor=? AND generation=?",
+                         (chat, lease.sid, lease.generation)).fetchone()
+        if row:
+            first = _submitted_job(db, lease, chat, local_models.submission_key(chat, row[0]))
+            if first and first["id"] == job:
+                released["homeIntent"] = row[0]
+                db.execute("DELETE FROM home_pending WHERE chat=?", (chat,))
+    return released
+
+
+def _unconfirmed_owner(db, lease, chat, job):
+    Jobs._chat(db, lease, chat)
+    row = db.execute("""SELECT owner_pid,owner_birth FROM jobs
+        WHERE id=? AND chat=? AND actor=? AND generation=? AND status='unknown'""",
+        (job, chat, lease.sid, lease.generation)).fetchone()
+    if not row:
+        raise Busy("原任务状态或授权已变化，请刷新会话。")
+    if turns.exists(db, "finished_research") and db.execute(
+            "SELECT 1 FROM finished_research WHERE job=?", (job,)).fetchone():
+        raise Busy("本轮仍有待恢复的结果，已保留原任务。")
+    return tuple(row)
+
+
+def release_unconfirmed_turn(library, key, chat, job):
+    """Human acknowledgement ends the local wait. Never infer a remote cancellation."""
+    from workbench import identity, turn_permission
+
+    local_home.validate_intent(chat)
+    local_home.validate_intent(job)
+    with library.lane_reader(key) as (project, lease, _), library.uncertain_lock:
+        retained = library.uncertain.get(job)
+        with project.transaction(write=True) as db:
+            project.authorize(db, lease, "write")
+            owner = _unconfirmed_owner(db, lease, chat, job)
+            ended = (retained[0].retained_after_run(job, project, lease, chat, owner) if retained
+                     else identity.definitely_exited(*owner))
+            if not ended:
+                raise Busy("还不能确认本地执行已结束，请稍后刷新。")
+            receipts = _release_receipts(db, lease, chat, job)
+            db.execute("UPDATE jobs SET status='stopped',stopped=1 WHERE id=?", (job,))
+            db.execute("INSERT INTO changes(event,actor,subject) VALUES('released_unknown_turn',?,?)",
+                       (lease.sid, job))
+            turn_permission.settle(db, job, "stopped")
+        if retained:
+            jobs, grant = retained
+            jobs.release_retained(job)
+            jobs.project.leave(grant)
+            jobs.project.close()
+            del library.uncertain[job]
+    library._publish_event("turn", project=key, chat=chat)
+    return dict(project=key, chat=chat, job=job, released=True, **receipts)
+
+
 def turn_result(project, lease, chat, submission, status, intent=None):
     if intent:
         receipt = turn_status(project, lease, chat, intent)
@@ -279,6 +341,8 @@ def view(db, jobs, lease, chat, model, preferences):
     result, row, target = _inbox_state(db, lease, chat, model, preferences)
     result.update(stopId=None, messages=turns.history(db,chat,display=True))
     result["pendingTurn"] = turns.pending_receipt(db, lease, chat)
+    if row and row["status"] == "unknown" and row["generation"] == lease.generation and lease.role != "reader":
+        result["unconfirmedJob"] = row["id"]
     result["ownContinuation"] = local_relay.public(local_relay.status(db,lease,chat))
     result.update(result["ownContinuation"])
     if target:

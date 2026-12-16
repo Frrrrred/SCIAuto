@@ -184,6 +184,7 @@ class Library(DesktopApi):
         self.mental_operations = {}  # Re-enable can observe pending jobs, never prior grants.
         self.gui_views = _mod("local_gui").Views()
         self.uncertain = {}
+        self.uncertain_lock = Lock()
         self.copies = _mod("local_copy").CopyJobs()
         self.member_key = secrets.token_bytes(32)
         self.event_bus = event_bus.EventBus()
@@ -425,7 +426,8 @@ class Library(DesktopApi):
             yield project, lease, jobs
         finally:
             if jobs and (outstanding := jobs.outstanding()):
-                self.uncertain[outstanding[0]] = (jobs, lease)
+                with self.uncertain_lock:
+                    self.uncertain[outstanding[0]] = (jobs, lease)
             else:
                 project.close()
 
@@ -1093,13 +1095,14 @@ class Library(DesktopApi):
 
     def wait_for_exit(self):
         if self.uncertain:
-            print("有回复状态未确认。等待原模型管理进程退出后释放句柄，工程保留原任务状态。", flush=True)
+            print("有回复状态未确认。正在释放本地句柄，工程保留原任务状态。", flush=True)
         while self.uncertain:
-            for task, (jobs, lease) in list(self.uncertain.items()):
-                if jobs.release_exited_manager(task):
-                    jobs.project.leave(lease)
-                    jobs.project.close()
-                    del self.uncertain[task]
+            with self.uncertain_lock:
+                for task, (jobs, lease) in list(self.uncertain.items()):
+                    if jobs.release_exited_manager(task):
+                        jobs.project.leave(lease)
+                        jobs.project.close()
+                        del self.uncertain[task]
             if self.uncertain:
                 time.sleep(1)
 

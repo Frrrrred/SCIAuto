@@ -5,6 +5,7 @@ from codecs import utf_8_decode
 from dataclasses import dataclass, field, replace
 from threading import Event, RLock
 import sqlite3
+import logging
 import uuid
 
 from sciauto.catalog import PublishedModel
@@ -706,6 +707,7 @@ class Jobs:
             self._running.add(task.id)
         stack = ExitStack()
         status = "unknown"
+        saved = False
         token=None
         phase_token=None
         try:
@@ -720,7 +722,9 @@ class Jobs:
                 answer=("end_turn",[{"type":"text","text":notice}]) if "options" in (task.turn or {}) else notice
             else:
                 answer=self._request(task,stack)
-            if isinstance(answer,research_turn.Reply):self.save_completed(task,answer)
+            if isinstance(answer,research_turn.Reply):
+                self.save_completed(task,answer)
+                saved = True
             self._publish(task,answer)
             if isinstance(answer,research_turn.Reply) and answer.handoff_utilization is not None:
                 commit_queue.publish_ready_handoffs(self.project,task.lease,task.id)
@@ -734,6 +738,12 @@ class Jobs:
             status = "done"
         except (OSError,ValueError,RuntimeError,sqlite3.OperationalError) as error:
             status = self._fail(task,error)
+        except Exception as error:
+            # Preserve the traceback of adapter bugs, but never leave a departed
+            # worker marked as running. Staged replies belong to commit recovery.
+            if not saved:
+                status = self._fail(task, error)
+            raise
         finally:
             if phase_token is not None:harness_chat.phase_binding.reset(phase_token)
             if token is not None:harness_chat.binding.reset(token)
@@ -759,12 +769,33 @@ class Jobs:
         with self._mutex:
             return list(self._originals)
 
+    def retained_after_run(self, job, project, lease, chat, owner):
+        """Only an unwound request can be detached from its local owner."""
+        with self._mutex:
+            task = self._originals.get(job)
+            return (task is not None and job in self._owners and job not in self._running
+                    and self.process == owner and task.chat == chat
+                    and (self.project.id, self.project.key, self.project.db_key) == (project.id, project.key, project.db_key)
+                    and (task.lease.sid, task.lease.generation) == (lease.sid, lease.generation))
+
+    def release_retained(self, job):
+        with self._mutex:
+            try:
+                self._owners.pop(job).close()
+            except (OSError, RuntimeError):
+                logging.getLogger(__name__).warning("模型连接清理异常，本地任务已释放。")
+            finally:
+                self._originals.pop(job)
+                self.project.release(job)
+
     def release_exited_manager(self, job):
         with self._mutex:
             task = self._originals[job]
-            if not definitely_exited(*task.catalogue.process):
+            if job not in self._owners or job in self._running:
                 return False
-            self._owners.pop(job).close()
-            self._originals.pop(job)
-            self.project.release(job)
+            # A registered gateway lives in this process. Shutdown cannot wait
+            # for itself. Leave the durable unknown job and receipts untouched.
+            if task.catalogue.process != self.process and not definitely_exited(*task.catalogue.process):
+                return False
+            self.release_retained(job)
             return True

@@ -146,6 +146,39 @@ class DesktopHTTPTests(unittest.TestCase):
         self.assertEqual([m["content"] for m in lib.conversation(project,row["id"])["messages"]],
                          ["合成任务","段落一段落二"])
 
+    def test_only_authorized_window_can_release_an_interrupted_home_request_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from workbench.models import Catalogue, Endpoint, PublishedModel
+        from workbench.identity import current_process
+
+        lib = self.server.library
+        pid = lib.create("合成流式中断")["id"]
+        item = PublishedModel("fixture", "校准")
+        lib.endpoint = Endpoint(str(lib.root / "fixture.exe"), "a"*64, 15721)
+        lib.manager.catalogue = lambda ep: Catalogue(ep, current_process(), (item,))
+        turn = dict(project=pid, model=item.id, version=lib.draft_models(pid)["version"], intent="a"*32,
+                    options={"mode":"solo","effort":"default"},prompt="样本均值",folder=None,files=[],trackReceipt=True)
+        def interrupt(task, stack):
+            task.receipt.write_attempted = True
+            raise OSError("lost response")
+        with patch("workbench.jobs.Jobs._request", side_effect=interrupt) as model:
+            status, initial = self.request("POST", "/local/start-home-turn", turn)
+            self.assertEqual((status, initial["status"]), (200, "unknown"))
+            target = dict(project=pid, chat=initial["id"])
+            state = self.request("POST", "/local/conversation", target)[1]
+            action = "/local/release-unconfirmed-turn"
+            body = dict(target, job=state["unconfirmedJob"])
+            self.assertEqual(self.request("POST", action, body, Authorization="")[0], 403)
+            self.assertEqual(self.request("POST", action, body, Origin="http://other.invalid")[0], 403)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(self.request, "POST", action, body) for _ in range(2)]
+                replies = sorted((r.result(timeout=5) for r in futures), key=lambda r: r[0])
+            self.assertEqual([r[0] for r in replies], [200, 409])
+            self.assertEqual(replies[0][1], dict(body, released=True, homeIntent=turn["intent"]))
+            self.assertIsNone(self.request("POST", "/local/conversation", target)[1]["active"])
+            self.assertEqual(self.request("POST", "/local/start-home-turn", turn)[1]["status"], "stopped")
+            model.assert_called_once()
+
     def test_startup_storage_result_is_authenticated_and_can_be_refreshed(self):
         url = "/local/storage-preflight"
         self.assertEqual(403, self.request("POST", url, {}, Authorization="")[0])

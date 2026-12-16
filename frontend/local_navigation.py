@@ -29,13 +29,16 @@ def tasks(db, sid, query):
                max(CASE WHEN m.role='assistant' THEN m.n END) AS last_n, {match} AS hit
         FROM messages m JOIN {history_jobs(db)} j ON j.id=m.job
         WHERE j.job_actor=:sid
-        GROUP BY j.chat)
+        GROUP BY j.chat),
+        activity AS (
+            SELECT chat, CASE WHEN MAX(status='unknown') THEN 'unknown' ELSE 1 END AS active
+            FROM jobs WHERE actor=:sid AND status IN ('queued','armed','sent','unknown') GROUP BY chat)
         SELECT c.id,c.model,c.label,{title} AS title, COALESCE({pin},0) AS pinned,
-               c.id IN (SELECT chat FROM jobs WHERE actor=:sid
-                        AND status IN ('queued','armed','sent','unknown')) AS active,
+               COALESCE(a.active,0) AS active,
                COALESCE(r.last_n>{seen},0) AS unread
         FROM chats c {join}
         LEFT JOIN summary r ON r.chat=c.id
+        LEFT JOIN activity a ON a.chat=c.id
         LEFT JOIN messages first ON first.n=r.first_n
         WHERE c.actor=:sid AND (:query='' OR r.hit OR instr(lower({title}),lower(:query)))
         ORDER BY pinned DESC,c.rowid DESC"""
