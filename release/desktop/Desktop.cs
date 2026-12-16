@@ -23,6 +23,7 @@ using Microsoft.Web.WebView2.WinForms;
 internal static partial class Desktop {
     internal const bool DefaultOpensExternalBrowser = false;
     static string root, stateDir, project, desktopName, currentTrayKey;
+    static string Setup { get { return Path.Combine(root, "local_setup.py"); } }
 
     [DllImport("dwmapi.dll", PreserveSig = true)]
     static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
@@ -222,7 +223,6 @@ internal static partial class Desktop {
         int pid, port;
         static string Profile { get { return Path.Combine(stateDir, "setup-profile.json"); } }
         static string Record { get { return Path.Combine(stateDir, "local-server.json"); } }
-        static string Setup { get { return Path.Combine(root, "local_setup.py"); } }
 
         internal static LocalRecovery Capture(Uri session) {
             try {
@@ -337,17 +337,23 @@ internal static partial class Desktop {
         );
     }
 
-    static List<string> NormalizeRoles(string csv) {
-        var req = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "workbench" };
-        if (!String.IsNullOrWhiteSpace(csv)) {
-            foreach (string item in csv.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)) {
-                string k = item.Trim().ToLowerInvariant();
-                if (!RoleSuffix.ContainsKey(k)) throw new ArgumentException("未知的容器角色: " + k);
-                req.Add(k);
+    static List<string> NormalizeRoles(string csv, Dictionary<string, object> profile = null) {
+        if (String.IsNullOrWhiteSpace(csv)) {
+            object saved, mode;
+            if (profile != null && profile.TryGetValue("roles", out saved) && saved is System.Collections.IList)
+                csv = String.Join(",", ((System.Collections.IList)saved).Cast<object>().Select(item => Convert.ToString(item)));
+            if (String.IsNullOrWhiteSpace(csv)) {
+                // Only legacy Docker profiles without a list retain the original three roles.
+                if (profile == null || !profile.TryGetValue("mode", out mode) || !Object.Equals(mode, "local-docker"))
+                    return CanonicalRoles.ToList();
+                csv = "workbench,paper,science";
             }
-        } else {
-            req.Add("paper");
-            req.Add("science");
+        }
+        var req = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "workbench" };
+        foreach (string item in csv.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)) {
+            string k = item.Trim().ToLowerInvariant();
+            if (!RoleSuffix.ContainsKey(k)) throw new ArgumentException("未知的容器角色: " + k);
+            req.Add(k);
         }
         return CanonicalRoles.Where(r => req.Contains(r)).ToList();
     }
@@ -649,49 +655,100 @@ internal static partial class Desktop {
         return File.Exists(Path.Combine(dist, "index.html")) ? Path.GetFullPath(dist) : null;
     }
 
-    static string TryEnsureHostPairMount(Action<string> log) {
+    sealed class DockerOptions {
+        internal string Python, Bundle, Expected;
+        internal bool Importing { get { return !String.IsNullOrEmpty(Bundle); } }
+    }
+
+    static string SelectedHostPython(Dictionary<string, object> profile) {
+        return profile != null && profile.ContainsKey("hostPython") ? Convert.ToString(profile["hostPython"]) : "";
+    }
+
+    static string HostPython(string selection, bool allowBundled = false) {
+        if (ManagedPython.IsManaged(stateDir, selection) && !ManagedPython.Ready(selection)) {
+            if (allowBundled && ManagedPython.Bundled(root))
+                return ManagedPython.Prepare(root, stateDir, message => { }, true);
+            return null;
+        }
+        if (String.IsNullOrWhiteSpace(selection)) {
+            // Profiles predating hostPython have no stored interpreter. Reuse a valid
+            // explicit override, otherwise the offline archive needs no earlier setup.
+            if (allowBundled && ManagedPython.Bundled(root) &&
+                String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SCIAUTO_PYTHON")))
+                return ManagedPython.Prepare(root, stateDir, message => { }, true);
+            return DiscoverHostPythons().FirstOrDefault();
+        }
+        if (!Path.IsPathRooted(selection) || !File.Exists(selection) ||
+            !String.Equals(Path.GetFileName(selection), "python.exe", StringComparison.OrdinalIgnoreCase)) return null;
+        return Path.GetFullPath(selection);
+    }
+
+    static void VerifyHelper(Dictionary<string, object> manifest, string script, string key) {
+        if (!manifest.ContainsKey(key) || !File.Exists(script) || Digest(script) != Convert.ToString(manifest[key]))
+            throw new InvalidDataException("安装助手校验失败，请使用完整的同版安装包。");
+    }
+
+    static string hostPairWarning;
+    const string MissingHostPython = "未找到宿主 Python 3.11+。请在 Docker 设置中选择解释器或配置专用版。";
+    const string PairHelp = "模型配对未就绪。请检查 Python 3.11+、Windows PowerShell 和 .NET 证书支持或已有 OpenSSL，以及 host-pair.log。";
+
+    static string TryEnsureHostPairMount(string selection, Action<string> log) {
+        hostPairWarning = null;
         try {
-            string setupPy = Path.Combine(root, "local_setup.py");
-            if (!File.Exists(setupPy)) return null;
-            string pyExe = DiscoverHostPythons().FirstOrDefault();
-            if (String.IsNullOrWhiteSpace(pyExe)) return null;
-            var cmdArgs = new[] { "-B", setupPy, "ensure-host-pair", "--runtime", root, "--state", stateDir };
-            var info = new ProcessStartInfo(pyExe, String.Join(" ", cmdArgs.Select(Quote))) {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
-            };
-            using (var p = Process.Start(info)) {
-                string stdout = p.StandardOutput.ReadToEnd().Trim();
-                if (p.WaitForExit(20000) && p.ExitCode == 0 && !String.IsNullOrWhiteSpace(stdout)) {
-                    string lastLine = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "";
-                    var ser = new JavaScriptSerializer();
-                    var parsed = ser.Deserialize<Dictionary<string, object>>(lastLine);
-                    if (parsed != null && parsed.ContainsKey("available") && Convert.ToBoolean(parsed["available"])) {
-                        string pairDir = Convert.ToString(parsed["pairDir"]);
-                        if (!String.IsNullOrWhiteSpace(pairDir)
-                            && File.Exists(Path.Combine(pairDir, "pair.json"))
-                            && File.Exists(Path.Combine(pairDir, "host.pem"))) {
-                            if (log != null) log("已启用宿主机至容器安全模型配对桥: " + pairDir);
-                            return Path.GetFullPath(pairDir);
-                        }
-                    }
+            string python = HostPython(selection, allowBundled: true);
+            if (python == null) hostPairWarning = MissingHostPython;
+            else {
+                VerifyHelper(ReadJson(Path.Combine(root, "components.json")), Setup, "localSetupSHA256");
+                string output = RunPythonSetup(python, "ensure-host-pair", PairHelp, new[] { "--runtime", root });
+                var result = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(output);
+                string pair = Path.Combine(stateDir, "host-pair");
+                if (result != null && result.ContainsKey("available") && Object.Equals(result["available"], true)
+                        && String.Equals(pair, Convert.ToString(result["pairDir"]), StringComparison.OrdinalIgnoreCase)
+                        && File.Exists(Path.Combine(pair, "pair.json")) && File.Exists(Path.Combine(pair, "host.pem"))) {
+                    if (log != null) log("宿主模型配对服务已就绪，模型和账户需在本机配置。");
+                    return pair;
                 }
+                hostPairWarning = PairHelp;
             }
-        } catch { }
+        } catch (InvalidDataException ex) { hostPairWarning = ex.Message; }
+          catch (Exception) { hostPairWarning = PairHelp; }
+        hostPairWarning += " 容器仍可独立使用，本机 CC Switch 等连接暂不可用。";
+        LogStartup(hostPairWarning);
+        if (log != null) log(hostPairWarning);
         return null;
     }
 
     static void TryStopHostPairDaemon() {
         try {
-            string setupPy = Path.Combine(root, "local_setup.py");
-            if (!File.Exists(setupPy)) return;
-            string pyExe = DiscoverHostPythons().FirstOrDefault();
-            if (String.IsNullOrWhiteSpace(pyExe)) return;
-            var cmdArgs = new[] { "-B", setupPy, "stop-host-pair", "--state", stateDir };
-            var info = new ProcessStartInfo(pyExe, String.Join(" ", cmdArgs.Select(Quote))) {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
-            };
-            using (var p = Process.Start(info)) p.WaitForExit(6000);
-        } catch { }
+            string profile = Path.Combine(stateDir, "setup-profile.json");
+            string python = HostPython(File.Exists(profile) ? SelectedHostPython(ReadJson(profile)) : "");
+            if (python == null) return;
+            VerifyHelper(ReadJson(Path.Combine(root, "components.json")), Setup, "localSetupSHA256");
+            RunPythonSetup(python, "stop-host-pair", "无法停止宿主配对服务");
+        } catch (Exception) { LogStartup("未确认宿主模型配对已停止。"); }
+    }
+
+    static void ImportEnvironment(DockerOptions options, Dictionary<string, object> manifest, List<string> roles,
+                                  string dockerBin, string endpoint) {
+        string expected = (options.Expected ?? "").Trim().ToLowerInvariant();
+        string index = Path.Combine(options.Bundle, "environment-lock.json");
+        if (!Regex.IsMatch(expected, @"\A[a-f0-9]{64}\z") || !File.Exists(index) || Digest(index) != expected)
+            throw new InvalidDataException("环境清单 SHA-256 不符，请向导出者核对可信摘要。");
+        string helper = Path.Combine(root, "environment_bundle.py");
+        VerifyHelper(manifest, Setup, "localSetupSHA256");
+        VerifyHelper(manifest, helper, "environmentBundleSHA256");
+        string python = HostPython(options.Python, allowBundled: true);
+        if (python == null) throw new IOException(MissingHostPython);
+        string output = RunPythonTool(python, new[] { "-ISB", "-X", "utf8", helper, "import", options.Bundle,
+            "--sha256", expected, "--roles", String.Join(",", roles), "--docker-bin", dockerBin, "--docker-host", endpoint },
+            "import", "环境包导入失败", null);
+        var receipt = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(output);
+        object action, digest, imported;
+        if (receipt == null || !receipt.TryGetValue("action", out action) || !Object.Equals(action, "import")
+            || !receipt.TryGetValue("sha256", out digest) || !Object.Equals(digest, expected)
+            || !receipt.TryGetValue("roles", out imported) || !(imported is System.Collections.IList)
+            || !((System.Collections.IList)imported).Cast<object>().SequenceEqual(roles.Cast<object>()))
+            throw new InvalidDataException("无法核对环境包导入回执，未启动联网构建。");
     }
 
     sealed class ActiveServiceException : InvalidOperationException {
@@ -887,16 +944,23 @@ internal static partial class Desktop {
         }
     }
 
-    static void ConfigureLocalDocker(List<string> roles, string mirror, int port, string projectsDir, bool buildNow, Action<string> log) {
+    static void ConfigureLocalDocker(List<string> roles, string mirror, int port, string projectsDir, bool buildNow,
+                                     Action<string> log, DockerOptions options = null) {
         using (AcquireLocalServiceLock())
-            ConfigureDockerLocked(roles, mirror, port, projectsDir, buildNow, log);
+            ConfigureDockerLocked(roles, mirror, port, projectsDir, buildNow, log, options: options);
     }
 
     static void ConfigureDockerLocked(List<string> roles, string mirror, int port, string projectsDir, bool buildNow,
-                                      Action<string> log, List<string> pending = null, Dictionary<string, object> prior = null) {
+                                      Action<string> log, List<string> pending = null, Dictionary<string, object> prior = null,
+                                      DockerOptions options = null) {
         // Automatic rebuilds must keep the saved preference even during a one-launch override.
         if (prior != null) port = SavedPort(prior);
         GuardRunningConfiguration("local-docker", port, IsLoopbackPortListening);
+        string savedPath = Path.Combine(stateDir, "setup-profile.json");
+        var previous = prior ?? (File.Exists(savedPath) ? ReadJson(savedPath) : new Dictionary<string, object>());
+        if (roles == null) roles = NormalizeRoles(null, previous);
+        if (options == null) options = new DockerOptions { Python = SelectedHostPython(previous) };
+        if (options.Importing && !buildNow) throw new IOException("请立即导入环境包或取消选择。");
         var manifest = ReadJson(Path.Combine(root, "components.json"));
         string version = Convert.ToString(manifest["version"]);
         string commit = Convert.ToString(manifest["applicationCommit"]);
@@ -916,7 +980,7 @@ internal static partial class Desktop {
         Action save = () => {
             Directory.CreateDirectory(stateDir);
             string localDistDir = buildNow ? ResolveStaticDist() : null;
-            string hostPairDir = buildNow ? TryEnsureHostPairMount(log) : null;
+            string hostPairDir = buildNow ? TryEnsureHostPairMount(options.Python, log) : null;
             string composePath = Path.Combine(stateDir, "compose.active.json");
             var composeObj = BuildLocalComposeObject(roles, version, port, localDistDir, hostPairDir);
             var imageTags = new Dictionary<string, string>();
@@ -937,24 +1001,28 @@ internal static partial class Desktop {
                 { "imageTags", imageTags },
                 { "localDistDir", localDistDir ?? "" },
                 { "hostPairDir", hostPairDir ?? "" },
+                { "hostPython", options.Python ?? "" },
                 { "configuredAt", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") }
             };
             if (prior != null)
                 foreach (var entry in prior)
                     if (!profile.ContainsKey(entry.Key)) profile.Add(entry.Key, entry.Value);
-            string savedPath = Path.Combine(stateDir, "setup-profile.json");
-            var previous = prior ?? (File.Exists(savedPath) ? ReadJson(savedPath) : new Dictionary<string, object>());
             ComposeMatches(composePath, composeObj, previous);
             CommitDockerConfiguration(composePath, composeObj, profile);
         };
         if (buildNow) {
             string dockerBin = FindDocker(true);
             string endpoint = VerifyLocalDockerEngine(dockerBin);
+            if (options.Importing) {
+                if (log != null) log("正在校验环境包并导入缺少的镜像，已有镜像不会被替换。");
+                ImportEnvironment(options, manifest, roles, dockerBin, endpoint);
+            }
             if (pending == null) {
-                string path = Path.Combine(stateDir, "setup-profile.json");
-                pending = DockerBuildPlan(File.Exists(path) ? ReadJson(path) : null, manifest, roles,
+                pending = DockerBuildPlan(previous, manifest, roles,
                     tag => DockerLabels(dockerBin, endpoint, tag));
             }
+            if (options.Importing && pending.Count != 0)
+                throw new IOException("环境包中的镜像未通过本机版本核对，已停止，未启动联网构建。");
             if (log != null) log("已复用 " + (roles.Count - pending.Count) + " 个镜像，需要构建 " + pending.Count + " 个。");
             var staged = new Dictionary<string, string>();
             try {
@@ -1018,18 +1086,29 @@ internal static partial class Desktop {
     }
 
     static string RunPythonSetup(string python, string operation, string failure, string[] options = null, int? port = null) {
-        var args = new[] { "-IB", "-X", "utf8", Path.Combine(root, "local_setup.py"), operation, "--state", stateDir }
+        var args = new[] { "-IB", "-X", "utf8", Setup, operation, "--state", stateDir }
             .Concat(options ?? new string[0]);
+        return RunPythonTool(python, args, operation, failure, port);
+    }
+
+    static string RunPythonTool(string python, IEnumerable<string> args, string operation, string failure, int? port) {
         var info = new ProcessStartInfo(python, String.Join(" ", args.Select(Quote))) {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
         };
         info.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+        if (operation == "ensure-host-pair") info.EnvironmentVariables["SCIAUTO_PYTHON"] = python;
         if (port.HasValue) info.EnvironmentVariables["SCIAUTO_WEB_PORT"] = port.Value.ToString();
         using (var p = Process.Start(info)) {
             var errors = p.StandardError.ReadToEndAsync();
-            string stdout = p.StandardOutput.ReadToEnd().Trim();
+            var output = p.StandardOutput.ReadToEndAsync();
+            int limit = operation == "ensure-host-pair" ? 45000 : operation == "stop-host-pair" ? 8000 : 0;
+            if (limit > 0 && !p.WaitForExit(limit)) {
+                try { p.Kill(); } catch (InvalidOperationException) { }
+                throw new IOException(failure);
+            }
             p.WaitForExit();
+            string stdout = output.GetAwaiter().GetResult().Trim();
             string stderr = errors.GetAwaiter().GetResult().Trim();
             if (p.ExitCode != 0) {
                 string detail = stderr.Length > 0 ? stderr : stdout;
@@ -1146,9 +1225,10 @@ internal static partial class Desktop {
         string defaultProj = DefaultProjectsDir();
 
         string existingMode = dockerBin == null ? "local-python" : "local-docker";
-        var existingRoles = new HashSet<string>(target == null ? new[] { "workbench", "paper", "science" } : new[] { "workbench" });
+        var existingRoles = new HashSet<string>(target == null ? CanonicalRoles : new[] { "workbench" });
         string existingMirror = "official";
         string existingPy = "";
+        string existingHostPy = "";
         string profilePath = Path.Combine(stateDir, "setup-profile.json");
         if (File.Exists(profilePath)) {
             try {
@@ -1158,11 +1238,9 @@ internal static partial class Desktop {
                 if (prof.ContainsKey("projectsDir")) defaultProj = Convert.ToString(prof["projectsDir"]);
                 if (prof.ContainsKey("mirror")) existingMirror = Convert.ToString(prof["mirror"]);
                 if (prof.ContainsKey("basePython")) existingPy = Convert.ToString(prof["basePython"]);
-                if (prof.ContainsKey("roles") && prof["roles"] is System.Collections.IEnumerable) {
-                    existingRoles.Clear();
-                    foreach (object o in (System.Collections.IEnumerable)prof["roles"]) existingRoles.Add(Convert.ToString(o));
-                    existingRoles.Add("workbench");
-                }
+                existingHostPy = SelectedHostPython(prof);
+                if (prof.ContainsKey("roles") || (prof.ContainsKey("mode") && existingMode == "local-docker"))
+                    existingRoles = new HashSet<string>(NormalizeRoles(null, prof));
             } catch { }
         }
 
@@ -1259,7 +1337,8 @@ internal static partial class Desktop {
             label("Python 解释器或官方 ZIP", box(18, 10, fieldWidth, 24), ink), pyCombo, pyRefresh, pyBrowse, pyHint, managed
         });
 
-        var dockerPanel = CreateStudioCardPanel(new Point(px(26), px(145)), new Size(px(panelWidth), px(207)));
+        const int dockerHeight = 293;
+        var dockerPanel = CreateStudioCardPanel(new Point(px(26), px(145)), new Size(px(panelWidth), px(dockerHeight)));
         dockerPanel.Name = "dockerSettings";
         Func<string, string, int, bool, CheckBox> check = (name, text, y, selected) => new CheckBox {
             Name = name, Text = text, Bounds = box(18, y, fieldWidth, 26), Checked = selected, ForeColor = ink
@@ -1270,7 +1349,9 @@ internal static partial class Desktop {
         cbWb.Enabled = false;
         var cbPaper = check("dockerPaper", "文献检索与引文审计（未选时使用本机进程）", 40, existingRoles.Contains("paper"));
         var cbSci = check("dockerScience", "离线计算沙箱（NumPy、SciPy、Matplotlib 和 R）", 69, existingRoles.Contains("science"));
-        var cbTs = check("dockerTypesetter", "排版沙箱（XeLaTeX、LuaLaTeX 和 Tectonic）", 98, existingRoles.Contains("typesetter"));
+        var cbTs = check("dockerTypesetter", "论文排版（XeLaTeX、LuaLaTeX、Typst 等）", 98, existingRoles.Contains("typesetter"));
+        var selectAll = button("dockerAll", "完整科研环境", box(panelWidth - 144, 8, 126, 30), false);
+        selectAll.Click += (s,e) => { cbPaper.Checked = cbSci.Checked = cbTs.Checked = true; };
         var mirrorCombo = new ComboBox {
             Name = "buildMirror", AccessibleName = "构建软件源", Bounds = box(114, 132, panelWidth - 132, 30),
             DropDownStyle = ComboBoxStyle.DropDownList, BackColor = field, ForeColor = ink, FlatStyle = FlatStyle.Flat,
@@ -1287,11 +1368,39 @@ internal static partial class Desktop {
         var mirrorKeys = new[] { "official", "tuna", "ustc" };
         foreach (string mk in mirrorKeys) mirrorCombo.Items.Add(Mirrors[mk][2]);
         mirrorCombo.SelectedIndex = Math.Max(0, Array.IndexOf(mirrorKeys, existingMirror));
-        var cbBuildNow = check("buildNow", "保存后立即构建容器并加载工作台资源", 168, true);
+        var sourceLabel = label("构建软件源", box(18, 132, 92, 26), muted);
+        var hash = new TextBox { Name = "dockerBundleHash", AccessibleName = "导出者独立提供的清单 SHA-256",
+            Bounds = box(114, 132, panelWidth - 132, 30), BackColor = field, ForeColor = ink, Visible = false };
+        var host = new ComboBox { Name = "dockerPython", AccessibleName = "宿主模型连接使用的 Python 3.11+",
+            Bounds = box(114, 173, panelWidth - 222, 30), DropDownStyle = ComboBoxStyle.DropDownList,
+            BackColor = field, ForeColor = ink, FlatStyle = FlatStyle.Flat };
+        bool bundledHost = offline || ManagedPython.Ready(ManagedPython.Executable(stateDir));
+        host.Items.Add(bundledHost ? "自动使用内置 Python " + ManagedPython.Version : "自动检测 Python 3.11+（可选）");
+        if (!bundledHost) host.Items.Add("下载专用 Python（python.org，约 30 MB）");
+        host.SelectedIndex = 0;
+        Action<string> chooseHost = path => {
+            if (String.IsNullOrWhiteSpace(path)) return;
+            if (!host.Items.Contains(path)) host.Items.Add(path);
+            host.SelectedItem = path;
+        };
+        if (!ManagedPython.IsManaged(stateDir, existingHostPy) || !bundledHost)
+            chooseHost(existingHostPy);
+        var hostBrowse = button("dockerPythonBrowse", "浏览…", box(panelWidth - 98, 170, 80, 31), false);
+        hostBrowse.Click += (s, e) => {
+            using (var dlg = new OpenFileDialog { Filter = "宿主 Python 解释器或官方运行时|python.exe;*.zip" }) {
+                if (dlg.ShowDialog(form) == DialogResult.OK) chooseHost(dlg.FileName);
+            }
+        };
+        var prerequisites = label("", box(18, 204, fieldWidth, 46), muted);
+        prerequisites.Name = "dockerPrerequisites";
+        var bundle = button("dockerBundle", "导入环境包…", box(panelWidth - 144, 251, 126, 30), false);
+        string bundleDir = null;
+        var cbBuildNow = check("buildNow", "保存后立即准备所选组件", 253, true);
+        cbBuildNow.Width = px(fieldWidth - 138);
         dockerPanel.Controls.AddRange(new Control[] { cbWb,
-            label("科研工作台（必选，含 Typst 排版）", box(36, 11, fieldWidth - 18, 26), muted),
-            cbPaper, cbSci, cbTs,
-            label("构建软件源", box(18, 132, 92, 25), muted), mirrorCombo, cbBuildNow });
+            label("科研工作台（必选）", box(36, 11, fieldWidth - 156, 26), muted),
+            cbPaper, cbSci, cbTs, selectAll, sourceLabel, mirrorCombo, hash, cbBuildNow, bundle,
+            label("宿主连接", box(18, 173, 92, 26), muted), host, hostBrowse, prerequisites });
         body.Controls.AddRange(new Control[] { pyPanel, dockerPanel });
 
         var common = CreateStudioCardPanel(Point.Empty, new Size(px(panelWidth), px(103)));
@@ -1360,7 +1469,7 @@ internal static partial class Desktop {
             int pyTop = shortHeader ? 102 : 145;
             pyPanel.Top = px(pyTop);
             pyPanel.Height = px(compact ? 119 : 127);
-            int commonTop = rbPython.Checked ? pyTop + (compact ? 127 : 139) : 364;
+            int commonTop = rbPython.Checked ? pyTop + (compact ? 127 : 139) : 145 + dockerHeight + 12;
             common.Location = new Point(px(26), px(commonTop));
             logBox.Location = new Point(px(26), px(commonTop + 115));
             logBox.Visible = expanded;
@@ -1401,8 +1510,11 @@ internal static partial class Desktop {
             btnApply.Enabled = pyRefresh.Enabled;
             showStatus(zip ? "已选择本地 Python 压缩包" : selected ? "已选择 Python 解释器" : "可直接配置专用 Python", false);
         };
+        Func<bool> downloadHost = () => !bundledHost && host.SelectedIndex == 1;
         Action syncModeUi = () => {
             bool python = rbPython.Checked;
+            intro.Text = python ? "选择工作台的运行方式。首次使用推荐本机 Python。" :
+                "请先启动本机 Docker Desktop，使用 Linux x64 容器与 Compose。";
             if (target != null) {
                 bool switching = python != (existingMode == "local-python");
                 string hint = python ? "请选择本机 Python 解释器。" :
@@ -1419,15 +1531,42 @@ internal static partial class Desktop {
             dockerStorage.Visible = !python;
             if (python) refreshPythonOffer();
             else {
+                bool importing = bundleDir != null;
+                prerequisites.Text = importing ? "请粘贴导出者独立提供的清单 SHA-256。只补缺失镜像，不联网构建。" :
+                    "缺少镜像时首次构建需要联网。可导入同版环境包离线安装。宿主 Python 用于连接本机模型。";
+                tips.SetToolTip(prerequisites, prerequisites.Text);
+                tips.SetToolTip(host, host.Text);
                 btnApply.Enabled = true;
-                btnApply.Text = cbBuildNow.Checked ? "保存并配置" : "保存设置";
-                showStatus(cbBuildNow.Checked ? "准备构建所选容器" : "下次打开工作台时构建", false);
+                btnApply.Text = downloadHost() ? (importing ? "下载并导入" : "下载并配置") :
+                    importing ? "校验并导入" : cbBuildNow.Checked ? "保存并配置" : "保存设置";
+                showStatus(importing ? bundleDir : downloadHost() ? "将从 python.org 下载专用版" :
+                    cbBuildNow.Checked ? "复用已有镜像，仅补齐所选组件" : "下次打开工作台时构建", false);
             }
             layout();
         };
         rbPython.CheckedChanged += (s, e) => { if (rbPython.Checked) syncModeUi(); };
         rbDocker.CheckedChanged += (s, e) => { if (rbDocker.Checked) syncModeUi(); };
         cbBuildNow.CheckedChanged += (s, e) => syncModeUi();
+        host.SelectedIndexChanged += (s,e) => syncModeUi();
+        bool priorBuild = true;
+        bundle.Click += (s,e) => {
+            bool selecting = bundleDir == null;
+            if (selecting) {
+                using (var file = new OpenFileDialog { Filter = "科研环境清单|environment-lock.json" }) {
+                    if (file.ShowDialog(form) != DialogResult.OK) return;
+                    bundleDir = Path.GetDirectoryName(file.FileName);
+                }
+                priorBuild = cbBuildNow.Checked;
+            } else bundleDir = null;
+            mirrorCombo.Visible = cbBuildNow.Enabled = !selecting;
+            hash.Visible = selecting;
+            hash.Text = "";
+            sourceLabel.Text = selecting ? "SHA-256" : "构建软件源";
+            bundle.Text = selecting ? "取消导入" : "导入环境包…";
+            cbBuildNow.Checked = selecting || priorBuild;
+            syncModeUi();
+            if (selecting) hash.Focus();
+        };
         logToggle.Click += (s, e) => {
             expanded = !expanded;
             logToggle.Text = expanded ? "收起日志" : "查看日志";
@@ -1528,10 +1667,11 @@ internal static partial class Desktop {
         btnApply.Click += async (s, e) => {
             if (busy) return;
             bool usePy = rbPython.Checked;
-            string chosenPy = pyCombo.Text.Trim();
-            string archive = usePy && ManagedPython.IsArchive(chosenPy) ? chosenPy : null;
-            bool prepare = usePy && (chosenPy.Length == 0 || archive != null);
-            bool localOnly = localOffer || archive != null;
+            bool fetch = !usePy && downloadHost();
+            string chosenPy = usePy ? pyCombo.Text.Trim() : host.SelectedIndex == 0 || fetch ? "" : host.Text;
+            string archive = ManagedPython.IsArchive(chosenPy) ? chosenPy : null;
+            bool prepare = archive != null || (chosenPy.Length == 0 && (usePy || bundledHost || fetch));
+            bool localOnly = archive != null || (usePy ? localOffer : !fetch);
             int chosenPort = (int)portNum.Value;
             // In Docker mode this setting only remembers the previous Python projects directory.
             string chosenProj = usePy ? projText.Text.Trim() : defaultProj;
@@ -1541,12 +1681,25 @@ internal static partial class Desktop {
             if (cbPaper.Checked) roles.Add("paper");
             if (cbSci.Checked) roles.Add("science");
             if (cbTs.Checked) roles.Add("typesetter");
+            var options = new DockerOptions { Bundle = bundleDir, Expected = hash.Text.Trim() };
+            if (!usePy && options.Importing) {
+                if (!Regex.IsMatch(options.Expected, @"\A[a-fA-F0-9]{64}\z")) {
+                    showStatus("请填写 64 位可信 SHA-256", true);
+                    hash.Focus();
+                    return;
+                }
+                string question = "请确认摘要来自导出者的独立可信渠道。\n\n" + bundleDir + "\n" +
+                    options.Expected + "\n\n将核验并导入所选镜像，不替换已有镜像。";
+                if (MessageBox.Show(form, question, "确认导入科研环境", MessageBoxButtons.OKCancel,
+                                    MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+            }
             busy = true;
             modes.Enabled = common.Enabled = pyPanel.Enabled = dockerPanel.Enabled = false;
             btnApply.Enabled = btnCancel.Enabled = false;
             progressBar.Style = ProgressBarStyle.Marquee;
             showProgress(true);
-            phase = usePy ? "正在准备 Python 环境…" : buildNow ? "正在构建容器…" : "正在保存设置…";
+            phase = usePy ? "正在准备 Python 环境…" : options.Importing ? "正在校验并导入环境包…" :
+                buildNow ? "正在准备容器…" : "正在保存设置…";
             watch.Restart();
             ticker.Start();
             updateWait();
@@ -1563,7 +1716,7 @@ internal static partial class Desktop {
                         try {
                             var percent = localOnly ? null : transfer(request);
                             chosenPy = await Task.Run(() => {
-                                GuardRunningConfiguration("local-python", chosenPort, IsLoopbackPortListening);
+                                GuardRunningConfiguration(usePy ? "local-python" : "local-docker", chosenPort, IsLoopbackPortListening);
                                 return ManagedPython.Prepare(root, stateDir, report, localOnly, archive, request.Token, percent);
                             });
                             request.Token.ThrowIfCancellationRequested();
@@ -1578,11 +1731,18 @@ internal static partial class Desktop {
                     if (usePy) {
                         ConfigureLocalPython(chosenPy, chosenPort, chosenProj, report);
                     } else {
-                        ConfigureLocalDocker(roles, chosenMirror, chosenPort, chosenProj, buildNow, appendLog);
+                        options.Python = chosenPy;
+                        ConfigureLocalDocker(roles, chosenMirror, chosenPort, chosenProj, buildNow, appendLog, options);
                     }
                 });
                 if (form.IsDisposed) return;
                 busy = false;
+                if (!usePy && buildNow && (options.Importing || hostPairWarning != null)) {
+                    string summary = options.Importing ? "所选镜像已经通过版本校验，可启动工作台。\n" : "";
+                    MessageBox.Show(form, summary + (hostPairWarning ?? "宿主配对服务已就绪。"),
+                        "SCIAuto 环境配置", MessageBoxButtons.OK,
+                        hostPairWarning == null ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                }
                 if (onConfigured != null) onConfigured(usePy || buildNow ? SetupResult.Configured : SetupResult.Saved);
                 form.DialogResult = DialogResult.OK;
                 form.Close();
@@ -1596,7 +1756,7 @@ internal static partial class Desktop {
                 pyPanel.Enabled = usePy;
                 dockerPanel.Enabled = !usePy;
                 retryDownload = ex is ManagedPython.DownloadFailure;
-                if (usePy) refreshPythonOffer();
+                syncModeUi();
                 if (ex is OperationCanceledException) {
                     appendLog("已取消下载，设置未更改。");
                     showStatus("下载已取消，可重新配置", false);
@@ -2915,6 +3075,7 @@ internal static partial class Desktop {
                 if (closing) return;
                 trayIcon.Text = FormatTrayTooltip();
                 PresentRoute(route, preserveIfSameOriginRoot);
+                ShowPairWarning();
             } catch (Exception ex) {
                 LogStartup("SafeNavigate error: " + ex.ToString());
                 if (!useExternalBrowser && mainWindow != null && !mainWindow.IsDisposed) {
@@ -2969,6 +3130,11 @@ internal static partial class Desktop {
             }
         }
 
+        void ShowPairWarning() {
+            if (hostPairWarning != null)
+                trayIcon.ShowBalloonTip(8000, "SCIAuto · 宿主模型连接暂不可用", hostPairWarning, ToolTipIcon.Warning);
+        }
+
         void SafeRestartBackend() {
             if (configuring || connectingBackend || closing) return;
             try {
@@ -2976,6 +3142,7 @@ internal static partial class Desktop {
                 cachedUrl = EnsureBackendReady();
                 trayIcon.Text = FormatTrayTooltip();
                 PresentRoute("/", false);
+                ShowPairWarning();
             } catch (Exception ex) {
                 MessageBox.Show(ex.Message, "SCIAuto", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
@@ -3524,6 +3691,7 @@ internal static partial class Desktop {
     }
 
     static Uri EnsureBackendReady() {
+        hostPairWarning = null;
         string profilePath = Path.Combine(stateDir, "setup-profile.json");
         if (!File.Exists(profilePath))
             throw new IOException("尚未完成 SCIAuto 本地环境配置，请先运行 SCIAuto.exe --configure。");
@@ -3568,11 +3736,7 @@ internal static partial class Desktop {
         string endpoint = VerifyLocalDockerEngine(dockerBin);
         var volumes = ReadVolumeBindings(dockerBin, endpoint);
 
-        var roles = new List<string>();
-        if (profile.ContainsKey("roles") && profile["roles"] is System.Collections.IEnumerable) {
-            foreach (object r in (System.Collections.IEnumerable)profile["roles"]) roles.Add(Convert.ToString(r));
-        }
-        roles = NormalizeRoles(String.Join(",", roles));
+        var roles = NormalizeRoles(null, profile);
 
         string mirror = profile.ContainsKey("mirror") ? Convert.ToString(profile["mirror"]) : "official";
         var manifest = ReadJson(Path.Combine(root, "components.json"));
@@ -3586,10 +3750,11 @@ internal static partial class Desktop {
 
         string composeFile = Path.Combine(stateDir, "compose.active.json");
         string latestDist = ResolveStaticDist();
-        string latestPair = TryEnsureHostPairMount(null);
         bool distChanged;
         profile = ReconcileProfileAfterDockerEnsure(profilePath, profile, needBuild, latestDist, out distChanged);
         string recordedPair = profile.ContainsKey("hostPairDir") ? Convert.ToString(profile["hostPairDir"]) : "";
+        string latestPair = needBuild ? recordedPair : TryEnsureHostPairMount(SelectedHostPython(profile), null);
+        if (String.IsNullOrWhiteSpace(latestPair)) latestPair = null;
         bool pairChanged = !String.Equals(recordedPair ?? "", latestPair ?? "", StringComparison.OrdinalIgnoreCase);
         if (pairChanged) profile["hostPairDir"] = latestPair ?? "";
         // An interrupted write can leave any generated service or mount from a different profile.
@@ -3701,7 +3866,10 @@ internal static partial class Desktop {
                 if (quiet || !String.IsNullOrEmpty(mode)) {
                     string resolvedMode = String.IsNullOrEmpty(mode) ? "local-python" : mode;
                     if (resolvedMode == "local-python") ConfigureLocalPython(pyPath, port, libDir, null);
-                    else if (resolvedMode == "local-docker") ConfigureLocalDocker(NormalizeRoles(rolesCsv), mirror, port, libDir, !deferBuild, null);
+                    else if (resolvedMode == "local-docker")
+                        ConfigureLocalDocker(String.IsNullOrWhiteSpace(rolesCsv) ? null : NormalizeRoles(rolesCsv),
+                            mirror, port, libDir, !deferBuild, null,
+                            String.IsNullOrWhiteSpace(pyPath) ? null : new DockerOptions { Python = pyPath });
                     else throw new ArgumentException("不支持的部署模式: " + resolvedMode);
                     return 0;
                 }
