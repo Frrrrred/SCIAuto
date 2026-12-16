@@ -338,12 +338,23 @@ class DesktopHTTPTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp)
             library=Library(root/"projects",[])
-            with local_server.desktop_socket(root,library,None) as first:
-                port=first.server_port
-                with local_server.desktop_socket(root,library,None) as second:
-                    self.assertNotEqual(port,second.server_port)
-            with local_server.desktop_socket(root,library,None) as reopened:
-                self.assertEqual(port,reopened.server_port)
+            # A busy preferred port intentionally yields an ephemeral origin. Only
+            # assert persistence for a fixture that actually bound its own port.
+            for index in range(16):
+                library.personal_path = root / f"synthetic-{index}"
+                with patch.object(local_server, "DesktopServer", wraps=local_server.DesktopServer) as bind:
+                    with local_server.desktop_socket(root,library,None) as first:
+                        preferred = bind.call_args_list[0].args[0][1]
+                        self.assertGreater(preferred, 1024)
+                        if first.server_port != preferred:
+                            self.assertEqual(bind.call_args.args[0][1], 0)
+                            continue
+                        with local_server.desktop_socket(root,library,None) as second:
+                            self.assertNotEqual(preferred,second.server_port)
+                    with local_server.desktop_socket(root,library,None) as reopened:
+                        self.assertEqual(preferred,reopened.server_port)
+                    return
+            self.fail("No fixture could bind its preferred port")
 
     def test_ego_launcher_keeps_the_window_secret_off_the_command_line(self):
         process = MagicMock()
