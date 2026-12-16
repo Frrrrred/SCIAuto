@@ -191,6 +191,10 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 **R tools.** Ask for a paired analysis in R or a ggplot2 chart to load `sciauto_run_r` on demand. Discovery reports prerequisites. Execution requires project permission and an available project science sandbox or Docker R image.
 
+**Reviewed scripts and recomputation.** Checkpointed Python and R steps show the execution route and per-attempt timeout before approval. Changes invalidate approval. Selective recomputation runs eligible local Python steps and file reads in temporary copies after confirmation. Review R, project sandbox and staged Docker outputs in their original environments. For ordinary scripts in a synchronized SSH copy, refresh files after a lost reply. A missing or mismatched receipt blocks another submission on that copy.
+
+**Figures and papers.** Compare additional figures in batches against verified archived data while their original versions still match. These extra previews are read-only. Multiple sources for an attachment require manual review. Sample matching preserves original identifiers and stops when a recognized unit column changes. File adoption, figure updates and saving a compiled manuscript each require separate confirmation.
+
 </details>
 
 ## Installation

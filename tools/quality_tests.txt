@@ -122,6 +122,15 @@ workbench.tests.test_provider_budget
 workbench.tests.test_cc_traffic_attribution
 workbench.tests.test_route_effort
 frontend.tests.test_route_effort
+workbench.tests.test_execution_alignment
+frontend.tests.test_interrupted_program
+frontend.tests.test_selective_recompute
+frontend.tests.test_remote_command
+frontend.tests.test_recompute_pages
+frontend.tests.test_update_preview
+frontend.tests.test_semantic_compare
+frontend.tests.test_workflow_publication
+frontend.tests.test_result_versions
 workbench.tests.test_retired_scheduler
 frontend.tests.test_compute_receipts
 frontend.tests.test_http_admission
