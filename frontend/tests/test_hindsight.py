@@ -190,10 +190,12 @@ class Hindsight(TestCase):
         with self.assertRaises(ValueError):
             self.call("enable", url="http://other.invalid", port=8181)
         self.call("enable")
-        with patch("local_hindsight.time.monotonic", return_value=0):
+        # A fresh CI host can have less uptime than the 120-second approval window.
+        with patch("local_hindsight.time.monotonic", return_value=0) as clock:
             token = self.preview()["approval"]
-        with self.assertRaises(DomainError):
-            self.call("retain", approval=token, confirmed=True)
+            clock.return_value = 121
+            with self.assertRaises(DomainError):
+                self.call("retain", approval=token, confirmed=True)
         self.assertTrue(self.api.calls and all(c[:2] == ("/health/ready", {}) for c in self.api.calls))
 
     def test_actual_desktop_rpc_preserves_auth_errors_with_no_secret_echo(self):
