@@ -61,5 +61,10 @@ for attempt in {1..30}; do
   sleep 2
 done
 python3 -IB installation_check.py --project "$project" --roles workbench,paper,science,typesetter --port 57981 --docker-host "$engine" --require-pair
+curl -fsSL --retry 3 -o "$RUNNER_TEMP/cc-switch.deb" https://github.com/farion1231/cc-switch/releases/download/v4.0.56/CC-Switch-v4.0.56-Linux-x86_64.deb
+echo "0d82f0543d08da2794a6e6538d01a81e3c987601fe6bf82565560a0c44aab4ff  $RUNNER_TEMP/cc-switch.deb" | sha256sum -c -
+sudo apt-get update -qq
+sudo apt-get install -y --no-install-recommends "$RUNNER_TEMP/cc-switch.deb" xvfb xauth
+dbus-run-session -- xvfb-run -a python3 -B "$GITHUB_WORKSPACE/release/tests/clean/cc_linux.py" "$web"
 docker stop -t 45 "$mem"
 python3 -IB local_setup.py stop-host-pair --state "$S"

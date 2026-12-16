@@ -42,13 +42,14 @@ function Test-TestListener {
 
 function Remove-VerifiedAllow {
     $name = $plan.GetType().GetMethod('Fingerprint',$instance).Invoke($plan,$null)
-    $rows = @($list.Invoke($null,$null) | Where-Object { $_.name -ceq $name })
-    if ($rows.Count -ne 1 -or $rows[0].kind -ne 'bridge' -or
+    $rows = $list.Invoke($null,$null)
+    Write-Output "Owned rule count=$($rows.Count)"
+    if ($rows.Count -ne 1 -or $rows[0].name -cne $name -or $rows[0].kind -ne 'bridge' -or
         $rows[0].program -ne $python -or $rows[0].port -ne $port) {
         throw 'No unique, verified native rule for this test listener'
     }
     $rows[0].action = 'remove'
-    $undo = $execute.Invoke($null,@($rows[0]))
+    $undo = $execute.Invoke($null,[object[]]@($rows[0].PSObject.BaseObject))
     if ($undo -ne 0) { throw "Native removal returned $undo" }
     Write-Output 'Native list, scope validation and removal passed'
 }
@@ -149,6 +150,9 @@ function Test-ControlledListener([bool]$resume) {
                 if(!$resume -or !(Test-TestListener)){throw 'unexpected repair'}
             } finally { Remove-VerifiedAllow }
         } elseif($resume -or $result -ne 13){throw 'unexpected rollback code'}
+    } catch {
+        Write-Output "Trial error at $($_.InvocationInfo.ScriptLineNumber) $($_.Exception.Message)"
+        throw
     } finally {
         $p.StandardInput.Close()
         if(!$p.HasExited){$p.Kill()}
