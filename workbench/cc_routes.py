@@ -3,10 +3,17 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from http.client import HTTPException
 import json
+import time
 
 from sciauto.catalog import CatalogError, paged_catalog, published_options
 from . import cc_linked, cc_profiles
 from . import cc_switch_client as cc
+
+# Five directory probes plus the Official lookup can exceed a single 15s
+# gateway read. Each outer hop needs time to relay the inner response.
+HOST_CATALOG_TIMEOUT = 35
+PAIR_CATALOG_TIMEOUT = HOST_CATALOG_TIMEOUT + 5
+CONTAINER_CATALOG_TIMEOUT = PAIR_CATALOG_TIMEOUT + 5
 
 
 @dataclass(frozen=True)
@@ -68,13 +75,18 @@ def _route(conn, model, protocol, description):
 def _read_routes(conn, timeout, warnings, directory, projection=None):
     descriptions, protocols = {}, {}
     cursor_page = False
+    deadline = time.monotonic() + timeout
 
     def fetch(path):
         nonlocal cursor_page
         if cursor_page:
             path = path.replace("?after_id=", "?cursor=", 1)
-        raw = projection if projection is not None else cc._http_get_models_page(
-            conn, directory.page(path), timeout=timeout)
+        raw = projection
+        if raw is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CC Switch 目录分页超时")
+            raw = cc._http_get_models_page(conn, directory.page(path), timeout=remaining)
         page = cc_linked.catalogue_page(raw, directory.name, protocols, warnings)
         cursor_page = page.pop("cursor_page", False)
         return cc._catalogue_page(page, descriptions)

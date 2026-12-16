@@ -340,14 +340,16 @@ class Manager:
         srv = route_policy.registered_server(endpoint)
         if srv is not None:
             try:
-                if (
+                local = (
                     Path(endpoint.image).resolve(strict=True) == Path(sys.executable).resolve(strict=True)
                     and route_policy.verified_binary_sha256(endpoint.image) == endpoint.digest.lower()
-                ):
-                    yield _RegisteredOwner(endpoint)
-                    return
+                )
             except OSError:
-                pass
+                local = False
+            # Errors from the caller must not trigger a second context entry.
+            if local:
+                yield _RegisteredOwner(endpoint)
+                return
         with WindowsManager(endpoint.image, endpoint.digest, endpoint.port) as owner:
             yield owner
 
@@ -357,6 +359,10 @@ class Manager:
             if not route_policy.is_registered_endpoint(endpoint):
                 raise ChoiceError("Model catalogue lacks a registered route authority")
             with self.connect(endpoint) as owner:
+                if isinstance(owner, _RegisteredOwner):
+                    paired = getattr(owner.server, "host_pair_configured", False) is True
+                    timeout = cc_routes.CONTAINER_CATALOG_TIMEOUT if paired else cc_routes.HOST_CATALOG_TIMEOUT
+                    return Catalogue(endpoint, process_key(owner), fetch_catalog(owner, timeout=timeout))
                 return Catalogue(endpoint, process_key(owner), fetch_catalog(owner))
         except OSError as exc:
             raise ManagerIdentityError("读取本机模型目录失败，请检查模型网关渠道配置或服务监听状态") from exc
@@ -586,7 +592,7 @@ class _ThreadingTCPServer(SlotLimited, socketserver.ThreadingMixIn, socketserver
 
     @property
     def host_pair_configured(self):
-        return self._pair_folder is not None
+        return self._pair_folder is not None or self._host_pair is not None
 
     @property
     def host_pair(self):

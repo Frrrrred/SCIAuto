@@ -427,7 +427,8 @@ class HostPair:
             return json.loads(reply.read(256)) == {"ok": True, "service": "sciauto-host-pair"}
 
     def catalog(self):
-        with self._response("/v1/models") as reply:
+        from .cc_routes import PAIR_CATALOG_TIMEOUT
+        with self._response("/v1/models", deadline=time.monotonic() + PAIR_CATALOG_TIMEOUT) as reply:
             raw = reply.read(MAX_CATALOG_BYTES + 1)
         if len(raw) > MAX_CATALOG_BYTES:
             raise ValueError("宿主目录超过上限")

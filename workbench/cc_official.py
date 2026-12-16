@@ -104,18 +104,25 @@ def _select(client, deadline, slug, images):
 
 
 def _directory(conn, refresh):
+    deadline = time.monotonic() + 9
     command, env, key = runtime(conn)
-    with _LOCK:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not _LOCK.acquire(timeout=remaining):
+        raise Unavailable("unavailable")
+    try:
+        if time.monotonic() >= deadline:
+            raise Unavailable("unavailable")
         cache = _CACHE.get(key)
         if cache and not refresh and time.monotonic() < cache[0]:
             return cache[1]
         _CACHE.clear()
-        deadline = time.monotonic()+9
         with codex_stdio.session(command, env, conn.base_url+"/v1", deadline) as client:
             choices = _models(client, deadline)
         if key and choices:
             _CACHE[key] = (time.monotonic()+30, choices)
         return choices
+    finally:
+        _LOCK.release()
 
 
 def discover(conn, *, refresh=False):
