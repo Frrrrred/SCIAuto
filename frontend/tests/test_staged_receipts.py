@@ -52,7 +52,8 @@ exclusive_files.staging = interrupted
 Library(Path(sys.argv[1]), []).stage_attachment(sys.argv[2],sys.argv[4]+'.bin',sys.argv[3])
 """
         for when in ("before","after"):
-            run = subprocess.run([sys.executable,"-B","-c",code,str(self.home),self.a,self.encoded,when],timeout=20)
+            run = subprocess.run([sys.executable,"-B","-c",code,str(self.home),self.a,self.encoded,when],
+                                 cwd=Path(__file__).resolve().parents[1], timeout=20)
             self.assertEqual(73,run.returncode)
             lib = Library(self.home, [])
             renewed = lib.stage_attachment(self.a,when+".bin",self.encoded)["attachment"]

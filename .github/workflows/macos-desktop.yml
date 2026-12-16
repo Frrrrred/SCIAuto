@@ -48,6 +48,7 @@ jobs:
           python3 -B -m unittest -v release.tests.test_mac_signing release.tests.test_mac_dependencies release.tests.test_mac_cc release.tests.test_mac_distribution
           python3 -B -m unittest -v release.tests.test_macos_desktop release.tests.test_mac_relocation release.tests.test_desktop_service_identity release.tests.test_cold_start release.tests.test_slim_workbench_assets
           python3 -B -m unittest -v workbench.tests.test_macos_environment workbench.tests.test_proxy_onboarding workbench.tests.test_cc_published_channels
+          python3 -B -m unittest -v workbench.tests.test_exclusive_files frontend.tests.test_staged_receipts.StagedReceipts.test_process_exit_before_and_after_publication_reopens_one_receipt
           python3 -B -m unittest -v workbench.tests.test_cc_linked frontend.tests.test_cc_account_rpc frontend.tests.test_goal_team frontend.tests.test_hindsight
           python3 -B -m unittest -v workbench.tests.test_provider_probe_contract frontend.tests.test_session_turns.ConversationTurns.test_turn_preview_arrives_while_the_model_is_still_blocked frontend.tests.test_session_turns.ConversationTurns.test_live_metadata_only_publishes_public_tool_progress_and_coalesces_tokens frontend.tests.test_local_http.DesktopHTTPTests.test_home_prompt_and_first_delta_cross_the_live_http_gateway_before_completion
           node --test frontend/test_environment_management.mjs frontend/test_ccswitch_entry.mjs frontend/test_ccswitch_recovery.mjs
