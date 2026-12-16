@@ -25,6 +25,7 @@ const ECOSYSTEM_META = {
   all: { label: "全部来源", short: "ALL" },
   claude: { label: "Claude", short: "CL" },
   codex: { label: "Codex", short: "CX" },
+  dsh: { label: "DeepSeek Harness (DSH)", short: "DSH" },
   antigravity: { label: "Antigravity", short: "AG" },
   agents: { label: "通用技能库", short: "UNI" },
 };
@@ -96,14 +97,13 @@ async function callEcosystemRpc(request, projectId, op, args = {}) {
   try {
     return await request("ecosystem", { project: projectId || "", op, args });
   } catch (err) {
-    if (/本地请求|未知|404|route/i.test(String(err?.message || ""))) {
-      return request("lab-resources", {
-        project: projectId || "default",
-        op: "v13-ecosystem",
-        args: { op, ...args },
-      });
-    }
-    throw err;
+    // A lost write receipt is not permission to repeat a pinned import.
+    if (args.dshSelections || !/本地请求|未知|404|route/i.test(String(err?.message))) throw err;
+    return request("lab-resources", {
+      project: projectId || "default",
+      op: "v13-ecosystem",
+      args: { op, ...args },
+    });
   }
 }
 
@@ -127,7 +127,122 @@ function parseEnvOrHeadersLines(rawText, isHttp) {
   return out;
 }
 
-export function EcosystemHubPanel({
+function dshRuntime(info) {
+  if (info?.available) return "已发现 DSH 程序" + (info.version ? " " + info.version : "");
+  return info?.available === false ? "未找到 DSH 程序，仍可扫描资源" : "尚未确认 DSH 程序";
+}
+
+function DshScan({info,active,busy,onScan}) {
+  const notices = active && Array.isArray(info?.notices) ? info.notices.filter(n=>typeof n==="string") : [];
+  return h("div", {className:"space-y-1 text-xs text-muted-foreground"},
+    h("div", {className:"flex flex-wrap items-center gap-2"},
+      h("button", {type:"button", className:"sciauto-provider-outline-btn",
+        "data-eco-action":active?"stop-dsh":"scan-dsh",disabled:busy,
+        onClick:()=>onScan(!active)},active?"停止扫描 DSH":"扫描 DSH"),
+      h("span",null,dshRuntime(info)),
+      h("span",null,active?"本页刷新将包含 DSH。原生插件只读，工具尚未验证。":"按需读取技能和扩展配置，不启动程序。")),
+    notices.map((notice,i)=>h("p",{key:i},notice)));
+}
+
+const dshScopes = new Map([
+  ["project-dsh","仅限当前工程"],["project-agents","工程共享 · 仅限当前工程"],
+  ["user-dsh","用户目录"],["user-agents","用户共享"],["custom","自定义目录"],["bundled","内置"],
+]);
+
+function restriction(item, projectScope) {
+  if (item.conflict) return "同名冲突";
+  if (item.nativeOnly) return "原生扩展 · 只读";
+  if (item.blocked) return "需配置";
+  if (item.sourceEcosystem !== "dsh") return "";
+  if (!projectScope && ["project-dsh","project-agents"].includes(item.dshScope)) return "请切换至工程导入";
+  return typeof item.fingerprint === "string" && item.fingerprint.trim() ? "" : "未确认版本，请刷新";
+}
+
+function selectionArgs(skills, mcps) {
+  const entries = (rows,key) => rows.filter(r=>r.sourceEcosystem==="dsh").map(r=>[r[key],r.fingerprint]);
+  const chosenSkills=entries(skills,"slug"), chosenMcps=entries(mcps,"name");
+  if (!chosenSkills.length && !chosenMcps.length) return {};
+  return {dshSelections:{skills:Object.fromEntries(chosenSkills),mcpServers:Object.fromEntries(chosenMcps)}};
+}
+
+function missingDshReceipt(imported, selection) {
+  return Object.entries(selection || {}).some(([type, rows]) =>
+    Object.keys(rows).some(id=>!Array.isArray(imported[type]) || !imported[type].includes(id)));
+}
+
+function publicDshEndpoint(raw) {
+  const parts=/^(https?):\/\/([a-zA-Z0-9.-]{1,253})(?::([1-9]\d{0,4}))?\/mcp\/?$/.exec(raw);
+  if (!parts || Number(parts[3])>65535) return false;
+  if (parts[1]==="http") return ["localhost","127.0.0.1"].includes(parts[2]);
+  return parts[2].split(".").every(label=>/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label));
+}
+
+function mcpSummary(item) {
+  if (item.sourceEcosystem!=="dsh") return item.summary;
+  if (item.blocked || item.hasSecrets || item.nativeOnly || !item.fingerprint) return "";
+  return publicDshEndpoint(item.summary) ? item.summary : "";
+}
+
+function resourceInfo(item,kind) {
+  const name=item.name || item.slug;
+  if (kind==="mcp") return {name:"MCP · " + name,detail:mcpSummary(item)};
+  if (kind==="plugin") return {name:"插件 · " + name,detail:item.description};
+  const {onTriggerTokens,activeTokens}=item.cost || {};
+  return {name,detail:item.description,tok:onTriggerTokens ?? activeTokens};
+}
+
+function ResourceBadges({item,kind,tok}) {
+  if (kind==="mcp") return [
+    item.transport && h("code",{key:"type",className:"sciauto-provider-mono-tag"},item.transport),
+    item.sourceEcosystem!=="dsh" && item.hasSecrets && h("span",{key:"vault",className:"sciauto-provider-chip"},"密钥自动入库"),
+  ];
+  if (kind==="plugin") return item.version && h("code",{className:"sciauto-provider-mono-tag"},item.version);
+  return tok!=null && h("code",{"data-sciauto-tip":"激活该技能注入上下文的预估 Token 开销",
+    className:"sciauto-provider-mono-tag tabular-nums"},tok+" tok");
+}
+
+function DiscoveryCheck({item,kind,disabled,checked,onToggle}) {
+  const id=kind==="skill" ? item.slug : item.name;
+  return h("input",{
+    type:"checkbox", ["data-eco-check-"+kind]:id, disabled, checked,
+    onChange:e=>{
+      if (disabled) return;
+      const selected=e.target.checked ? item : null;
+      onToggle(prev=>({...prev,[id]:selected}));
+    },
+  });
+}
+
+function discoveryStatus(item,reason) {
+  if (item.sourceEcosystem!=="dsh") return reason;
+  return [dshScopes.get(item.dshScope),reason || "可导入"].filter(Boolean).join(" · ");
+}
+
+function DiscoveryRow({item,kind,disabled,selected,reason,onToggle}) {
+  const plugin=kind==="plugin";
+  const {sourceEcosystem:eco="agents"}=item;
+  const {name,detail,tok}=resourceInfo(item,kind);
+  const status=discoveryStatus(item,reason);
+  const checked=Boolean(selected);
+  return h(plugin?"article":"label", {
+    className:"sciauto-eco-card", "data-checked":String(checked), "data-eco-kind":kind,
+  },
+    !plugin && h(DiscoveryCheck,{item,kind,checked,onToggle,disabled:disabled || Boolean(reason)}),
+    h("div",{className:"min-w-0 flex-1 space-y-1"},
+      h("div",{className:"flex flex-wrap items-center gap-1.5"},
+        h("span",{"data-eco":eco,className:"sciauto-eco-badge"},eco==="dsh"?"DSH":ECOSYSTEM_META[eco]?.label || eco),
+        h("strong",{className:"truncate text-foreground"},name),
+        h(ResourceBadges,{item,kind,tok})),
+      status && h("p",{className:"text-xs text-muted-foreground"},status),
+      detail && h("p",{className:"line-clamp-2 text-[11px] text-muted-foreground"},detail)));
+}
+
+export function EcosystemHubPanel(props) {
+  // A new project must never inherit the previous scan permission or selected rows.
+  return h(ProjectEcosystemHub, {...props,key:props.project?.id || ""});
+}
+
+function ProjectEcosystemHub({
   project = null,
   request,
   writable = true,
@@ -187,33 +302,44 @@ export function EcosystemHubPanel({
   const [exportMcps, setExportMcps] = React.useState({});
   const [exportIncludeRules, setExportIncludeRules] = React.useState(true);
 
+  const includeDsh=React.useRef(false);
+  const scanOwner=React.useRef(null);
+  function clearSelection() {
+    setPickedSkills({});
+    setPickedMcps({});
+    setPickedAgents({});
+    setPickedRules({});
+  }
   const reloadAll = React.useCallback(async () => {
-    if (typeof request !== "function") return;
+    if (!scanOwner.current || typeof request !== "function") return;
+    const owner=Symbol("scan");
+    scanOwner.current=owner;
+    clearSelection();
     setLoading(true);
     try {
       const [ecoRes, catRes, connRes] = await Promise.all([
-        callEcosystemRpc(request, pid, "discover", {}),
+        callEcosystemRpc(request, pid, "discover", includeDsh.current ? {includeDsh:true} : {}),
         pid ? request("lab-catalog", { project: pid }).catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
         sharedInventory ? null : request("connectors", { project: pid || null }).catch(() => ({ items: [] })),
       ]);
-      setSnap(ecoRes || { skills: [], mcpServers: [], plugins: [], subagents: [], rules: [], installedPlugins: [], skillRepos: [] });
+      if (scanOwner.current!==owner) return;
+      setSnap(ecoRes || {});
       setLocalSkills(Array.isArray(catRes?.items) ? catRes.items : []);
       if (!sharedInventory) setOwnConnectors(Array.isArray(connRes?.items) ? connRes.items : []);
     } catch (err) {
+      if (scanOwner.current!==owner) return;
+      setSnap(null);
       setBanner({ tone: "error", text: err?.message || "读取扩展中心目录失败" });
     } finally {
-      setLoading(false);
+      if (scanOwner.current===owner) setLoading(false);
     }
   }, [request, pid, sharedInventory]);
 
   React.useEffect(() => {
+    scanOwner.current=Symbol("mounted");
     reloadAll();
+    return ()=>{scanOwner.current=null;};
   }, [reloadAll]);
-
-  React.useEffect(() => {
-    setImportScope(pid ? "project" : "host");
-    setSkillScope(pid ? "project" : "host");
-  }, [pid]);
 
   const discoveredSkills = Array.isArray(snap?.skills) ? snap.skills : [];
   const discoveredMcps = Array.isArray(snap?.mcpServers) ? snap.mcpServers : [];
@@ -227,14 +353,17 @@ export function EcosystemHubPanel({
   const matchFilter = (item, extraFields = []) => {
     if (ecoFilter !== "all" && String(item.sourceEcosystem || "agents") !== ecoFilter) return false;
     if (!q) return true;
-    return extraFields.some((v) => String(v || "").toLowerCase().includes(q));
+    return [...extraFields,ECOSYSTEM_META[item.sourceEcosystem]?.label].some((v) => String(v || "").toLowerCase().includes(q));
   };
 
   const visSkills = kindFilter === "all" || kindFilter === "skills"
     ? discoveredSkills.filter((s) => matchFilter(s, [s.slug, s.name, s.description]))
     : [];
   const visMcps = kindFilter === "all" || kindFilter === "mcp"
-    ? discoveredMcps.filter((m) => matchFilter(m, [m.name, m.transport, m.summary]))
+    ? discoveredMcps.filter((m) => matchFilter(m, [m.name, m.transport, mcpSummary(m)]))
+    : [];
+  const visPlugins = kindFilter === "all" || kindFilter === "plugins"
+    ? discoveredPlugins.filter((p) => matchFilter(p, [p.slug,p.name,p.description]))
     : [];
   const visAgents = kindFilter === "all" || kindFilter === "rules"
     ? discoveredAgents.filter((a) => matchFilter(a, [a.name, a.description]))
@@ -243,41 +372,52 @@ export function EcosystemHubPanel({
     ? discoveredRules.filter((r) => matchFilter(r, [r.id, r.title, r.preview]))
     : [];
 
-  const selectedCount =
-    Object.values(pickedSkills).filter(Boolean).length +
-    Object.values(pickedMcps).filter(Boolean).length +
+  const canSelect = writable && !loading && !busyKey;
+  const reason = row => restriction(row, pid && importScope==="project");
+  const selectedSkills=discoveredSkills.filter(s=>pickedSkills[s.slug]===s && !reason(s));
+  const selectedMcps=discoveredMcps.filter(m=>pickedMcps[m.name]===m && !reason(m));
+  const visibleSkills=visSkills.slice(0,60);
+  const selectableSkills=visibleSkills.filter(s=>!reason(s));
+  const selectableMcps=visMcps.filter(m=>!reason(m));
+  const selectedCount = selectedSkills.length + selectedMcps.length +
     Object.values(pickedAgents).filter(Boolean).length +
     Object.values(pickedRules).filter(Boolean).length;
 
   async function handleImportSelected() {
-    if (!writable || !selectedCount || busyKey) return;
+    if (!canSelect || !selectedCount) return;
     setBusyKey("import-discovered");
     setBanner(null);
     try {
+      const pins=selectionArgs(selectedSkills,selectedMcps);
       const res = await callEcosystemRpc(request, pid, "import_discovered", {
         scope: importScope,
-        skillSlugs: Object.keys(pickedSkills).filter((k) => pickedSkills[k]),
-        mcpNames: Object.keys(pickedMcps).filter((k) => pickedMcps[k]),
+        skillSlugs: selectedSkills.map(s=>s.slug),
+        mcpNames: selectedMcps.map(m=>m.name),
+        ...pins,
         subagentNames: Object.keys(pickedAgents).filter((k) => pickedAgents[k]),
         ruleIds: Object.keys(pickedRules).filter((k) => pickedRules[k]),
       });
-      setPickedSkills({});
-      setPickedMcps({});
-      setPickedAgents({});
-      setPickedRules({});
+      clearSelection();
       const imp = res?.imported || {};
       const summary = [
         imp.skills?.length ? `${imp.skills.length} 项技能` : "",
-        imp.mcpServers?.length ? `${imp.mcpServers.length} 项 MCP（密钥已自动转入 0600 凭据库）` : "",
+        imp.mcpServers?.length ? `${imp.mcpServers.length} 项 MCP` : "",
         imp.subagents?.length ? `${imp.subagents.length} 个子智能体` : "",
         imp.rules?.length ? `${imp.rules.length} 条规则` : "",
       ]
         .filter(Boolean)
         .join("、");
-      setBanner({ tone: "ok", text: `同步完成：已导入 ${summary || "所选扩展"} 至 SCIAuto。` });
+      const next = imp.mcpServers?.length ? "请在「MCP 连接器」中授权并探测工具。" : "";
+      setBanner(!summary || res?.ok===false || missingDshReceipt(imp,pins.dshSelections)
+        ? {tone:"error",text:"未确认全部导入结果，请核对已导入的扩展。"}
+        : {tone:"ok",text:"已导入 " + summary + "。" + next});
       await reloadAll();
       onMutated?.();
     } catch (err) {
+      if (selectedSkills.concat(selectedMcps).some(x=>x.sourceEcosystem==="dsh")) {
+        clearSelection();
+        await reloadAll();
+      }
       setBanner({ tone: "error", text: err?.message || "导入所选扩展失败" });
     } finally {
       setBusyKey("");
@@ -574,7 +714,7 @@ export function EcosystemHubPanel({
             "aria-label": "重新扫描本机扩展目录",
             "data-eco-action": "refresh",
             "data-sciauto-tip": "重新扫描本机技能、插件和 MCP 连接器",
-            disabled: loading,
+            disabled: loading || Boolean(busyKey),
             onClick: () => { reloadAll(); if (sharedInventory) onMutated?.(); },
             className: "sciauto-provider-outline-btn",
           },
@@ -638,6 +778,7 @@ export function EcosystemHubPanel({
               h("option", { value: "all" }, "全部资产类型"),
               h("option", { value: "skills" }, `技能 (${discoveredSkills.length})`),
               h("option", { value: "mcp" }, `MCP 服务 (${discoveredMcps.length})`),
+              h("option", { value: "plugins" }, `插件 (${discoveredPlugins.length})`),
               h("option", { value: "rules" }, `规则与子智能体 (${discoveredRules.length + discoveredAgents.length})`),
             ),
             h(
@@ -645,7 +786,7 @@ export function EcosystemHubPanel({
               {
                 "aria-label": "同步导入目标位置",
                 value: importScope,
-                onChange: (e) => setImportScope(e.target.value),
+                onChange: (e) => {clearSelection();setImportScope(e.target.value);},
                 className: "rounded-lg border bg-background px-2 py-1 text-xs",
               },
               pid && h("option", { value: "project" }, "导入到当前科研工程"),
@@ -654,6 +795,20 @@ export function EcosystemHubPanel({
           ),
         ),
 
+        h(DshScan,{ info:snap?.dsh, active:includeDsh.current,
+          busy:loading || Boolean(busyKey),
+          onScan:enabled=>{
+            includeDsh.current=enabled;
+            setSnap(null);
+            setBanner(null);
+            if (!enabled && ecoFilter==="dsh") setEcoFilter("all");
+            reloadAll();
+          }}),
+        selectedMcps.some(m=>m.sourceEcosystem==="dsh") && h("p",{
+          role:"status",className:"text-xs text-foreground","data-dsh-import-scope":importScope,
+        },importScope==="project" && pid
+          ? "DSH MCP 将导入当前工程，同时登记本机同名连接器用于信任校验，不会自动运行。"
+          : "DSH MCP 仅登记本机连接器，不会自动运行。"),
         h(
           "div",
           { className: "flex flex-wrap items-center gap-2" },
@@ -667,7 +822,7 @@ export function EcosystemHubPanel({
               value: search,
               onInput: (e) => setSearch(e.target.value),
               onChange: (e) => setSearch(e.target.value),
-              placeholder: "按名称、描述或来源（Codex / Antigravity / Claude）筛选…",
+              placeholder: "按名称、描述或来源筛选…",
             }),
           ),
           h(
@@ -675,22 +830,15 @@ export function EcosystemHubPanel({
             {
               type: "button",
               "data-eco-action": "select-visible",
-              disabled: !writable || !(visSkills.length + visMcps.length + visAgents.length + visRules.length),
+              disabled: !canSelect || !(selectableSkills.length + selectableMcps.length),
               onClick: () => {
-                const ns = { ...pickedSkills };
-                visSkills.slice(0, 24).forEach((s) => {
-                  ns[s.slug] = true;
-                });
-                const nm = { ...pickedMcps };
-                visMcps.forEach((m) => {
-                  nm[m.name] = true;
-                });
-                setPickedSkills(ns);
-                setPickedMcps(nm);
+                if (!canSelect) return;
+                setPickedSkills({...pickedSkills,...Object.fromEntries(selectableSkills.map(s=>[s.slug,s]))});
+                setPickedMcps({...pickedMcps,...Object.fromEntries(selectableMcps.map(m=>[m.name,m]))});
               },
               className: "sciauto-provider-ghost-btn",
             },
-            "勾选当前筛选",
+            "勾选可见技能与 MCP",
           ),
           h(
             Button,
@@ -698,7 +846,7 @@ export function EcosystemHubPanel({
               size: "sm",
               variant: "default",
               "data-eco-action": "import-selected",
-              disabled: !writable || !selectedCount || busyKey === "import-discovered",
+              disabled: !canSelect || !selectedCount,
               onClick: handleImportSelected,
               className: "rounded-full",
             },
@@ -706,11 +854,14 @@ export function EcosystemHubPanel({
           ),
         ),
 
+        visSkills.length>visibleSkills.length && h("p",{className:"text-xs text-muted-foreground"},
+          "当前仅显示前 60 项技能，请按来源或名称缩小范围。"),
+        loading ? h("p",{role:"status",className:"text-xs text-muted-foreground"},"正在读取本机扩展目录…") :
         totalDiscovered === 0
           ? h(
               "div",
               { "data-eco-empty": "true", className: "sciauto-eco-panel-box items-start" },
-              h("strong", null, "当前环境未检测到外部编程工具目录，SCIAuto 处于纯净独立运行模式"),
+              h("strong", null, "当前扫描范围未发现扩展"),
               h(
                 "p",
                 { className: "text-muted-foreground" },
@@ -734,86 +885,20 @@ export function EcosystemHubPanel({
           : h(
               "div",
               { className: "sciauto-eco-grid" },
-              ...visSkills.slice(0, 60).map((sk) => {
-                const checked = Boolean(pickedSkills[sk.slug]);
-                const eco = String(sk.sourceEcosystem || "agents");
-                const tok = sk.cost?.onTriggerTokens ?? sk.cost?.activeTokens;
-                return h(
-                  "label",
-                  {
-                    key: `sk:${sk.slug}`,
-                    "data-checked": String(checked),
-                    className: "sciauto-eco-card",
-                  },
-                  h("input", {
-                    type: "checkbox",
-                    "data-eco-check-skill": sk.slug,
-                    disabled: !writable,
-                    checked,
-                    onChange: (e) => setPickedSkills((prev) => ({ ...prev, [sk.slug]: Boolean(e.target.checked) })),
-                  }),
-                  h(
-                    "div",
-                    { className: "min-w-0 flex-1 space-y-1" },
-                    h(
-                      "div",
-                      { className: "flex flex-wrap items-center gap-1.5" },
-                      h("span", { "data-eco": eco, className: "sciauto-eco-badge" }, ECOSYSTEM_META[eco]?.label || eco),
-                      h("strong", { className: "truncate text-foreground" }, sk.name || sk.slug),
-                      tok != null &&
-                        h(
-                          "code",
-                          {
-                            "data-sciauto-tip": "激活该技能注入上下文的预估 Token 开销",
-                            className: "sciauto-provider-mono-tag tabular-nums",
-                          },
-                          `${tok} tok`,
-                        ),
-                    ),
-                    sk.description && h("p", { className: "line-clamp-2 text-[11px] text-muted-foreground" }, sk.description),
-                  ),
-                );
-              }),
-              ...visMcps.map((mc) => {
-                const checked = Boolean(pickedMcps[mc.name]);
-                const eco = String(mc.sourceEcosystem || "agents");
-                return h(
-                  "label",
-                  {
-                    key: `mcp:${mc.name}`,
-                    "data-checked": String(checked),
-                    className: "sciauto-eco-card",
-                  },
-                  h("input", {
-                    type: "checkbox",
-                    "data-eco-check-mcp": mc.name,
-                    disabled: !writable,
-                    checked,
-                    onChange: (e) => setPickedMcps((prev) => ({ ...prev, [mc.name]: Boolean(e.target.checked) })),
-                  }),
-                  h(
-                    "div",
-                    { className: "min-w-0 flex-1 space-y-1" },
-                    h(
-                      "div",
-                      { className: "flex flex-wrap items-center gap-1.5" },
-                      h("span", { "data-eco": eco, className: "sciauto-eco-badge" }, ECOSYSTEM_META[eco]?.label || eco),
-                      h("strong", { className: "truncate text-foreground" }, `MCP · ${mc.name}`),
-                      h("code", { className: "sciauto-provider-mono-tag" }, mc.transport),
-                      mc.hasSecrets &&
-                        h(
-                          "span",
-                          {
-                            "data-sciauto-tip": "导入时自动将密钥剥离至 0600 私有凭据库并替换为环境变量占位符",
-                            className: "sciauto-provider-chip",
-                          },
-                          "密钥自动入库",
-                        ),
-                    ),
-                    mc.summary && h("p", { className: "truncate font-mono text-[11px] text-muted-foreground" }, mc.summary),
-                  ),
-                );
-              }),
+              !visibleSkills.length && !visMcps.length && !visPlugins.length && !visAgents.length && !visRules.length &&
+                h("p",{className:"text-xs text-muted-foreground"},ecoFilter==="dsh" && !includeDsh.current
+                  ?"点击「扫描 DSH」读取扩展。":"未找到符合当前筛选条件的扩展。"),
+              ...visibleSkills.map((item,i)=>h(DiscoveryRow,{
+                key:"sk:"+item.slug+":"+i, kind:"skill", item, reason:reason(item), disabled:!canSelect,
+                selected:pickedSkills[item.slug]===item, onToggle:setPickedSkills,
+              })),
+              ...visMcps.map((item,i)=>h(DiscoveryRow,{
+                key:"mcp:"+item.name+":"+i, kind:"mcp", item, reason:reason(item), disabled:!canSelect,
+                selected:pickedMcps[item.name]===item, onToggle:setPickedMcps,
+              })),
+              ...visPlugins.map((item,i)=>h(DiscoveryRow,{
+                key:"plugin:"+item.slug+":"+i,kind:"plugin",item,reason:restriction({...item,nativeOnly:true}),
+              })),
               ...visAgents.map((ag) => {
                 const checked = Boolean(pickedAgents[ag.name]);
                 const eco = String(ag.sourceEcosystem || "claude");

@@ -15,15 +15,24 @@ SCHEMA="""CREATE TABLE IF NOT EXISTS mcp_connectors(
 from workbench.connector_privacy import checked_config, backup_ready
 
 
-def decoded(encoded):
-    config = json.loads(encoded)
+def _validate(config, name):
+    if isinstance(config, dict) and "dshHost" in config:
+        from workbench.dsh_transport import binding
+        ref = binding(config)
+        profiles.ensure(name is None or ref["name"] == name, "DSH 服务名与登记不符")
+        profiles.connection({k:v for k,v in config.items() if k != "dshHost"})
+        return config
     profiles.connection(config)
     return checked_config(config)
 
 
+def decoded(encoded, name=None):
+    return _validate(json.loads(encoded), name)
+
+
 def public_row(row):
     try:
-        config = decoded(row["config"])
+        config = decoded(row["config"],row["name"])
     except (TypeError, ValueError):
         return {"name":row["name"],"version":row["version"],"config":{},"migrationRequired":True}
     return {"name":row["name"],"version":row["version"],"config":config}
@@ -63,8 +72,8 @@ def compact(project,lease):
 
 def entry(data,shared):
     profiles.ensure(isinstance(data,dict) and data.keys()=={"name","config"},"请提供服务器名和连接配置")
-    profiles.server_name(data)
-    checked_config(data["config"])
+    profiles.server_name({"name":data["name"]})
+    _validate(data["config"],data["name"])
     encoded=json.dumps(data["config"],ensure_ascii=False)
     profiles.ensure(len(encoded.encode("utf8"))<=512000,"服务器配置过大")
     return data["name"],encoded

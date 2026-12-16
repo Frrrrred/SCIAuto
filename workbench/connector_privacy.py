@@ -16,6 +16,10 @@ REFERENCE = re.compile(r"(?:Bearer )?\$\{SCIAUTO_MCP_[A-Za-z0-9_]+\}")
 def checked_config(config):
     if not isinstance(config,dict) or config.get("type") not in ("http","sse","stdio"):
         raise ValueError("MCP 配置无效")
+    if "dshHost" in config:
+        from .dsh_transport import binding
+        binding(config)
+        return config
     allowed = {"type","command","args","env"} if config["type"] == "stdio" else {"type","url","headers"}
     ensure(config.keys() <= allowed, "未知的 MCP 字段")
     if "url" in config:

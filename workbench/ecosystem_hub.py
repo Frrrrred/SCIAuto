@@ -160,6 +160,11 @@ def _make_secret_var_name(server_name: str, field_key: str) -> str:
     return f"SCIAUTO_MCP_{s_part}_{k_part}"
 
 
+def _require_portable(config):
+    if "dshHost" in config:
+        raise DomainError("dsh_not_portable","DSH 宿主连接器与本机绑定，请在目标机重新扫描。",http_status=400)
+
+
 def normalize_and_vault_mcp_config(
     raw_name: str,
     raw_cfg: dict[str, Any],
@@ -170,6 +175,7 @@ def normalize_and_vault_mcp_config(
     """Convert heterogeneous Claude/Codex/Antigravity/user MCP config into SCIAuto `checked_config` shape."""
     if not isinstance(raw_cfg, dict):
         raise DomainError("invalid_mcp", "MCP 配置项须为 JSON 对象。", http_status=400)
+    _require_portable(raw_cfg)
     name = sanitize_mcp_name(raw_name)
     raw_type = str(raw_cfg.get("type") or raw_cfg.get("transport") or "").strip().lower()
     raw_url = str(raw_cfg.get("url") or raw_cfg.get("serverUrl") or raw_cfg.get("httpUrl") or "").strip()
@@ -968,6 +974,7 @@ def build_export_plugin_zip_bytes(
             cfg = mc.get("config")
             if not isinstance(cfg, dict):
                 continue
+            _require_portable(cfg)
             # Strictly enforce checked_config so ONLY ${SCIAUTO_MCP_*} placeholders can ever be exported!
             clean_cfg = dict(connector_privacy.checked_config(dict(cfg)))
             mcp_export[mname] = clean_cfg

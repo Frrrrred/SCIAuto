@@ -285,7 +285,7 @@ class HostPair:
         self._reload_if_changed()
         if time.time() >= self.expires:
             raise PermissionError("本次宿主配对已过期")
-        if path in ("/v1/host-providers", "/v1/host-hindsight") and "*" not in self.allowed:
+        if path in ("/v1/host-providers", "/v1/host-hindsight", "/v1/host-dsh") and "*" not in self.allowed:
             raise PermissionError("当前配对仅允许使用已授权模型")
         target_host = getattr(self, "_host", "") or HOST
         connection = HTTPSConnection(target_host, self.port, timeout=remaining(15), context=self.ctx)
@@ -369,6 +369,26 @@ class HostPair:
     def host_ecosystem(self) -> dict:
         with self._response("/v1/host-ecosystem", expect_json=True) as reply:
             return json.loads(reply.read(MAX_CATALOG_BYTES).decode("utf-8"))
+
+    def _dsh(self, op, **kwargs):
+        payload = json.dumps(dict(op=op, **kwargs), allow_nan=False).encode()
+        if len(payload) > 262144:
+            raise ValueError("DSH 请求过大")
+        with self._response("/v1/host-dsh", payload, expect_json=True) as reply:
+            data = reply.read(MAX_CATALOG_BYTES + 1)
+        if len(data) > MAX_CATALOG_BYTES:
+            raise ValueError("DSH 返回过大，请核对操作结果")
+        return json.loads(data)
+
+    def dsh_catalog(self):
+        return self._dsh("dsh_catalog")
+
+    def dsh_skill(self, slug, fingerprint):
+        return self._dsh("dsh_skill", slug=slug, fingerprint=fingerprint)
+
+    def dsh_mcp(self, name, fingerprint, action, tool="", arguments=None):
+        return self._dsh("dsh_mcp", name=name, fingerprint=fingerprint,
+                         action=action, tool=tool, arguments=arguments)
 
     def fetch_host_skill_archive(self, slug: str) -> dict:
         payload = json.dumps({"op": "fetch_skill_archive", "slug": str(slug or "").strip()}, ensure_ascii=False).encode("utf-8")
@@ -576,12 +596,36 @@ class _PairHandler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, RecursionError):
             self.send_error(400)
 
+    def _host_dsh(self):
+        from sciauto.json_codec import strict_loads
+        from . import dsh_catalog
+        try:
+            length = int(self.headers.get("Content-Length","0"))
+            if self.headers.get("Transfer-Encoding") or not 0 < length <= 262144:
+                self.send_error(413)
+                return
+            self.inbound.finish_phase()
+            self.inbound.arm(15)
+            doc = strict_loads(self.rfile.read(length).decode())
+            self.inbound.finish_phase()
+            result = dsh_catalog.host_request(doc)
+        except DomainError as exc:
+            self._send_json_bytes(exc.http_status, exc.to_payload())
+            return
+        except (OSError, KeyError, ValueError, TypeError, RuntimeError, RecursionError):
+            self._send_json_bytes(502, {"code":"dsh_unconfirmed","error":"DSH 宿主未确认操作结果，请核对后再试。"})
+            return
+        self._send_json_bytes(200, result)
+
     def do_POST(self):
         from . import wire
         from .models import Manager
 
         if not self._authorized():
             self.send_error(403)
+            return
+        if self.path == "/v1/host-dsh" and "*" in self.server.allowed:
+            self._host_dsh()
             return
         if self.path == "/v1/host-hindsight" and self._can_manage_providers():
             self._hindsight()

@@ -355,6 +355,9 @@ class _Ecosystem:
 
     def discover(self, args):
         merged = _merge_discovery_with_host_pair(ecosystem_hub.discover_host_ecosystem(), self.pair)
+        if args.get("includeDsh") is True:
+            import local_dsh
+            local_dsh.extend(self.lib,self.pid,self.pair,merged)
         merged["installedPlugins"] = self.registry.list_plugins()
         merged["skillRepos"] = self.registry.list_skill_repos()
         return merged
@@ -398,8 +401,16 @@ class _Ecosystem:
         local = {field: {row[_DISCOVERY_KEYS[field]]: row for row in raw[field]}
                  for field in ("skills", "mcpServers", "subagents", "rules")}
         host, _ = _host_discovery(self.pair)
-        skills = self._import_skills(_values(args, "skillSlugs"), local["skills"], scope)
-        mcps = self._import_mcps(_values(args, "mcpNames"), local["mcpServers"], host or {})
+        skills, mcps = [], []
+        if "dshSelections" in args:
+            import local_dsh
+            view = {key:_merge_items(list(local[key].values()), (host or {}).get(key,[]), field)
+                    for key,field in _DISCOVERY_KEYS.items() if key in local}
+            skills, mcps = local_dsh.install(self,args,scope,view)
+        remaining = [v for v in _values(args,"skillSlugs") if v not in skills]
+        skills.extend(self._import_skills(remaining, local["skills"], scope))
+        others = [v for v in _values(args,"mcpNames") if v not in mcps]
+        mcps.extend(self._import_mcps(others, local["mcpServers"], host or {}))
         agents, rules = [], []
         for name in _values(args, "subagentNames"):
             if agent := local["subagents"].get(str(name)):

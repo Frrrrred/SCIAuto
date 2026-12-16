@@ -162,6 +162,8 @@ def unregister_runtime_connector(name, *, generation=None):
 
 @contextmanager
 def _session_scope(config,guard,name,generation,bound):
+    if "dshHost" in config and (not bound or bound.name != name or config["dshHost"]["name"] != name):
+        raise PermissionError("请重新选择已授权的 DSH 工程连接器")
     rec=None
     if generation:
         with _LOCK:
@@ -420,6 +422,8 @@ def _resolve_connector_config(connector_or_name, project_path=None):
 
 
 def _open_mcp_session(config, guard, *, project_bound=False, server_name=""):
+    if "dshHost" in config and not project_bound:
+        raise PermissionError("DSH 工具要求明确选择工程连接器")
     if config.get("type") == "stdio" and not project_bound:
         if config.get("keepAlive") and server_name:
             cfg_sig = json.dumps(config, sort_keys=True, ensure_ascii=False)

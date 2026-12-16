@@ -108,6 +108,15 @@ Project owners can enable a running [local Hindsight service](https://github.com
 
 Open **Memory → Research memory → Memory graph** to load the project's bank statistics and entity co-occurrences on demand. Search and select entities, zoom or pan. The graph shows up to 80 entities and 320 links, with shortened labels. Older records may still be present. Co-occurrence alone cannot establish causation. With the default API port and a detected local Hindsight control plane, you can open the native console at `127.0.0.1:9999` in your browser. It uses its own permissions and can switch banks. SCIAuto passes no API key to the browser.
 
+**Import DeepSeek Harness (DSH) resources**
+
+1. In Skills, open import management and select **扫描 DSH** under local discovery. Refresh includes DSH until you stop scanning or switch projects. Discovery never starts the CLI, plugins or MCP servers and sends no model requests.
+2. Review the source, address and scope. User and project DSH roots support `<name>/SKILL.md` and flat `<name>.md` skills with a valid name and description and permission for user and model invocation. Shared `.agents/skills` bundles use the existing catalog. DSH discovery adds flat entries and supports `DSH_HOME`, `DSH_BUNDLED_SKILL_DIR` and static absolute custom directories inside the DSH home. Project resources stay in their project.
+3. Import the selected versions. Updates require a fresh review. Resolve name conflicts and check the inventory after partial failures. Host imports register only on the host. Project MCP imports also register the matching host trust entry.
+4. Probe the connector in Settings, then select it in a research task with a tool-capable model and review tool requests. Docker uses a fully paired host for `http://127.0.0.1:port/mcp` and localhost, with the name and configuration pinned. Rescan on another machine. Check remote HTTPS destinations before sending tool data.
+
+Discovery recognizes a static subset of Cordis configuration and profile package declarations. Standard credential-free Streamable HTTP endpoints at `/mcp` are eligible. Review stdio, authenticated and dynamic servers separately. Native plugins are inventory only. The dedicated DSH text model runs in isolation.
+
 **Collaboration and usage views**
 
 - Submitted instructions appear immediately. The reply updates as the provider delivers text. Scroll up to pause following and use the jump button to resume. Providers that return a single answer show progress until it arrives. You can draft a new instruction while waiting.
