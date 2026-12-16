@@ -19,7 +19,8 @@ function metrics(performance) {
     known(durationMs)?durationMs+" ms":"耗时未知",
     usage(performance),
     known(cacheReadInputTokens) && cacheReadInputTokens>0 && "缓存读取 "+cacheReadInputTokens+" Token",
-    known(costUsd)?"成本估算 $"+amount.format(costUsd):"成本未知"].filter(Boolean).join(" · ");
+    performance.estimated===false && known(performance.inputTokens) && known(performance.outputTokens) && known(costUsd)
+      ?"成本估算 $"+amount.format(costUsd):"成本未知"].filter(Boolean).join(" · ");
 }
 
 export function MemberMetrics({member,adaptive}) {

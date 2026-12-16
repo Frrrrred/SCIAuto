@@ -60,6 +60,8 @@ class Evidence:
     weighted_rating: float | None = None
     recent: bool = False
     quality: int = 0
+    measured: int = 0
+    delivery_rate: float | None = None
     tokens: float | None = None
     cost: float | None = None
 
@@ -68,15 +70,19 @@ class Evidence:
             return f"同主题有效记录 {self.count} 次，不足 {MIN_SAMPLES} 次，沿用默认分配依据"
         if not self.recent:
             return f"同主题 {self.count} 次记录的近期权重不足，不参与比较"
-        text = f"同主题近 {MAX_AGE_DAYS} 天已判定的 {self.count} 次中完成 {self.successes} 次，近期权重更高"
+        text = f"同主题近 {MAX_AGE_DAYS} 天已判定的 {self.count} 次中交付回复 {self.successes} 次，近期权重更高"
         if self.weighted_rating is not None:
             text += f"，{self.ratings} 次人工反馈加权均分 {self.weighted_rating:.1f}/5"
         elif self.ratings:
             text += f"，{self.ratings} 次人工反馈未达样本或时效门槛"
+        else:
+            text += "，未评价"
+        if self.measured < self.count:
+            text += f"，用量未知或估算 {self.count-self.measured} 次"
         if self.cost is not None:
-            text += "，同等条件下按实收用量和本轮单价比价"
+            text += "，同等条件下按每次交付的实报用量（含失败）和本轮单价比价"
         elif self.tokens is not None:
-            text += "，未比价，仅比较实收 Token 用量"
+            text += "，未比价，仅比较每次交付的实报 Token（含失败）"
         return text
 
 
@@ -100,15 +106,20 @@ def _average(pairs, *, prior=0):
     return math.fsum(w * value for w, value in pairs) / (weight + prior)
 
 
-def _usage(rows, price):
+def _usage(rows, successes, price):
+    """Charge all measured attempts to delivered replies. Never reward short failures."""
     tokens, costs = [], []
     for weight, row in rows:
         inputs, outputs = row.get("inputTokens"), row.get("outputTokens")
         if _measured(inputs, outputs, row.get("estimated")):
-            tokens.append((weight, inputs + outputs))
+            tokens.append(weight * (inputs + outputs))
             if (cost := cost_usd(price, inputs, outputs)) is not None:
-                costs.append((weight, cost))
-    return _average(tokens), _average(costs)
+                costs.append(weight * cost)
+    delivered = math.fsum(w for w,_ in successes)
+    if len(tokens) != len(rows) or len(successes) < MIN_SAMPLES or delivered < 1:
+        return len(tokens), None, None
+    cost = math.fsum(costs)/delivered if len(costs) == len(rows) else None
+    return len(tokens), math.fsum(tokens)/delivered, cost
 
 
 def _summarize(rows, price):
@@ -116,16 +127,25 @@ def _summarize(rows, price):
     outcomes = [(w, 1 if row["success"] else -1) for w,row in rows]
     ratings = [(w, (row["rating"] - 3) / 2) for w,row in successes
                if type(row.get("rating")) is int and 1 <= row["rating"] <= 5]
-    tokens, cost = _usage(successes, price)
+    measured, tokens, cost = _usage(rows, successes, price)
     # Three neutral pseudo-observations shrink small samples. Feedback counts twice
     # as much as delivery, since an unhelpful but complete answer is still a failure.
     stability = _average(outcomes, prior=MIN_SAMPLES)
     usefulness = _average(ratings, prior=MIN_SAMPLES) or 0
     quality = round(20 * ((stability or 0) + 2 * usefulness) / 3)
     mean = _average(ratings)
+    outcome = _average(outcomes)
     return Evidence(count=len(rows), successes=len(successes), ratings=len(ratings), recent=stability is not None,
                     weighted_rating=3 + 2 * mean if mean is not None else None,
-                    quality=quality, tokens=tokens, cost=cost)
+                    quality=quality, delivery_rate=(1 + outcome)/2 if outcome is not None else None,
+                    measured=measured, tokens=tokens, cost=cost)
+
+
+def _comparable(observations):
+    # Equal rounded scores can mask different delivery rates, or no ratings at all.
+    profiles = {(v.quality, v.delivery_rate, v.weighted_rating) for v in observations.values()}
+    return len(observations) > 1 and len(profiles) == 1 and all(
+        v.tokens is not None for v in observations.values())
 
 
 def compare(history, topics, ids, prices, *, now=None):
@@ -142,9 +162,9 @@ def compare(history, topics, ids, prices, *, now=None):
         key = tuple(sorted(group))
         observations = {mid:_summarize(buckets[key, mid], prices.get(mid)) for mid in ids}
         # Never turn an unknown bill or a missing receipt into a zero-price advantage.
-        if len(ids) < 2 or any(v.cost is None for v in observations.values()):
-            complete = len(ids) > 1 and all(v.tokens is not None for v in observations.values())
-            observations = {mid:replace(v, cost=None, tokens=v.tokens if complete else None)
-                            for mid,v in observations.items()}
+        if not _comparable(observations):
+            observations = {mid:replace(v, cost=None, tokens=None) for mid,v in observations.items()}
+        elif any(v.cost is None for v in observations.values()):
+            observations = {mid:replace(v, cost=None) for mid,v in observations.items()}
         result.append(observations)
     return result

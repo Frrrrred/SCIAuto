@@ -61,7 +61,7 @@ test("estimated, missing or partial usage never becomes a measured zero, while a
   assert.ok(chart);
   assert.match(row("a").textContent,/用量未知.*0\/1.*估算 1.*成本未知/);
   assert.doesNotMatch(row("a").textContent,/100 Token|\$/);
-  assert.match(row("b").textContent,/成功率未知.*未确认 1.*用量未知.*0\/1.*成本未知/);
+  assert.match(row("b").textContent,/交付率未知.*未确认 1.*用量未知.*0\/1.*成本未知/);
   assert.doesNotMatch(row("b").textContent,/%|0 Token|\$/);
   assert.match(row("c").textContent,/0%.*0\/1.*0 Token.*1\/1.*\$0/);
   assert.doesNotMatch(row("c").textContent,/条未知/);
@@ -75,7 +75,7 @@ test("unconfirmed outcomes, invalid amounts and missing source flags do not impl
     member("b",{...reported,status:"unknown",costUsd:null}),
     member("c",{...reported,status:"unknown",estimated:null,costUsd:null}),
     member("d",{...reported,status:"unknown",inputTokens:-10,costUsd:null}))]);
-  assert.match(chart.firstChild.textContent,/成功率未知.*实报 2\/4/);
+  assert.match(chart.firstChild.textContent,/交付率未知.*实报 2\/4/);
   assert.doesNotMatch(chart.textContent,/\$|NaN|Infinity|0\/0|0%/);
   assert.match(row("a").textContent,/100 Token.*成本未知/);
   assert.match(row("c").textContent,/实报用量未知/);
@@ -91,4 +91,24 @@ test("empty plans and a single record stay in the original member view, switchin
   assert.match(row("one").textContent,/2 条.*2\/2.*200 Token.*\$0\.00002/);
   assert.equal(show([],"other"),undefined);
   assert.equal(row("one"),undefined);
+});
+
+test("delivery, ratings and costs stay separate even for charged failures and cancelled attempts",t=>{
+  const {show,row}=desk(t);
+  const goals=[
+    goal("reviewed",member("m",{...reported,feedback:4})),
+    goal("delivered",member("m",reported)),
+    goal("failed",member("m",{...reported,status:"failed",feedback:5})),
+    goal("aborted",member("m",{...reported,status:"cancelled",feedback:5})),
+    goal("empty",member("other",{...reported,feedback:"5"})),
+    {...goal("disabled",member("off",{...reported,feedback:5})),adaptive:{learn:false}},
+  ];
+  const chart=show(goals);
+  assert.match(row("m").textContent,/用户评分 4\.0\/5.*1\/2/);
+  assert.match(row("m").textContent,/400 Token.*\$0\.00004/);
+  assert.match(row("other").textContent,/未评价.*样本少/);
+  assert.match(row("off").textContent,/未评价/);
+  assert.match(chart.textContent,/交付率/);
+  assert.match(chart.textContent,/科研结论.*人工核验/);
+  assert.doesNotMatch(chart.textContent,/成功率|已验证/);
 });

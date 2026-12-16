@@ -166,6 +166,25 @@ class Usage(unittest.TestCase):
         with self.assertRaises((PermissionError,ValueError)):
             self.submit(members[f.model]["role"],5,0)
 
+    def test_partial_legacy_measurement_remains_an_attempt_with_unknown_usage(self):
+        import local_team_performance as perf
+        f=self.plan(learn=True)
+        f.usage={"lead":{"prompt_tokens":31,"completion_tokens":9,"total_tokens":40}}
+        self.execute()
+        with f.run.edit() as state:
+            sample=next(s for s in state["teamMeasurements"].values() if s["model"]==f.model)
+            for key in ("estimated","outputTokens","feedback"):
+                sample.pop(key)
+        catalogue=f.lib.manager.catalogue(f.lib.endpoint)
+        with f.run.project.transaction() as db:
+            row, = perf.history(db,f.run.lease,catalogue,{f.model})
+        self.assertIsNone(row["outputTokens"])
+        self.assertIsNone(row["rating"])
+        self.assertTrue(row["estimated"])
+        member=next(m for m in self.view()["team"]["members"] if m["model"]==f.model)
+        self.assertIsNone(member["performance"]["costUsd"])
+        self.assertTrue(member["performance"]["estimated"])
+
     def test_three_explicit_ratings_reassign_real_requests_without_trying_new_channels(self):
         for i in range(3):
             self.plan(learn=True)

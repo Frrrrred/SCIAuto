@@ -57,6 +57,48 @@ class Pricing(unittest.TestCase):
 
 
 class Adaptation(unittest.TestCase):
+    def test_billable_failures_are_not_free_and_partial_usage_cannot_win(self):
+        from workbench.team_performance import compare
+        lead = samples("lead", 4, 3, inputTokens=1, outputTokens=1)
+        failure = samples("lead", None, 1, success=False, inputTokens=1500, outputTokens=100)
+        peer = samples("peer", 4, 3, inputTokens=100, outputTokens=100)
+        peer += samples("peer", None, 1, success=False, inputTokens=1, outputTokens=1)
+        prices = {"lead":PRICE,"peer":PRICE}
+        history = lead + failure + peer
+        row, = compare(history, [[TOPIC]], list(prices), prices, now=NOW)
+        self.assertEqual((row["lead"].count, row["lead"].successes, row["lead"].ratings), (4,3,3))
+        self.assertEqual(row["lead"].delivery_rate, .75)
+        self.assertAlmostEqual(row["lead"].tokens, 1606/3)
+        self.assertAlmostEqual(row["lead"].cost, (1503*2.5+103*10)/3_000_000)
+        self.assertEqual(choose(history, prices=prices)["members"][0]["model"], "peer")
+        for invalid in ({"estimated":True}, {"outputTokens":None}, {"inputTokens":0,"outputTokens":0}):
+            partial = lead + [dict(failure[0], **invalid)] + peer
+            role = choose(partial, prices=prices)["members"][0]
+            self.assertEqual(role["model"], "lead")
+            self.assertIn("用量未知或估算 1 次", role["reason"])
+            self.assertNotIn("比价", role["reason"])
+
+    def test_cost_cannot_break_a_rounded_tie_when_only_one_model_was_rated(self):
+        rated = samples("lead", 3)
+        unrated = samples("peer", None, inputTokens=1, outputTokens=1)
+        self.assertEqual(choose(rated + unrated)["members"][0]["model"], "lead")
+        self.assertIn("未评价", choose(samples("lead", None))["members"][0]["reason"])
+
+    def test_minimum_delivered_sample_and_weight_gate_cost_and_token_tiebreaks(self):
+        from workbench.team_performance import compare
+        def evidence(count, age, ids=("lead", "peer")):
+            history = [r for mid in ids for r in samples(mid, None, count, age=age)]
+            row, = compare(history, [[TOPIC]], ids, {mid:PRICE for mid in ids}, now=NOW)
+            return row["lead"]
+        for row in (evidence(4,60,("lead",)), evidence(2,0), evidence(3,60)):
+            self.assertIsNone(row.tokens)
+            self.assertIsNone(row.cost)
+        minimum = evidence(4,60)
+        self.assertEqual(minimum.tokens,350)
+        self.assertAlmostEqual(minimum.cost,.001625)
+        self.assertEqual(minimum.delivery_rate, 1)
+        self.assertAlmostEqual(evidence(3,0).cost,.001625)
+
     def test_feedback_switches_roles_without_switching_the_whole_team_to_one_model(self):
         evidence = samples("lead", 1) + samples("peer", 5)
         cold = choose(evidence, learn=False)["members"]

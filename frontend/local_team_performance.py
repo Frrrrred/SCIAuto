@@ -50,7 +50,7 @@ def _eligible(sample, routes, seen):
     child, route = sample.get("child"), sample.get("route")
     if not isinstance(child,str) or not child or child in seen:
         return False
-    if not route or routes.get(sample.get("model")) != route:
+    if not isinstance(sample.get("model"), str) or not route or routes.get(sample["model"]) != route:
         return False
     seen.add(child)
     return True
@@ -70,10 +70,10 @@ def history(db, lease, catalogue, allowed):
     for row in rows:
         for sample in json.loads(row[0]).values():
             if _eligible(sample,routes,seen):
-                result.append(dict(model=sample["model"], topics=sample["topics"],
-                                   success=sample["status"]=="succeeded", rating=sample["feedback"],
-                                   inputTokens=sample["inputTokens"], outputTokens=sample["outputTokens"],
-                                   estimated=sample["estimated"], timestamp=sample["timestamp"]))
+                result.append(dict(model=sample["model"], topics=sample.get("topics"),
+                                   success=sample["status"]=="succeeded", rating=sample.get("feedback"),
+                                   inputTokens=sample.get("inputTokens"), outputTokens=sample.get("outputTokens"),
+                                   estimated=sample.get("estimated",True), timestamp=sample.get("timestamp")))
     return result
 
 
@@ -143,13 +143,21 @@ def admit(state, step, call_id, result):
             sample["admitted"] = True
 
 
+def _public(sample):
+    data = {key:sample.get(key) for key in PUBLIC}
+    if (data["estimated"] is not False or _count(data["inputTokens"]) is None
+            or _count(data["outputTokens"]) is None):
+        data.update(estimated=True, costUsd=None)
+    return data
+
+
 def members(state):
     rows = []
     for member in state.get("teamMembers",[]):
         row = dict(member)
         sample = state.get("teamMeasurements",{}).get(row["role"])
         if sample:
-            row["performance"] = {key:sample[key] for key in PUBLIC}
+            row["performance"] = _public(sample)
         rows.append(row)
     return rows
 
