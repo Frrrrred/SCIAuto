@@ -25,24 +25,48 @@ def _source_prompt(messages):
                     yield id(block), ((index,i), prompt)
 
 
-def _inline(messages, index, args, value):
+def _attachment_range(source, name, value):
     """Link only exact, uniquely delimited attachment text, never a matching filename alone."""
+    heading = f"【附件 {name}】\n"
+    if source.count(heading) != 1:
+        return None
+    start = source.index(heading) + len(heading)
+    end = start + len(value)
+    if not source.startswith(value, start) or (end != len(source) and not source.startswith("\n\n【附件 ", end)):
+        return None
+    return start, end
+
+
+def _inline(messages, index, args, value, spans):
     name = args.get("attachment")
     if index is None or not isinstance(name, str) or not name:
         return None
-    message = messages[index]
-    source = message["content"]
-    heading = f"【附件 {name}】\n"
-    if not isinstance(source, str) or source.count(heading) != 1:
+    match = _attachment_range(messages[index]["content"], name, value)
+    if not match:
         return None
-    start = source.index(heading) + len(heading)
-    if not source.startswith(value, start):
+    start, end = match
+    parts = spans[index]
+    if (start, end) in parts:
+        return parts[start, end]
+    if any(start < stop and begin < end for begin, stop in parts):
         return None
-    tail = source[start+len(value):]
-    if tail and not tail.startswith("\n\n【附件 "):
-        return None
-    message["content"] = {"parts":[source[:start],value,tail]}
-    return f"/{index}/content/parts/1"
+    # Later tools may read an earlier attachment. Assign pointers only after all
+    # matches are known, without editing or rescanning already split content.
+    parts[start, end] = {}
+    return parts[start, end]
+
+
+def _split_sources(messages, spans):
+    for index, matches in spans.items():
+        source = messages[index]["content"]
+        parts, offset = [], 0
+        for (start, end), reference in sorted(matches.items()):
+            parts.append(source[offset:start])
+            reference["sameTextAs"] = f"/{index}/content/parts/{len(parts)}"
+            parts.append(source[start:end])
+            offset = end
+        parts.append(source[offset:])
+        messages[index]["content"] = {"parts":parts}
 
 
 def _eligible(value):
@@ -66,6 +90,7 @@ def _prior_ref(last, pos, value):
 def _tool_copies(messages):
     previous = {}
     paths = dict(_source_prompt(messages))
+    spans = defaultdict(dict)
     changed = False
     for _, call, reply in context_reuse._pairs(messages):
         key = context_reuse._signature(call, reply)
@@ -79,12 +104,15 @@ def _tool_copies(messages):
         pos, index = paths[id(reply)]
         ref = _prior_ref(previous.get(key), pos, value)
         if ref is None and call["name"] == "sciauto_read_attachment":
-            ref = _inline(messages, index, call["input"], value)
+            ref = _inline(messages, index, call["input"], value, spans)
         if ref is not None:
-            reply["content"] = {"sameTextAs":ref}
+            reply["content"] = ref
             changed = True
         if pos[0] < len(messages)-1:
-            previous[key] = (value, ref or f"/{pos[0]}/content/{pos[1]}/content", pos)
+            if ref is None:
+                ref = {"sameTextAs":f"/{pos[0]}/content/{pos[1]}/content"}
+            previous[key] = (value, ref, pos)
+    _split_sources(messages, spans)
     return changed
 
 

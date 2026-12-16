@@ -55,6 +55,54 @@ def decode(output):
 
 
 class Reuse(unittest.TestCase):
+    def test_multiple_papers_are_exactly_reversible_in_any_read_order(self):
+        papers = {"study.md": LONG, "table.tsv": LONG.replace("sample-96.", "sample-82."),
+                  "supplement.txt": LONG.replace("sample-96.", "sample-01.")+"\r\n"}
+        prompt = QUESTION + "".join(f"\n\n【附件 {name}】\n{body}" for name, body in papers.items())
+        reads = [exchange(i, papers[name], name="sciauto_read_attachment", args={"attachment":name})
+                 for i, name in enumerate(reversed(papers))]
+        serial = [entry for pair in reads for entry in pair]
+        parallel = [text("assistant", [pair[0]["content"][0] for pair in reads]),
+                    text("user", [pair[1]["content"][0] for pair in reversed(reads)])]
+        for events in (serial, parallel):
+            messages = [text("user", prompt), *events]
+            source = deepcopy(messages)
+            payload = wire(messages)
+            self.assertEqual(decode(payload), source)
+            self.assertEqual(messages, source)
+            for value in papers.values():
+                self.assertEqual(payload.count(value[:10]), 1)
+            self.assertEqual(payload, wire(messages))
+            self.assertNotIn("sameTextAs", wire(messages, "other"))
+
+    def test_nested_attachment_markers_cannot_split_an_existing_reference(self):
+        embedded = LONG.replace("sample-96.", "sample-91.")
+        body = LONG+"\n\n【附件 excerpt.md】\n"+embedded
+        prompt = QUESTION+"\n\n【附件 report.md】\n"+body
+        def read(i, name, value):
+            return exchange(i, value, name="sciauto_read_attachment", args={"attachment":name})
+        outer = read(1,"report.md",body)
+        inner = read(2,"excerpt.md",embedded)
+        for reads in (outer+inner, inner+outer):
+            messages = [text("user",prompt)]+reads+read(3,"report.md",body)
+            payload = wire(messages)
+            self.assertEqual(decode(payload), messages)
+            self.assertEqual(payload.count('"sameTextAs"'), 2)
+
+    def test_same_name_ambiguity_revision_and_errors_remain_literal_among_matching_papers(self):
+        other = LONG.replace("sample-96.", "sample-82.")
+        heading = f"\n\n【附件 study.md】\n{LONG}"
+        prompt = QUESTION + heading + f"\n\n【附件 other.md】\n{other}"
+        def read(i, name, value, failed=False):
+            return exchange(i, value, name="sciauto_read_attachment", args={"attachment":name}, failed=failed)
+        for source, value, error in [(prompt+heading, LONG, False), (prompt, LONG+" revised", False),
+                                      (prompt, LONG, True)]:
+            messages = [text("user", source)]+read(1, "other.md", other)+read(2, "study.md", value, error)
+            body = wire(messages)
+            self.assertEqual(decode(body), messages)
+            self.assertEqual(body.count("sample-82."), 1)
+            self.assertEqual(body.count("sample-96."), source.count("sample-96.")+1)
+
     def test_long_dialogue_keeps_revisions_exact_and_roles_separate(self):
         messages=[]
         for i in range(18):
