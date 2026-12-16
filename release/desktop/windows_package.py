@@ -267,6 +267,7 @@ def _build_snapshot(args, runtime: Path, raw: dict) -> None:
         runtime / raw["wheel"],
         runtime / "local_setup.py",
         *([runtime / "environment_bundle.py"] if "environmentBundleSHA256" in raw else []),
+        *([runtime / "installation_check.py"] if "installationCheckSHA256" in raw else []),
         runtime / "install_runtime.py",
         runtime / ".dockerignore",
         *python_files,
@@ -288,6 +289,8 @@ def _build_snapshot(args, runtime: Path, raw: dict) -> None:
     del file_version, record
 
     recipes = sorted(runtime / row["dockerfile"] for row in raw["roles"].values())
+    if "hindsightRecipeSHA256" in raw:
+        recipes.append(runtime / "docker-recipe/Dockerfile.hindsight")
     for r_idx, df_path in enumerate(recipes):
         comp = "PayloadRecipe" + str(r_idx)
         recipedir.start_component(comp, feat, 0, keyfile=df_path.name, uuid=guid("component-docker-recipe-" + df_path.name))

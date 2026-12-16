@@ -4521,6 +4521,59 @@ form.bg-chat-input .sciauto-studio-model-trigger {
 .sciauto-env-actions a { display: inline-flex; gap:.25rem; align-items:center; color:var(--foreground); text-underline-offset: .2rem; }
 .sciauto-env-actions > p { order: 2; flex-basis: 100%; }
 .sciauto-env-alert { margin-bottom:.5rem; color: var(--destructive); }
+.sciauto-env-build {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .55rem 1rem;
+  border-block-start: 1px solid var(--border);
+  padding-block-start: .8rem;
+  margin-block-start: .25rem;
+}
+.sciauto-env-build > div { flex: 1 1 22rem; min-width: 0; }
+.sciauto-env-build > p { flex-basis: 100%; color: var(--foreground); }
+.sciauto-boot {
+  margin: auto;
+  padding: 1.5rem;
+  max-width: min(100%, 36rem);
+  overflow: auto;
+  text-align: center;
+}
+.sciauto-boot strong, .sciauto-boot [role="status"], .sciauto-boot-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .65rem;
+  flex-wrap: wrap;
+}
+.sciauto-boot strong { font-size: 1.7rem; font-weight: 580; letter-spacing: -.04em; }
+.sciauto-boot p { margin-block: 1rem; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.sciauto-boot .sciauto-env-wave { color: var(--foreground); }
+.sciauto-env-wave {
+  display: inline-flex;
+  gap: .16rem;
+  align-items: center;
+  height: 1rem;
+  color: currentColor;
+}
+.sciauto-env-wave::before, .sciauto-env-wave::after, .sciauto-env-wave > span {
+  content: "";
+  width: .16rem;
+  height: .85rem;
+  border-radius: .16rem;
+  background: currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sciauto-env-wave::before, .sciauto-env-wave::after, .sciauto-env-wave > span {
+    animation: sciauto-env-sample 1.2s ease-in-out infinite;
+  }
+  .sciauto-env-wave::before { animation-delay: -.32s; }
+  .sciauto-env-wave > span { animation-delay: -.16s; }
+}
+@keyframes sciauto-env-sample {
+  0%, 72%, 100% { transform: scaleY(.32); opacity: .48; }
+  36% { transform: scaleY(1); opacity: 1; }
+}
 
 .sciauto-pool-link {
   width:100%;

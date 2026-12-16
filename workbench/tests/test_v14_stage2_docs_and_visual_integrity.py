@@ -88,7 +88,7 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
             self.assertIn(f"v{release_catalog.PRODUCT_VERSION}", doc)
 
             # The source repository includes two guides outside the standalone distribution.
-            guides = {"docs/program-checkpoints.md", "release/desktop/MACOS.md"}
+            guides = {"docs/program-checkpoints.md", "docs/docker-reproduction.md", "release/desktop/MACOS.md"}
             refs = _extract_relative_file_refs(doc)
             self.assertGreaterEqual(len(refs), 8)
             self.assertTrue(guides.issubset(refs), f"Missing setup or checkpoint guide in {label}")
@@ -104,7 +104,7 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
     def test_windows_and_linux_downloads_track_their_own_revisions(self) -> None:
         version = release_catalog.PRODUCT_VERSION
         releases = "https://github.com/Frrrrred/SCIAuto/releases"
-        windows = f"v{version}-r7"
+        windows = f"v{version}-r8"
         prefix = f"{windows}/SCIAuto-{version}-windows-x64"
         downloads = {
             prefix + "-offline.exe", prefix + ".exe", prefix + "-offline-quick.zip", prefix + "-quick.zip",
@@ -116,7 +116,7 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
                 targets = re.findall(r"\]\(" + re.escape(releases) + r"/download/([^)]+)\)", doc)
                 self.assertEqual(set(targets), downloads)
                 self.assertIn(f'{releases}/tag/{windows}"', doc)
-                self.assertIn(f"]({releases}/tag/v{version}-r6)", doc)
+                self.assertIn(f"]({releases}/tag/v{version}-r7)", doc)
                 self.assertIn("Responses", doc)
                 self.assertNotRegex(doc, r"本地预览|本地开发版|(?i:local preview|local development build)")
                 self.assertIn("不含 Docker 镜像" if label == "README.md" else "does not include Docker images", doc)

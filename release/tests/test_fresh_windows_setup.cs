@@ -72,6 +72,8 @@ internal static partial class Desktop {
             Require(find("dockerPython").Text == python, "Saved host Python lost");
         }
         Require(Digest(profile) == before, "Opening setup edited profile");
+        TestSourceWizard(python);
+        Require(Digest(profile) == before, "Preview changed the saved roles");
         File.WriteAllText(profile, "{\"composeFile\":\"compose.active.json\"}");
         using (var form = Preview()) {
             Require(!((CheckBox)form.Controls.Find("dockerTypesetter", true).Single()).Checked,
@@ -80,6 +82,8 @@ internal static partial class Desktop {
         TestOfflineWizard();
         TestHostBridge(python);
         TestImageImport(python);
+        TestSourceCommands(manifest);
+        TestAcceptanceCommand(python);
         TestLegacyAutoPython();
     }
 
@@ -190,8 +194,131 @@ print(json.dumps(dict(action='import',sha256=arg('--sha256'),roles=roles)))");
         Console.WriteLine("READY");
     }
 
-    static Form Preview() {
-        var form = CreateStudioWizardForm(null);
+    static void TestSourceCommands(Dictionary<string,object> manifest) {
+        var recipeDir = Directory.CreateDirectory(Path.Combine(root, "docker-recipe")).FullName;
+        foreach (var role in CanonicalRoles) {
+            var path = Path.Combine(recipeDir, "Dockerfile." + role);
+            File.WriteAllText(path, "FROM scratch");
+            JsonSection(JsonSection(manifest, "roles"), role)["dockerfileSHA256"] = Digest(path);
+        }
+        manifest["applicationCommit"] = "abc123";
+        manifest["wheelSHA256"] = new string('b', 64);
+        var recipe = Path.Combine(recipeDir, "Dockerfile.hindsight");
+        File.WriteAllText(recipe, "FROM scratch");
+        manifest["hindsightRecipeSHA256"] = Digest(recipe);
+        manifest["hindsightImage"] = "local/sciauto-hindsight:1.1.0";
+        var options = new DockerOptions { FromSource = true, Hindsight = true };
+        var saved = new Dictionary<string,object> {
+            {"mode","local-docker"},{"port",57891},{"mirror","tuna"},{"projectsDir",recipeDir},{"hostPython","custom.exe"}
+        };
+        int oldPort = 0;
+        string mirror = null, directory = null;
+        RestoreBuildPreferences(saved, options, ref oldPort, ref mirror, ref directory);
+        Require(oldPort == 57891 && mirror == "tuna" && directory == recipeDir && options.Python == "custom.exe",
+                "A CLI rebuild reset the previous interpreter, mirror, port or library");
+        oldPort=57653; mirror="ustc"; directory=root; options.Python="";
+        RestoreBuildPreferences(saved, options, ref oldPort, ref mirror, ref directory);
+        Require(oldPort == 57653 && mirror == "ustc" && directory == root && options.Python == "",
+                "Explicit preferences lost on rebuild");
+        var plan = DockerBuildPlan(null, manifest, CanonicalRoles, tag => { throw new Exception("Reusing local builds"); }, true);
+        var builds = LocalImageBuilds(plan, manifest, Mirrors["official"], options).ToList();
+        Require(builds.Count == 5 && builds.Last().Tag == "local/sciauto-hindsight:1.1.0", "Missing independent Hindsight build");
+        foreach (var build in builds) {
+            var cmd = build.Arguments;
+            Require(cmd.First()=="build" && cmd.Contains("--no-cache") && cmd.Contains("--pull=false") &&
+                    cmd.Contains("io.sciauto.role-input=" + build.Digest) && cmd.Last()==root && cmd.Contains(build.Candidate)
+                    && !cmd.Contains(build.Tag), "Missing no-cache, staged or local build");
+        }
+        Require(!builds.Last().Arguments.Contains("--build-arg"), "Unexpected arguments to Hindsight");
+        options.FromSource = options.Hindsight = false;
+        var old = LocalImageBuilds(new List<string>{"workbench"},manifest,Mirrors["official"],options).Single();
+        Require(!old.Arguments.Contains("--no-cache"), "Normal builds should still reuse layers");
+        options.FromSource = options.Hindsight = true;
+        manifest["hindsightImage"]="vectorize/hindsight:latest";
+        try { LocalImageBuilds(plan,manifest,Mirrors["official"],options).ToList(); throw new Exception("Foreign tag accepted"); }
+        catch (InvalidDataException) {}
+        manifest["hindsightImage"]="local/sciauto-hindsight:1.1.0";
+        File.AppendAllText(recipe,"tamper");
+        try { LocalImageBuilds(plan,manifest,Mirrors["official"],options).ToList(); throw new Exception("Tampered recipe accepted"); }
+        catch (InvalidDataException) {}
+    }
+
+    static void TestAcceptanceCommand(string python) {
+        string checker = Path.Combine(root, "installation_check.py");
+        project = "sciauto-desktop-a5b02c70e8ab";
+        var manifest = new Dictionary<string,object>();
+        var profile = new Dictionary<string,object> {{"hostPython",python},{"pendingAcceptance",true},{"hostPairDir","mounted"}};
+        var path = Path.Combine(stateDir,"setup-profile.json");
+        WriteJson(path,profile);
+        string probe = @"import json,sys
+def arg(k):return sys.argv[sys.argv.index(k)+1]
+assert sys.flags.isolated and arg('--project')=='sciauto-desktop-a5b02c70e8ab'
+assert arg('--docker-bin')=='test docker.exe' and arg('--docker-host')=='npipe:////./pipe/test'
+assert arg('--roles')=='workbench,paper,science,typesetter' and arg('--port')=='57654' and '--require-pair' in sys.argv
+";
+        Action check = () => VerifyInstallation(path,profile,manifest,CanonicalRoles.ToList(),57654,
+                                               "test docker.exe","npipe:////./pipe/test",false);
+        foreach (string result in new [] {"{}", "{'ok': False, 'checks': {'pair':'unreadable'}}",
+                                          "{'ok': True, 'checks': {'pair':'failed'}}"}) {
+            File.WriteAllText(checker,probe+"print(json.dumps("+result+"))");
+            manifest["installationCheckSHA256"] = Digest(checker);
+            try { check(); throw new Exception("Invalid acceptance receipt marked successful"); }
+            catch (IOException) { }
+            Require(ReadJson(path).ContainsKey("pendingAcceptance"), "Failed acceptance cannot retry");
+        }
+        File.WriteAllText(checker,probe+@"print(json.dumps(dict(ok=True, checks=dict.fromkeys(
+            'workbench docker pair bridge paper workspace python r plot typst latex integrity cleanup'.split(),'ok'))))");
+        try { check(); throw new Exception("Unverified acceptance helper executed"); }
+        catch (InvalidDataException) {}
+        manifest["installationCheckSHA256"] = Digest(checker);
+        check();
+        Require(!ReadJson(path).ContainsKey("pendingAcceptance"), "Successful verification repeated on reboot");
+        File.WriteAllText(checker,"raise Exception('must not execute twice')");
+        check();
+    }
+
+    static void TestSourceWizard(string python) {
+        Require(EnvironmentTargets.ContainsKey("docker-build"), "No desktop route to a fresh local build");
+        using (var form = Preview("docker-build")) {
+            Func<string, Control> find = key => form.Controls.Find(key, true).Single();
+            Func<string, CheckBox> check = key => (CheckBox)find(key);
+            Require(check("dockerFromSource").Checked && !check("dockerHindsight").Checked,
+                    "A source build should never opt in to memory implicitly");
+            Require(find("dockerPython").Text == python, "A source build lost the host Python selection");
+            Require(!find("dockerBundle").Enabled && !check("buildNow").Enabled && check("buildNow").Checked,
+                    "Conflicting import or defer choices");
+            foreach (string role in new [] {"dockerPaper","dockerScience","dockerTypesetter"})
+                Require(check(role).Checked && !check(role).Enabled, "Partial build selectable in full mode");
+            check("dockerHindsight").Checked = true;
+            Require(find("dockerPrerequisites").Text.Contains("Hindsight"), "Missing scope disclosure");
+            Require(find("dockerPrerequisites").Bottom < find("dockerBundle").Top, "Source settings overlap");
+            var body = (Panel)find("setupBody");
+            Require(!body.HorizontalScroll.Visible, "Docker wizard unnecessarily scrolls sideways");
+            if (body.ClientSize.Width >= 630 && body.ClientSize.Height >= 540 && form.Font.Height < 21)
+                Require(body.ClientSize.Height >= find("projectSettings").Bottom, "Compact screen clips port");
+            var motion = find("setupMotion");
+            Require(!motion.Visible && motion.AccessibleRole == AccessibleRole.ProgressBar, "Hidden activity indicator");
+            motion.Visible = true;
+            using (var frame = new System.Drawing.Bitmap(motion.Width, motion.Height)) {
+                motion.DrawToBitmap(frame,motion.ClientRectangle);
+                Require(frame.GetPixel(frame.Width/2, frame.Height/2) != frame.GetPixel(0,0), "Activity indicator has no visible mark");
+            }
+            motion.Visible = false;
+            check("dockerFromSource").Checked = false;
+            Require(!check("dockerHindsight").Checked && !check("dockerHindsight").Enabled, "Hindsight leaked into incremental");
+            Require(check("dockerPaper").Checked && !check("dockerScience").Checked && !check("dockerTypesetter").Checked,
+                    "Original component choices lost");
+            Require(find("dockerBundle").Enabled && check("buildNow").Enabled, "Other modes lost");
+            check("buildNow").Checked = false;
+            check("dockerFromSource").Checked = true;
+            Require(check("buildNow").Checked && !check("dockerHindsight").Checked, "Deferred full build");
+            check("dockerFromSource").Checked = false;
+            Require(!check("buildNow").Checked, "Previous build option lost");
+        }
+    }
+
+    static Form Preview(string target = null) {
+        var form = CreateStudioWizardForm(null, target);
         form.Opacity = 0;
         form.ShowInTaskbar = false;
         form.Show();

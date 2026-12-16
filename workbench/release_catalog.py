@@ -14,7 +14,7 @@ from typing import Any
 
 
 PRODUCT_VERSION = "1.0.0"
-WINDOWS_TAG = f"v{PRODUCT_VERSION}-r7"
+WINDOWS_TAG = f"v{PRODUCT_VERSION}-r8"
 _WINDOWS_BASE = "https://github.com/Frrrrred/SCIAuto/releases/download/"
 _WINDOWS_ASSETS = (
     (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline.exe", "离线安装包（含 Python）", "Offline installer with Python"),
@@ -90,7 +90,75 @@ _WINDOWS_UPDATE = {
     "date": "2026-12-16",
     "channel": "stable",
     "zh": {
-        "title": f"SCIAuto {WINDOWS_TAG} — 聚合模型、实时对话与并行审校",
+        "title": f"SCIAuto {WINDOWS_TAG} — 从零构建科研环境，诊断聚合模型配对",
+        "tagline": "在新电脑上构建 Docker 镜像，用示例数据检查计算、绘图和论文排版。模型列表为空时，可在设置中查看配对状态。",
+        "highlights": [
+            "在安装向导或环境设置中选择从零构建，联网获取基础镜像与依赖，在本机生成工作台、文献、计算和排版四个镜像。",
+            "完整安装检查用 Python 和 R 分析同一组数据，再读取 Typst 和 LaTeX 生成的 PDF，核对正文与图件。",
+            "聚合模型诊断会区分配对文件读取失败、宿主服务无法连接和模型目录为空。修复后可重新检测。",
+            "Paper MCP 收到停止信号后会关闭文献服务。构建镜像不会自动启用 Hindsight 记忆。",
+        ],
+        "breakthroughs": [
+            dict(title="验证科研流程", pain="工作台首页可以打开，计算或排版仍可能失败。",
+                 mechanism="用临时工程逐项检查已选组件，核对回归结果、图件和论文输出。",
+                 result="检查失败时可定位到具体步骤，原有工程不参与测试。", route="settings", routeLabel="打开设置"),
+            dict(title="排查模型列表为空", pain="代理端口可访问，容器却可能读不到宿主配对信息。",
+                 mechanism="单独检查配对权限与宿主连接，再核对对应应用的聚合目录。",
+                 result="可以先处理配对错误，再确认应用是否发布了模型。", route="settings", routeLabel="打开模型设置"),
+        ],
+        "benchmarks": [
+            dict(scenario="六条合成观测", before="仅检查计算服务是否启动", after="Python 与 R 交叉计算", change="斜率 2，截距 3，残差平方和 6"),
+            dict(scenario="含图论文样例", before="仅检查排版命令", after="读取两份单页 PDF", change="同时检查正文和内嵌图件"),
+        ],
+        "securityAndDataSafety": [
+            "安装检查不发送模型请求。调用真实模型前，请核对服务商的数据权限和费用。",
+            "升级前备份项目、渠道设置和 desktop.env，再停止服务并退出。回退时另存新工作，用 r7 和升级前的备份恢复。",
+        ],
+        "limitations": [
+            "Windows x64 需要 WebView2。离线安装包含 Python，不含 Docker 镜像。从零构建需要可用的 Linux 容器引擎和网络连接。",
+            "安装检查只覆盖所选组件。使用聚合模型还需在宿主机上配置对应的应用、账号和模型。",
+        ],
+    },
+    "en": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Build research environments from scratch and diagnose model pairing",
+        "tagline": "Build Docker images on a new computer and check analysis, figures and typesetting with sample data. If the model list is empty, check pairing in Settings.",
+        "highlights": [
+            "Choose a clean build in the setup wizard or environment settings. SCIAuto downloads base images and dependencies and builds four images locally for the workbench, literature tools, computation and typesetting.",
+            "The full installation check analyzes the same data with Python and R, then reads the PDFs produced by Typst and LaTeX to verify text and figures.",
+            "Model diagnostics distinguish unreadable pairing files, an unreachable host service and an empty aggregation catalog. Retry detection after fixing the issue.",
+            "Paper MCP now handles shutdown signals. Building images leaves your Hindsight memory settings unchanged.",
+        ],
+        "breakthroughs": [
+            dict(title="Check the research workflow", pain="The workbench can load even when analysis or typesetting fails.",
+                 mechanism="Run the selected components in a temporary project and check regression results, figures and paper output.",
+                 result="Find the failing step without accessing existing projects.", route="settings", routeLabel="Open settings"),
+            dict(title="Diagnose an empty model list", pain="A proxy can respond while the container cannot read its pairing files.",
+                 mechanism="Check pairing permissions and the host connection separately from the app's aggregation catalog.",
+                 result="Resolve pairing issues before checking which models the app publishes.", route="settings", routeLabel="Open model settings"),
+        ],
+        "benchmarks": [
+            dict(scenario="Six synthetic observations", before="Service startup check", after="Independent fits in Python and R", change="Slope 2, intercept 3, residual sum of squares 6"),
+            dict(scenario="Illustrated sample paper", before="Typesetting command check", after="Read two single-page PDFs", change="Check both text and embedded figures"),
+        ],
+        "securityAndDataSafety": [
+            "The installation check sends no model requests. Check the provider's data permissions and costs before using a live model.",
+            "Back up projects, provider settings and desktop.env before stopping the service and exiting. To roll back, save new work separately and restore r7 with the pre-upgrade backup.",
+        ],
+        "limitations": [
+            "Windows x64 requires WebView2. The offline installer includes Python but does not include Docker images. A clean build needs a Linux container engine and internet access.",
+            "Checks cover the selected components. Configure the app, account and models on the host before using aggregation.",
+        ],
+    },
+}
+
+
+_WINDOWS_R7 = {
+    "version": "1.0.0",
+    "tag": "v1.0.0-r7",
+    "date": "2026-12-16",
+    "channel": "stable",
+    "zh": {
+        "title": "SCIAuto v1.0.0-r7 — 聚合模型、实时对话与并行审校",
         "tagline": "升级后请启用对应应用的聚合模式，重新检测并选择模型。独立配置的直连渠道仍可使用。",
         "highlights": [
             "发送后立即显示提问，按提供方返回的顺序显示公开回复和工具进度。可为分析与审校分别选择模型，授权后并行执行。",
@@ -120,7 +188,7 @@ _WINDOWS_UPDATE = {
         ],
     },
     "en": {
-        "title": f"SCIAuto {WINDOWS_TAG} — Model aggregation, streaming chat and parallel review",
+        "title": "SCIAuto v1.0.0-r7 — Model aggregation, streaming chat and parallel review",
         "tagline": "After upgrading, enable aggregation for the app, refresh the catalog and reselect the model. Independently configured direct providers remain available.",
         "highlights": [
             "See your question immediately, then follow public replies and tool progress as they arrive. Choose separate models for analysis and review and approve parallel execution.",
@@ -352,7 +420,7 @@ def _windows_links(lang: str, tag: str) -> str:
     return " · ".join(f"[{zh if lang == 'zh' else en}]({_WINDOWS_BASE}{tag}/{name})" for name, zh, en in _WINDOWS_ASSETS)
 
 
-_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
+_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
 _WINDOWS_TAGS = {entry["tag"] for entry in _WINDOWS_EDITIONS}
 
 _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (

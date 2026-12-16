@@ -120,6 +120,12 @@ class OpenShellBuildAndServerTests(unittest.TestCase):
             with mock.patch.dict(os.environ, env), mock.patch.object(renderer, "DEFAULT_HOME", home):
                 built = local_assets.build()
                 page = (built / "index.html").read_text("utf-8")
+                self.assertIn('class="sciauto-boot"', page)
+                self.assertRegex(page, r'id="sciauto-startup" role="status"><span class="sciauto-env-wave" aria-hidden="true">')
+                self.assertIn('id="sciauto-reload"', page)
+                self.assertIn('id="sciauto-safe-reset"', page)
+                self.assertNotIn("setTimeout", page)
+                self.assertIn("prefers-reduced-motion: no-preference", (built / "assets/sciauto-theme.css").read_text("utf-8"))
                 self.assertIn("sciauto-open-app.js", page)
                 self.assertIn("sciauto-open-shell.css", page)
                 self.assertNotIn("sciauto-app.js", page)

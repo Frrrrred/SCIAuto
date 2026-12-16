@@ -177,8 +177,8 @@ esac
     def test_host_pair_only_reuses_the_matching_runtime_after_upgrade(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            pair = root / "host-pair"
-            pair.mkdir()
+            pair = setup._pair_mount_path(root)
+            pair.mkdir(parents=True)
             (pair / "host.pem").touch()
             def mark_ready():
                 (pair / "pair.json").write_text(json.dumps({"port": 1234, "expires": 4102444800}))

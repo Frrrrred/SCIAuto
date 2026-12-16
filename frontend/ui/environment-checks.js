@@ -3,6 +3,7 @@ import { t as Button } from "./sciauto-button-primitive.js";
 import * as icons from "./sciauto-icons.js";
 import { desktopVenvName, macTypstCommand, typstVersion } from "./mac-typst.js";
 import { createPackageShelf, SciencePackages } from "./science-packages.js";
+import { EnvironmentActivity, LocalImageBuild, imageBuildTarget } from "./environment-build.js";
 
 const React = react(), h = React.createElement;
 
@@ -375,8 +376,12 @@ function inspectionTicket(state,project,version) {
   const previous=state.image?.startup ? state.image : null;
   const sequence=state.imageSequence+1;
   const image={...previous,project,version,pending:true,sequence};
-  const action=state.action.id==="docker" && !state.action.tool ? {} : state.action;
+  const action=isImageSetup(state.action.id,state.action.tool) ? {} : state.action;
   return {image,imageSequence:sequence,action};
+}
+
+function isImageSetup(id,tool) {
+  return !tool && (id==="docker" || id===imageBuildTarget);
 }
 
 async function inspectDocker(view,publish,request,project,check,bridge) {
@@ -432,7 +437,7 @@ export function createEnvironmentView() {
     async configure(bridge,id,tool,project) {
       if (actionBusy(state.action)) return;
       if (tool && !Object.hasOwn(dependencies,tool)) return;
-      const keep=id==="docker" && !tool && !state.image?.pending && !state.image?.startup;
+      const keep=isImageSetup(id,tool) && !state.image?.pending && !state.image?.startup;
       const action={id,tool,platform:bridge?.platform};
       publish({image:keep ? state.image : null,recheck:null,probe:null,action:{...action,result:"pending"}});
       const result=await desktopResult(bridge,id,tool);
@@ -443,6 +448,7 @@ export function createEnvironmentView() {
 }
 
 function configurationFeedback(action,id) {
+  if (id==="docker" && action.id===imageBuildTarget) return {};
   if (action.id!==id) return {message:installProgress(action) || (actionBusy(action) ? "请先完成当前的运行环境配置。" : null)};
   if (action.tool) return {};
   return {message:outcomes[action.result],configuring:action.result==="pending"};
@@ -876,7 +882,15 @@ function EnvironmentDetails({check, environment, onManageModels, writable}) {
     guidance(check,doctor,environment.view,nativePython,tools),
     supportsProjectPackages(doctor,check) && h(SciencePackages,{language:check.id,environment,writable}),
     typstTarget && h(TypstFallback,{name:typstTarget,platform:doctor.platform,view:environment.view,tools}),
-    h(EnvironmentActions,{check,environment,container,onManageModels,writable,nativePython,tools,missing}));
+    h(EnvironmentActions,{check,environment,container,onManageModels,writable,nativePython,tools,missing}),
+    check.id==="docker" && h(DockerBuild,{environment,writable}));
+}
+
+function DockerBuild({environment,writable}) {
+  const {action,image}=environment.view.snapshot();
+  return h(LocalImageBuild,{environment,writable,
+    disabled:!!image?.startup || imageCheckDisabled(image,action,environment.pending,environment.problem),
+    receipt:action.id===imageBuildTarget ? configurationFeedback(action,imageBuildTarget) : {}});
 }
 
 function EnvironmentHeader({doctor, pending, refresh, taskReturn}) {
@@ -888,7 +902,7 @@ function EnvironmentHeader({doctor, pending, refresh, taskReturn}) {
         "data-return-environment-task":"true",onClick:taskReturn.onClick},taskReturn.label),
       h(Button, {type:"button", size:"sm", variant:"outline", disabled:pending,
         className:"gap-1",onClick:()=>refresh()},
-        icons.RefreshSvg && h(icons.RefreshSvg,{className:"size-3.5","aria-hidden":true}),
+        pending ? h(EnvironmentActivity) : icons.RefreshSvg && h(icons.RefreshSvg,{className:"size-3.5","aria-hidden":true}),
         pending ? "检测中…" : "重新检测")));
 }
 

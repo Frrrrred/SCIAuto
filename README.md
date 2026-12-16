@@ -10,13 +10,13 @@
 
 把图和生成它的数据、脚本放在一起，返修时随时可以重画。
 
-<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r7"><img alt="Windows v1.0.0-r7" src="https://img.shields.io/badge/Windows-v1.0.0--r7-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r8"><img alt="Windows v1.0.0-r8" src="https://img.shields.io/badge/Windows-v1.0.0--r8-2563eb"></a>
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Linux amd64" src="https://img.shields.io/badge/Linux-amd64-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac 预览版](release/desktop/MACOS.md) · [所有版本](https://github.com/Frrrrred/SCIAuto/releases) · [English](README_EN.md)
+**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac 预览版](release/desktop/MACOS.md) · [所有版本](https://github.com/Frrrrred/SCIAuto/releases) · [English](README_EN.md)
 
-**Windows r7 · 2026-12-16**　CC Switch 仅接入生效的聚合目录。升级后请重新检测并选择模型。发送即显示提问，回复与工具进度随到随显。可为并行分析和审校选择不同模型。
+**Windows r8 · 2026-12-16**　在新电脑上可用安装向导或「设置 → 环境管理」从零构建四个科研镜像，按需加建 Hindsight。首次启动会用合成数据检查所选组件。CC Switch 设置页会分别提示宿主配对、代理授权与模型目录问题。[查看安装和验收步骤](docs/docker-reproduction.md)
 
 [快速开始](#快速开始) · [工作流](#科研工作流) · [模型与扩展](#模型与扩展) · [安装指南](#安装与配置)
 
@@ -35,7 +35,7 @@
 
 ## 快速开始
 
-1. **打开工作台。** 运行 [Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe)，选择「本机 Python」，核对项目目录。使用内置 Python 时点击「一键配置」，使用已有 Python 3.11+ 时选择解释器并点击「保存并配置」。
+1. **打开工作台。** 运行 [Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-offline.exe)，选择「本机 Python」，核对项目目录。使用内置 Python 时点击「一键配置」，使用已有 Python 3.11+ 时选择解释器并点击「保存并配置」。
 2. **连接模型。** 在「设置 → 模型服务 · 套餐」中添加服务，或使用本机 Ollama、[CC Switch](#模型与扩展)。
 3. **试跑一次分析。** 在项目对话的「会话选项」里选择「单智能体 · 直接执行」，用下面的虚构数据试一试。
 
@@ -152,7 +152,7 @@ Docker 桌面版通过已获管理权限的宿主机配对连接本机服务。�
 2. 打开 SCIAuto「设置 → 模型服务 · 套餐 → CC Switch」，点「检测并同步」。Claude Code、Claude Desktop、Codex 和 Antigravity 各自显示目录状态。若端口不同，在「连接设置」中填入本机端口并点「保存并检测」。仅在代理要求认证时填写对应应用的本地代理访问密钥。
 3. 选择模型，点「在对话中使用」。实际发送会将请求交给所选模型，可能计费。发送前会再次检查目录。变更配置后请重新检测并选择模型。
 
-**新版下载助手与模型发现（r7 之后的本地构建）**　[新主机安装与同版环境复现](docs/docker-reproduction.md)。端口可访问只说明代理在监听。SCIAuto 根据宿主的活动聚合和监听配置选择应用。在没有宿主元数据时，可在「连接设置」填实际回环端口。此时会分别检测已支持的应用目录，只接纳能逐条核对聚合标识的模型。若默认模型没有聚合前缀，请恢复宿主配对并重试。密钥只发给所选应用。模型目录查询可能由 CC Switch 继续转发给上游。
+**工作台能打开，模型列表仍为空**　请先处理「配对权限不足」或「无法连接宿主机」等提示，再点「检测并同步」。模型代理端口可访问只说明代理在监听。SCIAuto 根据宿主的活动聚合和监听配置选择应用。在没有宿主元数据时，可在「连接设置」填实际回环端口。此时会分别检测已支持的应用目录，只接纳能逐条核对聚合标识的模型。若默认模型没有聚合前缀，请恢复宿主配对并重试。密钥只发给所选应用。模型目录查询可能由 CC Switch 继续转发给上游。
 
 Antigravity 的 [GenAI 和 OpenAI 目录来源不同](https://github.com/farion1231/cc-switch/blob/v4.0.56/src-tauri/src/live/project/agy.rs#L152-L195)。若 OpenAI 兼容端点只返回默认供应商，可选择在**运行宿主桥的电脑**上设置环境变量 `SCIAUTO_AGY_CONFIG`，指向该用户信任的、由当前 CC Switch 管理的 Antigravity `config.json` 本机绝对路径，再重启宿主桥。该选项默认关闭，启用后会在本机解析此文件，仅使用网关状态、地址、协议和已发布模型信息。请勿上传该文件。地址须为当前回环端口的 `/agy`，成员须与活动聚合匹配。若校验失败，请核对配置或取消该变量并重启。无需复制他人的目录、密钥或登录状态。
 
@@ -215,13 +215,13 @@ Antigravity 的 [GenAI 和 OpenAI 目录来源不同](https://github.com/farion1
 
 | 下载安装包 | 适用场景 |
 | --- | --- |
-| **[Windows x64 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe)** | 首次安装推荐，内含 Python 3.13.17。 |
-| [Windows x64 轻量版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64.exe) | 选择已有的 Python 3.11+。缺少解释器时，可点击「下载并配置」。 |
-| [Windows x64 离线免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | 内含 Python。解压到空目录后运行 `SCIAuto/SCIAuto.exe`。 |
-| [Windows x64 轻量免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-quick.zip) | 使用已有的 Python 3.11+ 或联网配置。解压后运行 `SCIAuto/SCIAuto.exe`。 |
+| **[Windows x64 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-offline.exe)** | 首次安装推荐，内含 Python 3.13.17。 |
+| [Windows x64 轻量版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64.exe) | 选择已有的 Python 3.11+。缺少解释器时，可点击「下载并配置」。 |
+| [Windows x64 离线免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | 内含 Python。解压到空目录后运行 `SCIAuto/SCIAuto.exe`。 |
+| [Windows x64 轻量免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-quick.zip) | 使用已有的 Python 3.11+ 或联网配置。解压后运行 `SCIAuto/SCIAuto.exe`。 |
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | 需要 Python 3.11+ 和 venv。 |
 
-**[Windows v1.0.0-r7](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r7)** 需要 WebView2。离线版含 Python，可断网配置本机 Python 模式，**不含 Docker 镜像**。首次构建容器通常需要联网，云模型和在线检索也需要网络。[校验 Windows 下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SHA256SUMS)
+**[Windows v1.0.0-r8](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r8)** 需要 WebView2。离线版含 Python，可断网配置本机 Python 模式，**不含 Docker 镜像**。首次构建容器通常需要联网，云模型和在线检索也需要网络。[校验 Windows 下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SHA256SUMS)
 
 **连接远程服务器**　在「主机 → 添加 SSH 主机」粘贴云平台登录命令、SSH 地址或单个 OpenSSH Host 配置，点击「填入表单」，检查地址、端口和用户名，填写别名后保存。例如 `ssh -p 22022 user@vm.example.org` 或 `ssh://user@[2001:db8::2]:22022`。解析不会执行命令、读取本机配置或自动连接。请勿粘贴密码、私钥或令牌。
 
@@ -232,7 +232,7 @@ Antigravity 的 [GenAI 和 OpenAI 目录来源不同](https://github.com/farion1
 
 **使用 M 系列 Mac？** [下载 Apple Silicon 预览版并查看安装说明](release/desktop/MACOS.md)。DMG 自带 Python，把应用拖入「应用程序」即可安装。预览版通过 GitHub Actions 提供，尚未经过 Apple 公证，系统可能阻止打开。
 
-**升级与回退**　先备份工程、渠道设置和 `desktop.env`，从托盘停止服务并退出，再运行新版安装包。免安装版请解压到新目录。回退前另存升级后的工作，使用 [Windows v1.0.0-r6](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r6) 和升级前的备份恢复。各修订版安装包同名，务必核对所选标签下的 SHA256SUMS。
+**升级与回退**　先备份工程、渠道设置和 `desktop.env`，从托盘停止服务并退出，再运行新版安装包。免安装版请解压到新目录。回退前另存升级后的工作，使用 [Windows v1.0.0-r7](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r7) 和升级前的备份恢复。各修订版安装包同名，务必核对所选标签下的 SHA256SUMS。
 
 **重新安装**　卸载会保留项目和修改过的 Docker 配置 `desktop.env`。只有确认文件来源可信时才选择「是」沿用。选择「否」会停止安装，保留原文件。静默重装如需沿用，请先独立核对该文件的 SHA-256，再传入 `--quiet --keep-desktop-env=<64位十六进制摘要>`。
 
@@ -257,7 +257,9 @@ sciauto
 
 在 Windows 或 Apple Silicon Mac 的本机工作台中，打开「设置 → 环境管理」。点开缺失的 R 或排版工具，选择「安装」。完成后工作台会自动复检。
 
-要隔离计算环境，选择「安装 Docker Desktop」，按提示处理许可和 WSL 2 设置。引擎就绪后，在「配置 SCIAuto 环境」中选择「Docker 容器」。首次构建需要联网。含「导入环境包」的新版助手也可使用[同版离线镜像](docs/docker-reproduction.md)。
+Windows 用户可选择「安装 Docker Desktop」，按提示处理许可和 WSL 2 设置。启动本机 Linux 容器引擎，在「配置 SCIAuto 环境」中选择「Docker 容器」。日常使用可复用已验证的镜像。要重新构建，先等任务结束并备份工程，在向导勾选「从零构建全部四项镜像」，或从「设置 → 环境管理 → 从零构建镜像…」进入向导。
+
+从零构建需要联网获取基础镜像和软件依赖，工作台、文献、科研计算和排版镜像均在本机生成。可同时构建 Hindsight 记忆镜像，服务需单独启动，记忆默认关闭。断网部署请提前备好[同版科研环境包](docs/docker-reproduction.md)，另行准备可选服务。
 
 </details>
 

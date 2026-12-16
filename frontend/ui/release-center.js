@@ -33,7 +33,7 @@ function maybePortal(vnode, anchorEl) {
   return vnode;
 }
 
-const WINDOWS_TAG = "v1.0.0-r7";
+const WINDOWS_TAG = "v1.0.0-r8";
 const WINDOWS_DOWNLOADS = [
   {"name": "SCIAuto-1.0.0-windows-x64-offline.exe", "zh": "离线安装包（含 Python）", "en": "Offline installer with Python"},
   {"name": "SCIAuto-1.0.0-windows-x64.exe", "zh": "轻量安装包", "en": "Lightweight installer"},
@@ -69,14 +69,24 @@ const OFFLINE_FALLBACK_PAYLOAD = {
       date: "2026-12-16",
       channel: "stable",
       zh: {
-        title: "SCIAuto v1.0.0-r7 — 聚合模型、实时对话与并行审校",
-        tagline: "升级后请启用对应应用的聚合模式，重新检测并选择模型。独立配置的直连渠道仍可使用。",
-        highlights: ["发送后立即显示提问，按提供方返回的顺序显示公开回复和工具进度。可为分析与审校分别选择模型，授权后并行执行。", "本机 Hindsight 默认关闭。可按工程查看记忆图谱，确认写入、反思或更新知识模型。服务可能调用外部模型。", "通过 SSH 连接工作站、云主机或云容器。已移除 Slurm 入口，旧调度任务不会自动转为远程命令。", "Windows 离线版含 Python，不含 Docker 镜像。首次构建容器通常需要联网。"],
+        title: "SCIAuto v1.0.0-r8 — 从零构建科研环境，诊断聚合模型配对",
+        tagline: "在新电脑上构建 Docker 镜像，用示例数据检查计算、绘图和论文排版。模型列表为空时，可在设置中查看配对状态。",
+        highlights: [
+          "在安装向导或环境设置中选择从零构建，联网获取基础镜像与依赖，在本机生成工作台、文献、计算和排版四个镜像。",
+          "完整安装检查用 Python 和 R 分析同一组数据，再读取 Typst 和 LaTeX 生成的 PDF，核对正文与图件。",
+          "聚合模型诊断会区分配对文件读取失败、宿主服务无法连接和模型目录为空。修复后可重新检测。",
+          "Paper MCP 收到停止信号后会关闭文献服务。构建镜像不会自动启用 Hindsight 记忆。",
+        ],
       },
       en: {
-        title: "SCIAuto v1.0.0-r7 — Model aggregation, streaming chat and parallel review",
-        tagline: "After upgrading, enable aggregation for the app, refresh the catalog and reselect the model. Independently configured direct providers remain available.",
-        highlights: ["See your question immediately, then follow public replies and tool progress as they arrive. Choose separate models for analysis and review and approve parallel execution.", "Local Hindsight is off by default. Explore the project memory graph and approve writes, reflection or mental model updates. The service may call external models.", "Connect to workstations, cloud hosts and containers over SSH. Slurm controls have been removed. Old jobs never become remote commands automatically.", "The Windows offline package includes Python. It does not include Docker images. The first container build usually needs internet access."],
+        title: "SCIAuto v1.0.0-r8 — Build research environments from scratch and diagnose model pairing",
+        tagline: "Build Docker images on a new computer and check analysis, figures and typesetting with sample data. If the model list is empty, check pairing in Settings.",
+        highlights: [
+          "Choose a clean build in the setup wizard or environment settings. SCIAuto downloads base images and dependencies and builds four images locally for the workbench, literature tools, computation and typesetting.",
+          "The full installation check analyzes the same data with Python and R, then reads the PDFs produced by Typst and LaTeX to verify text and figures.",
+          "Model diagnostics distinguish unreadable pairing files, an unreachable host service and an empty aggregation catalog. Retry detection after fixing the issue.",
+          "Paper MCP now handles shutdown signals. Building images leaves your Hindsight memory settings unchanged.",
+        ],
       },
     },
   ],

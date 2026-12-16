@@ -10,13 +10,13 @@ Check sources, run Python or R, and write your paper in LaTeX or Typst in one pr
 
 Keep the original data and scripts alongside each figure so you can redraw it during peer review.
 
-<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r7"><img alt="Windows v1.0.0-r7" src="https://img.shields.io/badge/Windows-v1.0.0--r7-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r8"><img alt="Windows v1.0.0-r8" src="https://img.shields.io/badge/Windows-v1.0.0--r8-2563eb"></a>
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Linux amd64" src="https://img.shields.io/badge/Linux-amd64-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac preview](release/desktop/MACOS.md#apple-silicon-preview) · [All releases](https://github.com/Frrrrred/SCIAuto/releases) · [中文](README.md)
+**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac preview](release/desktop/MACOS.md#apple-silicon-preview) · [All releases](https://github.com/Frrrrred/SCIAuto/releases) · [中文](README.md)
 
-**Windows r7 · 2026-12-16** uses only active CC Switch aggregation catalogs. After upgrading, refresh the catalog and reselect your model. See your prompt immediately, follow streamed answers and tool progress, and choose different models for parallel analysis and review.
+**Windows r8 · 2026-12-16** lets you build all four research images from scratch in the setup wizard or **Settings → Environment**, with an optional Hindsight image. First launch checks the selected components with synthetic data. CC Switch settings distinguish host pairing, proxy authorization and catalog issues. [Installation and verification guide in Chinese](docs/docker-reproduction.md)
 
 [Quick start](#quick-start) · [Workflow](#research-workflow) · [Models](#models-and-tools) · [Install](#installation)
 
@@ -35,7 +35,7 @@ Keep the original data and scripts alongside each figure so you can redraw it du
 
 ## Quick start
 
-1. **Open the workbench.** Run the [Windows offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe), choose **Local Python** and check the project folder. Use **One-click setup** for the bundled Python, or select an existing Python 3.11+ interpreter and choose **Save and configure**.
+1. **Open the workbench.** Run the [Windows offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-offline.exe), choose **Local Python** and check the project folder. Use **One-click setup** for the bundled Python, or select an existing Python 3.11+ interpreter and choose **Save and configure**.
 2. **Connect a model.** Add a provider in **Settings → Model services**, use a local Ollama model or [connect CC Switch](#models-and-tools).
 3. **Try an analysis.** In your project chat, open **Conversation options**, choose **Single agent** and send the example below.
 
@@ -152,7 +152,7 @@ Explicit long-term preferences can become local memory candidates. Negative find
 2. Choose **Settings → Model services → CC Switch → Detect and sync** in SCIAuto. Check Claude Code, Claude Desktop, Codex and Antigravity separately. If the port differs, open **Connection settings**, enter the loopback port and choose **Save and check**. Only enter the local proxy credential for the corresponding app if authentication is required.
 3. Choose **Use in chat**. Sending a chat request may incur charges. SCIAuto checks the catalog again before dispatch. Refresh and select the model again after configuration changes.
 
-**Local builds after r7** support [cold Docker builds and verified offline image transfer](docs/docker-reproduction.md) (Chinese). A listening port alone does not establish that models are published. With no host metadata, enter the actual loopback port to check the supported application catalogs independently. Only verified aggregation IDs are accepted in this mode. Restore host pairing to use unprefixed defaults. The proxy may forward catalog requests upstream.
+**Workbench opens but no models appear.** Resolve any host pairing or bridge errors, then choose **Detect and sync**. A listening proxy port alone does not establish that models are published. With no host metadata, enter the actual loopback port to check the supported application catalogs independently. Only verified aggregation IDs are accepted in this mode. Restore host pairing to use unprefixed defaults. The proxy may forward catalog requests upstream.
 
 If the Antigravity OpenAI gateway omits members, the host operator may explicitly set `SCIAUTO_AGY_CONFIG` to the absolute local path of a trusted Antigravity `config.json` managed by the current CC Switch installation, then restart the host bridge. This option is off by default. The file is parsed locally for gateway status, address, protocol and published model metadata. Keep the file private. The bridge verifies the active loopback port, `/agy` path and member bindings. A mismatch stops discovery for that app. See [how CC Switch publishes Antigravity catalogs](https://github.com/farion1231/cc-switch/blob/v4.0.56/src-tauri/src/live/project/agy.rs#L152-L195).
 
@@ -215,15 +215,15 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 | Download | When to use it |
 | --- | --- |
-| **[Windows x64 offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline.exe)** | Recommended for first use. Includes Python 3.13.17. |
-| [Windows x64 lightweight installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64.exe) | Select an existing Python 3.11+ interpreter. If none is available, choose **Download and configure** to fetch one. |
-| [Windows x64 offline portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | Includes Python. Extract to an empty folder and run `SCIAuto/SCIAuto.exe`. |
-| [Windows x64 lightweight portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SCIAuto-1.0.0-windows-x64-quick.zip) | Use Python 3.11+ or download it during setup. Extract and run `SCIAuto/SCIAuto.exe`. |
+| **[Windows x64 offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-offline.exe)** | Recommended for first use. Includes Python 3.13.17. |
+| [Windows x64 lightweight installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64.exe) | Select an existing Python 3.11+ interpreter. If none is available, choose **Download and configure** to fetch one. |
+| [Windows x64 offline portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | Includes Python. Extract to an empty folder and run `SCIAuto/SCIAuto.exe`. |
+| [Windows x64 lightweight portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SCIAuto-1.0.0-windows-x64-quick.zip) | Use Python 3.11+ or download it during setup. Extract and run `SCIAuto/SCIAuto.exe`. |
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | Requires Python 3.11+ and venv. |
 
-**[Windows v1.0.0-r7](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r7)** requires WebView2. The offline package includes Python for local setup without internet access. It **does not include Docker images**. The first container build usually requires a connection. Cloud models and online searches still need a connection. [Verify the Windows files](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r7/SHA256SUMS)
+**[Windows v1.0.0-r8](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r8)** requires WebView2. The offline package includes Python for local setup without internet access. It **does not include Docker images**. The first container build usually requires a connection. Cloud models and online searches still need a connection. [Verify the Windows files](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r8/SHA256SUMS)
 
-**Connecting over SSH?** Windows r7 removes Slurm integration. Existing jobs never turn into SSH commands automatically. In Hosts, add a host and paste a login command such as `ssh -p 22022 user@vm.example.org`, a URI such as `ssh://user@[2001:db8::2]:22022`, or a single OpenSSH Host block. Fill the form, review the fields, choose an alias and save. Parsing never runs a command or loads your SSH config. Keep passwords, keys and tokens out of this field.
+**Connecting over SSH?** Windows r7 removed Slurm integration. Existing jobs never turn into SSH commands automatically. In Hosts, add a host and paste a login command such as `ssh -p 22022 user@vm.example.org`, a URI such as `ssh://user@[2001:db8::2]:22022`, or a single OpenSSH Host block. Fill the form, review the fields, choose an alias and save. Parsing never runs a command or loads your SSH config. Keep passwords, keys and tokens out of this field.
 
 - Supported options are `-p`, `-l`, one `-J` hop and `-i ~/.ssh/cloud.pem`. Host blocks accept Host, HostName, User, Port, ProxyJump and IdentityFile. With IdentityFile you can keep `IdentitiesOnly yes`. Remove extra options and remote commands. Use a session password, an SSH agent, default keys or a key filename. Windows local mode supports password sign-in without Git.
 - If the cloud address or port changes, edit the existing host. Save your work first. Saving the profile disconnects its terminals and remote desktop sessions. Authenticate again and verify the remote copy before submitting work.
@@ -232,7 +232,7 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 **Using an Apple Silicon Mac?** [Get the preview and installation guide](release/desktop/MACOS.md#apple-silicon-preview). The DMG includes Python. Drag SCIAuto into Applications to install it. Preview builds are available through GitHub Actions and have yet to be notarized by Apple, so macOS may block them.
 
-**Upgrade or roll back.** Back up projects, provider settings and `desktop.env`. Stop the service and exit from the tray before running the installer. Extract portable ZIPs to a new folder. To roll back, keep new work separately and restore [Windows v1.0.0-r6](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r6) with the pre-upgrade backup. Installer names are unchanged across revisions. Verify each file against SHA256SUMS for the chosen tag.
+**Upgrade or roll back.** Back up projects, provider settings and `desktop.env`. Stop the service and exit from the tray before running the installer. Extract portable ZIPs to a new folder. To roll back, keep new work separately and restore [Windows v1.0.0-r7](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r7) with the pre-upgrade backup. Installer names are unchanged across revisions. Verify each file against SHA256SUMS for the chosen tag.
 
 **Reinstalling?** Uninstalling preserves projects and any edited Docker settings in `desktop.env`. Choose **Yes** to reuse that file only if you trust its source. **No** stops the installation and keeps the file intact. For an unattended reinstall, independently verify the file’s SHA-256 before passing `--quiet --keep-desktop-env=<64-hex-digit-digest>`.
 
@@ -257,7 +257,9 @@ sciauto
 
 In Local Python mode on Windows or Apple Silicon Mac, open **Settings → Environment**. Select a missing tool and choose **Install**. SCIAuto checks again when setup finishes.
 
-For isolated runs, choose **Install Docker Desktop** and follow the license and WSL 2 prompts. Once the engine is ready, select **Docker containers** in **Configure SCIAuto Environment**. The first build needs internet access.
+On Windows, choose **Install Docker Desktop** and follow the license and WSL 2 prompts. Start the local Linux container engine and select **Docker containers** in **Configure SCIAuto Environment**. Normal setup reuses verified images. To rebuild, finish active tasks, back up your projects and choose **Build all four images from scratch** in the wizard. You can also open the wizard from **Settings → Environment → Build images from scratch**.
+
+The clean build downloads base layers and dependencies, then builds the workbench, literature tools, science runner and typesetter locally. You can include a Hindsight image. Start that service separately and opt into memory when ready. For disconnected computers, prepare a [matching research environment bundle](docs/docker-reproduction.md) in advance and transfer optional services separately.
 
 </details>
 

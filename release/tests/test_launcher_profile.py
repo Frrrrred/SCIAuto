@@ -64,6 +64,7 @@ class LauncherProfile(unittest.TestCase):
             source = Path(setup.__file__).with_name(name)
             (self.root / name).write_bytes(source.read_bytes().replace(b"\r\n", b"\n"))
         (self.root / "bin").mkdir()
+        (self.root / "components.json").write_text('{"schemaVersion":2}', encoding="ascii")
         self.apply_fixture()
         for name in ("python3", "python3.11", "python3.12", "python3.13"):
             self.command(name, r"""

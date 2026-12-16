@@ -583,7 +583,8 @@ internal static partial class Desktop {
         foreach (string key in new[] { "COMPOSE_PROFILES", "SCIAUTO_PROJECTS_VOLUME", "SCIAUTO_VAULT_VOLUME", "SCIAUTO_CREDENTIALS_VOLUME", "SCIAUTO_IPC_VOLUME" })
             info.EnvironmentVariables.Remove(key);
         if (localEndpoint != null)
-            foreach (string k in new[] { "DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH" })
+            foreach (string k in new[] { "DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
+                                          "BUILDX_BUILDER", "BUILDKIT_HOST" })
                 info.EnvironmentVariables.Remove(k);
         if (volumes != null) foreach (var pair in volumes) info.EnvironmentVariables[pair.Key] = pair.Value;
         if (!String.IsNullOrEmpty(port)) info.EnvironmentVariables["SCIAUTO_WEB_PORT"] = port;
@@ -657,6 +658,8 @@ internal static partial class Desktop {
 
     sealed class DockerOptions {
         internal string Python, Bundle, Expected;
+        internal bool FromSource, Hindsight;
+        internal Action<string> Phase;
         internal bool Importing { get { return !String.IsNullOrEmpty(Bundle); } }
     }
 
@@ -839,6 +842,7 @@ internal static partial class Desktop {
                     saved["composeSHA256"] = Digest(compose + suffix);
                     // Persist before publishing the pair. A healthy container may still use old mounts.
                     saved["pendingCompose"] = true;
+                    saved["pendingAcceptance"] = true;
                 }
                 WriteJson(profile + suffix, settings);
                 ReplaceSettingsFile(compose + suffix, compose, backup);
@@ -882,7 +886,8 @@ internal static partial class Desktop {
     }
 
     static List<string> DockerBuildPlan(Dictionary<string, object> profile, Dictionary<string, object> manifest,
-                                         IEnumerable<string> roles, Func<string, string> inspect) {
+                                         IEnumerable<string> roles, Func<string, string> inspect, bool fromSource = false) {
+        if (fromSource) return CanonicalRoles.ToList();
         bool legacyDrift = ProfileNeedsDockerRebuild(profile, manifest);
         var pending = new List<string>();
         foreach (string role in roles) {
@@ -894,6 +899,50 @@ internal static partial class Desktop {
             if (stale) pending.Add(role);
         }
         return pending;
+    }
+
+    sealed class ImageBuild {
+        internal string Tag, Candidate, Digest;
+        internal string[] Arguments;
+    }
+
+    // Verify every selected recipe before starting the first download. Hindsight
+    // has a private local tag, and never participates in the workbench Compose stack.
+    static IEnumerable<ImageBuild> LocalImageBuilds(List<string> pending, Dictionary<string,object> manifest,
+                                                     string[] mirrors, DockerOptions options) {
+        var requests = options.Hindsight ? pending.Concat(new[]{"hindsight"}) : pending;
+        foreach (string role in requests) {
+            string tag, df, digest;
+            var command = new List<string>{"build", "--pull=false"};
+            if (options.FromSource) command.Add("--no-cache");
+            if (role == "hindsight") {
+                df = Path.Combine(root,"docker-recipe","Dockerfile.hindsight");
+                VerifyHelper(manifest,df,"hindsightRecipeSHA256");
+                digest = Convert.ToString(manifest["hindsightRecipeSHA256"]);
+                tag = manifest.ContainsKey("hindsightImage") ? Convert.ToString(manifest["hindsightImage"]) : "";
+                command.AddRange(new[]{"--build-arg","APT_MIRROR=" + mirrors[0],
+                    "--build-arg","PYPI_MIRROR=" + mirrors[1],
+                    "--build-arg","SOURCE_COMMIT=" + Convert.ToString(manifest["applicationCommit"])});
+                if (!Regex.IsMatch(tag, @"\Alocal/sciauto-hindsight:[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\z"))
+                    throw new InvalidDataException("Hindsight 本地镜像标签无效。");
+            } else {
+                string version = Convert.ToString(manifest["version"]);
+                tag = DockerTag(role,version);
+                df = Path.Combine(root, RoleDockerfile[role].Replace('/', Path.DirectorySeparatorChar));
+                string recipe = RoleDigest(manifest,role,"dockerfileSHA256");
+                if (recipe.Length != 0 ? Digest(df) != recipe : options.FromSource)
+                    throw new InvalidDataException("镜像构建文件校验失败，请重新安装工作台。");
+                digest = RoleDigest(manifest,role,"inputSHA256");
+                if (digest.Length == 0) digest = Convert.ToString(manifest["wheelSHA256"]);
+                command.AddRange(new[]{"--build-arg","APT_MIRROR=" + mirrors[0],
+                    "--build-arg","PYPI_MIRROR=" + mirrors[1],
+                    "--build-arg","SOURCE_COMMIT=" + Convert.ToString(manifest["applicationCommit"]),
+                    "--build-arg","VERSION=" + version});
+            }
+            string candidate = tag + "-build-" + Guid.NewGuid().ToString("N");
+            command.AddRange(new[]{"--label","io.sciauto.role-input=" + digest,"-f",df,"-t",candidate,root});
+            yield return new ImageBuild { Tag=tag, Candidate=candidate, Digest=digest, Arguments=command.ToArray() };
+        }
     }
 
     static string BackupDockerTag(Func<string[], string> docker, string tag, string candidate) {
@@ -950,17 +999,33 @@ internal static partial class Desktop {
             ConfigureDockerLocked(roles, mirror, port, projectsDir, buildNow, log, options: options);
     }
 
+    static void RestoreBuildPreferences(Dictionary<string,object> previous, DockerOptions options, ref int port,
+                                        ref string mirror, ref string projectsDir) {
+        if (port == 0) port = previous.ContainsKey("port") ? SavedPort(previous) : (int)DefaultUserPort();
+        if (mirror == null && previous.ContainsKey("mirror")) mirror = Convert.ToString(previous["mirror"]);
+        if (projectsDir == null && previous.ContainsKey("projectsDir")) projectsDir = Convert.ToString(previous["projectsDir"]);
+        if (options.Python == null) options.Python = SelectedHostPython(previous);
+    }
+
     static void ConfigureDockerLocked(List<string> roles, string mirror, int port, string projectsDir, bool buildNow,
                                       Action<string> log, List<string> pending = null, Dictionary<string, object> prior = null,
                                       DockerOptions options = null) {
         // Automatic rebuilds must keep the saved preference even during a one-launch override.
         if (prior != null) port = SavedPort(prior);
-        GuardRunningConfiguration("local-docker", port, IsLoopbackPortListening);
         string savedPath = Path.Combine(stateDir, "setup-profile.json");
         var previous = prior ?? (File.Exists(savedPath) ? ReadJson(savedPath) : new Dictionary<string, object>());
-        if (roles == null) roles = NormalizeRoles(null, previous);
         if (options == null) options = new DockerOptions { Python = SelectedHostPython(previous) };
+        if (options.FromSource) RestoreBuildPreferences(previous, options, ref port, ref mirror, ref projectsDir);
+        GuardRunningConfiguration("local-docker", port, IsLoopbackPortListening);
+        if (roles == null) roles = options.FromSource ? CanonicalRoles.ToList() : NormalizeRoles(null, previous);
         if (options.Importing && !buildNow) throw new IOException("请立即导入环境包或取消选择。");
+        if (options.Hindsight && !options.FromSource)
+            throw new ArgumentException("请先选择从零构建全部镜像。");
+        if (options.FromSource) {
+            if (!buildNow || options.Importing || (roles != null && !roles.SequenceEqual(CanonicalRoles)))
+                throw new ArgumentException("从零构建需要立即准备全部四项镜像，不能与导入、部分组件或延后构建同时使用。");
+            if (HostPython(options.Python, allowBundled:true) == null) throw new IOException(MissingHostPython);
+        }
         var manifest = ReadJson(Path.Combine(root, "components.json"));
         string version = Convert.ToString(manifest["version"]);
         string commit = Convert.ToString(manifest["applicationCommit"]);
@@ -972,8 +1037,10 @@ internal static partial class Desktop {
 
         string mKey = String.IsNullOrWhiteSpace(mirror) ? "official" : mirror.Trim().ToLowerInvariant();
         if (!Mirrors.ContainsKey(mKey)) throw new ArgumentException("不支持的镜像源配置: " + mirror);
-        string aptMirror = Mirrors[mKey][0];
-        string pypiMirror = Mirrors[mKey][1];
+        if (options.FromSource) {
+            VerifyHelper(manifest, Setup, "localSetupSHA256");
+            VerifyHelper(manifest, Path.Combine(root, "installation_check.py"), "installationCheckSHA256");
+        }
 
         string projectRoot = Path.GetFullPath(String.IsNullOrWhiteSpace(projectsDir) ? DefaultProjectsDir() : projectsDir);
 
@@ -981,6 +1048,7 @@ internal static partial class Desktop {
             Directory.CreateDirectory(stateDir);
             string localDistDir = buildNow ? ResolveStaticDist() : null;
             string hostPairDir = buildNow ? TryEnsureHostPairMount(options.Python, log) : null;
+            if (options.FromSource && String.IsNullOrEmpty(hostPairDir)) throw new IOException(PairHelp);
             string composePath = Path.Combine(stateDir, "compose.active.json");
             var composeObj = BuildLocalComposeObject(roles, version, port, localDistDir, hostPairDir);
             var imageTags = new Dictionary<string, string>();
@@ -1007,6 +1075,9 @@ internal static partial class Desktop {
             if (prior != null)
                 foreach (var entry in prior)
                     if (!profile.ContainsKey(entry.Key)) profile.Add(entry.Key, entry.Value);
+            if (options.FromSource) profile["requireHostPair"] = true;
+            if (options.Hindsight) profile["hindsightImage"] = manifest["hindsightImage"];
+            else if (previous.ContainsKey("hindsightImage")) profile["hindsightImage"] = previous["hindsightImage"];
             ComposeMatches(composePath, composeObj, previous);
             CommitDockerConfiguration(composePath, composeObj, profile);
         };
@@ -1019,34 +1090,24 @@ internal static partial class Desktop {
             }
             if (pending == null) {
                 pending = DockerBuildPlan(previous, manifest, roles,
-                    tag => DockerLabels(dockerBin, endpoint, tag));
+                    tag => DockerLabels(dockerBin, endpoint, tag), options.FromSource);
             }
             if (options.Importing && pending.Count != 0)
                 throw new IOException("环境包中的镜像未通过本机版本核对，已停止，未启动联网构建。");
-            if (log != null) log("已复用 " + (roles.Count - pending.Count) + " 个镜像，需要构建 " + pending.Count + " 个。");
+            if (log != null) log("已复用 " + (roles.Count - pending.Count) + " 个镜像，需要构建 " +
+                (pending.Count + (options.Hindsight ? 1 : 0)) + " 个。");
             var staged = new Dictionary<string, string>();
             try {
-                foreach (string role in pending) {
-                    string tag = DockerTag(role, version);
-                    string df = Path.Combine(root, RoleDockerfile[role].Replace('/', Path.DirectorySeparatorChar));
-                    string recipeSha = RoleDigest(manifest, role, "dockerfileSHA256");
-                    if (recipeSha.Length > 0 && Digest(df) != recipeSha)
-                        throw new InvalidDataException("镜像构建文件校验失败，请重新安装工作台。");
-                    string digest = RoleDigest(manifest, role, "inputSHA256");
-                    if (digest.Length == 0) digest = expectedWheelSha;
-                    string candidate = tag + "-build-" + Guid.NewGuid().ToString("N");
-                    if (log != null) log("正在构建 " + tag + "，完成后再切换镜像。");
-                    RunDocker(dockerBin, endpoint, null, null, false, log,
-                        "build", "--pull=false", "--label", "io.sciauto.role-input=" + digest,
-                        "--build-arg", "APT_MIRROR=" + aptMirror,
-                        "--build-arg", "PYPI_MIRROR=" + pypiMirror,
-                        "--build-arg", "SOURCE_COMMIT=" + commit,
-                        "--build-arg", "VERSION=" + version,
-                        "-f", df, "-t", candidate, root);
-                    staged.Add(tag, candidate);
-                    if (!DockerLabels(dockerBin, endpoint, candidate).EndsWith("|" + digest, StringComparison.Ordinal))
+                var builds = LocalImageBuilds(pending, manifest, Mirrors[mKey], options).ToList();
+                Action<string> phase = options.Phase ?? log;
+                foreach (var build in builds) {
+                    if (phase != null) phase(String.Format("正在构建 {0} / {1}  ·  {2}", staged.Count+1, builds.Count, build.Tag));
+                    RunDocker(dockerBin, endpoint, null, null, false, log, build.Arguments);
+                    staged.Add(build.Tag, build.Candidate);
+                    if (!DockerLabels(dockerBin, endpoint, build.Candidate).EndsWith("|" + build.Digest, StringComparison.Ordinal))
                         throw new IOException("新镜像校验失败，已保留原有配置。");
                 }
+                if (phase != null) phase("正在核对镜像、配置宿主连接");
                 CommitDockerTags(staged, cmd => RunDocker(dockerBin, endpoint, null, null, false, null, cmd), save);
             } finally {
                 if (staged.Count != 0)
@@ -1102,7 +1163,8 @@ internal static partial class Desktop {
         using (var p = Process.Start(info)) {
             var errors = p.StandardError.ReadToEndAsync();
             var output = p.StandardOutput.ReadToEndAsync();
-            int limit = operation == "ensure-host-pair" ? 45000 : operation == "stop-host-pair" ? 8000 : 0;
+            int limit = operation == "ensure-host-pair" ? 45000 : operation == "stop-host-pair" ? 8000 :
+                        operation == "acceptance" ? 370000 : 0;
             if (limit > 0 && !p.WaitForExit(limit)) {
                 try { p.Kill(); } catch (InvalidOperationException) { }
                 throw new IOException(failure);
@@ -1111,6 +1173,7 @@ internal static partial class Desktop {
             string stdout = output.GetAwaiter().GetResult().Trim();
             string stderr = errors.GetAwaiter().GetResult().Trim();
             if (p.ExitCode != 0) {
+                if (operation == "acceptance") throw new IOException(InstallationFailure(stdout));
                 string detail = stderr.Length > 0 ? stderr : stdout;
                 if (operation != "configure")
                     detail = detail.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
@@ -1137,6 +1200,61 @@ internal static partial class Desktop {
 
     static string WaitTime(TimeSpan duration) {
         return String.Format("已用时间  {0:00}:{1:00}", (long)duration.TotalMinutes, duration.Seconds);
+    }
+
+    [DllImport("user32.dll", EntryPoint="SystemParametersInfoW")]
+    static extern bool MotionPreference(uint action, uint param, out int enabled, uint flags);
+
+    // A single rotating trace conveys activity, never a fabricated percentage.
+    sealed class ActivityMark : Control {
+        readonly System.Windows.Forms.Timer frames = new System.Windows.Forms.Timer { Interval = 40 };
+        readonly Stopwatch clock = new Stopwatch();
+        internal ActivityMark(int size) {
+            Size = new Size(size,size);
+            DoubleBuffered = true;
+            TabStop = false;
+            BackColor = Color.FromArgb(23,23,23);
+            AccessibleRole = AccessibleRole.ProgressBar;
+            AccessibleName = "正在处理";
+            frames.Tick += (s,e) => {
+                var window = FindForm();
+                if (window != null && window.WindowState != FormWindowState.Minimized) Invalidate();
+            };
+        }
+
+        protected override void OnVisibleChanged(EventArgs e) {
+            base.OnVisibleChanged(e);
+            int enabled;
+            frames.Enabled = Visible && !SystemInformation.HighContrast && SystemInformation.UIEffectsEnabled
+                && MotionPreference(0x1042u, 0, out enabled, 0) && enabled != 0; // SPI_GETCLIENTAREAANIMATION
+            if (frames.Enabled) clock.Restart(); else clock.Reset();
+        }
+
+        protected override void OnPaint(PaintEventArgs e) {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.TranslateTransform(Width/2f,Height/2f);
+            g.ScaleTransform(Width/48f,Height/48f);
+            Color accent = SystemInformation.HighContrast ? Color.White : Color.FromArgb(144,219,205);
+            using (var trace = new Pen(Color.FromArgb(88,107,108),1.6f))
+            using (var sweep = new Pen(accent,2.4f))
+            using (var dot = new SolidBrush(accent)) {
+                g.FillEllipse(Brushes.White,-3,-3,6,6);
+                g.RotateTransform((float)(clock.Elapsed.TotalSeconds % 2.4 * 150) - 30);
+                sweep.StartCap = sweep.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                g.DrawEllipse(trace,-19,-13,38,26);
+                g.DrawArc(sweep,-19,-13,38,26,295,65);
+                g.FillEllipse(dot,15.5f,-3.5f,7,7);
+                g.RotateTransform(90);
+                g.DrawEllipse(trace,-19,-13,38,26);
+                g.FillEllipse(Brushes.White,-21.5f,-2.5f,5,5);
+            }
+        }
+
+        protected override void Dispose(bool disposing) {
+            if (disposing) frames.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     static Button CreateStudioFlatButton(string text, Point location, Size size, bool primary) {
@@ -1214,8 +1332,24 @@ internal static partial class Desktop {
 
     enum SetupResult { Cancelled, Saved, Configured, Busy, Unavailable, Installed, Restart, Error, Opened }
 
+    sealed class ComponentChoice : CheckBox {
+        protected override void OnPaint(PaintEventArgs e) {
+            // The default disabled Windows caption is nearly black on a dark panel.
+            if (Enabled || SystemInformation.HighContrast) { base.OnPaint(e); return; }
+            var state = Checked ? System.Windows.Forms.VisualStyles.CheckBoxState.CheckedDisabled :
+                                  System.Windows.Forms.VisualStyles.CheckBoxState.UncheckedDisabled;
+            var size = CheckBoxRenderer.GetGlyphSize(e.Graphics,state);
+            CheckBoxRenderer.DrawCheckBox(e.Graphics,new Point(0,(Height-size.Height)/2),state);
+            int indent = size.Width+4;
+            if (Width > indent) TextRenderer.DrawText(e.Graphics,Text,Font,new Rectangle(indent,0,Width-indent,Height),
+                Color.FromArgb(181,181,181),TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+    }
+
     static readonly Dictionary<string, string> EnvironmentTargets = new Dictionary<string, string>(StringComparer.Ordinal) {
         { "python", "pythonPath" }, { "r", "dockerScience" }, { "docker", "modeDocker" },
+        { "docker-build", "dockerFromSource" },
         { "tex_typst", "dockerTypesetter" }, { "container_sidecars", "dockerPaper" }
     };
 
@@ -1284,6 +1418,8 @@ internal static partial class Desktop {
         };
         var title = label("配置本地工作台", box(26, 15, panelWidth, 36), ink);
         title.Font = new Font(form.Font.FontFamily, 16, FontStyle.Bold);
+        var motion = new ActivityMark(px(38)) { Name="setupMotion", Location=new Point(px(26),px(14)), Visible=false };
+        body.Controls.Add(motion);
         var intro = label("选择工作台的运行方式。首次使用推荐本机 Python。", box(26, 52, panelWidth, 23), muted);
         intro.Name = "setupIntro";
         var modes = new Panel { Name = "runtimeMode", AccessibleName = "运行方式",
@@ -1338,10 +1474,10 @@ internal static partial class Desktop {
             label("Python 解释器或官方 ZIP", box(18, 10, fieldWidth, 24), ink), pyCombo, pyRefresh, pyBrowse, pyHint, managed
         });
 
-        const int dockerHeight = 293;
+        const int dockerHeight = 355;
         var dockerPanel = CreateStudioCardPanel(new Point(px(26), px(145)), new Size(px(panelWidth), px(dockerHeight)));
         dockerPanel.Name = "dockerSettings";
-        Func<string, string, int, bool, CheckBox> check = (name, text, y, selected) => new CheckBox {
+        Func<string, string, int, bool, CheckBox> check = (name, text, y, selected) => new ComponentChoice {
             Name = name, Text = text, Bounds = box(18, y, fieldWidth, 26), Checked = selected, ForeColor = ink
         };
         var cbWb = check("dockerWorkbench", "", 11, true);
@@ -1353,28 +1489,37 @@ internal static partial class Desktop {
         var cbTs = check("dockerTypesetter", "论文排版（XeLaTeX、LuaLaTeX、Typst 等）", 98, existingRoles.Contains("typesetter"));
         var selectAll = button("dockerAll", "完整科研环境", box(panelWidth - 144, 8, 126, 30), false);
         selectAll.Click += (s,e) => { cbPaper.Checked = cbSci.Checked = cbTs.Checked = true; };
+        var sourceBuild = check("dockerFromSource", "从零构建全部四项镜像（不复用构建缓存）", 130, false);
+        var hindsight = check("dockerHindsight", "同时构建 Hindsight 记忆镜像（不启动服务）", 159, false);
+        hindsight.Enabled = false;
+        tips.SetToolTip(sourceBuild, "按本机安装包提供的配方构建。需联网下载基础层与依赖，不清空现有镜像缓存。");
+        tips.SetToolTip(hindsight, "额外构建本地镜像。不会读取记忆、更改已有 Hindsight 容器或开启记忆。");
         var mirrorCombo = new ComboBox {
-            Name = "buildMirror", AccessibleName = "构建软件源", Bounds = box(114, 132, panelWidth - 132, 30),
+            Name = "buildMirror", AccessibleName = "构建软件源", Bounds = box(114, 194, panelWidth - 132, 30),
             DropDownStyle = ComboBoxStyle.DropDownList, BackColor = field, ForeColor = ink, FlatStyle = FlatStyle.Flat,
             DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = px(23)
         };
-        mirrorCombo.DrawItem += (s, e) => {
+        DrawItemEventHandler drawChoice = (s, e) => {
             if (e.Index < 0) return;
+            var combo = (ComboBox)s;
             bool highlight = (e.State & (DrawItemState.Selected | DrawItemState.ComboBoxEdit)) == DrawItemState.Selected;
             using (var brush = new SolidBrush(highlight ? line : field)) e.Graphics.FillRectangle(brush, e.Bounds);
-            TextRenderer.DrawText(e.Graphics, mirrorCombo.GetItemText(mirrorCombo.Items[e.Index]), e.Font,
+            TextRenderer.DrawText(e.Graphics, combo.GetItemText(combo.Items[e.Index]), e.Font,
                 Rectangle.Inflate(e.Bounds, -px(4), 0), ink, StudioMenu.TextFlags);
             e.DrawFocusRectangle();
         };
+        mirrorCombo.DrawItem += drawChoice;
         var mirrorKeys = new[] { "official", "tuna", "ustc" };
         foreach (string mk in mirrorKeys) mirrorCombo.Items.Add(Mirrors[mk][2]);
         mirrorCombo.SelectedIndex = Math.Max(0, Array.IndexOf(mirrorKeys, existingMirror));
-        var sourceLabel = label("构建软件源", box(18, 132, 92, 26), muted);
+        var sourceLabel = label("构建软件源", box(18, 194, 92, 26), muted);
         var hash = new TextBox { Name = "dockerBundleHash", AccessibleName = "导出者独立提供的清单 SHA-256",
-            Bounds = box(114, 132, panelWidth - 132, 30), BackColor = field, ForeColor = ink, Visible = false };
+            Bounds = box(114, 194, panelWidth - 132, 30), BackColor = field, ForeColor = ink, Visible = false };
         var host = new ComboBox { Name = "dockerPython", AccessibleName = "宿主模型连接使用的 Python 3.11+",
-            Bounds = box(114, 173, panelWidth - 222, 30), DropDownStyle = ComboBoxStyle.DropDownList,
+            Bounds = box(114, 235, panelWidth - 222, 30), DropDownStyle = ComboBoxStyle.DropDownList,
+            DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = px(23),
             BackColor = field, ForeColor = ink, FlatStyle = FlatStyle.Flat };
+        host.DrawItem += drawChoice;
         bool bundledHost = offline || ManagedPython.Ready(ManagedPython.Executable(stateDir));
         host.Items.Add(bundledHost ? "自动使用内置 Python " + ManagedPython.Version : "自动检测 Python 3.11+（可选）");
         if (!bundledHost) host.Items.Add("下载专用 Python（python.org，约 30 MB）");
@@ -1386,22 +1531,22 @@ internal static partial class Desktop {
         };
         if (!ManagedPython.IsManaged(stateDir, existingHostPy) || !bundledHost)
             chooseHost(existingHostPy);
-        var hostBrowse = button("dockerPythonBrowse", "浏览…", box(panelWidth - 98, 170, 80, 31), false);
+        var hostBrowse = button("dockerPythonBrowse", "浏览…", box(panelWidth - 98, 232, 80, 31), false);
         hostBrowse.Click += (s, e) => {
             using (var dlg = new OpenFileDialog { Filter = "宿主 Python 解释器或官方运行时|python.exe;*.zip" }) {
                 if (dlg.ShowDialog(form) == DialogResult.OK) chooseHost(dlg.FileName);
             }
         };
-        var prerequisites = label("", box(18, 204, fieldWidth, 46), muted);
+        var prerequisites = label("", box(18, 266, fieldWidth, 46), muted);
         prerequisites.Name = "dockerPrerequisites";
-        var bundle = button("dockerBundle", "导入环境包…", box(panelWidth - 144, 251, 126, 30), false);
+        var bundle = button("dockerBundle", "导入环境包…", box(panelWidth - 144, 313, 126, 30), false);
         string bundleDir = null;
-        var cbBuildNow = check("buildNow", "保存后立即准备所选组件", 253, true);
+        var cbBuildNow = check("buildNow", "保存后立即准备所选组件", 315, true);
         cbBuildNow.Width = px(fieldWidth - 138);
         dockerPanel.Controls.AddRange(new Control[] { cbWb,
             label("科研工作台（必选）", box(36, 11, fieldWidth - 156, 26), muted),
-            cbPaper, cbSci, cbTs, selectAll, sourceLabel, mirrorCombo, hash, cbBuildNow, bundle,
-            label("宿主连接", box(18, 173, 92, 26), muted), host, hostBrowse, prerequisites });
+            cbPaper, cbSci, cbTs, selectAll, sourceBuild, hindsight, sourceLabel, mirrorCombo, hash, cbBuildNow, bundle,
+            label("宿主连接", box(18, 235, 92, 26), muted), host, hostBrowse, prerequisites });
         body.Controls.AddRange(new Control[] { pyPanel, dockerPanel });
 
         var common = CreateStudioCardPanel(Point.Empty, new Size(px(panelWidth), px(103)));
@@ -1427,9 +1572,10 @@ internal static partial class Desktop {
             Value = Math.Min(65535u, Math.Max(1024u, defaultPort)), Bounds = box(114, 60, 106, 28),
             BackColor = field, ForeColor = ink, BorderStyle = BorderStyle.FixedSingle
         };
-        common.Controls.AddRange(new Control[] { projectLabel, dockerStorage, projText, projBrowse,
-            label("服务端口", box(18, 59, 92, 27), muted), portNum,
-            label("可用范围 1024 – 65535", box(235, 59, panelWidth - 253, 27), muted) });
+        var portLabel = label("服务端口", box(18, 59, 92, 27), muted);
+        var portHint = label("可用范围 1024 – 65535", box(235, 59, panelWidth - 253, 27), muted);
+        portNum.AccessibleName = "本地服务端口，范围 1024 至 65535";
+        common.Controls.AddRange(new Control[] { projectLabel, dockerStorage, projText, projBrowse, portLabel, portNum, portHint });
         body.Controls.Add(common);
 
         var logBox = new TextBox {
@@ -1465,23 +1611,34 @@ internal static partial class Desktop {
             int maxHeight = screen.Height - SystemInformation.CaptionHeight - px(32);
             bool compact = rbPython.Checked && maxHeight < px(479);
             bool shortHeader = compact && target == null;
+            bool shortDocker = rbDocker.Checked && maxHeight < px(707) && width >= 615;
+            title.Bounds = shortDocker ? box(26,8,182,36) : box(26,15,panelWidth,36);
+            intro.Bounds = shortDocker ? box(218,4,panelWidth-192,45) : box(26,52,panelWidth,23);
             intro.Visible = !shortHeader;
-            modes.Top = px(shortHeader ? 52 : 91);
+            modes.Top = px(shortHeader || shortDocker ? 52 : 91);
             int pyTop = shortHeader ? 102 : 145;
             pyPanel.Top = px(pyTop);
             pyPanel.Height = px(compact ? 119 : 127);
-            int commonTop = rbPython.Checked ? pyTop + (compact ? 127 : 139) : 145 + dockerHeight + 12;
+            int dockerTop = shortDocker ? 102 : 145;
+            dockerPanel.Top = px(dockerTop);
+            int commonTop = rbPython.Checked ? pyTop + (compact ? 127 : 139) : dockerTop + dockerHeight + 12;
             common.Location = new Point(px(26), px(commonTop));
-            logBox.Location = new Point(px(26), px(commonTop + 115));
+            int commonHeight = shortDocker ? 56 : 103;
+            common.Height = px(commonHeight);
+            dockerStorage.Width = px(shortDocker ? panelWidth-324 : panelWidth-132);
+            portLabel.Bounds = shortDocker ? box(panelWidth-202,14,78,27) : box(18,59,92,27);
+            portNum.Location = shortDocker ? new Point(px(panelWidth-124),px(15)) : new Point(px(114),px(60));
+            portHint.Visible = !shortDocker;
+            logBox.Location = new Point(px(26), px(commonTop + commonHeight + 12));
             logBox.Visible = expanded;
-            int height = commonTop + 119 + (expanded ? 106 : 0);
+            int height = commonTop + commonHeight + (shortDocker ? 12 : 16) + (expanded ? 106 : 0);
             int actual = Math.Min(px(height + 76), maxHeight);
             bool scroll = actual < px(height + 76);
             form.ClientSize = new Size(Math.Min(screen.Width - px(24), px(width) + (scroll ? SystemInformation.VerticalScrollBarWidth : 0)), actual);
             btnApply.Left = form.ClientSize.Width - px(154);
             btnCancel.Left = form.ClientSize.Width - px(250);
             status.Width = Math.Max(px(75), btnCancel.Left - px(36));
-            body.AutoScrollMinSize = new Size(px(width), px(height));
+            body.AutoScrollMinSize = new Size(0, px(height));
             body.ResumeLayout(true);
             if (form.Visible && form.Bottom > screen.Bottom) form.Top = Math.Max(screen.Top, screen.Bottom - form.Height);
             if (expanded) body.ScrollControlIntoView(logBox);
@@ -1534,13 +1691,17 @@ internal static partial class Desktop {
             else {
                 bool importing = bundleDir != null;
                 prerequisites.Text = importing ? "请粘贴导出者独立提供的清单 SHA-256。只补缺失镜像，不联网构建。" :
-                    "缺少镜像时首次构建需要联网。可导入同版环境包离线安装。宿主 Python 用于连接本机模型。";
+                    sourceBuild.Checked ? (hindsight.Checked ? "含 Hindsight，需额外下载依赖。" : "") +
+                    "联网下载基础层和依赖。首次启动用宿主 Python 验收工作台和配对。" :
+                    "首次构建需要联网，也可导入同版环境包。连接本机模型需宿主 Python。";
                 tips.SetToolTip(prerequisites, prerequisites.Text);
                 tips.SetToolTip(host, host.Text);
                 btnApply.Enabled = true;
-                btnApply.Text = downloadHost() ? (importing ? "下载并导入" : "下载并配置") :
+                btnApply.Text = sourceBuild.Checked ? (downloadHost() ? "下载并构建" : "从零构建") :
+                    downloadHost() ? (importing ? "下载并导入" : "下载并配置") :
                     importing ? "校验并导入" : cbBuildNow.Checked ? "保存并配置" : "保存设置";
                 showStatus(importing ? bundleDir : downloadHost() ? "将从 python.org 下载专用版" :
+                    sourceBuild.Checked ? (hindsight.Checked ? "构建 5 项镜像，记忆保持原设置" : "按安装包配方在本机构建 4 项镜像") :
                     cbBuildNow.Checked ? "复用已有镜像，仅补齐所选组件" : "下次打开工作台时构建", false);
             }
             layout();
@@ -1549,6 +1710,22 @@ internal static partial class Desktop {
         rbDocker.CheckedChanged += (s, e) => { if (rbDocker.Checked) syncModeUi(); };
         cbBuildNow.CheckedChanged += (s, e) => syncModeUi();
         host.SelectedIndexChanged += (s,e) => syncModeUi();
+        var fullSelection = new[] { cbPaper, cbSci, cbTs, cbBuildNow };
+        bool[] priorSelection = null;
+        sourceBuild.CheckedChanged += (s,e) => {
+            bool full = sourceBuild.Checked;
+            if (full) priorSelection = fullSelection.Select(choice => choice.Checked).ToArray();
+            for (int i=0; i<fullSelection.Length; ++i) {
+                fullSelection[i].Checked = full || priorSelection[i];
+                fullSelection[i].Enabled = !full;
+            }
+            if (!full) hindsight.Checked = false;
+            hindsight.Enabled = full;
+            bundle.Visible = selectAll.Visible = !full;
+            bundle.Enabled = selectAll.Enabled = !full;
+            syncModeUi();
+        };
+        hindsight.CheckedChanged += (s,e) => syncModeUi();
         bool priorBuild = true;
         bundle.Click += (s,e) => {
             bool selecting = bundleDir == null;
@@ -1559,7 +1736,7 @@ internal static partial class Desktop {
                 }
                 priorBuild = cbBuildNow.Checked;
             } else bundleDir = null;
-            mirrorCombo.Visible = cbBuildNow.Enabled = !selecting;
+            mirrorCombo.Visible = cbBuildNow.Enabled = sourceBuild.Enabled = !selecting;
             hash.Visible = selecting;
             hash.Text = "";
             sourceLabel.Text = selecting ? "SHA-256" : "构建软件源";
@@ -1573,6 +1750,7 @@ internal static partial class Desktop {
             logToggle.Text = expanded ? "收起日志" : "查看日志";
             layout();
         };
+        sourceBuild.Checked = target == "docker-build";
         syncModeUi();
         if (target != null) {
             var fieldControl = body.Controls.Find(EnvironmentTargets[target], true).Single();
@@ -1606,6 +1784,7 @@ internal static partial class Desktop {
         string phase = "";
         Action updateWait = () => {
             elapsed.Text = WaitTime(watch.Elapsed);
+            motion.AccessibleName = phase;
             showStatus(phase, false);
         };
         Action<bool> showProgress = running => {
@@ -1614,7 +1793,9 @@ internal static partial class Desktop {
             modes.Visible = common.Visible = btnCancel.Visible = btnApply.Visible = logToggle.Visible = !running;
             pyPanel.Visible = !running && rbPython.Checked;
             dockerPanel.Visible = !running && rbDocker.Checked;
-            elapsed.Visible = progressBar.Visible = running;
+            elapsed.Visible = motion.Visible = running;
+            progressBar.Visible = false;
+            title.Bounds = running ? box(76,15,panelWidth-50,36) : box(26,15,panelWidth,36);
             title.Text = running ? "正在配置本地工作台" : "配置本地工作台";
             if (running) {
                 body.AutoScrollMinSize = Size.Empty;
@@ -1647,9 +1828,10 @@ internal static partial class Desktop {
             if (request != download || request.IsCancellationRequested || form.IsDisposed) return;
             if (percent == 100) {
                 btnCancel.Visible = false;
-                progressBar.Style = ProgressBarStyle.Marquee;
+                progressBar.Visible = false;
                 return;
             }
+            progressBar.Visible = true;
             progressBar.Style = ProgressBarStyle.Continuous;
             progressBar.Value = percent;
             phase = "正在下载 Python " + ManagedPython.Version + " · " + percent + "%";
@@ -1682,7 +1864,17 @@ internal static partial class Desktop {
             if (cbPaper.Checked) roles.Add("paper");
             if (cbSci.Checked) roles.Add("science");
             if (cbTs.Checked) roles.Add("typesetter");
-            var options = new DockerOptions { Bundle = bundleDir, Expected = hash.Text.Trim() };
+            var options = new DockerOptions { Bundle = bundleDir, Expected = hash.Text.Trim(), Phase = report,
+                FromSource = !usePy && sourceBuild.Checked, Hindsight = !usePy && hindsight.Checked };
+            if (options.FromSource) {
+                string details = "将在本机从零构建工作台、文献、计算与排版镜像。" +
+                    (options.Hindsight ? "\n另建 Hindsight 镜像，不启动服务或访问记忆。" : "") +
+                    "\n\n将联网下载基础层和依赖，可能需要数 GB。构建不会清空已有缓存。" +
+                    (fetch ? "\n将从 python.org 下载 SCIAuto 专用 Python。" : "") +
+                    "\n镜像校验后更新本机标签，首次启动时运行合成数据验收。";
+                if (MessageBox.Show(form, details, "在本机构建镜像", MessageBoxButtons.OKCancel,
+                                    MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+            }
             if (!usePy && options.Importing) {
                 if (!Regex.IsMatch(options.Expected, @"\A[a-fA-F0-9]{64}\z")) {
                     showStatus("请填写 64 位可信 SHA-256", true);
@@ -1697,7 +1889,6 @@ internal static partial class Desktop {
             busy = true;
             modes.Enabled = common.Enabled = pyPanel.Enabled = dockerPanel.Enabled = false;
             btnApply.Enabled = btnCancel.Enabled = false;
-            progressBar.Style = ProgressBarStyle.Marquee;
             showProgress(true);
             phase = usePy ? "正在准备 Python 环境…" : options.Importing ? "正在校验并导入环境包…" :
                 buildNow ? "正在准备容器…" : "正在保存设置…";
@@ -2073,6 +2264,7 @@ internal static partial class Desktop {
         readonly WebView2 webView;
         readonly Panel statusOverlay;
         readonly Label statusLabel;
+        readonly ActivityMark loading;
         readonly Button retryButton;
         readonly Button browserButton;
         readonly Button runtimeButton;
@@ -2162,6 +2354,12 @@ internal static partial class Desktop {
                 Padding = new Padding(24, 12, 24, 12),
                 BackColor = Color.FromArgb(23, 23, 23)
             };
+            loading = new ActivityMark(Math.Max(58, statusLabel.Font.Height * 3)) { Name = "startupMotion" };
+            statusLabel.Controls.Add(loading);
+            statusLabel.Resize += (s,e) => {
+                loading.Left = (statusLabel.Width - loading.Width) / 2;
+                loading.Top = statusLabel.Height / 2 - loading.Height - statusLabel.Font.Height * 2;
+            };
             retryButton = new Button {
                 Text = "重试连接",
                 Size = new Size(108, 34), AutoSize = true,
@@ -2206,7 +2404,8 @@ internal static partial class Desktop {
         internal void ShowConnecting(string message, Action onRetry) {
             retryCallback = onRetry;
             statusLabel.ForeColor = Color.FromArgb(212, 212, 216);
-            statusLabel.Text = message;
+            loading.Visible = true;
+            loading.AccessibleName = statusLabel.Text = message;
             retryButton.Visible = false;
             runtimeButton.Visible = browserButton.Visible = false;
             statusOverlay.Visible = true;
@@ -2222,6 +2421,7 @@ internal static partial class Desktop {
         internal void ShowStartupError(string message, Action onRetry, bool missingRuntime = false) {
             LogStartup("UI startup error: " + message);
             retryCallback = onRetry;
+            loading.Visible = false;
             statusLabel.ForeColor = Color.FromArgb(248, 113, 113);
             statusLabel.Text = "SCIAuto 启动遇到问题：\r\n" + message;
             retryButton.Visible = onRetry != null;
@@ -2230,6 +2430,10 @@ internal static partial class Desktop {
             statusOverlay.Visible = true;
             statusOverlay.BringToFront();
             if (!Visible) Show();
+        }
+
+        internal void ShowStartupStage(string message) {
+            if (!IsDisposed && loading.Visible) loading.AccessibleName = statusLabel.Text = message;
         }
 
         void ConfigureInitialBounds() {
@@ -2423,6 +2627,7 @@ internal static partial class Desktop {
   });
   const bridge = Object.freeze({
     isDesktopApp: true,
+    supportsLocalImageBuild: true,
     platform: 'win32',
     refreshSession: function() { return callHost('refresh-session', {}); },
     pickDirectory: function(initialPath) { return callHost('pick-directory', { initialPath: initialPath || '' }); },
@@ -3064,12 +3269,15 @@ internal static partial class Desktop {
                 }
                 if (!useExternalBrowser) {
                     EnsureWindowInstance();
-                    mainWindow.ShowConnecting("正在启动 SCIAuto 本地服务...", () => SafeNavigate(route, false));
+                    mainWindow.ShowConnecting("正在启动 SCIAuto 本地服务…", () => SafeNavigate(route, false));
                 }
                 if (connectingBackend) return;
                 connectingBackend = true;
                 try {
-                    cachedUrl = await Task.Run(() => EnsureBackendReady());
+                    IProgress<string> progress = new Progress<string>(text => {
+                        if (connectingBackend && !closing && mainWindow != null) mainWindow.ShowStartupStage(text);
+                    });
+                    cachedUrl = await Task.Run(() => EnsureBackendReady(false,progress.Report));
                 } finally {
                     connectingBackend = false;
                 }
@@ -3266,8 +3474,9 @@ internal static partial class Desktop {
                 const install = window.sciautoDesktop?.installDependency;
                 if (typeof configure !== 'function' || typeof install !== 'function') return false;
                 const desktop = window.sciautoDesktop;
-                if (!desktop.dockerFirstRun || !desktop.openDockerDesktop) return false;
+                if (!desktop.dockerFirstRun || !desktop.openDockerDesktop || !desktop.supportsLocalImageBuild) return false;
                 Promise.all([configure('unknown'), configure('r', true), configure('r')])
+                  .then(async results => results.concat(await configure('docker-build')))
                   .then(async results => results.concat(await install('r', 'other'), await install('../r'), await install('typst')))
                   .then(async results => results.concat(await desktop.openDockerDesktop('other'),
                       (await desktop.dockerFirstRun('other'))===null,typeof (await desktop.dockerFirstRun())?.desktop))
@@ -3276,8 +3485,8 @@ internal static partial class Desktop {
             })()");
             if (ready != "true") return false;
             for (int i = 0; i < 40; ++i) {
-                if (await core.ExecuteScriptAsync("window.bridgeChecked === 'unavailable,unavailable,cancelled,unavailable,unavailable,installed,unavailable,true,boolean'") == "true")
-                    return opened.SequenceEqual(new[] {"r", "install-typst"});
+                if (await core.ExecuteScriptAsync("window.bridgeChecked === 'unavailable,unavailable,cancelled,cancelled,unavailable,unavailable,installed,unavailable,true,boolean'") == "true")
+                    return opened.SequenceEqual(new[] {"r", "docker-build", "install-typst"});
                 await Task.Delay(25);
             }
             return false;
@@ -3691,7 +3900,7 @@ internal static partial class Desktop {
         return !String.IsNullOrEmpty(supplied) ? (int)DefaultUserPort() : SavedPort(profile);
     }
 
-    static Uri EnsureBackendReady() {
+    static Uri EnsureBackendReady(bool verify = false, Action<string> phase = null) {
         hostPairWarning = null;
         string profilePath = Path.Combine(stateDir, "setup-profile.json");
         if (!File.Exists(profilePath))
@@ -3711,7 +3920,7 @@ internal static partial class Desktop {
         }
 
         using (AcquireLocalServiceLock())
-            return EnsureDockerLocked(profilePath, ReadDockerProfile(profilePath));
+            return EnsureDockerLocked(profilePath, ReadDockerProfile(profilePath), verify,phase);
     }
 
     static Uri ApplyPendingCompose(string profilePath, Dictionary<string, object> profile,
@@ -3730,7 +3939,75 @@ internal static partial class Desktop {
         return null;
     }
 
-    static Uri EnsureDockerLocked(string profilePath, Dictionary<string, object> profile) {
+    const string InstallCheckHelp = "科研环境验收未通过。请检查 Docker 服务、可用空间和组件设置后重试。";
+
+    static Dictionary<string,object> AcceptanceReport(string stdout) {
+        try {
+            var report = new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(stdout);
+            if (report != null && JsonSection(report, "checks") != null) return report;
+        } catch (ArgumentException) { }
+          catch (InvalidOperationException) { }
+        throw new IOException(InstallCheckHelp);
+    }
+
+    static string InstallationFailure(string stdout) {
+        // Never surface raw helper output or external process diagnostics.
+        var checks = JsonSection(AcceptanceReport(stdout),"checks");
+        foreach (string key in new[] {"pair","bridge","paper","python","r","plot","typst","latex",
+                                       "workspace","integrity","cleanup","probe","docker","workbench"}) {
+            object state;
+            if (!checks.TryGetValue(key, out state) || Equals(state, "ok") || Equals(state, "unconfigured")) continue;
+            if (key == "pair" || key == "bridge")
+                return "宿主配对验收未通过。请检查配对目录的读取权限、宿主服务和证书，然后重试。";
+            return "验收项目 " + key + " 未通过。请检查相应容器、可用空间和构建日志后重试。";
+        }
+        return InstallCheckHelp;
+    }
+
+    static bool ValidReceipt(string stdout, List<string> roles, bool requirePair) {
+        var report = AcceptanceReport(stdout);
+        object ok;
+        if (!report.TryGetValue("ok", out ok) || !Equals(ok,true)) return false;
+        var checks = JsonSection(report,"checks");
+        var required = new List<string> {"docker","workbench","workspace","integrity","cleanup"};
+        if (roles.Contains("paper")) required.Add("paper");
+        if (roles.Contains("science")) required.AddRange(new[] {"python","r","plot"});
+        if (roles.Contains("typesetter")) required.AddRange(new[] {"typst","latex"});
+        object pair, bridge;
+        if (requirePair || !checks.TryGetValue("pair",out pair) || !Equals(pair,"unconfigured") ||
+                           !checks.TryGetValue("bridge",out bridge) || !Equals(bridge,"unconfigured"))
+            required.AddRange(new[] {"pair","bridge"});
+        return required.All(k => checks.ContainsKey(k) && Equals(checks[k],"ok"));
+    }
+
+    static void VerifyInstallation(string path, Dictionary<string,object> profile, Dictionary<string,object> manifest,
+                                   List<string> roles, int port, string docker, string endpoint, bool verify) {
+        if (!verify && !profile.ContainsKey("pendingAcceptance")) return;
+        bool pair = (profile.ContainsKey("hostPairDir") && !String.IsNullOrWhiteSpace(Convert.ToString(profile["hostPairDir"]))) ||
+                    (profile.ContainsKey("requireHostPair") && Equals(profile["requireHostPair"],true));
+        string python = HostPython(SelectedHostPython(profile), allowBundled:true);
+        if (python == null) {
+            if (verify || pair) throw new IOException(MissingHostPython);
+            hostPairWarning = MissingHostPython + " 科研环境尚未验收，请在设置中选择宿主解释器后重启。";
+            LogStartup(hostPairWarning);
+            return;
+        }
+        string helper = Path.Combine(root,"installation_check.py");
+        VerifyHelper(manifest,helper,"installationCheckSHA256");
+        var args = new List<string> {"-ISB","-X","utf8",helper,"--project",project,"--port",port.ToString(),
+            "--roles",String.Join(",",roles),"--docker-bin",docker,"--docker-host",endpoint};
+        if (pair) args.Add("--require-pair");
+        string output = RunPythonTool(python,args,"acceptance",InstallCheckHelp,null);
+        if (!ValidReceipt(output,roles,pair)) throw new IOException(InstallationFailure(output));
+        if (profile.Remove("pendingAcceptance")) {
+            profile.Remove("pendingCompose");
+            PublishProfile(path,profile);
+        }
+    }
+
+    static Uri EnsureDockerLocked(string profilePath, Dictionary<string, object> profile, bool verify = false,
+                                  Action<string> phase = null) {
+        if (phase != null) phase("正在检查 Docker 和本地镜像…");
         int port = LaunchPort(profile);
         // Mode B: local-docker (100% locally built images, zero ghcr.io cloud pulls)
         string dockerBin = FindDocker(true);
@@ -3746,7 +4023,7 @@ internal static partial class Desktop {
         bool needBuild = pending.Count > 0 || ProfileNeedsDockerRebuild(profile, manifest);
         if (needBuild) {
             ConfigureDockerLocked(roles, mirror, port, profile.ContainsKey("projectsDir") ? Convert.ToString(profile["projectsDir"]) : null,
-                true, null, pending, profile);
+                true, null, pending, profile, new DockerOptions { Python=SelectedHostPython(profile), Phase=phase });
         }
 
         string composeFile = Path.Combine(stateDir, "compose.active.json");
@@ -3762,17 +4039,21 @@ internal static partial class Desktop {
         RefreshDockerCompose(composeFile, profile, roles, version, latestDist, latestPair, distChanged || pairChanged);
         var compose = new[] { "compose", "--env-file", Path.Combine(root,"desktop.env"), "-f", composeFile, "-p", project };
         var up = new List<string>(compose) { "up", "-d", "--no-build", "--pull", "never" };
+        if (phase != null) phase("正在连接工作台与科研服务…");
         Uri existing = ApplyPendingCompose(profilePath, profile,
             () => DockerEntry(dockerBin,endpoint,volumes,port,roles,compose, String.IsNullOrWhiteSpace(latestDist)),
             () => RunDocker(dockerBin, endpoint, volumes, port.ToString(), false, null, up.ToArray()));
-        if (existing != null) return existing;
         var wait = Stopwatch.StartNew();
-        while (wait.Elapsed.TotalSeconds < 90) {
-            Uri url = DockerEntry(dockerBin,endpoint,volumes,port,roles,compose);
-            if (url != null) return url;
-            Thread.Sleep(1000);
+        while (existing == null && wait.Elapsed.TotalSeconds < 90) {
+            existing = DockerEntry(dockerBin,endpoint,volumes,port,roles,compose);
+            if (existing == null) Thread.Sleep(1000);
         }
-        throw new IOException("工作台或所选组件仍未就绪。请在 Docker Desktop 中查看容器状态后重试。");
+        if (existing == null)
+            throw new IOException("工作台或所选组件仍未就绪。请在 Docker Desktop 中查看容器状态后重试。");
+        if (phase != null && (verify || profile.ContainsKey("pendingAcceptance")))
+            phase("正在用合成数据验收所选组件，完成后将自动打开…");
+        VerifyInstallation(profilePath,profile,manifest,roles,port,dockerBin,endpoint,verify);
+        return existing;
     }
 
     static void StopConfiguredBackend() {
@@ -3856,21 +4137,30 @@ internal static partial class Desktop {
                 string mode = null, rolesCsv = null, mirror = "official", pyPath = null, libDir = null;
                 int port = (int)DefaultUserPort();
                 bool deferBuild = args.Any(a => a == "--defer-build");
+                bool fromSource = args.Contains("--build-from-source");
+                bool hindsight = args.Contains("--include-hindsight");
+                if (fromSource) { mirror = null; port = 0; }
                 foreach (string a in args) {
                     if (a.StartsWith("--mode=")) mode = a.Substring("--mode=".Length).Trim();
                     else if (a.StartsWith("--roles=")) rolesCsv = a.Substring("--roles=".Length).Trim();
                     else if (a.StartsWith("--mirror=")) mirror = a.Substring("--mirror=".Length).Trim();
                     else if (a.StartsWith("--python=")) pyPath = a.Substring("--python=".Length).Trim();
                     else if (a.StartsWith("--library=")) libDir = a.Substring("--library=".Length).Trim();
-                    else if (a.StartsWith("--port=")) port = Int32.Parse(a.Substring("--port=".Length).Trim());
+                    else if (a.StartsWith("--port=")) {
+                        port = Int32.Parse(a.Substring("--port=".Length).Trim());
+                        if (port < 1024 || port > 65535) throw new ArgumentException("无效的本机端口。");
+                    }
                 }
+                if (hindsight && !fromSource || fromSource && (mode != "local-docker" || deferBuild || rolesCsv != null))
+                    throw new ArgumentException("请使用 --mode=local-docker --build-from-source 立即构建全部镜像。");
                 if (quiet || !String.IsNullOrEmpty(mode)) {
                     string resolvedMode = String.IsNullOrEmpty(mode) ? "local-python" : mode;
                     if (resolvedMode == "local-python") ConfigureLocalPython(pyPath, port, libDir, null);
                     else if (resolvedMode == "local-docker")
                         ConfigureLocalDocker(String.IsNullOrWhiteSpace(rolesCsv) ? null : NormalizeRoles(rolesCsv),
                             mirror, port, libDir, !deferBuild, null,
-                            String.IsNullOrWhiteSpace(pyPath) ? null : new DockerOptions { Python = pyPath });
+                            String.IsNullOrWhiteSpace(pyPath) && !fromSource ? null :
+                            new DockerOptions { Python = pyPath, FromSource = fromSource, Hindsight = hindsight });
                     else throw new ArgumentException("不支持的部署模式: " + resolvedMode);
                     return 0;
                 }
@@ -3882,7 +4172,7 @@ internal static partial class Desktop {
             }
 
             if (check) {
-                EnsureBackendReady();
+                EnsureBackendReady(true);
                 return 0;
             }
             if (noTray) {

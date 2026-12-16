@@ -210,6 +210,8 @@ class LocalSetupInstallerTest(unittest.TestCase):
                 "docker-recipe/Dockerfile.paper",
                 "docker-recipe/Dockerfile.science",
                 "docker-recipe/Dockerfile.typesetter",
+                "docker-recipe/Dockerfile.hindsight",
+                "installation_check.py",
             ):
                 self.assertTrue((out_dir / req).is_file(), f"Missing {req}")
             for file_path in out_dir.rglob("*"):
@@ -650,6 +652,8 @@ class LocalSetupInstallerTest(unittest.TestCase):
                 "docker-recipe/Dockerfile.paper",
                 "docker-recipe/Dockerfile.science",
                 "docker-recipe/Dockerfile.typesetter",
+                "docker-recipe/Dockerfile.hindsight",
+                "installation_check.py",
             ):
                 self.assertTrue((staged / req).is_file(), f"Missing staged file {req}")
             copyright_txt = package_unix.debian_copyright(rt)
@@ -821,6 +825,8 @@ class LocalSetupInstallerTest(unittest.TestCase):
                     self.assertTrue((work_dir / wv_dll).is_file(), f"Missing {wv_dll} in work_dir")
 
                 self.assertIn("environment_bundle.py", msi_files)
+                self.assertIn("installation_check.py", msi_files)
+                self.assertIn("Dockerfile.hindsight", msi_files)
                 view_sc = db.OpenView("SELECT Shortcut, Directory_ FROM Shortcut")
                 view_sc.Execute(None)
                 shortcut_dirs = {}

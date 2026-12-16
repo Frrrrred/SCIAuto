@@ -426,6 +426,7 @@ def populate_slim_runtime_dir(
 
     shutil.copyfile(HERE / "local_setup.py", out_dir / "local_setup.py")
     shutil.copyfile(HERE / "environment_bundle.py", out_dir / "environment_bundle.py")
+    shutil.copyfile(HERE / "installation_check.py", out_dir / "installation_check.py")
     # Freeze both halves of the POSIX CLI contract before packaging on another host.
     (out_dir / "launch.sh").write_bytes((HERE / "launch.sh").read_bytes().replace(b"\r\n", b"\n"))
     shutil.copyfile(HERE / "install_runtime.py", out_dir / "install_runtime.py")
@@ -464,6 +465,7 @@ def populate_slim_runtime_dir(
     )
 
     dockerfiles = _render_local_dockerfiles(expected_wheel_name)
+    dockerfiles["docker-recipe/Dockerfile.hindsight"] = (HERE / "Dockerfile.hindsight").read_text(encoding="utf-8")
     dockerfile_shas: dict[str, str] = {}
     for rel_path, content in dockerfiles.items():
         df_path = out_dir / rel_path
@@ -485,6 +487,9 @@ def populate_slim_runtime_dir(
         "desktopTools": dict(DESKTOP_TOOLS) if extras else {},
         "localSetupSHA256": sha256_file(out_dir / "local_setup.py"),
         "environmentBundleSHA256": sha256_file(out_dir / "environment_bundle.py"),
+        "installationCheckSHA256": sha256_file(out_dir / "installation_check.py"),
+        "hindsightRecipeSHA256": dockerfile_shas["docker-recipe/Dockerfile.hindsight"],
+        "hindsightImage": "local/sciauto-hindsight:1.1.0",
         "unixLauncherSHA256": sha256_file(out_dir / "launch.sh"),
         "installRuntimeSHA256": sha256_file(out_dir / "install_runtime.py"),
         "dockerignoreSHA256": sha256_file(out_dir / ".dockerignore"),

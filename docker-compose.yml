@@ -37,7 +37,8 @@ x-sandbox: &sandbox
 
 services:
   sciauto-ipc-init:
-    image: ${SCIAUTO_WORKBENCH_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-workbench:${SCIAUTO_TAG:-latest}}
+    pull_policy: never
+    image: ${SCIAUTO_WORKBENCH_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-local}/sciauto-workbench:${SCIAUTO_TAG:-latest}}
     build:
       context: .
       dockerfile: Dockerfile
@@ -57,7 +58,8 @@ services:
     restart: "no"
 
   sciauto-web:
-    image: ${SCIAUTO_WORKBENCH_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-workbench:${SCIAUTO_TAG:-latest}}
+    pull_policy: never
+    image: ${SCIAUTO_WORKBENCH_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-local}/sciauto-workbench:${SCIAUTO_TAG:-latest}}
     build:
       context: .
       dockerfile: Dockerfile
@@ -108,7 +110,8 @@ services:
       - sciauto_projects:/workspace
       - sciauto_ipc:/run/sciauto-ipc:ro
       - sciauto_packages:/var/lib/sciauto-packages
-    image: ${SCIAUTO_SCIENCE_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-science-runner:${SCIAUTO_TAG:-latest}}
+    pull_policy: never
+    image: ${SCIAUTO_SCIENCE_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-local}/sciauto-science-runner:${SCIAUTO_TAG:-latest}}
     build:
       context: .
       dockerfile: Dockerfile.science
@@ -118,12 +121,13 @@ services:
       <<: *ready
       test: ["CMD", "python3", "-I", "-c", *probe, "8765", role, science]
     environment:
-      SCIAUTO_ROLE_IMAGE: ${SCIAUTO_SCIENCE_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-science-runner:${SCIAUTO_TAG:-latest}}
+      SCIAUTO_ROLE_IMAGE: ${SCIAUTO_SCIENCE_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-local}/sciauto-science-runner:${SCIAUTO_TAG:-latest}}
       SCIAUTO_INTERNAL_RPC_SECRET_FILE: "/run/sciauto-ipc/rpc.secret"
 
   sciauto-typesetter:
     <<: *sandbox
-    image: ${SCIAUTO_TYPESETTER_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-typesetter:${SCIAUTO_TAG:-latest}}
+    pull_policy: never
+    image: ${SCIAUTO_TYPESETTER_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-local}/sciauto-typesetter:${SCIAUTO_TAG:-latest}}
     build:
       context: .
       dockerfile: Dockerfile.science
@@ -133,11 +137,12 @@ services:
       <<: *ready
       test: ["CMD", "python3", "-I", "-c", *probe, "8767", role, typesetter]
     environment:
-      SCIAUTO_ROLE_IMAGE: ${SCIAUTO_TYPESETTER_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-typesetter:${SCIAUTO_TAG:-latest}}
+      SCIAUTO_ROLE_IMAGE: ${SCIAUTO_TYPESETTER_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-local}/sciauto-typesetter:${SCIAUTO_TAG:-latest}}
       SCIAUTO_INTERNAL_RPC_SECRET_FILE: "/run/sciauto-ipc/rpc.secret"
 
   sciauto-paper-mcp:
-    image: ${SCIAUTO_PAPER_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-paper-mcp:${SCIAUTO_TAG:-latest}}
+    pull_policy: never
+    image: ${SCIAUTO_PAPER_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-local}/sciauto-paper-mcp:${SCIAUTO_TAG:-latest}}
     build:
       context: .
       dockerfile: Dockerfile.paper-mcp
@@ -169,7 +174,8 @@ services:
   sciauto-science-gpu:
     <<: *sandbox
     profiles: ["gpu"]
-    image: ${SCIAUTO_SCIENCE_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-ghcr.io/frrrrred/sciauto}/sciauto-science-runner:${SCIAUTO_TAG:-latest}}
+    pull_policy: never
+    image: ${SCIAUTO_SCIENCE_IMAGE:-${SCIAUTO_IMAGE_PREFIX:-local}/sciauto-science-runner:${SCIAUTO_TAG:-latest}}
     build:
       context: .
       dockerfile: Dockerfile.science
@@ -186,14 +192,27 @@ services:
 
   sciauto-hindsight:
     profiles: ["memory"]
-    image: ghcr.io/vectorize-io/hindsight:1.1.0
+    pull_policy: never
+    image: local/sciauto-hindsight:1.1.0
+    build:
+      context: ./release/desktop
+      dockerfile: Dockerfile.hindsight
+    shm_size: 1g
+    environment:
+      HINDSIGHT_API_LLM_MAX_CONCURRENT: "1"
+      HINDSIGHT_API_WORKER_ID: sciauto-local
+    ports:
+      - "127.0.0.1:8888:8888"
+      - "127.0.0.1:9999:9999"
+    volumes:
+      - sciauto_hindsight:/home/hindsight/.pg0
     networks:
-      - sciauto_mcp_net
+      - sciauto_egress
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-    restart: unless-stopped
+    restart: "no"
 
 networks:
   sciauto_egress:
@@ -207,6 +226,7 @@ networks:
 
 volumes:
   sciauto_packages: {}
+  sciauto_hindsight: {}
   sciauto_projects:
     name: ${SCIAUTO_PROJECTS_VOLUME:-${COMPOSE_PROJECT_NAME}_sciauto_projects}
   sciauto_vault:

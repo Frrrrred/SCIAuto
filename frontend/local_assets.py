@@ -283,11 +283,13 @@ def open_shell_files() -> dict[str, bytes]:
         '<link rel="stylesheet" href="/assets/sciauto-theme.css">'
     )
     mount_element = (
-        '<div id="root"><main aria-live="polite" style="padding:1.5rem;font:14px system-ui">'
-        '<p id="sciauto-startup" role="status">正在加载 SCIAuto…</p>'
-        '<div style="display:flex;gap:0.5rem;margin-top:0.75rem">'
-        '<button id="sciauto-reload" type="button" hidden>重新加载</button>'
-        '<button id="sciauto-safe-reset" type="button" hidden>重置界面状态</button>'
+        '<div id="root"><main class="sciauto-boot" aria-live="polite">'
+        '<strong><img src="/favicon.svg" width="44" height="44" alt="">SCIAuto</strong>'
+        '<p id="sciauto-startup" role="status"><span class="sciauto-env-wave" aria-hidden="true">'
+        '<span></span></span>正在加载工作台…</p>'
+        '<div class="sciauto-boot-actions">'
+        '<button id="sciauto-reload" class="sciauto-btn sciauto-btn-default sciauto-btn-sm" type="button" hidden>重新加载</button>'
+        '<button id="sciauto-safe-reset" class="sciauto-btn sciauto-btn-outline sciauto-btn-sm" type="button" hidden>重置界面状态</button>'
         "</div>"
         "<noscript>请启用 JavaScript。</noscript></main></div>"
     )

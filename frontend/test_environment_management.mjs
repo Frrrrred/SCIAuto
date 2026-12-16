@@ -384,6 +384,93 @@ function desktopInstallation(t,install,platform="win32") {
   return {sample,invoked,typst,xe};
 }
 
+for (const container of [false,true]) {
+  test("explicit full local image build · "+(container?"Linux container via desktop":"native desktop"),async t=>{
+    const {invoked}=desktopInstallation(t);
+    const sample={...report(container),platform:container?"linux":"win32",safeMode:false};
+    const job=Promise.withResolvers();
+    Object.assign(globalThis.sciautoDesktop,{
+      supportsLocalImageBuild:true,
+      configureEnvironment(...args){invoked.push(args); return job.promise;},
+    });
+    const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
+    const build=()=>v.find("data-configure-environment","docker-build");
+    await v.click(v.card("docker"));
+    assert.deepEqual(invoked,[]);
+    assert.match(v.details().textContent,/工作台.*文献.*计算.*排版.*Hindsight/);
+    assert.match(build().textContent,/从零构建/);
+    const button=build();
+    button.fire("click"); button.fire("click"); await tick();
+    assert.deepEqual(invoked,[["docker-build"]]);
+    assert.ok(build().disabled && v.button("配置 Docker").disabled);
+    assert.equal(build().attrs["aria-busy"],"true");
+    assert.equal(v.find("data-environment-loading","true")?.attrs["aria-hidden"],"true");
+    assert.match(v.details().textContent,/等待.*向导/);
+    await v.click(v.button("规则")); job.resolve("configured"); await tick();
+    await v.click(v.button("环境管理"));
+    assert.ok(!v.find("data-environment-loading","true"));
+    assert.ok(!build().disabled);
+    const receipt=v.find("aria-label","本地镜像构建").all().find(n=>n.attrs.role==="status");
+    assert.match(receipt.textContent,/重启.*重新检测/);
+    assert.doesNotMatch(v.details().textContent,/镜像已就绪|Hindsight 已启动/);
+    assert.deepEqual(invoked,[["docker-build"]]);
+  });
+}
+
+test("local image build · inert, fixed CLI fallback on browser, older and non-Windows desktops",async t=>{
+  const {sample,invoked}=desktopInstallation(t);
+  sample.checks[3].detail="Docker 29 && bogus";
+  const v=await screen(t,Settings,{read:()=>sample});
+  await v.click(v.card("docker"));
+  const win=globalThis.sciautoDesktop;
+  for(const bridge of [win,{...win,supportsLocalImageBuild:"true"},
+      {...win,platform:"darwin",supportsLocalImageBuild:true},{platform:"win32",supportsLocalImageBuild:true},undefined]){
+    globalThis.sciautoDesktop=bridge;
+    await v.render();
+    assert.ok(!v.find("data-configure-environment","docker-build"));
+    const fallback=v.find("data-local-build-guide","true");
+    assert.match(fallback.textContent,/宿主机.*停止.*--state/);
+    const command=fallback.all().find(n=>n.tagName==="CODE").textContent;
+    assert.match(command,/local_setup\.py configure --runtime \. --mode local-docker --build-from-source$/);
+    assert.doesNotMatch(command,/bogus|--include-hindsight/);
+    assert.match(fallback.textContent,/--include-hindsight/);
+  }
+  assert.deepEqual(invoked,[]);
+});
+
+test("local image build · explicit permission and current report required, failures stay private",async t=>{
+  const {sample,invoked}=desktopInstallation(t);
+  let failure=false;
+  const result=Promise.withResolvers();
+  Object.assign(globalThis.sciautoDesktop,{
+    supportsLocalImageBuild:true,configureEnvironment:id=>{invoked.push(id);return result.promise;},
+  });
+  const v=await screen(t,Settings,{read:()=>{if(failure)throw Error("offline");return structuredClone(sample);}});
+  const build=()=>v.find("data-configure-environment","docker-build");
+  await v.click(v.card("docker"));
+  await v.render({writable:false});
+  assert.ok(!build() && !v.find("data-local-build-guide","true"));
+  await v.render();
+  for(const safe of [true,undefined,false]) {
+    sample.safeMode=safe;
+    await v.click(v.button("重新检测"));
+    assert.equal(!!build(),safe===false);
+  }
+  failure=true;
+  await v.click(v.button("重新检测"));
+  assert.ok(!build() || build().disabled);
+  build()?.fire("click");
+  await tick();
+  failure=false;
+  await v.click(v.button("重新检测"));
+  assert.deepEqual(invoked,[]);
+  await v.click(build());
+  result.reject(Error("private host detail")); await tick();
+  assert.doesNotMatch(v.details().textContent,/private host detail|配置已完成|镜像已就绪/);
+  assert.match(v.details().textContent,/未能|未确认/);
+  assert.ok(!build().disabled);
+});
+
 test("install only the missing desktop dependency, confirm the specific component by a fresh probe",async t=>{
   const {sample,invoked,typst,xe}=desktopInstallation(t,id=>{
     if(id==="xelatex")xe.ok=true;

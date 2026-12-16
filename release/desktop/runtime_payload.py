@@ -37,6 +37,12 @@ def _digests(manifest, windows):
               "local_setup.py": manifest.get("localSetupSHA256"),
               "install_runtime.py": manifest.get("installRuntimeSHA256"),
               **dict(_recipe_files(manifest, strict))}
+    for key, path in (("installationCheckSHA256", "installation_check.py"),
+                      ("hindsightRecipeSHA256", "docker-recipe/Dockerfile.hindsight")):
+        if key in manifest:
+            checks[path] = manifest[key]
+            if not checks[path]:
+                raise ValueError(f"Missing {path} digest")
     if "environmentBundleSHA256" in manifest:
         checks["environment_bundle.py"] = manifest["environmentBundleSHA256"]
         if not checks["environment_bundle.py"]:

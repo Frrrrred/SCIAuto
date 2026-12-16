@@ -1,6 +1,6 @@
 """R18 Phase 6 TDD behavioral suite:
 1) Real HMAC-authenticated `docker/sandbox_runner.py` + `workbench/container_rpc.py` (Python compute + Typst/TeX check + path traversal block + 403 on bad secret).
-2) Real 4-service `docker-compose.yml` (`ghcr.io/frrrrred/*`, `SCIAUTO_IMAGE_PREFIX`, internal air-gapped network, zero `sleep infinity` placeholders, `docker compose config` valid).
+2) Real 4-service `docker-compose.yml` (local image tags, `SCIAUTO_IMAGE_PREFIX`, internal air-gapped network, zero `sleep infinity` placeholders, `docker compose config` valid).
 3) Complete MIT Open-Source release artifacts (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `CONTRIBUTING.md`, `.github/workflows/ci-and-ghcr.yml`, `Dockerfile.science`, `Dockerfile.paper-mcp`) + zero proprietary/secret leaks.
 """
 from __future__ import annotations
@@ -87,13 +87,16 @@ class R18DockerComposeAndOssReleaseTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-    def test_02_docker_compose_has_zero_sleep_infinity_uses_ghcr_frrrrred_and_validates(self):
+    def test_02_docker_compose_has_zero_sleep_infinity_builds_local_images_and_validates(self):
         compose_path = ROOT / "docker-compose.yml"
         self.assertTrue(compose_path.is_file())
         raw = compose_path.read_text(encoding="utf-8")
         self.assertNotIn("sleep infinity", raw)
         self.assertNotIn('"sleep", "infinity"', raw)
-        self.assertIn("ghcr.io/frrrrred", raw)
+        self.assertNotIn("ghcr.io/", raw)
+        self.assertIn("local/sciauto-hindsight:1.1.0", raw)
+        self.assertIn("Dockerfile.hindsight", raw)
+        self.assertEqual(raw.count("pull_policy: never"), raw.count("    image: "))
         self.assertIn("SCIAUTO_IMAGE_PREFIX", raw)
         self.assertIn("sciauto-web", raw)
         self.assertIn("sciauto-science-runner", raw)

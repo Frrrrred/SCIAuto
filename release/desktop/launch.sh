@@ -30,7 +30,9 @@ quiet=0
 open_browser=0
 cfg_mode=""
 cfg_roles=""
-cfg_mirror="official"
+cfg_mirror=""
+source_build=0
+include_hindsight=0
 cfg_port="${SCIAUTO_WEB_PORT:-}"
 cfg_library=""
 cfg_python=""
@@ -45,13 +47,15 @@ for arg in "$@"; do
     --quiet) quiet=1 ;;
     --open-browser) open_browser=1 ;;
     --defer-build) defer_build=1 ;;
+    --build-from-source) source_build=1; action="configure" ;;
+    --include-hindsight) include_hindsight=1 ;;
     --mode=*) cfg_mode="${arg#--mode=}"; [ -n "$action" ] || action="configure" ;;
     --roles=*) cfg_roles="${arg#--roles=}" ;;
     --mirror=*) cfg_mirror="${arg#--mirror=}" ;;
     --port=*) cfg_port="${arg#--port=}" ;;
     --library=*) cfg_library="${arg#--library=}" ;;
     --python=*) cfg_python="${arg#--python=}" ;;
-    *) printf '支持的参数: --configure [--mode=local-python|local-docker] [--roles=...] [--mirror=official|tuna|ustc] [--port=...] [--library=...] [--defer-build] | --check | --stop | --open-browser\n' >&2; exit 1 ;;
+    *) printf '支持的参数: --configure [--mode=local-python|local-docker] [--roles=...] [--mirror=official|tuna|ustc] [--port=...] [--library=...] [--defer-build | --build-from-source [--include-hindsight]] | --check | --stop | --open-browser\n' >&2; exit 1 ;;
   esac
 done
 
@@ -180,10 +184,17 @@ interactive_wizard() {
 
 run_configure() {
   py_bin=$(find_python311) || fail '配置向导需要本机安装 Python >= 3.11。'
+  if [ "$source_build" -eq 1 ]; then cfg_mode="${cfg_mode:-local-docker}"; fi
   if [ -z "$cfg_mode" ]; then
     if [ "$quiet" -eq 1 ]; then cfg_mode="local-python"; else interactive_wizard; fi
   fi
-  set -- -B "$root/local_setup.py" configure --runtime "$root" --state "$state" --mode "$cfg_mode" --mirror "$cfg_mirror" --port "${cfg_port:-$((56543 + $(id -u) % 1000))}"
+  set -- -B "$root/local_setup.py" configure --runtime "$root" --state "$state" --mode "$cfg_mode"
+  if [ "$source_build" -eq 1 ]; then set -- "$@" --build-from-source; fi
+  if [ "$include_hindsight" -eq 1 ]; then set -- "$@" --include-hindsight; fi
+  [ -z "$cfg_mirror" ] || set -- "$@" --mirror "$cfg_mirror"
+  if [ "$source_build" -ne 1 ] || [ ! -f "$profile" ] || [ -n "$cfg_port" ]; then
+    set -- "$@" --port "${cfg_port:-$((56543 + $(id -u) % 1000))}"
+  fi
   [ -z "$cfg_roles" ] || set -- "$@" --roles "$cfg_roles"
   [ -z "$cfg_library" ] || set -- "$@" --projects-dir "$cfg_library"
   if [ "$cfg_mode" = "local-python" ]; then set -- "$@" --python "$py_bin"; fi
@@ -350,7 +361,9 @@ compose() {
 if [ -n "$py_bin" ]; then
   guard_new_pair
   # The launcher holds the profile lock through image preparation, up and acknowledgement.
-  port=$("$py_bin" -B "$root/local_setup.py" ensure-docker --runtime "$root" --state "$state" \
+  set --
+  if [ "$action" = "check" ]; then set -- --verify-installation; fi
+  port=$("$py_bin" -B "$root/local_setup.py" ensure-docker --runtime "$root" --state "$state" "$@" \
     --docker-bin "$docker_bin" --docker-host "$endpoint" --apply-project "$project" 2>>"$log") ||
     fail "本地容器镜像准备或启动失败，详见 $log"
   case "$port" in ''|0*|*[!0-9]*) fail '启动端口回执无效。' ;; esac

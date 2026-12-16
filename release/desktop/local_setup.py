@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -845,21 +846,40 @@ def _commit_docker_tags(base_cmd, staged, save):
             subprocess.run([*base_cmd, "image", "rm", "--no-prune", "--force", *saved], capture_output=True)
 
 
-def _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, pending, save):
+def _checked_artifact(runtime, relative, expected):
+    path = runtime / relative
+    if (not expected or not path.is_file() or path.is_symlink()
+            or path.resolve() != runtime.resolve() / relative or sha256_file(path) != expected):
+        raise ValueError(f"安装文件缺失或校验失败，请重新取得完整安装包。{relative}")
+    return path
+
+
+def _build_input(runtime, manifest, role):
+    if role == "hindsight":
+        tag = manifest.get("hindsightImage", "")
+        if not re.fullmatch(r"local/sciauto-hindsight:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}", tag):
+            raise ValueError("缺少本地 Hindsight 镜像标识或标识无效。")
+        digest = manifest.get("hindsightRecipeSHA256")
+        return tag, _checked_artifact(runtime, "docker-recipe/Dockerfile.hindsight", digest), digest
+    recipe = runtime / ROLE_DOCKERFILE[role]
+    recipe_sha = manifest.get("roles", {}).get(role, {}).get("dockerfileSHA256")
+    if recipe_sha and sha256_file(recipe) != recipe_sha:
+        raise ValueError(f"Bundled Docker recipe verification failed for {role}")
+    return (local_image_tag(role, manifest["version"]), recipe,
+            _role_input(manifest, role) or manifest["wheelSHA256"])
+
+
+def _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, pending, save, *, clean=False):
     # Keep active tags untouched until all builds have succeeded, including the
     # last worker. Interrupted runs can safely reuse the builder's layer cache.
     staged = {}
     try:
-        for role in pending:
-            tag = local_image_tag(role, manifest["version"])
-            recipe = runtime_dir / ROLE_DOCKERFILE[role]
-            recipe_sha = manifest.get("roles", {}).get(role, {}).get("dockerfileSHA256")
-            if recipe_sha and sha256_file(recipe) != recipe_sha:
-                raise ValueError(f"Bundled Docker recipe verification failed for {role}")
-            digest = _role_input(manifest, role) or manifest["wheelSHA256"]
+        inputs = {role: _build_input(runtime_dir, manifest, role) for role in pending}
+        for role, (tag, recipe, digest) in inputs.items():
             candidate = f"{tag}-build-{os.urandom(8).hex()}"
             subprocess.run([
-                *base_cmd, "build", "--pull=false", "--label", f"io.sciauto.role-input={digest}",
+                *base_cmd, "build", "--pull=false", *(["--no-cache"] if clean else []),
+                "--label", f"io.sciauto.role-input={digest}",
                 "--build-arg", f"APT_MIRROR={mirror_args['APT_MIRROR']}",
                 "--build-arg", f"PYPI_MIRROR={mirror_args['PYPI_MIRROR']}",
                 "--build-arg", f"SOURCE_COMMIT={manifest['applicationCommit']}",
@@ -910,6 +930,8 @@ def provision_local_docker_env(
     port: int = 56543,
     projects_dir: Path | None = None,
     build_now: bool = True,
+    build_from_source: bool = False,
+    include_hindsight: bool = False,
     docker_bin: str = "docker",
     docker_host: str | None = None,
     dist_dir: Path | None = None,
@@ -920,7 +942,11 @@ def provision_local_docker_env(
     if _upgrade is not None:
         _require_same_profile(prior, _upgrade[0])
     manifest = _verified_docker_manifest(runtime_dir)
-    norm_roles = _configured_roles(prior, roles)
+    if include_hindsight and not build_from_source:
+        raise ValueError("Hindsight 仅适用于显式的本地完整构建。")
+    if build_from_source and (not build_now or _upgrade or roles is not None):
+        raise ValueError("从零构建将立即构建全部组件，不能同时指定组件或延迟构建。")
+    norm_roles = list(CANONICAL_ROLES) if build_from_source else _configured_roles(prior, roles)
     mirror_args = resolve_mirror_args(mirror)
     version = manifest["version"]
     resolved_dist, host_pair_dir = _docker_mounts(runtime_dir, state_dir, dist_dir) if build_now else (dist_dir, None)
@@ -948,8 +974,15 @@ def provision_local_docker_env(
 
     if build_now:
         base_cmd = _docker_client(docker_bin, docker_host)
-        pending = _upgrade[1] if _upgrade is not None else _docker_build_plan(base_cmd, norm_roles, prior, manifest)
-        _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, pending, save)
+        if build_from_source:
+            pending = norm_roles.copy()
+            if include_hindsight:
+                pending.append("hindsight")
+                profile["hindsightImage"] = manifest.get("hindsightImage")
+            _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, pending, save, clean=True)
+        else:
+            pending = _upgrade[1] if _upgrade is not None else _docker_build_plan(base_cmd, norm_roles, prior, manifest)
+            _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, pending, save)
     else:
         save()
     return profile
@@ -1401,10 +1434,7 @@ def renew_host_pair_lease_and_cert(
     pfile = Path(pair_dir) / "pair.json"
     if pfile.is_file():
         doc = json.loads(pfile.read_text("utf-8"))
-        doc["expires"] = new_exp
-        tmp_p = Path(pair_dir) / ".pair.json.renew"
-        tmp_p.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-        tmp_p.replace(pfile)
+        host_pair.publish_grant(srv, Path(pair_dir), doc["sha256"])
     return {"rotatedCert": False, "expires": new_exp, "certExpiresAt": int(cert_exp)}
 
 
@@ -1417,7 +1447,8 @@ def run_host_pair_daemon_loop(pair_dir: Path) -> int:
     ep = models.ensure_agy_gateway()
     hub = provider_hub.default_hub()
     lease_sec = 7 * 24 * 3600
-    with host_pair.managed_pair_server(ep, pair_dir, provider_hub=hub, lease_seconds=lease_sec) as srv:
+    with host_pair.managed_pair_server(ep, pair_dir, provider_hub=hub, lease_seconds=lease_sec,
+                                      native_linux=sys.platform == "linux") as srv:
         stop_ev = threading.Event()
 
         def _renew_loop():
@@ -1446,6 +1477,16 @@ def _pair_python(runtime_dir: Path | None) -> Path | None:
     return _desktop_python(runtime_dir)
 
 
+def _pair_mount_path(state: Path) -> Path:
+    # Keep a private host-only parent around the Linux workbench grant.
+    folder = state / "host-pair"
+    if sys.platform == "linux":
+        folder /= "client"
+    if folder.resolve() != folder:
+        raise PermissionError("宿主配对目录包含重定向")
+    return folder
+
+
 def ensure_host_pair_daemon(
     *,
     runtime_dir: Path | None = None,
@@ -1455,7 +1496,7 @@ def ensure_host_pair_daemon(
     """Ensure a loopback TLS HostPair daemon is running on the host and return the mountable pair_dir."""
     resolved_state = (state_dir or default_state_dir()).resolve()
     resolved_state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    pair_dir = resolved_state / "host-pair"
+    pair_dir = _pair_mount_path(resolved_state)
     pid_file = resolved_state / "host-pair-daemon.json"
     pair_json = pair_dir / "pair.json"
     host_pem = pair_dir / "host.pem"
@@ -1575,6 +1616,18 @@ def _validate_apply_target(args):
         raise ValueError("Docker 工程与当前用户不匹配。")
 
 
+def _check_installation(args, profile, port):
+    runtime = args.runtime.resolve()
+    manifest = json.loads((runtime / "components.json").read_bytes())
+    if "installationCheckSHA256" not in manifest:  # legacy bundles
+        return
+    script = _checked_artifact(runtime, "installation_check.py", manifest["installationCheckSHA256"])
+    command = [sys.executable, "-I", "-B", str(script), "--project", args.apply_project,
+               "--port", port, "--roles", ",".join(_configured_roles(profile)),
+               "--docker-bin", args.docker_bin, "--docker-host", args.docker_host, "--require-pair"]
+    subprocess.run(command, stdout=sys.stderr, check=True, timeout=380)
+
+
 def _apply_docker(args, state_dir, profile):
     """Caller holds the service lock through ensure, Compose and acknowledgement."""
     port = str(os.environ.get("SCIAUTO_WEB_PORT") or profile.get("port",56543))
@@ -1587,6 +1640,8 @@ def _apply_docker(args, state_dir, profile):
     command = [*_docker_client(args.docker_bin,args.docker_host), "compose", "--env-file", "/dev/null",
                "-f", str(compose), "-p", args.apply_project, "up", "-d", "--no-build", "--pull", "never"]
     subprocess.run(command, env=dict(os.environ,SCIAUTO_WEB_PORT=port), stdout=sys.stderr, check=True)
+    if profile.get("pendingCompose") or getattr(args, "verify_installation", False):
+        _check_installation(args, profile, port)
     if _runtime_profile(path,"local-docker") != profile or sha256_file(compose) != digest:
         raise RuntimeError("启动期间配置发生变化，请重新打开工作台。")
     if "pendingCompose" in profile:
@@ -1607,10 +1662,27 @@ def _configure_runtime(args, state_dir: Path):
         if args.apply_project is not None:
             return _apply_docker(args, state_dir, result["profile"])
         return result
-    common.update(port=args.port, projects_dir=args.projects_dir)
+    if args.build_from_source or args.include_hindsight:
+        if args.mode != "local-docker" or not args.build_from_source:
+            raise ValueError("请在 Docker 模式选择从零构建后再添加 Hindsight。")
+        prior = _profile_snapshot(state_dir / "setup-profile.json") or {}
+        prefs = _docker_preferences(prior)
+        endpoint = args.docker_host or os.environ.get("DOCKER_HOST")
+        if not endpoint and os.name != "nt":
+            endpoint = "unix:///var/run/docker.sock"
+        if (not args.docker_host and os.environ.get("DOCKER_CONTEXT")) or (
+                endpoint and not endpoint.startswith(("unix:///", "npipe:////./pipe/"))):
+            raise ValueError("请通过桌面启动器选择本机 Docker 引擎。")
+        docker["docker_host"] = endpoint
+        return provision_local_docker_env(
+            **common, **docker, roles=args.roles, build_now=not args.defer_build,
+            build_from_source=True, include_hindsight=args.include_hindsight,
+            projects_dir=args.projects_dir or prefs["projects_dir"],
+            port=prefs["port"] if args.port is None else args.port, mirror=args.mirror or prefs["mirror"])
+    common.update(port=56543 if args.port is None else args.port, projects_dir=args.projects_dir)
     if args.mode == "local-python":
         return provision_local_python_env(**common, venv_dir=args.venv_dir, base_python=args.python)
-    return provision_local_docker_env(**common, **docker, roles=args.roles, mirror=args.mirror,
+    return provision_local_docker_env(**common, **docker, roles=args.roles, mirror=args.mirror or "official",
                                       build_now=not args.defer_build)
 
 
@@ -1641,8 +1713,10 @@ def _cli() -> int:
     p_cfg.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
     p_cfg.add_argument("--mode", choices=("local-python", "local-docker"), required=True)
     p_cfg.add_argument("--roles")
-    p_cfg.add_argument("--mirror", default="official")
-    p_cfg.add_argument("--port", type=int, default=56543)
+    p_cfg.add_argument("--mirror")
+    p_cfg.add_argument("--port", type=int)
+    p_cfg.add_argument("--build-from-source", action="store_true")
+    p_cfg.add_argument("--include-hindsight", action="store_true")
     p_cfg.add_argument("--projects-dir", type=Path, default=None)
     p_cfg.add_argument("--python", type=Path, default=None)
     p_cfg.add_argument("--venv-dir", type=Path, default=None)
@@ -1668,6 +1742,7 @@ def _cli() -> int:
     p_ens_dk.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
     p_ens_dk.add_argument("--docker-bin", default="docker")
     p_ens_dk.add_argument("--docker-host", default=None)
+    p_ens_dk.add_argument("--verify-installation", action="store_true")
     p_ens_dk.add_argument("--apply-project", help="Apply the local POSIX deployment and report its port")
 
     p_ens_rd = sub.add_parser("ensure-renderer")
@@ -1692,7 +1767,7 @@ def _cli() -> int:
         return 0
     if args.cmd == "run-host-pair-daemon":
         _load_host_pair_runtime(args.runtime, args.wheel_sha256)
-        return run_host_pair_daemon_loop(args.pair_dir.resolve())
+        return run_host_pair_daemon_loop(args.pair_dir.absolute())
     state_dir = (args.state or default_state_dir()).resolve()
     if args.cmd == "launch-profile":
         if args.docker_roles:

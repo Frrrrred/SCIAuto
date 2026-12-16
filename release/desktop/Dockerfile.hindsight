@@ -1,0 +1,127 @@
+ARG PYTHON_BASE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+FROM ${PYTHON_BASE} AS hindsight
+ARG APT_MIRROR=https://deb.debian.org
+ARG PYPI_MIRROR=https://pypi.org/simple
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    NEXT_TELEMETRY_DISABLED=1 LITELLM_LOCAL_MODEL_COST_MAP=True HF_HUB_OFFLINE=1 \
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+RUN <<'SYSTEM'
+set -eu
+sed -i "s|https\?://deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources
+apt-get -o Acquire::Retries=2 update
+DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+    ca-certificates curl nodejs tini libgomp1 libxml2 libxslt1.1 liblz4-1
+rm -rf /var/lib/apt/lists/*
+node -e 'if (+process.versions.node.split(".")[0]<20) process.exit(1)'
+SYSTEM
+
+# The npm distribution includes a standalone Next.js app. Do not run npm
+# lifecycle scripts, fetch source from a VCS, or install packages at startup.
+RUN <<'CONTROL'
+set -eu
+curl -fsSL --proto '=https' --retry 2 -o /tmp/cp.tgz \
+    https://registry.npmjs.org/@vectorize-io/hindsight-control-plane/-/hindsight-control-plane-1.1.0.tgz
+echo "cf8c8c5937f0ae05c6dc3330a11460a01217487adc5f457fc5719978310b4453cd3d99321e619e7021b1c8338d219357a81fc5a65ca9c303b0385d3a16468968  /tmp/cp.tgz" | sha512sum -c -
+mkdir /opt/control
+tar -xzf /tmp/cp.tgz --strip-components=2 --no-same-owner -C /opt/control package/standalone
+rm /tmp/cp.tgz
+cd /opt/control
+test -f server.js
+node -e 'require.resolve("next")'
+CONTROL
+
+# Hashes from PyPI 1.1.0 and pg0-embedded 0.18.1, Linux amd64 and arm64.
+RUN <<'API'
+set -eu
+python3 -m pip download -i "$PYPI_MIRROR" --no-cache-dir --only-binary=:all: --no-deps \
+    --require-hashes -d /tmp/wheels -r /dev/stdin <<'PINS'
+hindsight-api-slim==1.1.0 --hash=sha256:d19a323afb7f9820e738ac9372f7a59ded21c1329b379195e7933a7dcefd2481
+pg0-embedded==0.18.1 --hash=sha256:027fd841e47fccba2544c524a1acb3b1a204d50aa58986aec9154f1ad143e1d7 --hash=sha256:7ea8e70e868d79d52a5f0f8fac5149ec1ef95a334b5ad5d2c70d3260f4506d3e
+PINS
+python3 -m pip install -i "$PYPI_MIRROR" --no-cache-dir --no-compile --only-binary=:all: \
+    /tmp/wheels/pg0_embedded-*.whl '/tmp/wheels/hindsight_api_slim-1.1.0-py3-none-any.whl[embedded-db,local-onnx]'
+rm -rf /tmp/wheels
+useradd -m -u 10001 -s /usr/sbin/nologin hindsight
+install -d -m 0700 -o hindsight -g hindsight /home/hindsight/.pg0 /opt/control/.next/cache
+API
+
+# Hindsight 1.1 defaults, using the upstream CPU ONNX exports. Both
+# models use the same BERT vocabulary. Every file is revision-pinned.
+RUN <<'MODELS'
+set -eu
+embed=https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a
+rank=https://huggingface.co/cross-encoder/ms-marco-MiniLM-L-6-v2/resolve/233902d25c440f23af6f7d6e94d2946bac0bee0a
+fetch_model() {
+    mkdir -p "/opt/$1"
+    for name in config.json tokenizer.json tokenizer_config.json special_tokens_map.json vocab.txt onnx/model.onnx; do
+        curl -fsSL --proto '=https' --retry 2 --connect-timeout 20 --max-time 480 \
+            -o "/opt/$1/${name##*/}" "$2/$name"
+    done
+    echo "$3  /opt/$1/model.onnx" | sha256sum -c -
+}
+fetch_model embed "$embed" 828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35
+fetch_model rank "$rank" 5d3e70fd0c9ff14b9b5169a51e957b7a9c74897afd0a35ce4bd318150c1d4d4a
+MODELS
+
+# BGE uses the CLS vector. Override the ONNX provider's E5-specific
+# defaults. Credentials and LLM selection belong to runtime configuration.
+ENV HOME=/home/hindsight HINDSIGHT_API_DATABASE_URL=pg0 HINDSIGHT_API_LLM_PROVIDER=none \
+    HINDSIGHT_API_EMBEDDINGS_PROVIDER=onnx \
+    HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_ID=BAAI/bge-small-en-v1.5 \
+    HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_PATH=/opt/embed/model.onnx \
+    HINDSIGHT_API_EMBEDDINGS_ONNX_TOKENIZER_NAME_OR_PATH=/opt/embed \
+    HINDSIGHT_API_EMBEDDINGS_ONNX_QUERY_PREFIX="" HINDSIGHT_API_EMBEDDINGS_ONNX_PASSAGE_PREFIX="" \
+    HINDSIGHT_API_EMBEDDINGS_ONNX_POOLING=cls HINDSIGHT_API_EMBEDDINGS_ONNX_DIMENSIONS=384 \
+    HINDSIGHT_API_RERANKER_PROVIDER=onnx \
+    HINDSIGHT_API_RERANKER_ONNX_MODEL_ID=cross-encoder/ms-marco-MiniLM-L-6-v2 \
+    HINDSIGHT_API_RERANKER_ONNX_MODEL_PATH=/opt/rank/model.onnx \
+    HINDSIGHT_API_RERANKER_ONNX_TOKENIZER_NAME_OR_PATH=/opt/rank \
+    HINDSIGHT_API_MCP_ENABLED=false \
+    HINDSIGHT_API_HOST=0.0.0.0 HINDSIGHT_CP_HOSTNAME=0.0.0.0 \
+    HINDSIGHT_CP_DATAPLANE_API_URL=http://127.0.0.1:8888
+
+COPY <<'START' /opt/start.sh
+set -eu
+hindsight-api --port 8888 &
+api=$!
+(cd /opt/control && exec env HOSTNAME="$HINDSIGHT_CP_HOSTNAME" PORT=9999 node server.js) &
+ui=$!
+stop() {
+    trap - TERM INT
+    kill -TERM "$ui" "$api" 2>/dev/null || true
+    wait "$ui" "$api" 2>/dev/null || true
+}
+trap 'stop; exit 0' TERM INT
+result=0
+wait -n "$api" "$ui" || result=$?
+stop
+exit "$result"
+START
+
+COPY <<'PROBE' /opt/health.py
+import http.client
+import json
+
+for port, path in ((8888, "/health/ready"), (9999, "/")):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+    try:
+        conn.request("GET", path)
+        reply = conn.getresponse()
+        if port == 8888:
+            if reply.status != 200 or json.loads(reply.read(65536)).get("status") != "healthy":
+                raise SystemExit("Hindsight database unavailable")
+        elif reply.status not in (200, 307, 308):
+            raise SystemExit("Hindsight control plane unavailable")
+    finally:
+        conn.close()
+PROBE
+
+USER hindsight
+WORKDIR /home/hindsight
+RUN --network=none python3 -m pip check && hindsight-api --help >/dev/null
+EXPOSE 8888 9999
+HEALTHCHECK --start-period=150s --interval=15s --timeout=12s --retries=4 CMD ["python3", "-IB", "/opt/health.py"]
+ARG SOURCE_COMMIT=local
+LABEL org.opencontainers.image.revision="${SOURCE_COMMIT}" org.opencontainers.image.version="1.1.0"
+ENTRYPOINT ["/usr/bin/tini","--"]
+CMD ["/bin/bash","/opt/start.sh"]
