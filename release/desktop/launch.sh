@@ -312,6 +312,9 @@ if [ "$mode" = "local-python" ]; then
 fi
 
 # local-docker launch path (builds/upgrades locally on commit or wheel drift, zero ghcr.io pulls)
+if [ "$action" = "check" ] && [ -z "$py_bin" ] && [ -f "$root/installation_check.py" ]; then
+  fail '无法完成安装验收。请先恢复宿主 Python，再执行 --check。'
+fi
 resolve_docker_endpoint
 dock() { "$docker_bin" --host "$endpoint" "$@"; }
 ui_override=""

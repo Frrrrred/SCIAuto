@@ -32,9 +32,14 @@ class LocalRebuild(unittest.TestCase):
             digest = setup.sha256_file(path)
             self.manifest['roles'][role] = dict(dockerfileSHA256=digest, inputSHA256=digest)
         (self.root / 'components.json').write_text(json.dumps(self.manifest))
-        self.enterContext(patch.object(setup, '_docker_mounts', return_value=(None, self.root/'pair')))
+        pair = self.root/'pair'
+        pair.mkdir()
+        for name in ('pair.json','host.pem'):
+            (pair/name).write_text('fixture')
+        self.mounts = self.enterContext(patch.object(setup, '_docker_mounts', return_value=(None, pair)))
         self.enterContext(patch.object(setup, '_is_port_reachable', return_value=False))
         self.commands = []
+        self.build_env = []
         self.labels = {}
         self.enterContext(patch.object(setup, '_image_labels', side_effect=lambda cmd, name: self.labels.get(name,'')))
         self.enterContext(patch.object(setup, '_backup_tag', return_value=None))
@@ -43,6 +48,7 @@ class LocalRebuild(unittest.TestCase):
     def run_command(self, cmd, **opts):
         self.commands.append(cmd)
         if 'build' in cmd:
+            self.build_env.append(opts.get('env', setup.os.environ))
             tag = cmd[cmd.index('-t')+1]
             self.labels[tag] = 'test|' + cmd[cmd.index('--label')+1].split('=')[1]
         return subprocess.CompletedProcess(cmd, 0, stdout='{"ok":true,"checks":{"workbench":"ok"}}')
@@ -68,6 +74,38 @@ class LocalRebuild(unittest.TestCase):
             self.assertIn('--no-cache',cmd)
             self.assertIn('-build-',cmd[cmd.index('-t')+1])
         self.assertEqual(self.commands[:5],builds)
+
+    def test_local_build_ignores_remote_builder(self):
+        remote = dict(BUILDKIT_HOST='tcp://remote', BUILDX_BUILDER='remote')
+        with patch.dict(setup.os.environ, remote):
+            self.invoke()
+            self.assertEqual(len(self.build_env),4)
+            for env in self.build_env:
+                self.assertFalse(remote.keys() & env.keys())
+
+    def test_missing_pair_aborts_before_build(self):
+        for folder in (None, self.root/'incomplete'):
+            self.mounts.return_value = (None,folder)
+            with self.assertRaisesRegex(RuntimeError,'配对'):
+                self.invoke()
+            self.assertEqual(self.commands,[])
+            self.assertEqual(json.loads(self.file.read_bytes()), self.saved)
+
+    def test_refresh_does_not_drop_existing_pair(self):
+        profile = self.invoke()
+        self.mounts.return_value = (None,None)
+        before = (self.root/'compose.active.json').read_bytes()
+        with self.assertRaisesRegex(RuntimeError,'配对'):
+            setup._refresh_docker_mounts(self.root,self.root,profile,self.manifest)
+        self.assertEqual(before,(self.root/'compose.active.json').read_bytes())
+        self.assertEqual(json.loads(self.file.read_bytes()),profile)
+
+    def test_ordinary_install_accepts_unpaired_profile_only_when_optional(self):
+        args = type('Flags',(),dict(apply_project='sciauto-desktop-42',runtime=self.root,
+                                    docker_bin='docker',docker_host='unix:///test'))()
+        for fields in ({}, {'hostPairDir':'pair'}, {'requireHostPair':True}):
+            setup._check_installation(args, {**self.saved,**fields},'56594')
+            self.assertEqual('--require-pair' in self.commands[-1],bool(fields))
 
     def test_optional_image_excluded_by_default(self):
         self.invoke()

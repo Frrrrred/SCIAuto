@@ -721,14 +721,17 @@ internal static partial class Desktop {
         return null;
     }
 
-    static void TryStopHostPairDaemon() {
+    static bool TryStopHostPairDaemon() {
+        string record = Path.Combine(stateDir, "host-pair-daemon.json");
+        if (!File.Exists(record)) return true;
         try {
             string profile = Path.Combine(stateDir, "setup-profile.json");
             string python = HostPython(File.Exists(profile) ? SelectedHostPython(ReadJson(profile)) : "");
-            if (python == null) return;
+            if (python == null) return false;
             VerifyHelper(ReadJson(Path.Combine(root, "components.json")), Setup, "localSetupSHA256");
             RunPythonSetup(python, "stop-host-pair", "无法停止宿主配对服务");
-        } catch (Exception) { LogStartup("未确认宿主模型配对已停止。"); }
+            return !File.Exists(record);
+        } catch (Exception) { LogStartup("未确认宿主模型配对已停止。"); return false; }
     }
 
     static void ImportEnvironment(DockerOptions options, Dictionary<string, object> manifest, List<string> roles,
@@ -4073,7 +4076,7 @@ internal static partial class Desktop {
     }
 
     static void StopDockerLocked() {
-        TryStopHostPairDaemon();
+        bool pairStopped = TryStopHostPairDaemon();
         string composeFile = Path.Combine(stateDir, "compose.active.json");
         if (File.Exists(composeFile)) {
             string dockerBin = FindDocker(true);
@@ -4082,6 +4085,7 @@ internal static partial class Desktop {
             RunDocker(dockerBin, endpoint, volumes, null, false, null,
                 "compose", "--env-file", Path.Combine(root, "desktop.env"), "-f", composeFile, "-p", project, "down");
         }
+        if (!pairStopped) throw new IOException("未确认宿主模型配对已停止。请检查宿主 Python 和配对服务状态后重试。");
     }
 
     [STAThread] static int Main(string[] args) {

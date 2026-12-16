@@ -873,6 +873,10 @@ def _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, pending, s
     # Keep active tags untouched until all builds have succeeded, including the
     # last worker. Interrupted runs can safely reuse the builder's layer cache.
     staged = {}
+    # Docker buildx can route a build to another machine even with a local --host.
+    build_env = os.environ.copy()
+    for name in ("BUILDX_BUILDER", "BUILDKIT_HOST"):
+        build_env.pop(name, None)
     try:
         inputs = {role: _build_input(runtime_dir, manifest, role) for role in pending}
         for role, (tag, recipe, digest) in inputs.items():
@@ -885,7 +889,7 @@ def _build_docker_roles(runtime_dir, manifest, mirror_args, base_cmd, pending, s
                 "--build-arg", f"SOURCE_COMMIT={manifest['applicationCommit']}",
                 "--build-arg", f"VERSION={manifest['version']}",
                 "-f", str(recipe), "-t", candidate, str(runtime_dir),
-            ], cwd=str(runtime_dir), stdout=sys.stderr, check=True)
+            ], cwd=str(runtime_dir), stdout=sys.stderr, check=True, env=build_env)
             staged[tag] = candidate
             if _image_labels(base_cmd, candidate).partition("|")[2] != digest:
                 raise ValueError(f"Built Docker image verification failed for {role}")
@@ -921,6 +925,18 @@ def _docker_mounts(runtime_dir, state_dir, dist_dir=None):
     return dist, ensure_host_pair_daemon(runtime_dir=runtime_dir, state_dir=state_dir)
 
 
+def _requires_pair(profile):
+    return bool(profile and (profile.get("hostPairDir") or profile.get("requireHostPair") is True))
+
+
+def _checked_pair(folder, required):
+    if folder and all((Path(folder) / f).is_file() for f in ("pair.json", "host.pem")):
+        return folder
+    if required:
+        raise RuntimeError("宿主配对未就绪。请检查宿主 Python、OpenSSL 和配对目录权限后重试。")
+    return None
+
+
 def provision_local_docker_env(
     *,
     runtime_dir: Path,
@@ -950,6 +966,7 @@ def provision_local_docker_env(
     mirror_args = resolve_mirror_args(mirror)
     version = manifest["version"]
     resolved_dist, host_pair_dir = _docker_mounts(runtime_dir, state_dir, dist_dir) if build_now else (dist_dir, None)
+    host_pair_dir = _checked_pair(host_pair_dir, build_from_source or _requires_pair(prior))
 
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     compose_obj = generate_local_compose(
@@ -975,6 +992,7 @@ def provision_local_docker_env(
     if build_now:
         base_cmd = _docker_client(docker_bin, docker_host)
         if build_from_source:
+            profile["requireHostPair"] = True
             pending = norm_roles.copy()
             if include_hindsight:
                 pending.append("hindsight")
@@ -1048,6 +1066,7 @@ def _docker_preferences(profile):
 def _refresh_docker_mounts(runtime_dir, state_dir, profile, manifest):
     compose_path = state_dir / "compose.active.json"
     latest_dist, latest_pair = _docker_mounts(runtime_dir, state_dir)
+    latest_pair = _checked_pair(latest_pair, _requires_pair(profile))
     mounts = dict(localDistDir=str(latest_dist or ""), hostPairDir=str(latest_pair or ""))
     unchanged = all(str(profile.get(name) or "") == target for name, target in mounts.items())
     compose = generate_local_compose(
@@ -1624,7 +1643,9 @@ def _check_installation(args, profile, port):
     script = _checked_artifact(runtime, "installation_check.py", manifest["installationCheckSHA256"])
     command = [sys.executable, "-I", "-B", str(script), "--project", args.apply_project,
                "--port", port, "--roles", ",".join(_configured_roles(profile)),
-               "--docker-bin", args.docker_bin, "--docker-host", args.docker_host, "--require-pair"]
+               "--docker-bin", args.docker_bin, "--docker-host", args.docker_host]
+    if _requires_pair(profile):
+        command.append("--require-pair")
     subprocess.run(command, stdout=sys.stderr, check=True, timeout=380)
 
 
@@ -1668,8 +1689,8 @@ def _configure_runtime(args, state_dir: Path):
         prior = _profile_snapshot(state_dir / "setup-profile.json") or {}
         prefs = _docker_preferences(prior)
         endpoint = args.docker_host or os.environ.get("DOCKER_HOST")
-        if not endpoint and os.name != "nt":
-            endpoint = "unix:///var/run/docker.sock"
+        if not endpoint:
+            endpoint = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
         if (not args.docker_host and os.environ.get("DOCKER_CONTEXT")) or (
                 endpoint and not endpoint.startswith(("unix:///", "npipe:////./pipe/"))):
             raise ValueError("请通过桌面启动器选择本机 Docker 引擎。")

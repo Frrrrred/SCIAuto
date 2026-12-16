@@ -225,6 +225,8 @@ esac
     def test_no_python_still_supports_saved_generated_docker_configuration(self):
         profile = dict(mode="local-docker",port=57678,imagesBuilt=True)
         self.assertEqual(self.launch(profile, "--check", no_python=True), ["info", "up:57678"])
+        (self.root / "installation_check.py").touch()
+        self.assertEqual(self.launch(profile, "--check", no_python=True, success=False), [])
 
     def test_missing_python_or_bad_port_cannot_redirect_a_legacy_python_profile(self):
         profile = dict(venvPython="legacy", port="invalid")
