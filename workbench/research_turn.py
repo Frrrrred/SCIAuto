@@ -312,7 +312,8 @@ def _record_observation(task, call, content, record_result):
         )
         if len(content) < raw_len and '"spilled": true' in content:
             telemetry.record_context_event(getattr(task, "chat", ""), "output_spilled", f"{call.get('name')}: {raw_len} chars")
-    if call.get("name") == "sciauto_activate_skill" and isinstance(content, str) and not failed:
+    if (call.get("name") == "sciauto_activate_skill" and isinstance(content, str) and not failed
+            and not (call.get("input") or {}).get("outline")):
         telemetry.record_context_event(getattr(task, "chat", ""), "skill_loaded", str((call.get("input") or {}).get("slug") or ""))
     result = {"type": "tool_result", "tool_use_id": call["id"], "content": content}
     if failed:

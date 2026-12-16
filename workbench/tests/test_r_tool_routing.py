@@ -20,6 +20,28 @@ def menu(chat, prompt, *, mode="research", **overrides):
 
 
 class RToolRoutingTests(unittest.TestCase):
+    def test_mcp_route_cannot_change_bound_project_or_revive_hidden_tools(self):
+        from workbench import research_mcp_server, process_monitor
+        with tempfile.TemporaryDirectory() as folder, patch.object(research_mcp_server,
+                "dispatch_research_mcp_tool", return_value={"ok":True}) as dispatch:
+            ctx = agent_tools.ToolContext(Path(folder), "fixture", "job")
+            args = {"tool_name":"paper_search","arguments":{"query":"study"}}
+            with self.assertRaises(PermissionError):
+                skill_router.call_discovered_tool(ctx,dict(args,arguments={"project_path":"other"}))
+            with patch.object(process_monitor,"project_safe_mode",return_value=True):
+                with self.assertRaises(tool_permissions.ToolDenied):
+                    skill_router.call_discovered_tool(ctx,args)
+            ctx.plan_mode = True
+            self.assertFalse(any(x["kind"]=="research_mcp" for x in
+                                 skill_router.find_tools(ctx, {"query":"paper_search"})["matches"]))
+            with self.assertRaises(PermissionError):
+                skill_router.call_discovered_tool(ctx,dict(args,tool_name="academic_search"))
+            dispatch.assert_not_called()
+            ctx.plan_mode=False
+            self.assertTrue(skill_router.call_discovered_tool(ctx,args)["ok"])
+            dispatch.assert_called_once_with("paper_search",{"query":"study","project_path":folder})
+            self.assertNotIn("project_path",args["arguments"])
+
     def test_live_turn_mounts_once_without_changing_other_sessions(self):
         chat = uuid4().hex
         plain = menu(chat, "Review the results for errors.")

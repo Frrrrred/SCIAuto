@@ -8,25 +8,28 @@ and optional host skills behind:
 """
 from __future__ import annotations
 
+from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 import json
 import re
 
 from sciauto.builtin_skills import BUILTIN_SKILLS_DIR
 
+MAX_SKILL_BYTES = 8 << 20
+
 ACTIVATE_SKILL_NAME = "sciauto_activate_skill"
 ACTIVATE_SKILL_LABEL = "按需装载科研方法论与工程技能包"
 ACTIVATE_SKILL_SCHEMA = {
     "name": ACTIVATE_SKILL_NAME,
-    "description": (
-        "Progressively load the full instructions (or a specific section) of a SCIAuto scientific or engineering skill "
-        "by slug without bloating the session system prompt."
-    ),
+    "description": "Read one skill section. Set outline=true for headings first. Slug alone requests full instructions.",
     "input_schema": {
         "type": "object",
         "properties": {
             "slug": {"type": "string", "description": "Skill slug (e.g. 'sciauto-idea-mve', 'sciauto-office-hours-gate')."},
-            "section": {"type": "string", "description": "Optional heading filter to load only a specific section."},
+            "section": {"type": "string", "description": "Heading title, or #number from the outline with sourceSha256."},
+            "outline": {"type": "boolean"},
+            "sourceSha256": {"type": "string", "description": "Require this skill file revision."},
         },
         "required": ["slug"],
         "additionalProperties": False,
@@ -38,8 +41,7 @@ FIND_TOOLS_LABEL = "按需检索专业科研与学术MCP工具"
 FIND_TOOLS_SCHEMA = {
     "name": FIND_TOOLS_NAME,
     "description": (
-        "Search all specialist SCIAuto toolpacks and the built-in 20-source sciauto-research-mcp server by keyword "
-        "without mutating the session Prompt-Cache tool header."
+        "Find specialist SCIAuto tools and built-in research MCP tools by keyword."
     ),
     "input_schema": {
         "type": "object",
@@ -57,9 +59,7 @@ CALL_TOOL_LABEL = "缓存稳定调用专业工具或内置学术MCP"
 CALL_TOOL_SCHEMA = {
     "name": CALL_TOOL_NAME,
     "description": (
-        "Invoke a specialist SCIAuto tool or a built-in `sciauto-research-mcp` tool (`paper_search`, "
-        "`paper_fetch_arxiv_tex`, `paper_download_verified_pdf`, `paper_extract_sections`, `paper_citation_graph`, "
-        "`dataset_verify`, `citation_verify`) discovered via `sciauto_find_tools`."
+        "Invoke a specialist or built-in research MCP tool discovered via sciauto_find_tools."
     ),
     "input_schema": {
         "type": "object",
@@ -96,7 +96,14 @@ def _read_skill_dir(skill_dir: Path, source_kind: str) -> dict | None:
     md_path = skill_dir / "SKILL.md"
     if is_reparse_or_link(skill_dir) or is_reparse_or_link(md_path) or not md_path.is_file():
         return None
-    raw = md_path.read_text(encoding="utf-8-sig", errors="replace")
+    try:
+        with md_path.open("rb") as stream:
+            data = stream.read(MAX_SKILL_BYTES+1)
+        if len(data)>MAX_SKILL_BYTES or b"\x00" in data:
+            return None
+        raw = data.decode("utf-8-sig").replace("\r\n","\n").replace("\r","\n")
+    except (OSError,UnicodeDecodeError):
+        return None
     meta, body = _parse_frontmatter(raw)
     slug = re.sub(r"[^a-z0-9\-]+", "-", (meta.get("name") or skill_dir.name).lower()).strip("-")
     if not slug:
@@ -107,7 +114,8 @@ def _read_skill_dir(skill_dir: Path, source_kind: str) -> dict | None:
         "description": meta.get("description") or "",
         "license": meta.get("license") or ("MIT" if source_kind == "builtin" else "unspecified"),
         "domain": meta.get("domain") or "research",
-        "version": meta.get("version") or "2.0.0",
+        "version": meta.get("version") or "unspecified",
+        "sourceSha256": sha256(data).hexdigest(),
         "source": source_kind,
         "allowAutomatic": (meta.get("user-invocable","true").lower() != "false"
                            and meta.get("disable-model-invocation","false").lower() != "true"
@@ -144,6 +152,9 @@ def discover_all_available_skills(project_path: str | Path | None = None, *, inc
                     continue
                 if child.is_dir() and not child.name.startswith("."):
                     item = _read_skill_dir(child, "project")
+                    if item is None and (child/"SKILL.md").exists():
+                        # An unreadable override must not expose the same-named builtin.
+                        seen.add(child.name.lower())
                     if item and item["slug"] not in seen:
                         seen.add(item["slug"])
                         items.append(item)
@@ -219,7 +230,7 @@ def _managed_skills(ctx):
     from contextlib import nullcontext
     from sciauto.sqlite_utils import table_exists
 
-    db = getattr(ctx, "bound_db", None)
+    db = getattr(ctx, "bound_db", None) or getattr(ctx, "readonly_db", None)
     project = getattr(ctx, "host_project", None)
     if db is None and project is None:
         return set()
@@ -229,35 +240,103 @@ def _managed_skills(ctx):
         return {row[0] for row in conn.execute("SELECT slug FROM team_skill_policy")}
 
 
+_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+_OUTLINE_LIMIT = 32
+_HEADING_LIMIT = 4096
+
+
+def _headings(body):
+    """ATX heading offsets, ignoring fenced examples and indented code."""
+    closing = None
+    for line in re.finditer(r"(?m)^.+",body):
+        text = line[0]
+        if closing:
+            if closing.fullmatch(text):
+                closing = None
+            continue
+        fence = _FENCE.fullmatch(text)
+        if fence and (fence[1][0] == "~" or "`" not in fence[2]):
+            closing = re.compile(r" {0,3}" + fence[1][0] + "{%d,}[ \t]*" % len(fence[1]))
+            continue
+        heading = _HEADING.fullmatch(text)
+        if heading:
+            title = re.sub(r"[ \t]+#+$", "", (heading[2] or "").rstrip()).strip()
+            yield line.start(), len(heading[1]), title
+
+
+def _outline(headings):
+    sections = []
+    for i, (_, level, title) in enumerate(headings[:_OUTLINE_LIMIT],1):
+        safe = "".join(c for c in title[:96] if c.isprintable())
+        sections.append(dict(id=f"#{i}", level=level, title=safe))
+    return dict(sections=sections, truncated=len(headings)>len(sections) or any(
+        len(h[2])>96 for h in headings[:_OUTLINE_LIMIT]))
+
+
+def _select(headings, section, pinned):
+    if not isinstance(section,str) or not section.strip():
+        return None
+    query = section.strip().casefold()
+    if re.fullmatch(r"#[1-9][0-9]{0,7}",query):
+        index = int(query[1:])-1
+        return index if pinned and index<len(headings) else None
+    return _match_title(headings, re.sub(r"^#{1,6}[ \t]+", "", query))
+
+
+def _match_title(headings, query):
+    exact, partial = [], []
+    for i, (_, _, title) in enumerate(headings):
+        if query in title.casefold():
+            (exact if query == title.casefold() else partial).append(i)
+    hits = exact or partial
+    return hits[0] if len(hits)==1 else None
+
+
+def _instructions(info, body, payload):
+    receipt = {key:info[key][:128] for key in ("slug", "domain", "license", "source", "version", "sourceSha256")}
+    pinned = "sourceSha256" in payload
+    if pinned and payload["sourceSha256"] != info["sourceSha256"]:
+        return dict(receipt,ok=False,error="技能来源版本已变化，请重新读取目录。")
+    outline = payload.get("outline",False)
+    if type(outline) is not bool:
+        return dict(receipt,ok=False,error="outline 参数必须为布尔值。")
+    if not outline and "section" not in payload:
+        return dict(receipt,ok=True,content=body)
+    headings = list(islice(_headings(body),_HEADING_LIMIT+1))
+    if outline:
+        return dict(receipt,ok=True,**_outline(headings))
+    if len(headings)>_HEADING_LIMIT:
+        return dict(receipt,ok=False,**_outline(headings),error="章节数量过多，无法安全核对标题。请拆分技能或明确选择全文。")
+    index = _select(headings,payload["section"],pinned)
+    if index is None:
+        return dict(receipt,ok=False,**_outline(headings),
+                    error="章节不存在或不唯一。请用标题或目录编号和 sourceSha256 重选，确需全文时仅传 slug。")
+    return dict(receipt,ok=True,content=_excerpt(body,headings,index))
+
+
+def _excerpt(body, headings, index):
+    start, level, _ = headings[index]
+    end = next((pos for pos, depth, _ in headings[index+1:] if depth<=level),len(body))
+    return body[start:end].rstrip("\n")
+
+
 def activate_skill(ctx, args: dict | None) -> dict:
     payload = args if isinstance(args, dict) else {}
     slug = str(payload.get("slug") or "").strip()
-    section = str(payload.get("section") or "").strip().lower()
     proj = getattr(ctx, "project_path", None)
     # Model tool arguments never confer access to host roots. Explicit choices use the turn resolver.
     items = discover_all_available_skills(proj, include_host=False)
     if any(item["source"] == "project" for item in items):
         managed = _managed_skills(ctx)
-        items = [item for item in items if item["source"] != "project" or item["slug"] not in managed]
+        items = [item for item in items if item["source"] != "project" or
+                 (item["slug"] not in managed and Path(item["dir"]).name.lower() not in managed)]
     found = _match_skill(items, slug)
     if found is None:
-        avail = [s["slug"] for s in items]
-        return {"ok": False, "error": f"未找到技能 `{slug}`", "availableSlugs": avail}
-    info, body = found
-    selected_text = body
-    if section:
-        chunks = re.split(r"(?m)^(?=##+\s+)", body)
-        matched = [c for c in chunks if section in c.partition("\n")[0].lower()]
-        if matched:
-            selected_text = "\n\n".join(matched)
-    return {
-        "ok": True,
-        "slug": info["slug"],
-        "domain": info["domain"],
-        "license": info["license"],
-        "source": info["source"],
-        "content": selected_text,
-    }
+        avail = [s["slug"] for s in items[:_OUTLINE_LIMIT] if len(s["slug"])<=128]
+        return {"ok": False, "error": f"未找到可用技能 `{slug[:128]}`", "availableSlugs": avail,
+                "truncated": len(avail)<len(items)}
+    return _instructions(*found, payload)
 
 
 def _specialists(modules):
@@ -286,8 +365,9 @@ def _searchable_tools(ctx, query):
         if getattr(ctx, "plan_mode", False) and not models.is_plan_mode_safe_tool(schema["name"]):
             continue
         yield schema, "specialist", pack_id in matched
-    for schema in research_mcp_server.MCP_TOOLS:
-        yield schema, "research_mcp", False
+    if not getattr(ctx,"plan_mode",False):
+        for schema in research_mcp_server.MCP_TOOLS:
+            yield schema, "research_mcp", False
 
 
 def _search_score(name, description, tokens):
@@ -360,11 +440,21 @@ def call_discovered_tool(ctx, args: dict | None) -> dict:
     mcp_names = {t["name"] for t in research_mcp_server.MCP_TOOLS} | set(research_mcp_server._TOOL_ALIASES.keys())
     if tname in mcp_names:
         toolpack_router.check_native_names((tname,))
-        eff_targs = dict(targs)
-        if getattr(ctx, "project_path", None) is not None and "project_path" not in eff_targs:
-            eff_targs["project_path"] = str(ctx.project_path)
+        eff_targs = _bound_arguments(ctx,targs)
         if tname == "bound_scientific_cli":
             return _call_bound_cli(ctx, eff_targs)
+        if getattr(ctx, "plan_mode", False):
+            raise PermissionError("当前会话处于只读规划模式")
         return research_mcp_server.dispatch_research_mcp_tool(tname, eff_targs)
 
     return _call_specialist(ctx, tname, targs)
+
+
+def _bound_arguments(ctx,args):
+    from . import process_monitor, tool_permissions
+    project = getattr(ctx, "project_path", None)
+    if process_monitor.project_safe_mode(project):
+        raise tool_permissions.ToolDenied("安全模式已暂停可选工具与写操作")
+    if "project_path" in args and (not project or args["project_path"] != str(project)):
+        raise PermissionError("MCP 工具必须使用当前绑定的工程。")
+    return dict(args,project_path=str(project)) if project else dict(args)

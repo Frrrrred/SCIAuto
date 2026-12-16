@@ -86,6 +86,41 @@ class R22LiveLoopE2ETests(unittest.TestCase):
         body = {"model": MODEL.id, "messages": [{"role": "user", "content": prompt}], "max_tokens": 8192}
         return turns.configure(body, opts), {**opts, **(extra_opts or {})}
 
+    def test_skill_outline_then_retry_does_not_inject_unrequested_content(self):
+        from unittest.mock import patch
+        from workbench import skill_router
+        body_text = "## Methods\n"+"x"*15999+"\n## Results\n42"
+        self.assertEqual(len(body_text),16024)
+        skill = self.ws/".agents"/"skills"/"offline-demo"
+        skill.mkdir(parents=True)
+        (skill/"SKILL.md").write_text("---\nname: offline-demo\nversion: 2\n---\n"+body_text, encoding="utf8")
+        prompt, job = "Check the result using the offline demo.", "b"*32
+        with patch.object(Path,"home",return_value=self.ws/"synthetic-home"), \
+                self.lib.selected(self.pid) as (project,lease,jobs):
+            chat = self._start_job(project,lease,jobs,prompt,job)
+            body, opts = self._body(chat,prompt)
+            task = SimpleNamespace(id=job,chat=chat,lease=lease,project_path=self.ws,host_project=project,
+                                   model=SimpleNamespace(id=MODEL.id,window_label="1M"),turn={"options":opts,"files":[]})
+            tool = skill_router.ACTIVATE_SKILL_NAME
+            model = ScriptedModel([[(tool,{"slug":"offline-demo","section":"missing"})], [], "42"])
+
+            def send(request):
+                self.assertNotIn("x"*256,json.dumps(request))
+                if len(model.requests)==1:
+                    observation = request["messages"][-1]["content"][0]
+                    self.assertTrue(observation["is_error"])
+                    self.assertLess(len(observation["content"].encode()),800)
+                    outline = json.loads(observation["content"])
+                    model.rounds[1] = [(tool,dict(slug="offline-demo",section=outline["sections"][1]["id"],
+                                                  sourceSha256=outline["sourceSha256"]))]
+                if len(model.requests)==2:
+                    result = json.loads(request["messages"][-1]["content"][0]["content"])
+                    self.assertEqual(result["content"],"## Results\n42")
+                return model(request)
+
+            research_turn.run(task,body,send,guard=lambda:None)
+            self.assertEqual(len(model.requests),3)
+
     def test_01_full_research_turn_through_production_chain(self):
         prompt = "投稿前帮我做一次定稿检查，并读取实验数据"
         (self.ws / "data").mkdir()
