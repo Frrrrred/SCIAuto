@@ -13,6 +13,20 @@ from release.desktop import local_setup as setup
 
 
 class ColdStart(TestCase):
+    def test_reconfigure_preserves_roles_unless_explicitly_changed(self):
+        self.assertEqual(setup._configured_roles(None), list(setup.CANONICAL_ROLES))
+        self.assertEqual(setup._configured_roles({"mode": "local-python"}), list(setup.CANONICAL_ROLES))
+        legacy = {"mode": "local-docker"}
+        self.assertEqual(setup._configured_roles(legacy), ["workbench", "paper", "science"])
+        selected = {"roles": ["workbench", "typesetter"]}
+        self.assertEqual(setup._configured_roles(selected), selected["roles"])
+        self.assertEqual(setup._configured_roles(selected, "paper"), ["workbench", "paper"])
+        with TemporaryDirectory() as temp:
+            cmd = [sys.executable, "-I", "-B", setup.__file__, "launch-profile", "--state", temp, "--docker-roles"]
+            self.assertEqual(subprocess.check_output(cmd, text=True).strip(), ",".join(setup.CANONICAL_ROLES))
+            (Path(temp) / "setup-profile.json").write_text(json.dumps(selected), "utf-8")
+            self.assertEqual(subprocess.check_output(cmd, text=True).strip(), "workbench,typesetter")
+
     def test_python_wizard_leaves_renderer_selection_to_the_workbench(self):
         desktop = Path(setup.__file__).with_name("Desktop.cs").read_text(encoding="utf-8")
         wizard = desktop.split("static Form CreateStudioWizardForm(", 1)[1].split(
@@ -110,6 +124,11 @@ esac
             runtime.mkdir(parents=True)
             script = runtime / "local_setup.py"
             script.write_bytes(Path(setup.__file__).read_bytes())
+            # A portable install may be nested under another checkout.
+            for relative in ("workbench/host_pair.py", "sciauto/route_policy.py"):
+                shadow = runtime.parents[1] / relative
+                shadow.parent.mkdir()
+                shadow.write_text("raise AssertionError('wrong source')", "ascii")
             wheel = runtime / "sciauto-1.0.0-py3-none-any.whl"
             with zipfile.ZipFile(wheel, "w") as package:
                 for name in ("workbench/__init__.py", "sciauto/__init__.py", "sciauto/route_policy.py"):

@@ -29,7 +29,7 @@ action=""
 quiet=0
 open_browser=0
 cfg_mode=""
-cfg_roles="workbench,paper,science,typesetter"
+cfg_roles=""
 cfg_mirror="official"
 cfg_port="${SCIAUTO_WEB_PORT:-}"
 cfg_library=""
@@ -125,6 +125,10 @@ resolve_docker_endpoint() {
   "$docker_bin" --host "$endpoint" compose version >/dev/null 2>&1 || fail '请启用 Docker Compose v2。'
 }
 
+role_checked() {
+  case ",$prior_roles," in *",$1,"*) printf TRUE ;; *) printf FALSE ;; esac
+}
+
 interactive_wizard() {
   if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
     choice=$(zenity --list --radiolist --title="SCIAuto 本地环境与部署配置" \
@@ -135,18 +139,20 @@ interactive_wizard() {
     [ -n "$choice" ] || exit 1
     cfg_mode="$choice"
     if [ "$cfg_mode" = "local-docker" ]; then
+      prior_roles=$("$py_bin" -B "$root/local_setup.py" launch-profile --state "$state" --docker-roles) ||
+        fail '无法读取已有组件选择，请检查设置。'
       roles_sel=$(zenity --list --checklist --title="选择要在本机构建的 Docker 隔离角色" \
-        --text="核心工作台 (workbench) 默认必选；其余边车按需勾选：" \
+        --text="工作台始终启用。首次构建缺少的镜像需要联网。" \
         --column="启用" --column="角色" --column="说明" \
-        TRUE "paper" "文献检索与引文审计边车" \
-        TRUE "science" "断网科学计算沙箱 (NumPy/SciPy/R)" \
-        TRUE "typesetter" "学术排版沙箱 (XeLaTeX/LuaLaTeX/Tectonic)" --separator="," --width=680 --height=300 || :)
+        "$(role_checked paper)" "paper" "文献检索与引文审计" \
+        "$(role_checked science)" "science" "断网科学计算沙箱 (NumPy/SciPy/R)" \
+        "$(role_checked typesetter)" "typesetter" "学术排版沙箱 (XeLaTeX/LuaLaTeX/Tectonic)" --separator="," --width=680 --height=300) || exit 1
       cfg_roles="workbench${roles_sel:+,$roles_sel}"
       mir_sel=$(zenity --list --radiolist --title="选择本地构建软件源" \
         --column="选择" --column="源" --column="说明" \
         TRUE "official" "官方默认源 (deb.debian.org / pypi.org)" \
         FALSE "tuna" "清华大学 TUNA 开源镜像站" \
-        FALSE "ustc" "中国科大 USTC 开源镜像站" --width=560 --height=260 || :)
+        FALSE "ustc" "中国科大 USTC 开源镜像站" --width=560 --height=260) || exit 1
       [ -z "$mir_sel" ] || cfg_mirror="$mir_sel"
     fi
   elif [ -t 0 ]; then
@@ -158,7 +164,7 @@ interactive_wizard() {
     case "${ans:-1}" in
       2|local-docker)
         cfg_mode="local-docker"
-        printf '首次构建缺失的镜像需要联网。选择角色（逗号分隔，workbench 必选）[默认 workbench,paper,science,typesetter]：'
+        printf '首次构建缺失的镜像需要联网。选择角色（逗号分隔，workbench 必选）[回车保留原选择，新装默认 workbench,paper,science,typesetter]：'
         read -r r_ans || r_ans=""
         [ -z "$r_ans" ] || cfg_roles="$r_ans"
         printf '请选择本地构建基础源 [official/tuna/ustc，默认 official]: '
@@ -177,7 +183,8 @@ run_configure() {
   if [ -z "$cfg_mode" ]; then
     if [ "$quiet" -eq 1 ]; then cfg_mode="local-python"; else interactive_wizard; fi
   fi
-  set -- -B "$root/local_setup.py" configure --runtime "$root" --state "$state" --mode "$cfg_mode" --roles "$cfg_roles" --mirror "$cfg_mirror" --port "${cfg_port:-$((56543 + $(id -u) % 1000))}"
+  set -- -B "$root/local_setup.py" configure --runtime "$root" --state "$state" --mode "$cfg_mode" --mirror "$cfg_mirror" --port "${cfg_port:-$((56543 + $(id -u) % 1000))}"
+  [ -z "$cfg_roles" ] || set -- "$@" --roles "$cfg_roles"
   [ -z "$cfg_library" ] || set -- "$@" --projects-dir "$cfg_library"
   if [ "$cfg_mode" = "local-python" ]; then set -- "$@" --python "$py_bin"; fi
   [ "$defer_build" -eq 0 ] || set -- "$@" --defer-build

@@ -657,6 +657,13 @@ def _saved_mode(profile: dict):
     return None
 
 
+def _configured_roles(profile: dict | None, roles=None) -> list[str]:
+    """Default to all on a new host. Legacy Docker profiles originally shipped three roles."""
+    if roles is None and profile and _saved_mode(profile) == "local-docker":
+        roles = profile.get("roles") or ("workbench", "paper", "science")
+    return normalize_roles(roles)
+
+
 def _runtime_profile(path: Path, expected: str) -> dict:
     profile = _profile_snapshot(path)
     if not profile or _saved_mode(profile) != expected:
@@ -913,7 +920,7 @@ def provision_local_docker_env(
     if _upgrade is not None:
         _require_same_profile(prior, _upgrade[0])
     manifest = _verified_docker_manifest(runtime_dir)
-    norm_roles = normalize_roles(roles)
+    norm_roles = _configured_roles(prior, roles)
     mirror_args = resolve_mirror_args(mirror)
     version = manifest["version"]
     resolved_dist, host_pair_dir = _docker_mounts(runtime_dir, state_dir, dist_dir) if build_now else (dist_dir, None)
@@ -963,7 +970,7 @@ def docker_profile_needs_rebuild(
             return True
     if image_revisions is not None:
         exp_commit = manifest.get("applicationCommit")
-        for role in normalize_roles(profile.get("roles")):
+        for role in _configured_roles(profile):
             obs_rev = str(image_revisions.get(role) or "").strip()
             if not obs_rev or (exp_commit and obs_rev != exp_commit):
                 return True
@@ -983,7 +990,7 @@ def ensure_local_docker_ready(
     profile = _runtime_profile(profile_path, "local-docker")
     if _live_record(state_dir / "local-server.json"):
         raise RuntimeError(_STOP_BEFORE_CHANGE)
-    roles = normalize_roles(profile.get("roles"))
+    roles = _configured_roles(profile)
     base_cmd = _docker_client(docker_bin, docker_host)
     pending = _docker_build_plan(base_cmd, roles, profile, manifest)
     report = {"rebuilt": bool(pending), "rebuiltRoles": pending,
@@ -1011,7 +1018,7 @@ def _refresh_docker_mounts(runtime_dir, state_dir, profile, manifest):
     mounts = dict(localDistDir=str(latest_dist or ""), hostPairDir=str(latest_pair or ""))
     unchanged = all(str(profile.get(name) or "") == target for name, target in mounts.items())
     compose = generate_local_compose(
-        normalize_roles(profile.get("roles")), version=str(manifest.get("version") or "1.0.0"),
+        _configured_roles(profile), version=str(manifest.get("version") or "1.0.0"),
         port=int(profile.get("port") or 56543), dist_dir=latest_dist, host_pair_dir=latest_pair,
     )
     _require_same_profile(_profile_snapshot(state_dir / "setup-profile.json"), profile)
@@ -1338,13 +1345,13 @@ def _await_local_launch(proc, url_file: Path, log_path: Path, port: int, timeout
 
 def _host_pair_runtime(runtime_dir: Path | None) -> tuple[Path, str | None] | None:
     """Return the import path and the identity of the installed bridge, if any."""
-    repo_root = Path(__file__).resolve().parents[2]
-    if (repo_root / "workbench" / "host_pair.py").is_file() and (repo_root / "sciauto" / "route_policy.py").is_file():
-        return repo_root, None
+    if runtime_dir is None:
+        repo_root = Path(__file__).resolve().parents[2]
+        if (repo_root / "workbench" / "host_pair.py").is_file() and (repo_root / "sciauto" / "route_policy.py").is_file():
+            return repo_root, None
+        return None
     # The pure-Python host bridge can import directly from a verified wheel.
     # No renderer files need to be extracted or retained between upgrades.
-    if runtime_dir is None:
-        return None
     try:
         manifest = json.loads((runtime_dir / "components.json").read_bytes())
         name = manifest["wheel"]
@@ -1619,12 +1626,13 @@ def _cli() -> int:
 
     p_launch = sub.add_parser("launch-profile")
     p_launch.add_argument("--state", type=Path, required=True)
+    p_launch.add_argument("--docker-roles", action="store_true")
 
     p_cfg = sub.add_parser("configure")
     p_cfg.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, required=True)
     p_cfg.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
     p_cfg.add_argument("--mode", choices=("local-python", "local-docker"), required=True)
-    p_cfg.add_argument("--roles", default=",".join(CANONICAL_ROLES))
+    p_cfg.add_argument("--roles")
     p_cfg.add_argument("--mirror", default="official")
     p_cfg.add_argument("--port", type=int, default=56543)
     p_cfg.add_argument("--projects-dir", type=Path, default=None)
@@ -1679,7 +1687,10 @@ def _cli() -> int:
         return run_host_pair_daemon_loop(args.pair_dir.resolve())
     state_dir = (args.state or default_state_dir()).resolve()
     if args.cmd == "launch-profile":
-        print(_launch_profile(state_dir))
+        if args.docker_roles:
+            print(",".join(_configured_roles(_profile_snapshot(state_dir / "setup-profile.json"))))
+        else:
+            print(_launch_profile(state_dir))
         return 0
     if args.cmd == "ensure-host-pair":
         pair_p = ensure_host_pair_daemon(

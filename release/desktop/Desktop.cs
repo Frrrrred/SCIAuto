@@ -339,12 +339,12 @@ internal static partial class Desktop {
 
     static List<string> NormalizeRoles(string csv, Dictionary<string, object> profile = null) {
         if (String.IsNullOrWhiteSpace(csv)) {
-            object saved, mode;
+            object saved;
             if (profile != null && profile.TryGetValue("roles", out saved) && saved is System.Collections.IList)
                 csv = String.Join(",", ((System.Collections.IList)saved).Cast<object>().Select(item => Convert.ToString(item)));
             if (String.IsNullOrWhiteSpace(csv)) {
                 // Only legacy Docker profiles without a list retain the original three roles.
-                if (profile == null || !profile.TryGetValue("mode", out mode) || !Object.Equals(mode, "local-docker"))
+                if (profile == null || SavedMode(profile) != "local-docker")
                     return CanonicalRoles.ToList();
                 csv = "workbench,paper,science";
             }
@@ -1233,13 +1233,14 @@ internal static partial class Desktop {
         if (File.Exists(profilePath)) {
             try {
                 var prof = ReadJson(profilePath);
-                if (prof.ContainsKey("mode")) existingMode = Convert.ToString(prof["mode"]);
+                string savedMode = SavedMode(prof);
+                if (savedMode.Length > 0) existingMode = savedMode;
                 if (prof.ContainsKey("port")) defaultPort = Convert.ToUInt32(prof["port"]);
                 if (prof.ContainsKey("projectsDir")) defaultProj = Convert.ToString(prof["projectsDir"]);
                 if (prof.ContainsKey("mirror")) existingMirror = Convert.ToString(prof["mirror"]);
                 if (prof.ContainsKey("basePython")) existingPy = Convert.ToString(prof["basePython"]);
                 existingHostPy = SelectedHostPython(prof);
-                if (prof.ContainsKey("roles") || (prof.ContainsKey("mode") && existingMode == "local-docker"))
+                if (prof.ContainsKey("roles") || savedMode == "local-docker")
                     existingRoles = new HashSet<string>(NormalizeRoles(null, prof));
             } catch { }
         }

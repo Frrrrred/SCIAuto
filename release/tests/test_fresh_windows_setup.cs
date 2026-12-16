@@ -72,6 +72,11 @@ internal static partial class Desktop {
             Require(find("dockerPython").Text == python, "Saved host Python lost");
         }
         Require(Digest(profile) == before, "Opening setup edited profile");
+        File.WriteAllText(profile, "{\"composeFile\":\"compose.active.json\"}");
+        using (var form = Preview()) {
+            Require(!((CheckBox)form.Controls.Find("dockerTypesetter", true).Single()).Checked,
+                    "Docker configuration predating mode and roles was expanded");
+        }
         TestOfflineWizard();
         TestHostBridge(python);
         TestImageImport(python);
