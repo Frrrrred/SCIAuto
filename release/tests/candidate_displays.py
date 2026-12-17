@@ -1,6 +1,7 @@
 """Run a pinned Windows quick ZIP at all five desktop sizes with the real local backend.
 
 python -B -m release.tests.candidate_displays --archive PACKAGE --sha256 SHA256 --output NEW_DIRECTORY
+Add --lineage for C5 evidence and downstream impact checks, including the changed-input stage.
 Use --legacy-c41 only to check a previous package that predates expandable comparisons.
 The window comes from the distribution. CSS viewports and DPR are emulated in WebView2.
 No OS resolution or system scaling changes are made.
@@ -40,10 +41,11 @@ def validate_display(captures, phase, viewport):
             raise AssertionError(f"Wrong screenshot digest for {name}")
 
 
-def _case(root, archive, expected, host, size, inspect):
+def _case(root, archive, expected, host, size, inspect, lineage):
     dest = root/str(size[0])
     dest.mkdir()
-    receipt = runner.run(dest, archive, expected, host, viewport=size, inspect_digests=inspect)
+    receipt = runner.run(dest, archive, expected, host, viewport=size, inspect_digests=inspect,
+                         inspect_lineage=lineage)
     for phase in receipt["stages"]:
         validate_display(dest/phase["stage"]/"captures", phase, size)
     return dict(viewport=size, shots=sum(len(p["captures"]) for p in receipt["stages"]),
@@ -51,7 +53,9 @@ def _case(root, archive, expected, host, size, inspect):
                 receipt=f"{size[0]}/receipt.json", sha256=runner.checksum(dest/"receipt.json"))
 
 
-def run(root, archive, expected, *, legacy=False):
+def run(root, archive, expected, *, legacy=False, lineage=False):
+    if legacy and lineage:
+        raise ValueError("A legacy C4.1 package has no lineage controls")
     if os.name != "nt":
         raise RuntimeError("Windows WebView2 is required")
     if runner.checksum(archive) != expected:
@@ -61,9 +65,10 @@ def run(root, archive, expected, *, legacy=False):
     cases = []
     for size in SIZES:
         print("WebView2 viewport and DPR", *size, flush=True)
-        cases.append(_case(root, archive, expected, host, size, not legacy))
+        cases.append(_case(root, archive, expected, host, size, not legacy, lineage))
     report = dict(source="Packaged SCIAuto window, wheel and local HTTP, WebView2 CDP viewport/DPR emulation",
-                  packageSha256=expected, driverSha256=runner.checksum(host), expandedDigests=not legacy, cases=cases)
+                  packageSha256=expected, driverSha256=runner.checksum(host), expandedDigests=not legacy,
+                  lineage=lineage, cases=cases)
     (root/"displays.json").write_text(json.dumps(report, indent=2), encoding="utf8")
     return report
 
@@ -73,6 +78,9 @@ if __name__ == "__main__":
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--legacy-c41", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--legacy-c41", action="store_true")
+    mode.add_argument("--lineage", action="store_true")
     options = parser.parse_args()
-    run(options.output.resolve(), options.archive.resolve(strict=True), options.sha256, legacy=options.legacy_c41)
+    run(options.output.resolve(), options.archive.resolve(strict=True), options.sha256,
+        legacy=options.legacy_c41, lineage=options.lineage)

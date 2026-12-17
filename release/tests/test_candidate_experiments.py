@@ -13,6 +13,58 @@ from zipfile import ZipFile
 
 
 class CandidateExperiments(unittest.TestCase):
+    def test_lineage_keeps_the_original_evidence_when_an_input_changes(self):
+        from hashlib import sha256
+        from release.tests import candidate_experiments as runner
+        hashes = dict(sample=sha256(b'"fixed"').hexdigest(), split=sha256(b'"test"').hexdigest(),
+                      datasetSha256=sha256(b"[0,1,2,3]").hexdigest(), sourceSha256="1"*64)
+        steps = ["lineage-open", "focus-evaluate", "links", "metric-open", "lineage-close"]
+        phases = []
+        for stage in ("record", "reopen", "blocked", "restored"):
+            blocked = stage == "blocked"
+            status = "changed" if blocked else "verified"
+            states = ["direct", "downstream"] if blocked else ["unchanged", "unchanged"]
+            verified = dict(versionId="a", status=status, states=states)
+            lineage = dict(verified, hashes=hashes, links="complete", afterLinks=verified)
+            approvals = ["approve-base_run", "approve-variant_run"] if stage == "record" else []
+            labels = runner.STAGES[stage] | {"lineage"} | (set() if blocked else {"digests","impact"})
+            actions = approvals + ([] if blocked else ["impact-open","impact-close"]) + steps
+            phases.append(dict(stage=stage, ids=["a","b"], draft="new", status=status, outputs={"variant_run":"1"*64},
+                               captures={label+".png":"checksum" for label in labels},
+                               ui=dict(steps=actions, digests=[["before","1"*64]], lineage=lineage)))
+        runner.validate(phases, inspect_digests=True, inspect_lineage=True)
+        verified = phases[1]["ui"]["lineage"]["afterLinks"]
+        mutations = [
+            (0, {"links":"partial"}), (1, {"versionId":"b"}), (2, {"status":"verified"}),
+            (2, {"states":["direct","unchanged"]}), (3, {"states":["direct","downstream"]}),
+            (2, {"hashes":dict(hashes, datasetSha256=sha256(b"[0,1,2,9]").hexdigest())}),
+            (1, {"hashes":dict(hashes, sourceSha256="2"*64)}), (3, {"hashes":{}}),
+            (1, {"afterLinks":dict(verified, versionId="b")}), (2, {"afterLinks":verified}),
+            (3, {"afterLinks":dict(verified, states=["direct","downstream"])}),
+        ]
+        for index, changes in mutations:
+            ui = phases[index]["ui"]
+            broken = phases.copy()
+            broken[index] = dict(phases[index], ui=dict(ui, lineage=dict(ui["lineage"], **changes)))
+            with self.subTest(stage=index, changes=changes), self.assertRaises(AssertionError):
+                runner.validate(broken, inspect_digests=True, inspect_lineage=True)
+        recorded = phases[1]["ui"]["steps"]
+        for action in ("links","impact-close"):
+            phases[1]["ui"]["steps"] = [s for s in recorded if s != action]
+            with self.subTest(action=action), self.assertRaises(AssertionError):
+                runner.validate(phases, inspect_digests=True, inspect_lineage=True)
+        phases[1]["ui"]["steps"] = recorded
+        del phases[3]["captures"]["lineage.png"]
+        with self.assertRaises(AssertionError):
+            runner.validate(phases, inspect_digests=True, inspect_lineage=True)
+
+    def test_legacy_package_cannot_request_lineage(self):
+        from release.tests import candidate_displays as displays
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with self.assertRaisesRegex(ValueError, "legacy"):
+            displays.run(root/"out", root/"bad.zip", "0"*64, legacy=True, lineage=True)
+        self.assertFalse((root/"out").exists())
+
     @unittest.skipUnless(os.name == "nt", "Windows process wait")
     def test_browser_release_requires_real_process_exit(self):
         from release.tests.candidate_session import wait_for_browser
@@ -117,8 +169,9 @@ class CandidateExperiments(unittest.TestCase):
         with patch.object(displays.os,"name","nt"):
             with self.assertRaises(ValueError):
                 displays.run(root/"missing", marker, "0"*64)
-            with self.assertRaises(FileExistsError):
-                displays.run(root, marker, runner.checksum(marker))
+            for options in ({}, {"lineage":True}, {"legacy":True}):
+                with self.subTest(options=options), self.assertRaises(FileExistsError):
+                    displays.run(root, marker, runner.checksum(marker), **options)
         self.assertFalse((root/"missing").exists())
         self.assertEqual(marker.read_bytes(),b"unchanged")
 

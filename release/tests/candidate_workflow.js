@@ -1,8 +1,8 @@
 // Runs against the unmodified packaged workbench. Drive real controls, never replace requests.
 (() => {
   "use strict";
-  const {stage,chat,scripts,viewport,inspectDigests}=/*INPUT*/null;
-  let sha=null;
+  const {stage,chat,scripts,viewport,inspectDigests,inspectLineage}=/*INPUT*/null;
+  let sha=null,lineage;
   const q=selector=>document.querySelector(selector);
   const action=name=>q('[data-experiment-action="'+name+'"]');
   const field=name=>q('[aria-label="'+name+'"]');
@@ -95,6 +95,21 @@
     check(/accuracy.*75.*100.*差值 25/.test(el.textContent),"metrics");
     await snap("compare",el);
     if (inspectDigests) await inspect(el);
+    if (inspectLineage) await impact(el);
+  }
+  async function impact(el) {
+    const panel=el.querySelector('details[data-experiment-impact="compared"]');
+    const summary=panel?.querySelector("summary");
+    check(summary?.innerText.includes("版本变更影响") && !panel.open,"impact initially closed");
+    await click("impact-open",()=>summary);
+    await until("impact expanded",()=>panel.open);
+    for (const side of ["before","after"]) {
+      const row=panel.querySelector('[data-impact-side="'+side+'"]');
+      check(/直接变化.*evaluate.*verify.*潜在下游影响.*无/.test(row?.innerText),"wrong version impact");
+    }
+    await snap("impact",panel);
+    await click("impact-close",()=>summary);
+    await until("impact collapsed",()=>!panel.open);
   }
   async function inspect(el) {
     const details=el.querySelector('details[data-experiment-digests="true"]');
@@ -121,10 +136,69 @@
     await click("collapse",()=>details.querySelector("summary"));
     await until("collapsed",()=>!details.open);
   }
+  function lineageStatus(panel) {
+    check(panel.isConnected && panel.open,"stale lineage");
+    const evaluate=panel.querySelector('[data-lineage-node="evaluate"]');
+    const verify=panel.querySelector('[data-lineage-node="verify"]');
+    const parent=verify?.querySelector('[data-lineage-parent="evaluate"]');
+    check(evaluate && parent && /步骤依赖.*文件传递.*variant_run\.json/.test(parent.innerText),"missing dependency");
+    if (stage==="blocked") check(evaluate.innerText.includes("cases.json"),"wrong changed file");
+    return {versionId:field("实验基准版本").dataset.value,status:panel.dataset.experimentLineage,
+      states:[evaluate.dataset.lineageState,verify.dataset.lineageState]};
+  }
+  async function focusLineage(panel) {
+    await click("focus-evaluate",()=>panel.querySelector('[data-lineage-focus="evaluate"]'));
+    const selection=await until("selection",()=>panel.querySelector('[data-lineage-selection="evaluate"]'));
+    check(selection.innerText.includes("verify"),"missing successor");
+    if (stage==="blocked") check(selection.innerText.includes("variant_run.json"),"wrong affected output");
+  }
+  async function inspectLinks(panel) {
+    check(!panel.querySelector("[data-lineage-links]"),"premature association");
+    await click("links",()=>panel.querySelector('[data-experiment-action="links"]'));
+    const links=await until("links result",()=>panel.querySelector("[data-lineage-links]"));
+    check(panel.open && links.getClientRects().length>0,"links hidden");
+    for (const name of ["图件","文稿","论断"]) {
+      check(links.innerText.includes(name+" 0"),"unexpected links");
+    }
+    return links.dataset.lineageLinks;
+  }
+  async function metricHashes(panel) {
+    const metric=panel.querySelector('details[data-lineage-metric="evaluate"]');
+    check(metric && !metric.open,"metric details");
+    await click("metric-open",()=>metric.querySelector("summary"));
+    await until("metric expanded",()=>metric.open);
+    const hashes={};
+    for (const key of ["sample","split","datasetSha256","sourceSha256"]) {
+      const el=metric.querySelector('[data-lineage-hash="'+key+'"]');
+      const digest=el?.innerText.match(/[a-f0-9]{64}/g);
+      check(digest?.length===1 && el.getClientRects().length>0 && el.scrollWidth<=el.clientWidth+1,"metric hash");
+      hashes[key]=digest[0];
+    }
+    check(metric.scrollWidth<=metric.clientWidth+1,"metric overflow");
+    return hashes;
+  }
+  async function evidence(el) {
+    const panel=el.querySelector("details[data-experiment-lineage]");
+    const summary=panel?.querySelector("summary");
+    check(summary?.innerText.includes("证据与影响") && !panel.open,"lineage initially closed");
+    await click("lineage-open",()=>summary);
+    await until("lineage expanded",()=>panel.open);
+    const verified=lineageStatus(panel);
+    await focusLineage(panel);
+    const links=await inspectLinks(panel);
+    const afterLinks=lineageStatus(panel);
+    await snap("lineage",panel);
+    const hashes=await metricHashes(panel);
+    lineage={...verified,afterLinks,links,hashes};
+    await click("lineage-close",()=>summary);
+    await until("lineage collapsed",()=>!panel.open);
+    check(field("实验基准版本").dataset.value===verified.versionId,"version changed");
+  }
   async function reference() {
     await click("verify");
     const el=await until("current",()=>q('[data-experiment-check="verified"]'));
     check(el.textContent.includes("accuracy"),"verified accuracy");
+    if (inspectLineage) await evidence(el);
     await click("reuse");
     const ref=await until("reference",()=>q('[data-experiment-reference="true"]'));
     const id=field("实验基准版本").dataset.value;
@@ -137,6 +211,7 @@
     await click("verify");
     const el=await until("changed",()=>q('[data-experiment-check="changed"]'));
     check(el.textContent.includes("cases.json"),"missing input");
+    if (inspectLineage) await evidence(el);
     for (const id of ["reuse","create"]) check(!action(id) || action(id).disabled,"unsafe control");
     check(!q("[data-experiment-reference]"),"stale reference");
     await snap("blocked",el);
@@ -161,7 +236,7 @@
       await snap("draft",q("[data-inline-dag-panel]"));
     }
     const rail=field("科研工程与工作空间导航").offsetWidth;
-    window.__c41={done:true,result:{stage,rail,steps,sha,hitChecks,digests,viewport:dimensions()}};
+    window.__c41={done:true,result:{stage,rail,steps,sha,hitChecks,digests,lineage,viewport:dimensions()}};
   }
   window.__c41={};
   run().catch(err=>{

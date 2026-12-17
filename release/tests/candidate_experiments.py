@@ -9,6 +9,8 @@ import subprocess
 import sys
 from zipfile import ZipFile
 
+from .candidate_session import INPUT
+
 
 HERE = Path(__file__).resolve().parent
 STAGES = {
@@ -92,15 +94,42 @@ def _phase(root, stage, host, options):
     return receipt
 
 
-def _validate_stage(phase, inspect_digests):
+def _validate_lineage(phase):
+    # These values belong to the recorded evidence, even when cases.json now differs.
+    hashes = dict(sample=sha256(b'"fixed"').hexdigest(), split=sha256(b'"test"').hexdigest(),
+                  datasetSha256=sha256(INPUT).hexdigest(), sourceSha256=phase["outputs"]["variant_run"])
+    blocked = phase["stage"] == "blocked"
+    states = ["direct", "downstream"] if blocked else ["unchanged", "unchanged"]
+    verified = dict(versionId=phase["ids"][0], status=phase["status"], states=states)
+    expected = dict(verified, hashes=hashes, links="complete", afterLinks=verified)
+    if phase["ui"].get("lineage") != expected:
+        raise AssertionError("Incorrect historical evidence, node impact or link status")
+    actions = [] if blocked else ["impact-open", "impact-close"]
+    actions += ["lineage-open", "focus-evaluate", "links", "metric-open", "lineage-close"]
+    if [s for s in phase["ui"]["steps"] if s in actions] != actions:
+        raise AssertionError("Missing explicit lineage controls")
+
+
+def _validate_captures(phase, inspect_digests, inspect_lineage):
     stage = phase["stage"]
     expected = {label+".png" for label in STAGES[stage]}
+    if inspect_lineage:
+        expected.add("lineage.png")
+        if "compare.png" in expected:
+            expected.add("impact.png")
     if inspect_digests and "compare.png" in expected:
         expected.add("digests.png")
         if not phase["ui"].get("digests"):
             raise AssertionError("Missing expanded comparison evidence")
     if set(phase["captures"]) != expected:
         raise AssertionError("Incomplete native screenshots")
+
+
+def _validate_stage(phase, inspect_digests, inspect_lineage):
+    stage = phase["stage"]
+    _validate_captures(phase, inspect_digests, inspect_lineage)
+    if inspect_lineage:
+        _validate_lineage(phase)
     if phase["status"] != ("changed" if stage == "blocked" else "verified"):
         raise AssertionError("Unexpected evidence status")
     approvals = [s for s in phase["ui"]["steps"] if s.startswith("approve-")]
@@ -108,23 +137,23 @@ def _validate_stage(phase, inspect_digests):
         raise AssertionError("Unexpected number or target of script approvals")
 
 
-def validate(phases, *, inspect_digests=False):
+def validate(phases, *, inspect_digests=False, inspect_lineage=False):
     if [r["stage"] for r in phases] != list(STAGES):
         raise AssertionError("Missing or reordered release stages")
     for phase in phases:
         if any(phase[key] != phases[0][key] for key in ("ids", "draft", "outputs")):
             raise AssertionError("Experiment identity or output changed on restart")
-        _validate_stage(phase, inspect_digests)
+        _validate_stage(phase, inspect_digests, inspect_lineage)
 
 
-def run(root, archive, expected, host, *, viewport=None, inspect_digests=False):
+def run(root, archive, expected, host, *, viewport=None, inspect_digests=False, inspect_lineage=False):
     root = root.resolve(strict=True)
     if any(root.iterdir()):
         raise ValueError("A new, empty working directory is required")
     digests = extract(archive, expected, root/"payload")
-    options = dict(viewport=viewport, inspectDigests=inspect_digests)
+    options = dict(viewport=viewport, inspectDigests=inspect_digests, inspectLineage=inspect_lineage)
     phases = [_phase(root, stage, host.resolve(strict=True), options) for stage in STAGES]
-    validate(phases, inspect_digests=inspect_digests)
+    validate(phases, inspect_digests=inspect_digests, inspect_lineage=inspect_lineage)
     receipt = dict(digests=digests, stages=phases, runtime=sys.version.split()[0],
                    verified=datetime.now(timezone.utc).isoformat(), provider="none", scheduled=False)
     (root/"receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf8")
