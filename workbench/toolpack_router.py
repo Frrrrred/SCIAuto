@@ -7,7 +7,25 @@ import re
 from threading import RLock
 
 from sciauto import contracts as _contracts, fs_atomic as _fs_atomic
+from .mcp_providers.schemas_and_sources import SUPPORTED_ACADEMIC_SOURCES
 from .tools_pkg.registry import NATIVE_SPECIALISTS
+
+# Match Chinese around English names without treating e.g. "score" as CORE or
+# "database" as BASE. Ambiguous everyday words alone should not mount a pack.
+_SOURCES = "|".join(re.escape(s).replace("_", r"[\s_-]?")
+                    for s in SUPPORTED_ACADEMIC_SOURCES if s not in {"base", "core", "hal"})
+_PAPER_QUERY = re.compile(
+    rf"(?<![a-z0-9])(?:{_SOURCES}|paper[_ ]search|literature search|search papers)(?![a-z0-9])"
+    r"|(?:搜|查|检索|抓取|获取|下载|收集).{0,8}(?:文献|论文|预印本)"
+    r"|(?:文献|论文|预印本)(?:搜索|检索|查询|下载)|学术(?:网站|站点|资源|库|检索|搜索)"
+)
+
+
+def paper_query(text):
+    """Bare subject nouns make useful discovery terms, but shouldn't mount tools in a full prompt."""
+    term = text.casefold()
+    return term in SUPPORTED_ACADEMIC_SOURCES or term in ("论文", "文献", "学术") or bool(_PAPER_QUERY.search(term))
+
 
 OPTIONAL_PACKS = (
     *(spec.as_native_pack() for spec in NATIVE_SPECIALISTS),
@@ -53,11 +71,13 @@ OPTIONAL_PACKS = (
     },
     {
         "id": "browser",
-        "summary": "公开学术网页浏览",
+        "summary": "联网搜索和读取公开网页",
         "modules": ("workbench.cluster_and_browser_tools",),
         "extensions": (),
-        "keywords": ("浏览器", "网页", "browser"),
-        "intents": ("浏览网站", "阅读网站"),
+        "keywords": ("浏览器", "网页", "browser", "网站", "网址", "抓取", "爬取", "上网", "外网",
+                     "互联网", "http://", "https://", "www.", "web_search", "web search"),
+        "intents": ("网络搜索", "网络检索", "在线检索", "在线搜索", "search the web", "search online", "browse the web"),
+        "pattern": re.compile(r"(?<!物)联网|" + _PAPER_QUERY.pattern),
     },
     {
         "id": "dag_orchestrator",
@@ -466,6 +486,7 @@ def match_intent_packs(prompt: str, *, plan_mode: bool = False) -> list[str]:
     if plan_mode:
         from . import models
         blocked = {pid for name, pid in NATIVE_PACK_IDS.items() if not models.is_plan_mode_safe_tool(name)}
+        blocked.add("browser")  # Never leave a browsing pack mounted by a planning turn.
     return [p["id"] for p in OPTIONAL_PACKS if p["id"] not in blocked and _matches_intent(p, low)]
 
 

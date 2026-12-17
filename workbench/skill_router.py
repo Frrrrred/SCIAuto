@@ -41,7 +41,8 @@ FIND_TOOLS_LABEL = "按需检索专业科研与学术MCP工具"
 FIND_TOOLS_SCHEMA = {
     "name": FIND_TOOLS_NAME,
     "description": (
-        "Find specialist SCIAuto tools and built-in research MCP tools by keyword."
+        "Find specialist SCIAuto and built-in research MCP tools by name or keyword. "
+        "Use paper_search for multi-source literature, then sciauto_call_tool with the returned name and arguments."
     ),
     "input_schema": {
         "type": "object",
@@ -321,9 +322,7 @@ def _excerpt(body, headings, index):
     return body[start:end].rstrip("\n")
 
 
-def activate_skill(ctx, args: dict | None) -> dict:
-    payload = args if isinstance(args, dict) else {}
-    slug = str(payload.get("slug") or "").strip()
+def _model_skills(ctx):
     proj = getattr(ctx, "project_path", None)
     # Model tool arguments never confer access to host roots. Explicit choices use the turn resolver.
     items = discover_all_available_skills(proj, include_host=False)
@@ -331,12 +330,39 @@ def activate_skill(ctx, args: dict | None) -> dict:
         managed = _managed_skills(ctx)
         items = [item for item in items if item["source"] != "project" or
                  (item["slug"] not in managed and Path(item["dir"]).name.lower() not in managed)]
+    return items
+
+
+def activate_skill(ctx, args: dict | None) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    slug = str(payload.get("slug") or "").strip()
+    items = _model_skills(ctx)
     found = _match_skill(items, slug)
     if found is None:
         avail = [s["slug"] for s in items[:_OUTLINE_LIMIT] if len(s["slug"])<=128]
         return {"ok": False, "error": f"未找到可用技能 `{slug[:128]}`", "availableSlugs": avail,
                 "truncated": len(avail)<len(items)}
-    return _instructions(*found, payload)
+    result = _instructions(*found, payload)
+    if hints := _tool_hints(ctx, result.get("content", "")):
+        result["toolHints"] = hints
+    return result
+
+
+_TOOL_REF = re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9]*_[a-z0-9_]{1,62}(?![A-Za-z0-9_])")
+
+
+def _tool_hints(ctx, text):
+    """Only advertise discoverable names in the selected text. No calls, mounts or new permissions."""
+    if not text or getattr(ctx, "plan_mode", False):
+        return None
+    from .research_mcp_server import _TOOL_ALIASES
+    mentions = {_TOOL_ALIASES.get(m[0], m[0]) for m in islice(_TOOL_REF.finditer(text), 64)}
+    if not mentions:
+        return None
+    available = {s["name"] for s, _, _ in _searchable_tools(ctx, "")}
+    names = sorted(available & mentions)
+    if names:
+        return dict(tools=names, find=FIND_TOOLS_NAME, call=CALL_TOOL_NAME, grantsPermission=False)
 
 
 def _specialists(modules):
@@ -350,7 +376,19 @@ def _specialists(modules):
         for schema in getattr(mod, "SCHEMAS", ()):
             if callable(handlers.get(schema["name"])):
                 toolpack_router.check_native_names((schema["name"],))
-                yield schema, None
+                yield schema, getattr(mod, "TOOLPACK", None)
+
+
+def _preferred_tool(query, aliases, packs):
+    from . import toolpack_router
+
+    if "://" in query or query.startswith("www."):
+        return "sciauto_browser_research"
+    if toolpack_router.paper_query(query):
+        return "paper_search"
+    if "browser" in packs and not any(t in query for t in ("阅读", "读取", "抓取", "浏览", "网页", "browser")):
+        return "sciauto_web_search"
+    return aliases.get(query, query)
 
 
 def _searchable_tools(ctx, query):
@@ -361,13 +399,14 @@ def _searchable_tools(ctx, query):
     toolpack_router.check_native_names(s["name"] for s in research_mcp_server.MCP_TOOLS)
     toolpack_router.check_native_names(research_mcp_server._TOOL_ALIASES)
     matched = toolpack_router.match_intent_packs(query)
+    preferred = _preferred_tool(query, research_mcp_server._TOOL_ALIASES, matched)
     for schema, pack_id in _specialists(toolpack_router.iter_loaded_optional_modules()):
         if getattr(ctx, "plan_mode", False) and not models.is_plan_mode_safe_tool(schema["name"]):
             continue
-        yield schema, "specialist", pack_id in matched
+        yield schema, "specialist", 2 if schema["name"] == preferred else int(pack_id in matched)
     if not getattr(ctx,"plan_mode",False):
         for schema in research_mcp_server.MCP_TOOLS:
-            yield schema, "research_mcp", False
+            yield schema, "research_mcp", 2 if schema["name"] == preferred else 0
 
 
 def _search_score(name, description, tokens):
@@ -395,16 +434,18 @@ def find_tools(ctx, args: dict | None) -> dict:
     limit = max(1, min(int(payload.get("limit") or 10), 25))
     tokens = [t for t in re.split(r"[\s,;/|_-]+", q) if t]
 
-    candidates: list[tuple[bool, int, dict]] = []
-    for schema, kind, matched in _searchable_tools(ctx, q):
+    candidates: list[tuple[int, int, dict]] = []
+    for schema, kind, priority in _searchable_tools(ctx, q):
         name, description = schema["name"], schema.get("description", "")
         score = _search_score(name.lower(), description.lower(), tokens)
-        if matched or score:
+        if name == q:
+            priority = 3
+        if priority or score:
             item = {"name": name, "kind": kind, "description": description,
                     "inputSchema": schema.get("input_schema", schema.get("inputSchema", {}))}
-            candidates.append((matched, score, item))
+            candidates.append((priority, score, item))
 
-    candidates.sort(key=lambda row: (not row[0], -row[1], row[2]["name"]))
+    candidates.sort(key=lambda row: (-row[0], -row[1], row[2]["name"]))
     return {"ok": True, "query": q, "matches": [_search_result(ctx, item) for _, _, item in candidates[:limit]]}
 
 

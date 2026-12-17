@@ -3,7 +3,7 @@ name: sciauto-literature-audit
 description: Multi-source open-access literature retrieval, L1-L3 claim-to-source locator entailment verification, secondary-citation blocking, and reproducible screening decisions.
 license: MIT
 domain: literature
-version: 1.1.0
+version: 1.2.0
 author: SCIAuto Open Source
 ---
 
@@ -16,6 +16,7 @@ Use when conducting reproducible literature reviews, auditing manuscript bibliog
 
 1. **Multi-Source Retrieval**
    - Start with the project library. Use `paper_search` for uncovered questions. Choose sources by field and record search terms, dates, filters, identifiers and per-source attempts.
+   - In SCIAuto, look up each missing tool by exact name with `sciauto_find_tools`, then use `sciauto_call_tool` with `tool_name` and `arguments` matching the returned schema. For example, request `{"tool_name":"paper_search","arguments":{"query":"machine learning","sources":["crossref","openalex","arxiv"]}}` for this public topic. Use only public search terms and respect each permission prompt. Report unavailable tools or blocked sources explicitly.
    - Inspect `coverage.status` and `coverage.attempts` before drawing conclusions. Keep failed, unsupported, truncated and unverified searches separate from confirmed zero hits. Retain papers without a DOI for identity review using other stable identifiers.
    - Follow `paper_citation_graph` in both directions for the closest papers. Record the source OpenAlex ID, direction, returned IDs, missing IDs and coverage. A partial or unknown response leaves the search open. A complete graph describes this provider and query only.
    - Read the primary text before assessing novelty or support. If the text is unavailable, record the missing evidence and keep the paper pending.
