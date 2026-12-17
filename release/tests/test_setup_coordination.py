@@ -392,8 +392,9 @@ class SetupCoordination(unittest.TestCase):
 class WindowsSetupCoordination(unittest.TestCase):
     def test_deferred_configuration_respects_the_python_lock(self):
         from release.desktop.windows_package import desktop_dependencies
+        from release.tests.test_local_setup_installer import _InstallerTempDir
         repo = Path(__file__).resolve().parents[2]
-        with tempfile.TemporaryDirectory() as home:
+        with _InstallerTempDir() as home:
             root = Path(home)
             for dll in (repo/"third_party/webview2").glob("*.dll"):
                 shutil.copyfile(dll,root/dll.name)

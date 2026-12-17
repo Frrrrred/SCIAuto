@@ -40,8 +40,9 @@ class _InstallerTempDir(TemporaryDirectory):
     def transient_target(self, locked):
         if locked == Path(self.name):
             return self._empty_working_directory(locked)
-        # A finished WebView2 probe can briefly retain its own mapped image.
-        if locked.parent == Path(self.name) and locked.name in {"DraftExit.exe", "HealthBridge.exe", "WorkbenchProbe.exe"}:
+        # Windows can briefly retain the mapped image of a finished desktop probe.
+        probes = {"DraftExit.exe", "HealthBridge.exe", "WorkbenchProbe.exe", "TrialPolicy.exe", "ProfileProbe.exe"}
+        if locked.parent == Path(self.name) and locked.name in probes:
             return True
         if locked == Path(self.name) / "win-out" / "SCIAuto-1.0.0-windows-x64.exe":
             return True  # Windows may still hold the exact setup image after --extract-msi.
@@ -784,9 +785,12 @@ class LocalSetupInstallerTest(unittest.TestCase):
         self.assertFalse(tmp.transient_target(root))
         self.assertFalse(tmp.transient_target(child))
         self.assertFalse(tmp.transient_target(root.parent))
-        # Windows keeps the working directory open until this child exits.
-        with subprocess.Popen([sys.executable, "-I", "-B", "-S", "-c", "import sys; sys.stdin.read()"],
-                              cwd=root, stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as owner:
+        # Process creation may return before the child opens its working directory.
+        hold = "import os,sys; print(os.getcwd(), flush=True); sys.stdin.read()"
+        with subprocess.Popen([sys.executable, "-I", "-B", "-S", "-X", "utf8", "-c", hold],
+                              cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              creationflags=subprocess.CREATE_NO_WINDOW) as owner:
+            self.assertEqual(Path(owner.stdout.readline().decode("utf8").rstrip()), root)
             with mock.patch("time.sleep") as wait:
                 with self.assertRaises(PermissionError):
                     tmp.cleanup()
@@ -805,6 +809,8 @@ class LocalSetupInstallerTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "Windows probe image locks")
     def test_probe_cleanup_retries_only_its_own_executable_and_never_ignores_a_lock(self):
         for name, transient in (("DraftExit.exe", True), ("HealthBridge.exe", True),
+                                ("TrialPolicy.exe", True), ("ProfileProbe.exe", True),
+                                ("other/TrialPolicy.exe", False), ("other/ProfileProbe.exe", False),
                                 ("WorkbenchProbe.exe", True), ("other.exe", False),
                                 ("other/DraftExit.exe", False)):
             with self.subTest(name=name):
