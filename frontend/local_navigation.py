@@ -1,4 +1,6 @@
 """Read the sidebar and search results from the current actor's project database."""
+from types import SimpleNamespace
+from workbench import task_state
 from workbench.project import AccessDenied
 from workbench.turns import history_jobs
 
@@ -19,7 +21,7 @@ def chat_summary(db, sid, chat):
                           WHERE c.id=? AND c.actor=?""", (chat, sid)).fetchone()
 
 
-def tasks(db, sid, query):
+def tasks(db, sid, query, *, lease=None):
     title, join, pin = _title_projection(db, "first.text")
     seen = "COALESCE((SELECT n FROM chat_seen WHERE chat=c.id),0)" if meta_seen(db) else "0"
     # Aggregate once. An unfiltered sidebar needs only message numbers, not full bodies.
@@ -29,21 +31,26 @@ def tasks(db, sid, query):
                max(CASE WHEN m.role='assistant' THEN m.n END) AS last_n, {match} AS hit
         FROM messages m JOIN {history_jobs(db)} j ON j.id=m.job
         WHERE j.job_actor=:sid
-        GROUP BY j.chat),
-        activity AS (
-            SELECT chat, CASE WHEN MAX(status='unknown') THEN 'unknown' ELSE 1 END AS active
-            FROM jobs WHERE actor=:sid AND status IN ('queued','armed','sent','unknown') GROUP BY chat)
+        GROUP BY j.chat)
         SELECT c.id,c.model,c.label,{title} AS title, COALESCE({pin},0) AS pinned,
-               COALESCE(a.active,0) AS active,
                COALESCE(r.last_n>{seen},0) AS unread
         FROM chats c {join}
         LEFT JOIN summary r ON r.chat=c.id
-        LEFT JOIN activity a ON a.chat=c.id
         LEFT JOIN messages first ON first.n=r.first_n
         WHERE c.actor=:sid AND (:query='' OR r.hit OR instr(lower({title}),lower(:query)))
         ORDER BY pinned DESC,c.rowid DESC"""
-    rows = db.execute(statement, {"sid": sid, "query": query})
-    return [dict(row) | {"pinned": bool(row["pinned"])} for row in rows]
+    rows = db.execute(statement, {"sid": sid, "query": query}).fetchall()
+    if lease is None:
+        grant = db.execute("SELECT generation FROM grants WHERE sid=?",(sid,)).fetchone()
+        lease = SimpleNamespace(sid=sid,generation=grant[0] if grant else 1)
+    states = task_state.by_chat(db,lease,[row["id"] for row in rows])
+    return [_task_row(row,states[row["id"]]) for row in rows]
+
+
+def _task_row(row,state):
+    raw = state["raw"]
+    active = "unknown" if raw=="unknown" else int(raw in ("queued","armed","sent"))
+    return dict(row,pinned=bool(row["pinned"]),active=active,taskState=state)
 
 
 def meta_seen(db):

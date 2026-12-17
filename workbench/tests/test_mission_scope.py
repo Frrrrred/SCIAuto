@@ -44,13 +44,14 @@ class MissionScope(TestCase):
                 patch.object(mc, "_session_card", side_effect=AssertionError("unneeded progress")), \
                 patch.object(mc, "_parallel_missions", side_effect=AssertionError("unneeded subagent metadata")):
             count = example_snapshot(inboxCountOnly=True)
-            self.assertEqual(count, dict(ok=True,summary=dict(inboxCount=len(full["inbox"]))))
+            self.assertEqual(count, dict(ok=True,summary=dict(inboxCount=len(full["inbox"])),
+                                         coverage=dict(complete=True,unavailableProjects=0,unavailableSources=[])))
             self.assertEqual(example_snapshot(inboxCountOnly=True,projectFilter="B")["summary"]["inboxCount"],0)
         self.assertEqual(example_snapshot(inboxCountOnly="true"),full)
 
     def test_recent_limit_priorities_and_same_chat_in_different_projects(self):
         snap = example_snapshot()
-        self.assertEqual(snap["summary"], dict(activeCount=1, gatedCount=1, missionCount=20,
+        self.assertEqual(snap["summary"], dict(activeCount=1, gatedCount=1, missionCount=20, allMissionCount=23,
                                               inboxCount=3, automationsEnabledCount=2))
         self.assertEqual([i["kind"] for i in snap["inbox"]], ["ask_question", "tool_permission", "context_handoff"])
         active, unread, first, second = snap["missions"][:4]
@@ -116,12 +117,13 @@ class MissionDesktop(TestCase):
             for i in range(6):
                 tool_permissions.request(db, who, "job", str(i), "sciauto_write_file", dict(path=str(i)))
         full = self.snapshot()
-        self.assertEqual(len(full["inbox"]),4)
+        self.assertEqual(len(full["inbox"]),6)
+        self.assertEqual(len({item["requestId"] for item in full["inbox"]}),6)
         with patch("workbench.turns.history",side_effect=AssertionError("unneeded history")), \
                 patch("local_data_figures.chat_figures",side_effect=AssertionError("unneeded plots")), \
                 patch("local_file_changes.history",side_effect=AssertionError("unneeded changes")), \
                 patch("local_turns.workspace_details",side_effect=AssertionError("unneeded workspace")):
-            self.assertEqual(self.badge(),4)
+            self.assertEqual(self.badge(),6)
 
     def test_badge_and_full_snapshot_agree_on_questions_plans_and_handoff_completion(self):
         from workbench import turns, turn_decisions
@@ -150,7 +152,7 @@ class MissionDesktop(TestCase):
         with self.library.selected(self.pid) as (project, lease, _), project.transaction(write=True) as db:
             db.execute("INSERT INTO jobs(id,chat,actor,generation,model,label,status) VALUES(?,?,?,?,'local','Local','unknown')",
                        ("active",self.chat,lease.sid,lease.generation))
-        check()
+        check("unknown_job")
 
     def resolve(self, item, decision, **extra):
         args = dict(item, itemId=item["id"], decision=decision)
@@ -159,7 +161,7 @@ class MissionDesktop(TestCase):
     def test_progress_uses_live_tasks_and_the_next_unfinished_plan_step(self):
         current = self.library.conversation(self.pid, self.chat)
         def snapshot(**fields):
-            with patch.object(self.library, "conversation", return_value=current | fields):
+            with patch.object(self.library, "_mission_details", return_value=current | fields):
                 return self.snapshot()["missions"][0]
 
         goal = dict(tasks={"a": dict(title="Read"), "b": dict(title="Check")},
@@ -326,7 +328,7 @@ class MissionDesktop(TestCase):
         rows = {self.chat: dict(id=self.chat, active=True, preview=dict(stepTotal="bad"),
                                 fileChanges=[dict(addedLines=1), dict(diff="--- before\n+++ after\n-x\n+y")]),
                 second: dict(id=second, messages=[dict(content="Healthy")])}
-        with patch.object(self.library, "conversation", side_effect=lambda _, cid: rows[cid]):
+        with patch.object(self.library, "_mission_details", side_effect=lambda _db, _lease, cid, _model: rows[cid]):
             cards = {card["chatId"]: card for card in self.snapshot()["missions"]}
         self.assertEqual(cards[second]["focus"], "Healthy")
         self.assertEqual(cards[self.chat]["diffStats"], dict(filesChanged=2, additions=2, deletions=1))
@@ -341,7 +343,7 @@ class MissionDesktop(TestCase):
         self.workflow()
         alert = dict(id="a", severity="warn",title="Check",summary="One",projectId=self.pid,
                      artifactPath="summary",createdAt=0)
-        with patch.object(mc.automations,"handle_automations",return_value={"alerts":[alert]}), \
+        with patch.object(mc.mission_pending,"automation_summary",return_value=([alert], 0)), \
                 patch.object(mc.experience_evolver.RepoMicroSkillStore,"snapshot",
                              return_value={"candidates":[dict(skillId="skill",title="Audit")]}):
             full = self.snapshot()

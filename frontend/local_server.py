@@ -638,6 +638,7 @@ class WorkbenchHandler(LocalRenderer):
 
 
 _OPTIONAL_FIELDS = {
+    "/local/health": {"project": None, "build": None, "desktopVersion": None, "desktopBuild": None},
     "/local/move-sidebar": {"project": None, "beforeProject": None},
     "/local/tray-wait": {"ack": None},
     "/local/delete-project": {"confirmName": None},
@@ -825,9 +826,11 @@ def _configure_server(server, library):
     server.document_devices = library.document_devices
     server.authorization = ("Bearer " + key).encode()
     server.instance = hashlib.sha256(key.encode("ascii")).hexdigest()
+    from local_health import Health
     server.routes = {
+        "/local/health": (Health(server), ("project", "build", "desktopVersion", "desktopBuild")),
         "/local/storage-preflight": (lambda: library.storage_preflight, ()),
-        "/local/projects": (library.projects, ()), "/local/create": (library.create, ("name",)),
+        "/local/projects": (getattr(library, "visible_projects", library.projects), ()), "/local/create": (library.create, ("name",)),
         "/local/ensure-project": (library.ensure_default_project, ()),
         "/local/stage-attachment": (library.stage_attachment, ("project", "name", "encoded")),
         "/local/lab-resources": (library.lab_resources, ("project", "op", "args")),

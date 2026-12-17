@@ -9,6 +9,7 @@ COPY LICENSE THIRD_PARTY_NOTICES.md /app/
 COPY third_party/hacl/CPython-LICENSE /app/third_party/hacl/CPython-LICENSE
 ARG SOURCE_COMMIT
 ARG VERSION
+ENV SCIAUTO_IMAGE_VERSION=${VERSION}
 LABEL org.opencontainers.image.revision=${SOURCE_COMMIT} org.opencontainers.image.version=${VERSION} org.opencontainers.image.licenses=MIT
 ENTRYPOINT []
 FROM application AS workbench

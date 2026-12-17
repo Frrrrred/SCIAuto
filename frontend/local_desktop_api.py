@@ -189,6 +189,7 @@ class DesktopApi:
         "project", "slug", "revision", route="host-skill-remove",
     )
     open_host_project = _rpc(_lib_call("local_host_worker", "open_project"), "project", route="host-open")
+    open_project_folder = _rpc(_lib_call("local_host_worker", "open_project_folder"), "project")
     image_provider = _rpc(_lib_call("local_images", "configure_provider"), "op", "fields")
 
     checked_skill = _studio("checked_skill")

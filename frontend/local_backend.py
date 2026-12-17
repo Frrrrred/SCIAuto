@@ -171,7 +171,6 @@ class Library(DesktopApi):
         self.explicit = {Path(p).resolve(strict=True) for p in paths}
         self._lane_paths = {}
         self._project_paths: dict[tuple[str, str], Path] = {}
-        self._default_by_sid: dict[str, str] = {}
         self._paths_lock = Lock()
         self.document_devices = Devices(self)
         self.manager = Manager()
@@ -204,8 +203,6 @@ class Library(DesktopApi):
     @personal_path.setter
     def personal_path(self, value):
         self._fixed_personal_path = Path(value) if value is not None else None
-        with self._paths_lock:
-            self._default_by_sid.clear()
 
     def _valid_project_dir(self, path):
         return isinstance(path, Path) and (path.parent == self.root or path in self.explicit) and self.registered(path)
@@ -222,7 +219,6 @@ class Library(DesktopApi):
             else:
                 for k in [k for k in self._project_paths if k[1] == pid]:
                     self._project_paths.pop(k, None)
-            self._default_by_sid.clear()
 
     def _publish_event(self, topic, *, project="", chat="", payload=None, actor=None):
         try:
@@ -238,6 +234,7 @@ class Library(DesktopApi):
         return path.resolve() == path and (path / ".sciauto/project.sqlite3").is_file()
 
     def projects(self):
+        """Authorized inventory, including archived projects for recovery and supervision."""
         result, sid = [], current_sid()
         for path in self.directories():
             try:
@@ -247,6 +244,12 @@ class Library(DesktopApi):
             except (FileNotFoundError, PermissionError, sqlite3.DatabaseError):
                 continue
         return result
+
+    def visible_projects(self):
+        sidebar = _mod("local_sidebar")
+        personal = self.personal_path
+        named = (row for row in self.projects() if sidebar.named_project(Path(row["workdir"]), personal))
+        return sidebar.visible(named, "projects", sidebar.read_states(self))
 
     @staticmethod
     def check_name(name):
@@ -260,45 +263,20 @@ class Library(DesktopApi):
         self.check_name(name)
         with Project.create(self.root / name) as project:
             info = describe(project)
-        with self._paths_lock:
-            self._default_by_sid.clear()
         self._remember_project(info["id"], info["workdir"])
         return info
 
     def ensure_default_project(self, preferred_name="默认科研工程"):
-        sid = current_sid()
-        with self._paths_lock:
-            cand_id = self._default_by_sid.get(sid)
-            cand_path = self._project_paths.get((sid, cand_id)) if cand_id else None
-        if cand_id and cand_path and cand_path != self.personal_path and self._valid_project_dir(cand_path):
-            try:
-                with session(cand_path) as (project, _lease):
-                    if project.id == cand_id:
-                        return describe(project)
-            except (FileNotFoundError, PermissionError, sqlite3.DatabaseError):
-                pass
-            self._forget_project(cand_id)
-        existing = [p for p in self.projects() if Path(p["workdir"]) != self.personal_path]
+        # Archive and reorder operations may originate in another window.
+        existing = self.visible_projects()
         if existing:
-            with self._paths_lock:
-                self._default_by_sid[sid] = existing[0]["id"]
             return existing[0]
+        self.check_name(preferred_name)
         candidate, suffix = preferred_name, 1
         while (self.root / candidate).exists():
-            if self.registered(self.root / candidate):
-                with session(self.root / candidate) as (project, lease):
-                    project.check(lease)
-                    info = describe(project)
-                self._remember_project(info["id"], info["workdir"], sid=sid)
-                with self._paths_lock:
-                    self._default_by_sid[sid] = info["id"]
-                return info
             suffix += 1
             candidate = f"{preferred_name}-{suffix}"
-        created = self.create(candidate)
-        with self._paths_lock:
-            self._default_by_sid[sid] = created["id"]
-        return created
+        return self.create(candidate)
 
     def stage_attachment(self, key, name, encoded):
         with self.selected(self._home_target_key(key)) as (project, lease, _):
@@ -345,12 +323,6 @@ class Library(DesktopApi):
     def open_selected_project(self, key):
         sid = current_sid()
         if key == "default":
-            with self._paths_lock:
-                cand_id = self._default_by_sid.get(sid)
-            if cand_id and self._project_paths.get((sid, cand_id)) != self.personal_path:
-                hit = self._try_cached_open(sid, cand_id)
-                if hit is not None:
-                    return hit
             resolved_key = self.ensure_default_project()["id"]
         else:
             resolved_key = key
@@ -438,20 +410,19 @@ class Library(DesktopApi):
     def open(self, key):
         nav, sidebar = _mod("local_navigation"), _mod("local_sidebar")
         from workbench import handoff_policy, turns
-        import local_host_desktop, local_relay
+        import local_relay
         with self.selected(key) as (project, lease, _):
-            with sidebar.preferences(self) as profile:
-                states = sidebar.states(profile)
-                prefs = local_host_desktop.stored(profile) if profile is not None else local_host_desktop.DEFAULTS.copy()
+            states, prefs = sidebar.view_preferences(self)
             with project.transaction() as db:
                 project.authorize(db, lease)
                 clones = (project.id,) if sidebar.is_clone(db) else ()
-                chats = sidebar.visible(nav.tasks(db, lease.sid, ""), "tasks", states, project=project.id, clones=clones)
+                chats = sidebar.visible(nav.tasks(db, lease.sid, "", lease=lease), "tasks", states, project=project.id, clones=clones)
                 pending = _mod("local_home").pending_receipts(db, lease, chats)
                 policy=handoff_policy.effective(db,prefs)
                 publications=local_relay.unclaimed_publications(db,lease)
                 relays=[r[0] for r in db.execute("SELECT chat FROM relay_outbox WHERE actor=? AND state IN ('pending','accepted')",(lease.sid,))] if turns.exists(db,"relay_outbox") and lease.role!="reader" else []
             view = {**describe(project), "role": lease.role, "chats": chats, "pendingHome": pending,
+                    "archived": sidebar.project_archived(states, project.id),
                     "personal": project.path == self.personal_path, "handoffPolicy": policy}
         for source,job in publications:
             _mod("local_turns").auto_relay_clean_chat(self,key,source,job=job)
@@ -460,36 +431,45 @@ class Library(DesktopApi):
         return view
 
     def navigation(self, query):
-        return _mod("local_sidebar").listing(self, self._navigation(query), count_visible=not query)
+        sidebar = _mod("local_sidebar")
+        prefs = sidebar.read_states(self)
+        return sidebar.listing(self, self._navigation(query, prefs=prefs), count_visible=not query, prefs=prefs)
 
     def archives(self):
         return _mod("local_sidebar").listing(self, self._navigation(""), True)
 
-    def _navigation(self, query):
+    def supervision_navigation(self):
+        """Report independently archived projects and sessions without hiding jobs."""
+        return _mod("local_sidebar").listing(self, self._navigation(""), archived=None)
+
+    def _navigation(self, query, *, prefs=None):
         if not isinstance(query, str) or len(query) > 256:
             raise ValueError("查询词过长")
-        nav = _mod("local_navigation")
+        nav, sidebar = _mod("local_navigation"), _mod("local_sidebar")
         projects, tasks, sid = [], [], current_sid()
+        unavailable = 0
         clones = set()
         for path in self.directories():
             try:
                 with Project.open(path) as project, project.owner_snapshot() as (lease, db):
                     self._remember_project(project.id, project.path, sid=sid)
                     personal = project.path == self.personal_path
-                    if _mod("local_sidebar").is_clone(db):
+                    if sidebar.is_clone(db):
                         clones.add(project.id)
-                    if not personal and query.casefold() in project.path.name.casefold():
-                        count = db.execute("SELECT count(*) FROM chats WHERE actor=?", (lease.sid,)).fetchone()[0]
+                    if sidebar.named_project(project.path, self.personal_path) and query.casefold() in project.path.name.casefold():
+                        count = sidebar.chat_count(db, lease, prefs if query else None, clones)
                         projects.append(describe(project) | {"count": count, "role": lease.role})
                     label = "个人任务" if personal else project.path.name
                     tasks.extend(
                         row | {"project": project.id, "projectTitle": label, "personal": personal, "role": lease.role}
-                        for row in nav.tasks(db, lease.sid, query)
+                        for row in nav.tasks(db, lease.sid, query, lease=lease)
                     )
             except (FileNotFoundError, PermissionError, sqlite3.DatabaseError):
+                unavailable += 1
                 continue
         return {
             "host": platform.node(),
+            "unavailableProjects": unavailable,
             "_clones": clones,
             "projects": projects,
             "tasks": tasks,
@@ -510,8 +490,6 @@ class Library(DesktopApi):
 
     def clone_project(self, key, name, include_history=True):
         res = _mod("local_project_migration").clone_project(self, key, name, include_history=bool(include_history))
-        with self._paths_lock:
-            self._default_by_sid.clear()
         if res.get("id") and res.get("workdir"):
             self._remember_project(res["id"], res["workdir"])
         self._publish_event("rail", project=str(res.get("id") or ""))
@@ -581,6 +559,19 @@ class Library(DesktopApi):
         from workbench import mission_control
 
         return mission_control.handle_mission_control(self, str(project or ""), str(op or "snapshot"), args if isinstance(args, dict) else {})
+
+    def _mission_preferences(self):
+        return _mod("local_host_desktop").preferences(self)
+
+    def _mission_details(self, db, lease, chat, model):
+        """Decorate only recent cards using the caller's read snapshot, without opening Jobs."""
+        turns = _ensure_turns()
+        lt = _mod("local_turns")
+        details = dict(options=turns.settings(db, chat, model),
+                       goals=_mod("local_goal_store").rows(db, chat, lease),
+                       fileChanges=_mod("local_file_changes").history(db, lease, chat))
+        lt.pending(db, self.live, lease, lt.active_job(db, lease, chat), details)
+        return details
 
     def inline_transform_answer(self, project, lease, chosen, cat, messages, system):
         return _mod("local_panel_model").inline_transform_answer(self, project, lease, chosen, cat, messages, system)
@@ -913,7 +904,7 @@ class Library(DesktopApi):
         lh = _mod("local_home")
         lh.validate_intent(intent)
         if not key:
-            existing = [p for p in self.projects() if Path(p["workdir"]) != self.personal_path]
+            existing = self.visible_projects()
             if not existing and not self.personal_path.is_dir():
                 return {}
             target = existing[0]["id"] if existing else self.personal_id()
@@ -955,6 +946,7 @@ class Library(DesktopApi):
             lt = _mod("local_turns")
             row = lt.active_job(db, lease, chat)
             state = dict(project=project.id, id=chat, active=row and row["status"], stopId=None, preview=None)
+            state["taskState"] = lt.task_state.by_chat(db,lease,[chat])[chat]
             lt.pending(db, self.live, lease, row, state)
             return state
 
@@ -974,12 +966,16 @@ class Library(DesktopApi):
 
         nav, lt, lm = _mod("local_navigation"), _mod("local_turns"), _mod("local_models")
         with self.selected(key) as (project, lease, jobs):
-            preferences = _mod("local_host_desktop").preferences(self)
+            sidebar = _mod("local_sidebar")
+            states, preferences = sidebar.view_preferences(self, project=project.id, chat=chat)
             with project.transaction() as db:
                 project.authorize(db, lease)
                 jobs._chat(db, lease, chat)
                 row = nav.chat_summary(db, lease.sid, chat)
                 details = lt.view(db, jobs, lease, chat, row["model"], preferences)
+                clones = (project.id,) if sidebar.is_clone(db) else ()
+                details["archived"] = sidebar.project_archived(states, project.id) or sidebar.item_state(
+                    states, "tasks", chat, project.id, clones)[1]
                 details["reviewerPolicy"] = turns.reviewer_choice(db, chat)
                 details["routingStage"] = turns.routing_stage(db, chat, row["model"])
             # Workspace readers can wait on the same guard that a database writer owns.

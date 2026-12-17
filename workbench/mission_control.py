@@ -7,7 +7,7 @@ live Focus, and +additions/-deletions diff metrics.
 """
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from hashlib import sha256
 import json
 import math
@@ -17,11 +17,11 @@ import time
 from uuid import uuid4
 
 from . import automations, dag_executor, experience_evolver, memory_fabric, parallel_subagents, turn_decisions
-from . import file_diff, session_plan
+from . import file_diff, handoff_policy, mission_pending, session_plan, task_state
 from .project import Busy, Project
 
 
-_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, sqlite3.Error, Busy)
+_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error, Busy)
 
 HUMANIZED_TOOL_NAMES: dict[str, str] = {
     "sciauto_list_files": "浏览工程目录",
@@ -131,32 +131,41 @@ def _goal_progress(goal):
     return _progress(len(done), len(tasks)), humanize_focus_phrase(focus)
 
 
-def _message_progress(messages):
+def _tool_progress(tools):
+    last = tools[-1] if isinstance(tools[-1], dict) else {}
+    focus = last.get("summary") or last.get("label") or last.get("name") or "已完成工具核验"
+    return _progress(len(tools), len(tools), f"{len(tools)} 步完成"), humanize_focus_phrase(focus)
+
+
+def _message_progress(messages, count=None):
     if not messages:
         return _progress(0, 0, "待启动"), "等待输入研究问题"
     tools = _tools(messages[-1])
     if tools:
-        last = tools[-1] if isinstance(tools[-1], dict) else {}
-        focus = last.get("summary") or last.get("label") or last.get("name") or "已完成工具核验"
-        return _progress(len(tools), len(tools), f"{len(tools)} 步完成"), humanize_focus_phrase(focus)
+        return _tool_progress(tools)
     snippet = str(messages[-1].get("content") or "").strip().splitlines()
-    turns = max(1, len(messages) // 2)
+    turns = max(1, (count or len(messages)) // 2)
     return _progress(turns, turns, f"{turns} 轮对话"), snippet[0][:56] if snippet else "已完成回复"
 
 
-def _session_progress(conv):
+def _live_progress(conv):
     preview = conv.get("preview") or {}
     total = _count(preview.get("stepTotal"))
     if conv.get("active") and total:
         focus = preview.get("focus") or preview.get("toolLabel") or preview.get("tool") or "正在推理与综合证据…"
         return _progress(min(_count(preview.get("stepIndex")), total), total), humanize_focus_phrase(focus)
+
+
+def _session_progress(conv):
+    if progress := _live_progress(conv):
+        return progress
     steps = (conv.get("sessionPlan") or {}).get("steps") or []
     if steps and all(isinstance(s, dict) for s in steps):
         return _plan_progress(steps)
     goals = conv.get("goals")
     if goals and goals[-1].get("tasks"):
         return _goal_progress(goals[-1])
-    return _message_progress(conv.get("messages"))
+    return _message_progress(conv.get("messages"), conv.get("messageCount"))
 
 
 def _decision_item_id(pid, cid, decision):
@@ -220,25 +229,45 @@ def _skill_card(scope, skill, key):
                    f"待采纳经验微技能：{skill.get('title') or key}", str(skill.get("rule") or "")[:72], skillId=key)
 
 
-def _review_cards(scope, rows, build, id_field="id"):
+class _Coverage:
+    def __init__(self):
+        self.unavailable = 0
+        self.sources = set()
+
+    @contextmanager
+    def reading(self, label):
+        try:
+            yield
+        except _READ_ERRORS:
+            self.sources.add(label)
+
+    def public(self):
+        return dict(complete=not (self.unavailable or self.sources), unavailableProjects=self.unavailable,
+                    unavailableSources=sorted(self.sources))
+
+
+def _review_cards(scope, rows, build, coverage, label, id_field="id"):
     for row in rows:
-        if not isinstance(row, dict):
-            continue
-        key = row.get(id_field) or row.get("id")
-        if isinstance(key, str) and key.strip():
-            with suppress(*_READ_ERRORS):
-                yield build(scope, row, key)
+        with coverage.reading(label):
+            key = row.get(id_field) or row.get("id")
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("缺少审阅对象标识")
+            yield build(scope, row, key)
 
 
-def _project_actions(ws, scope):
-    with suppress(*_READ_ERRORS):
-        fabric = memory_fabric.MemoryFabric(ws, read_only=True)
-        with suppress(*_READ_ERRORS):
-            yield from _review_cards(scope, fabric.list_entries(review_state="proposed")[:10], _memory_card)
-        yield from _review_cards(scope, fabric.list_hypothesis_proposals()[:10], _hypothesis_card, "proposalId")
-    with suppress(*_READ_ERRORS):
+def _project_actions(ws, scope, coverage):
+    fabric = memory_fabric.MemoryFabric(ws, read_only=True)
+    if fabric.db_path.is_file():
+        with coverage.reading("科研记忆"):
+            rows = fabric.list_entries(review_state="proposed")
+            yield from _review_cards(scope, rows, _memory_card, coverage, "科研记忆")
+    with coverage.reading("科研假设"):
+        rows = (r for r in fabric.list_hypothesis_proposals(status=None)
+                if r.get("status", "pending_human_gate") == "pending_human_gate")
+        yield from _review_cards(scope, rows, _hypothesis_card, coverage, "科研假设", "proposalId")
+    with coverage.reading("微技能"):
         skills = experience_evolver.RepoMicroSkillStore(ws).snapshot()
-        yield from _review_cards(scope, (skills.get("candidates") or [])[:8], _skill_card, "skillId")
+        yield from _review_cards(scope, skills.get("candidates") or [], _skill_card, coverage, "微技能", "skillId")
 
 
 def _checkpoint_status(workflow):
@@ -252,7 +281,11 @@ def _checkpoint_status(workflow):
     if (workflow.get("programProgress") or {}).get("active"):
         return "running", "运行中", "打开流程查看当前批次，只有已保存的进度可用于续算。"
     if status == "running" or "running" in states:
-        return "running", "进度待核对", "打开流程可核对最近保存的进度，不会重复运行。"
+        return "unknown", "进度待核对", "打开流程可核对最近保存的进度，不会重复运行。"
+    return _saved_checkpoint(workflow, status)
+
+
+def _saved_checkpoint(workflow, status):
     if status == "complete":
         return "ok", "已完成", "可打开流程查看各步骤的执行结果。"
     if status == "paused":
@@ -301,22 +334,14 @@ def _collect_workflow(scope, workflow, inbox, missions):
                          focus=focus, diffStats=dict(filesChanged=0, additions=0, deletions=0), elapsedLabel=""))
 
 
-def _project_snapshot(project, conversations, inbox, missions):
-    if not project.get("workdir"):
-        return
+def _project_snapshot(project, lease, inbox, missions, coverage):
     pid, ws = project["id"], Path(project["workdir"])
     scope = dict(projectId=pid, projectTitle=project.get("title") or pid)
-    # Keep this path read-only. A running experiment owns the workspace write
-    # lock for its entire wave and the dashboard must be able to follow it.
-    with Project.open(ws) as opened, opened.owner_snapshot() as (lease, db):
-        if opened.id != pid:
-            return
-        inbox.extend(_project_actions(ws, scope))
-        for (owner, cid), conv in conversations.items():
-            if owner == pid:
-                _session_details(db, lease, cid, conv)
+    inbox.extend(_project_actions(ws, scope, coverage))
+    with coverage.reading("实验工作流"):
         for workflow in dag_executor.list_active_workflows(ws, lease=lease, with_progress=missions is not None):
-            _collect_workflow(scope, workflow, inbox, missions)
+            with coverage.reading("实验工作流"):
+                _collect_workflow(scope, workflow, inbox, missions)
 
 
 def _handoff_percent(conv):
@@ -352,17 +377,29 @@ def _decision_card(scope, title, conv):
     return _action(scope, item_id, kind, f"{label}：{title}", detail, turnDecision=decision, **fields)
 
 
-def _session_actions(scope, title, conv):
-    if decision := _decision_card(scope, title, conv):
-        yield decision
-    key = f"{scope['projectId']}:{scope['chatId']}"
+def _pending_calls(conv):
     permissions = conv.get("toolPermissions") or {}
-    pending = permissions.get("pending") or [c for c in permissions.get("calls") or [] if c.get("status") == "pending"]
-    for call in pending[:4]:
+    return permissions.get("pending") or [c for c in permissions.get("calls") or [] if c.get("status") == "pending"]
+
+
+def _permission_cards(scope, title, conv, key):
+    for call in _pending_calls(conv):
         if request := call.get("id") or call.get("requestId"):
             label = humanize_focus_phrase(call.get("tool") or call.get("label") or "受控工具")
             yield _action(scope, f"inbox:perm:{key}:{request}", "tool_permission", f"工具执行待授权：{label}",
                           title, requestId=request, revision=call.get("revision", 1))
+
+
+def _session_actions(scope, title, conv):
+    if decision := _decision_card(scope, title, conv):
+        yield decision
+    key = f"{scope['projectId']}:{scope['chatId']}"
+    state = task_state.for_conversation(conv)
+    if state.get("raw") == "unknown" and state.get("job"):
+        yield _action(scope, f"inbox:unknown:{key}:{state['job']}", "unknown_job", f"任务状态待核对：{title}",
+                      "打开原会话核对执行记录，避免重复提交", jobId=state["job"], taskState=state,
+                      status="unknown", severity="warn")
+    yield from _permission_cards(scope, title, conv, key)
     if (percent := _handoff_percent(conv)) is not None:
         yield _action(scope, f"inbox:handoff:{key}", "context_handoff", f"上下文水位已达 {percent}%：{title}",
                       "建议携带 Process.md 开启净窗接力续跑", severity="warn")
@@ -375,33 +412,46 @@ def _session_identity(project, task, conv):
     return scope, title
 
 
-def _session_card(project, task, conv, inbox, pending):
+def _session_card(project, task, conv, pending):
     pid, cid = task["project"], task["id"]
     scope, title = _session_identity(project, task, conv)
-    for action in _session_actions(scope, title, conv):
-        inbox.append(action)
-        if not pending and action["severity"] == "action_required":
-            pending = action["id"]
-    progress, focus = _session_progress(conv)
-    active = conv.get("active")
+    state = _display_state(conv, pending)
+    progress, focus = _session_progress(conv) if "diffStats" in conv else (_progress(0, 0, "详情待刷新"), state["label"])
+    count = conv.get("messageCount", len(conv.get("messages") or []))
     return dict(scope, id=f"session:{pid}:{cid}", kind="session", stopId=conv.get("stopId") or "",
                 pendingInboxId=pending, title=title, model=conv.get("label") or conv.get("model") or "默认模型",
                 mode=(conv.get("options") or {}).get("mode") or "research",
-                status="running" if active else ("awaiting_human" if pending else "idle"),
-                stepProgress=progress, focus=focus, diffStats=conv["diffStats"],
-                elapsedLabel="运行中" if active else f"{len(conv.get('messages') or [])} 条消息")
+                status=state["status"], taskState=state, stepProgress=progress, focus=focus, diffStats=conv.get("diffStats"),
+                elapsedLabel=state["label"] if state["status"] != "idle" else f"{count} 条消息")
+
+
+def _visible_project(project, project_filter):
+    return (not project.get("personal") and not str(project.get("title") or "").startswith(".personal-")
+            and (not project_filter or project["id"] == project_filter))
 
 
 def _visible_tasks(nav, project_filter):
     rows = nav.get("projects")
     if rows is None:  # Older navigation responses only included tasks.
         rows = [dict(id=t["project"]) for t in nav.get("tasks") or [] if t.get("project")]
-    projects = {p["id"]: p for p in rows
-                if not p.get("personal") and not str(p.get("title") or "").startswith(".personal-")
-                and (not project_filter or p["id"] == project_filter)}
+    projects = {p["id"]: p for p in rows if _visible_project(p, project_filter)}
     tasks = [t for t in nav.get("tasks") or [] if t.get("project") in projects and t.get("id") and not t.get("personal")]
     tasks.sort(key=lambda t: (not t.get("active"), not t.get("unread")))
     return projects, tasks
+
+
+def _archived(projects, task):
+    return task.get("archived") or projects[task["project"]].get("archived")
+
+
+def _archive_flags(projects, tasks, rows):
+    chats = {(t["project"], t["id"]) for t in tasks if t.get("archived")}
+    for row in rows:
+        pid = row["projectId"]
+        project_archived = bool(projects[pid].get("archived"))
+        chat_archived = (pid, row.get("chatId")) in chats
+        if project_archived or chat_archived:
+            row.update(archived=True, projectArchived=project_archived, chatArchived=chat_archived)
 
 
 def _alert_card(alert):
@@ -411,53 +461,311 @@ def _alert_card(alert):
                 createdAt=alert["createdAt"])
 
 
-def _session_snapshot(library, projects, tasks, inbox, count_only):
-    conversations = {}
-    read = library.conversation
-    if count_only and callable(getattr(type(library), "_inbox_summary", None)):
-        read = library._inbox_summary
+def _projection(db, lease, ids, library, coverage):
+    faults, samples, policy = set(), {}, {}
+    requests, decisions = {}, {}
+    with coverage.reading("审批"):
+        requests = mission_pending.pending_requests(db, lease, ids)
+    with coverage.reading("审批"):
+        decisions = mission_pending.pending_decisions(db, lease, ids, faults=faults)
+    if faults:
+        coverage.sources.add("审批")
+    states = task_state.by_chat(db, lease, ids, requests=requests, decisions=decisions, faults=faults)
+    with coverage.reading("上下文水位"):
+        sample_faults = set()
+        raw = mission_pending.context_samples(db, lease, ids, sample_faults)
+        if sample_faults:
+            coverage.sources.add("上下文水位")
+        if raw:
+            policy = handoff_policy.effective(db, library._mission_preferences())
+            samples = raw
+    for cid, state in states.items():
+        decision = decisions.get(cid)
+        proceed = decision and decision["kind"] == "proceed"
+        active = state["raw"] in ("sent", "armed", "queued", "unknown")
+        yield cid, dict(taskState=state, active=active, turnDecision=decision,
+                        options={"mode":"plan"} if proceed else {}, toolPermissions={"pending":requests.get(cid, [])},
+                        contextSample=samples.get(cid), handoffPolicy=policy)
+
+
+def _recent_details(library, db, lease, recent, views, coverage):
+    # Navigation, queue aggregation and display can straddle a turn boundary.
+    # Reconfirm the visible jobs *inside* the detail read transaction before
+    # loading any newer prompt, preview, stop target or file changes.
+    current = task_state.by_chat(db, lease, recent)
+    stable = {cid for cid in recent if current.get(cid) == views[cid]["taskState"]}
+    if stable != recent:
+        coverage.sources.add("会话")
+    with coverage.reading("会话"):
+        for cid, data in mission_pending.recent_messages(db, stable).items():
+            views[cid].update(data)
+    for cid in stable:
+        conv = views[cid]
+        with coverage.reading("会话"):
+            details = library._mission_details(db, lease, cid, conv.get("model"))
+            if details.get("stopId") and details["stopId"] != current[cid]["job"]:
+                raise ValueError("任务身份已变化")
+            conv.update(details)
+        conv["diffStats"] = _diff_stats(conv)
+        _session_details(db, lease, cid, conv)
+
+
+def _read_views(library, db, lease, tasks, coverage):
+    records = {t["id"]: t for t in tasks}
+    views = {}
+    for cid, data in _projection(db, lease, set(records), library, coverage):
+        task = records[cid]
+        views[cid] = dict(data, model=task.get("model"), label=task.get("label"))
+    if records.keys() != views.keys():
+        coverage.sources.add("会话")
+    return views
+
+
+def _legacy_views(library, project, tasks, coverage):
+    # Older clients with no workspace descriptor can expose only conversation().
+    if callable(getattr(type(library), "_mission_details", None)):
+        raise PermissionError("工程路径缺失")
+    views = {}
     for task in tasks:
-        key = task["project"], task["id"]
-        with suppress(*_READ_ERRORS):
-            conv = read(*key)
-            if count_only:
-                # Count the same decisions and permissions without retaining chat histories.
-                scope, title = _session_identity(projects[key[0]], task, conv)
-                inbox.extend(_session_actions(scope, title, conv))
-            else:
-                conversations[key] = dict(conv, diffStats=_diff_stats(conv))
-    return conversations
+        cid = task["id"]
+        with coverage.reading("会话"):
+            views[cid] = library.conversation(project["id"], cid)
+    return views
 
 
-def _session_missions(projects, tasks, conversations, inbox):
-    pending = {}
-    for item in inbox:
-        if item.get("chatId") and item["severity"] == "action_required":
-            pending.setdefault((item["projectId"], item["chatId"]), item["id"])
+def _read_project(stack, library, project, tasks, coverage, count_only):
+    inbox, missions = [], None if count_only else []
+    if not project.get("workdir"):
+        views = _legacy_views(library, project, tasks, coverage)
+        return views, inbox, missions, None
+    opened = stack.enter_context(Project.open(Path(project["workdir"])))
+    if opened.id != project["id"]:
+        raise PermissionError("工程身份不匹配")
+    lease = opened.enter()
+    stack.callback(opened.leave, lease)
+    with opened.transaction() as db:
+        opened.authorize(db, lease)
+        views = _read_views(library, db, lease, tasks, coverage)
+        _project_snapshot(project, lease, inbox, missions, coverage)
+    return views, inbox, missions, (opened, lease)
+
+
+def _check_grants(staged, coverage):
+    # A grant can change while other projects or the automation index are being
+    # read. Discard the whole project, including its titles and pending IDs.
+    for pid, (_, _, _, grant) in tuple(staged.items()):
+        if grant:
+            try:
+                project, lease = grant
+                project.check(lease)
+            except _READ_ERRORS:
+                coverage.unavailable += 1
+                del staged[pid]
+
+
+def _authorized_projects(library, projects, tasks, coverage, count_only, project_filter, view, offset):
+    grouped = {pid: [] for pid in projects}
     for task in tasks:
-        key = task["project"], task["id"]
-        if key in conversations:
-            yield _session_card(projects[key[0]], task, conversations[key], inbox, pending.get(key, ""))
+        grouped[task["project"]].append(task)
+    with ExitStack() as stack:
+        staged = {}
+        for pid, project in projects.items():
+            try:
+                staged[pid] = _read_project(stack, library, project, grouped[pid], coverage, count_only)
+            except _READ_ERRORS:
+                coverage.unavailable += 1
+        alerts, enabled = [], None
+        with coverage.reading("定时巡检"):
+            alerts, enabled = _automation_snapshot(library, staged, project_filter)
+        if not count_only:
+            _hydrate(library, staged, _display_scope(projects, tasks, staged, view, offset), coverage)
+        _check_grants(staged, coverage)
+    if isinstance(enabled, dict):
+        enabled = sum(enabled.get(pid, 0) for pid in staged)
+    return staged, alerts, enabled
 
 
-def snapshot_mission_control(library, project_filter: str = "", *, inbox_count_only=False) -> dict:
-    projects, tasks = _visible_tasks(library.navigation(""), project_filter)
+def _automation_snapshot(library, projects, project_filter):
+    if callable(getattr(type(library), "_mission_details", None)):
+        return mission_pending.automation_summary(library.root, projects)
     auto = automations.handle_automations(library, project_filter, "list", {})
-    inbox = [_alert_card(a) for a in auto.get("alerts") or []]
-    missions = None if inbox_count_only else []
-    recent = tasks[:20]
-    conversations = _session_snapshot(library, projects, recent, inbox, inbox_count_only)
-    for project in projects.values():
-        with suppress(*_READ_ERRORS):
-            _project_snapshot(project, conversations, inbox, missions)
+    return auto.get("alerts") or [], int(auto.get("enabledCount") or 0)
+
+
+def _project_results(staged, alerts, coverage):
+    inbox = []
+    with coverage.reading("定时巡检"):
+        inbox.extend(_alert_card(a) for a in alerts if a["projectId"] in staged)
+    missions, views = [], {}
+    for pid, (convs, actions, workflows, _) in staged.items():
+        inbox.extend(actions)
+        missions.extend(workflows or [])
+        views.update({(pid, cid): view for cid, view in convs.items()})
+    return inbox, missions, views
+
+
+def _all_actions(projects, tasks, views, inbox, coverage):
+    for task in tasks:
+        key = task["project"], task["id"]
+        if key in views:
+            with coverage.reading("审批"):
+                scope, title = _session_identity(projects[key[0]], task, views[key])
+                inbox.extend(_session_actions(scope, title, views[key]))
+
+
+def _pending_offsets(inbox, limit):
+    pending = {}
+    for index, item in enumerate(inbox):
+        if item.get("chatId") and item["severity"] == "action_required":
+            pending.setdefault((item["projectId"], item["chatId"]), (item["id"], index // limit * limit))
+    return pending
+
+
+def _session_missions(projects, tasks, views, pending, coverage):
+    for task in tasks:
+        key = task["project"], task["id"]
+        if key in views:
+            key_id, offset = pending.get(key, ("", None))
+            with coverage.reading("会话"):
+                card = _session_card(projects[key[0]], task, views[key], key_id)
+                yield dict(card, pendingInboxOffset=offset)
+
+
+def _page_bounds(total, offset, limit):
+    offset = min(offset, max(total - 1, 0) // limit * limit)
+    end = offset + limit
+    return dict(offset=offset, limit=limit, total=total, nextOffset=end if end < total else None)
+
+
+def _page(inbox, offset, limit):
+    page = _page_bounds(len(inbox), offset, limit)
+    start = page["offset"]
+    return dict(inbox=inbox[start:start + limit], inboxPage=page)
+
+
+def _navigation(library, project_filter, coverage):
+    nav = {}
+    with coverage.reading("工程"):
+        if callable(getattr(type(library), "supervision_navigation", None)):
+            nav = library.supervision_navigation()
+        else:
+            nav = library.navigation("")
+    projects, tasks = _visible_tasks(nav, project_filter)
+    if project_filter:
+        coverage.unavailable = int(project_filter not in projects)
+    else:
+        coverage.unavailable = _count(nav.get("unavailableProjects"))
+    return projects, tasks
+
+
+def _recent_tasks(projects, tasks):
+    return [t for t in tasks if not _archived(projects, t)][:20]
+
+
+def _display_scope(projects, tasks, staged, view, offset):
+    """Choose from the same grant snapshots as the counts. Navigation may be older."""
+    views = {(pid, cid): conv for pid, (rows, _, _, _) in staged.items() for cid, conv in rows.items()}
+    visible = [t for t in tasks if (t["project"], t["id"]) in views]
+    if view == "running":
+        rows, _ = _session_states(visible, views, {})
+        start = _page_bounds(len(rows), offset, 20)["offset"]
+        rows = rows[start:start + 20]
+    else:
+        rows = _recent_tasks(projects, visible)
+    scope = {}
+    for task in rows:
+        scope.setdefault(task["project"], set()).add(task["id"])
+    return scope
+
+
+def _hydrate(library, staged, scope, coverage):
+    for pid, ids in scope.items():
+        views, _, _, grant = staged[pid]
+        if not grant:
+            for cid in ids:
+                views[cid]["diffStats"] = _diff_stats(views[cid])
+            continue
+        project, lease = grant
+        with coverage.reading("会话"), project.transaction() as db:
+            project.authorize(db, lease)
+            _recent_details(library, db, lease, ids, views, coverage)
+
+
+def _display_state(conv, pending):
+    state = task_state.for_conversation(conv)
+    # A gate on a separate workflow can coexist with a live turn. Job-owned
+    # tool permissions and decisions already take precedence in task_state.
+    if state["running"]:
+        return state
+    return task_state.for_conversation(conv, pending=bool(pending))
+
+
+def _session_states(tasks, views, pending):
+    running = []
+    gated = 0
+    for task in tasks:
+        key = task["project"], task["id"]
+        if key not in views:
+            continue
+        state = _display_state(views[key], key in pending)
+        if state["running"]:
+            running.append(task)
+        gated += state["status"] == "awaiting_human"
+    return running, gated
+
+
+def _mission_window(projects, tasks, views, extras, inbox, coverage, *, view, offset, inbox_limit):
+    pending = _pending_offsets(inbox, inbox_limit)
+    running, gated = _session_states(tasks, views, pending)
+    live = [m for m in extras if m["status"] == "running"]
+    active = len(running) + len(live)
+    gated += sum(m["status"] == "awaiting_human" for m in extras)
+    recent = _recent_tasks(projects, [t for t in tasks if (t["project"], t["id"]) in views])
+    result = {}
+    if view == "running":
+        page = _page_bounds(active, offset, 20)
+        start = page["offset"]
+        selected = running[start:start + 20]
+        cards = list(_session_missions(projects, selected, views, pending, coverage))
+        left = max(0, start - len(running))
+        cards.extend(live[left:left + 20 - len(selected)])
+        result["missionPage"] = dict(page, filter=view)
+    else:
+        cards = extras + list(_session_missions(projects, recent, views, pending, coverage))
+    _archive_flags(projects, tasks, cards)
+    result["missions"] = cards
+    result["summary"] = dict(activeCount=active, gatedCount=gated, missionCount=len(recent) + len(extras),
+                             allMissionCount=len(views) + len(extras), inboxCount=len(inbox))
+    return result
+
+
+def _validate_window(inbox_offset, inbox_limit, mission_filter, mission_offset):
+    if type(inbox_offset) is not int or inbox_offset < 0:
+        raise ValueError("待办偏移量必须为非负整数")
+    if type(inbox_limit) is not int or not 1 <= inbox_limit <= 100:
+        raise ValueError("每页待办数应在 1 至 100 之间")
+    if mission_filter not in ("recent", "running") or type(mission_offset) is not int or mission_offset < 0:
+        raise ValueError("任务筛选或分页参数无效")
+
+
+def snapshot_mission_control(library, project_filter: str = "", *, inbox_count_only=False,
+                             inbox_offset=0, inbox_limit=50, mission_filter="recent", mission_offset=0) -> dict:
+    _validate_window(inbox_offset, inbox_limit, mission_filter, mission_offset)
+    coverage = _Coverage()
+    projects, tasks = _navigation(library, project_filter, coverage)
+    staged, alerts, enabled = _authorized_projects(library, projects, tasks, coverage, inbox_count_only, project_filter,
+                                                   mission_filter, mission_offset)
+    inbox, extras, views = _project_results(staged, alerts, coverage)
+    _all_actions(projects, tasks, views, inbox, coverage)
     if inbox_count_only:
-        return dict(ok=True, summary=dict(inboxCount=len(inbox)), generatedAt=time.time())
-    missions.extend(_session_missions(projects, recent, conversations, inbox))
-    missions.extend(_parallel_missions(projects, tasks))
-    summary = dict(activeCount=sum(m["status"] == "running" for m in missions),
-                   gatedCount=sum(m["status"] == "awaiting_human" for m in missions),
-                   missionCount=len(missions), inboxCount=len(inbox), automationsEnabledCount=int(auto.get("enabledCount") or 0))
-    return dict(ok=True, summary=summary, inbox=inbox, missions=missions, generatedAt=time.time())
+        return dict(ok=True, summary=dict(inboxCount=len(inbox)), coverage=coverage.public(), generatedAt=time.time())
+    _archive_flags(projects, tasks, inbox)
+    with coverage.reading("智能体"):
+        extras.extend(_parallel_missions({pid:projects[pid] for pid in staged}, tasks))
+    result = _mission_window(projects, tasks, views, extras, inbox, coverage,
+                             view=mission_filter, offset=mission_offset, inbox_limit=inbox_limit)
+    result["summary"]["automationsEnabledCount"] = enabled
+    return dict(ok=True, generatedAt=time.time(), coverage=coverage.public(), **result, **_page(inbox, inbox_offset, inbox_limit))
 
 
 _ITEM_FIELDS = {"auto": "alertId", "mem_entry": "memoryId", "hyp_prop": "proposalId",
@@ -692,7 +1000,10 @@ def handle_mission_control(library, project_id: str = "", op: str = "snapshot", 
     payload = args if isinstance(args, dict) else {}
     if safe_op == "snapshot":
         scope_proj = str(payload.get("projectFilter") or "").strip()
-        return snapshot_mission_control(library, scope_proj, inbox_count_only=payload.get("inboxCountOnly") is True)
+        return snapshot_mission_control(library, scope_proj, inbox_count_only=payload.get("inboxCountOnly") is True,
+                                        inbox_offset=payload.get("inboxOffset", 0), inbox_limit=payload.get("inboxLimit", 50),
+                                        mission_filter=payload.get("missionFilter", "recent"),
+                                        mission_offset=payload.get("missionOffset", 0))
     if safe_op == "resolve-inbox":
         return resolve_inbox_item(library, project_id, payload)
     raise ValueError(f"未知的总控台操作: {safe_op}")

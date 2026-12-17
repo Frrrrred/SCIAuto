@@ -289,19 +289,21 @@ def open_shell_files() -> dict[str, bytes]:
         '<span></span></span>正在加载工作台…</p>'
         '<div class="sciauto-boot-actions">'
         '<button id="sciauto-reload" class="sciauto-btn sciauto-btn-default sciauto-btn-sm" type="button" hidden>重新加载</button>'
-        '<button id="sciauto-safe-reset" class="sciauto-btn sciauto-btn-outline sciauto-btn-sm" type="button" hidden>重置界面状态</button>'
+        '<button id="sciauto-safe-reset" class="sciauto-btn sciauto-btn-outline sciauto-btn-sm" type="button" hidden>返回工作台</button>'
         "</div>"
         "<noscript>请启用 JavaScript。</noscript></main></div>"
     )
+    build_id = renderer.tree_id({name: renderer.sha(data) for name, data in files.items()})
     files["index.html"] = (
         '<!doctype html><html lang="zh-CN" class="dark"><head><meta charset="utf-8">'
+        f'<meta name="sciauto-build" content="{build_id}">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>SCIAuto</title>{icon_links}{style_links}</head><body>{mount_element}"
         '<script type="module">import("/assets/sciauto-open-app.js").catch((err)=>{'
         'const status=document.getElementById("sciauto-startup");'
-        'if(status){status.setAttribute("role","alert");status.textContent="工作台界面加载遇到异常："+(err&&err.message?err.message:"资源不可用");'
+        'if(status){status.setAttribute("role","alert");status.textContent="工作台资源加载失败。请重新加载，若刚更新过应用，请保存其他窗口的草稿后重启。";'
         'const retry=document.getElementById("sciauto-reload");if(retry){retry.hidden=false;retry.onclick=()=>location.reload();}'
-        'const reset=document.getElementById("sciauto-safe-reset");if(reset){reset.hidden=false;reset.onclick=()=>{try{localStorage.clear();}catch(e){}location.href="/";};}}});</script></body></html>'
+        'const reset=document.getElementById("sciauto-safe-reset");if(reset){reset.hidden=false;reset.onclick=()=>{location.pathname="/";};}}});</script></body></html>'
     ).encode("utf8")
     return files
 

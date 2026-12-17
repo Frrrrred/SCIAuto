@@ -19,10 +19,15 @@ def preferences(library, write=False):
         yield db
 
 
-def states(db):
+def states(db, *, project=None, chat=None):
     if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='sidebar_items' AND type='table'").fetchone():
         return {}
-    return {(r["kind"],r["item"]): (r["position"],bool(r["archived"])) for r in db.execute("SELECT * FROM sidebar_items")}
+    if chat is None:
+        rows = db.execute("SELECT * FROM sidebar_items")
+    else:
+        rows = db.execute("""SELECT * FROM sidebar_items WHERE (kind='projects' AND item=?)
+                             OR (kind IN ('tasks',?) AND item=?)""", (project, _scope("tasks",project), chat))
+    return {(r["kind"],r["item"]): (r["position"],bool(r["archived"])) for r in rows}
 
 
 def _scope(kind, project):
@@ -38,25 +43,70 @@ def is_clone(db):
         WHERE CASE WHEN json_valid(proof) THEN json_extract(proof,'$[0]') END='clone' LIMIT 1""").fetchone())
 
 
-def visible(rows, kind, prefs, archived=False, *, project=None, clones=()):
-    def state(row):
-        owner = project or row.get("project")
-        key = (_scope(kind,owner),row["id"])
-        if key not in prefs and owner not in clones:
-            key = (kind,row["id"])
-        return prefs.get(key,(None,False))
-    def order(row):
-        position=state(row)[0]
-        return (position is None,position)
-    return sorted((r for r in rows if state(r)[1]==archived), key=order)
+def project_archived(prefs, project):
+    return prefs.get(("projects", project), (None, False))[1]
 
 
-def listing(library, data, archived=False, count_visible=False):
+def named_project(path, personal):
+    return path != personal and not path.name.startswith(".personal-")
+
+
+def read_states(library):
     with preferences(library) as db:
-        prefs=states(db)
-    tasks=[r for r in data["tasks"] if not prefs.get(("projects",r["project"]),(None,False))[1]]
+        return states(db)
+
+
+def view_preferences(library, *, project=None, chat=None):
+    import local_host_desktop
+    with preferences(library) as db:
+        desktop = local_host_desktop.DEFAULTS.copy() if db is None else local_host_desktop.stored(db)
+        return states(db, project=project, chat=chat), desktop
+
+
+def chat_count(db, lease, prefs, clones):
+    if not prefs:
+        return db.execute("SELECT count(*) FROM chats WHERE actor=?", (lease.sid,)).fetchone()[0]
+    rows = db.execute("SELECT id FROM chats WHERE actor=?", (lease.sid,))
+    return len(visible(rows, "tasks", prefs, project=lease.project, clones=clones))
+
+
+def item_state(prefs, kind, item, owner, clones):
+    key = (_scope(kind, owner), item)
+    if key not in prefs and owner not in clones:
+        key = (kind, item)
+    return prefs.get(key, (None, False))
+
+
+def visible(rows, kind, prefs, archived=False, *, project=None, clones=()):
+    ordered = []
+    for row in rows:
+        owner = project or row.get("project")
+        position, hidden = item_state(prefs, kind, row["id"], owner, clones)
+        if archived is None:
+            row = row | {"archived":hidden}
+        elif archived != hidden:
+            continue
+        ordered.append(((position is None, position), row))
+    return [row for _, row in sorted(ordered, key=lambda pair: pair[0])]
+
+
+def _ordered_tasks(tasks, prefs, clones, archived):
+    rows = visible(tasks, "tasks", prefs, archived, clones=clones)
+    # A task position belongs to its own project, even in cross-project search.
+    owners = dict.fromkeys(row["project"] for row in tasks)
+    parents = visible(({"id": pid} for pid in owners), "projects", prefs, None)
+    rank = {row["id"]: i for i, row in enumerate(parents)}
+    rows.sort(key=lambda row: rank[row["project"]])
+    return rows
+
+
+def listing(library, data, archived=False, count_visible=False, *, prefs=None):
+    if prefs is None:
+        prefs = read_states(library)
+    tasks = data["tasks"] if archived is None else [
+        r for r in data["tasks"] if not project_archived(prefs, r["project"])]
     projects=visible(data["projects"],"projects",prefs,archived)
-    visible_tasks=visible(tasks,"tasks",prefs,archived,clones=data.pop("_clones",()))
+    visible_tasks = _ordered_tasks(tasks, prefs, data.pop("_clones",()), archived)
     if count_visible:
         from collections import Counter
         counts=Counter(row["project"] for row in visible_tasks)

@@ -139,7 +139,7 @@ class Reopen(TestCase):
                 # the memory store would normally need initialization.
                 fabric = mission_control.memory_fabric
                 with patch.object(fabric, "MemoryFabric", wraps=fabric.MemoryFabric) as opened:
-                    mission_control._project_snapshot(dict(id=self.project, workdir=str(self.root)), {}, [], [])
+                    mission_control.snapshot_mission_control(self.library, self.project)
                     opened.assert_called_once_with(self.root, read_only=True)
                 self.assertIn("read", order)
                 self.assertNotIn("guard", order)

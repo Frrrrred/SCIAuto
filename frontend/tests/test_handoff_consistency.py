@@ -1,4 +1,5 @@
 """Exercise handoff settings through real, disposable desktop projects."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -37,17 +38,42 @@ class HandoffConsistency(TestCase):
 
     def test_mission_inbox_tracks_project_hard_limit_and_completed_relay(self):
         chat = self.lib.new_chat(self.key)["id"]
-        conversation = self.lib.conversation
+        # Seed the production read model. This source chat is older than the
+        # twenty visible cards and must never require a conversation() read.
+        with self.lib.selected(self.key) as (project, lease, _), project.transaction(write=True) as db:
+            db.execute("UPDATE chats SET model='local' WHERE id=?", (chat,))
+            db.execute("INSERT INTO jobs(id,chat,actor,generation,model,label,status) VALUES('sample',?,?,?,'local','Local','done')",
+                       (chat, lease.sid, lease.generation))
+            db.executemany("INSERT INTO chats(id,actor) VALUES(?,?)",
+                           [(name, lease.sid) for name in ["next", *(f"newer-{i}" for i in range(19))]])
+            db.execute("""CREATE TABLE IF NOT EXISTS context_samples(chat TEXT,actor TEXT,generation INTEGER,
+                          job TEXT,stats TEXT, PRIMARY KEY(chat,actor,generation))""")
+            db.execute("CREATE TABLE IF NOT EXISTS clean_handoffs(chat TEXT PRIMARY KEY, source TEXT, job TEXT, note TEXT, result TEXT)")
+
         def warnings(usage, **extra):
-            row = conversation(self.key, chat) | dict(contextSample={"utilizationPct": usage}, **extra)
-            with patch.object(self.lib, "conversation", return_value=row):
+            with self.lib.selected(self.key) as (project, lease, _), project.transaction(write=True) as db:
+                stats = json.dumps({"model":"local", "utilizationPct":usage})
+                db.execute("INSERT OR REPLACE INTO context_samples VALUES(?,?,?,'sample',?)",
+                           (chat, lease.sid, lease.generation, stats))
+                db.execute("DELETE FROM clean_handoffs WHERE source=?", (chat,))
+                if target := extra.get("handoffTargetChat"):
+                    db.execute("INSERT INTO clean_handoffs VALUES(?,?,'sample','','{}')", (target, chat))
+            with patch.object(self.lib, "conversation", side_effect=AssertionError("unneeded history")):
                 snapshot = self.lib.mission_control_rpc(self.key, "snapshot", {})
-            return [item for item in snapshot["inbox"] if item["kind"] == "context_handoff"]
+                badge = self.lib.mission_control_rpc(self.key, "snapshot", {"inboxCountOnly":True})
+            self.assertTrue(snapshot["coverage"]["complete"])
+            self.assertEqual(len(snapshot["missions"]), 20)
+            self.assertNotIn(chat, [m["chatId"] for m in snapshot["missions"]])
+            self.assertEqual(badge["summary"]["inboxCount"], len(snapshot["inbox"]))
+            alerts = [item for item in snapshot["inbox"] if item["kind"] == "context_handoff"]
+            self.assertTrue(all(item["chatId"] == chat for item in alerts))
+            return alerts
         self.rpc("set-watermarks", softWatermarkPct=55, hardWatermarkPct=65)
         self.assertFalse(warnings(64.9))
         self.assertEqual(len(warnings(65)), 1)
         self.rpc("set-watermarks", softWatermarkPct=78, hardWatermarkPct=93)
         self.assertFalse(warnings(90))
+        self.assertEqual(len(warnings(94)), 1)
         self.assertFalse(warnings(94, handoffTargetChat="next"))
         self.assertFalse(warnings(float("inf")))
 

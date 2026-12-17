@@ -9,7 +9,7 @@ import local_delegation
 import local_data_figures
 import local_models
 import local_relay
-from workbench import handoff_policy
+from workbench import handoff_policy, task_state
 from workbench import turns, supplements, tool_events, agent_exchange, compaction
 from workbench.jobs import AlreadySubmitted, Jobs
 from workbench.models import ChoiceError
@@ -280,16 +280,22 @@ def research_selection(project,lease,options,files,trust_for=None):
 
 
 def active_job(db, lease, chat):
-    return db.execute("""SELECT id,status,stopped,generation FROM jobs WHERE chat=? AND actor=?
-        AND status IN ('queued','armed','sent','unknown')""",(chat,lease.sid)).fetchone()
+    return db.execute("""SELECT CASE WHEN generation=:generation THEN id END AS id,
+        CASE WHEN generation=:generation THEN j.status ELSE 'unknown' END AS status,stopped,generation
+        FROM jobs j WHERE chat=:chat AND actor=:sid AND status IN ('queued','armed','sent','unknown')
+        ORDER BY generation<>:generation DESC,j.status='unknown' DESC,rowid DESC LIMIT 1""",
+        dict(chat=chat,sid=lease.sid,generation=lease.generation)).fetchone()
 
 
 def _inbox_state(db, lease, chat, model, preferences):
     from workbench import turn_decisions
     row = active_job(db, lease, chat)
+    faults = set()
+    state = task_state.by_chat(db,lease,[chat],faults=faults)[chat]
     result = {"options": turns.settings(db,chat,model), "active": row and row["status"],
+              "taskState": state,
               "handoffPolicy": handoff_policy.effective(db,preferences,chat),
-              "turnDecision": turn_decisions.current(db,lease,chat,model)}
+              "turnDecision": None if faults else turn_decisions.current(db,lease,chat,model)}
     target = None
     if turns.exists(db,"clean_handoffs"):
         target = db.execute("SELECT chat,result FROM clean_handoffs WHERE source=? ORDER BY rowid DESC LIMIT 1",(chat,)).fetchone()
@@ -319,26 +325,39 @@ def _progress_fields(db, chat, lease):
     return goals, local_tool_permissions.history(db, chat, lease, goals)
 
 
-def progress(db, project, chat, lease, revision):
-    from workbench.dag_receipts import digest
+def _validate_progress_revision(revision):
     if revision is not None and (not isinstance(revision, dict) or set(revision) != {"past","latest","permissions"}
             or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in revision.values())):
         raise ValueError("进度版本无效，请重新读取。")
+
+
+def _goal_delta(revision, version, goals, latest):
+    if not revision or revision["past"] != version["past"]:
+        return {"goals": goals}
+    if revision["latest"] == version["latest"]:
+        return {}
+    return {"latestGoal": latest} if latest else {"goals": goals}
+
+
+def progress(db, project, chat, lease, revision):
+    from workbench.dag_receipts import digest
+    _validate_progress_revision(revision)
     goals, permissions = _progress_fields(db, chat, lease)
     # A changed order, removed goal or new identity requires a fresh goal list.
     # Recompute public state before hashing: the process owner may have exited.
     scope = (project, chat, lease.sid, lease.generation, lease.role)
     latest = goals[-1] if goals else None
+    # Keep the three existing cursor fields. A task-only transition must invalidate
+    # the approval snapshot, while idle polls keep the original four-field envelope.
+    state = task_state.by_chat(db,lease,[chat])[chat]
     version = dict(past=digest([scope, goals[:-1], latest and latest["id"]]),
-                   latest=digest([scope, latest]), permissions=digest([scope, permissions]))
+                   latest=digest([scope, latest]), permissions=digest([scope, permissions, state]))
     job = active_job(db, lease, chat)
     result = dict(project=project, id=chat, stopId=_stop_id(job, lease), revision=version)
-    if not revision or revision["past"] != version["past"] or not latest and revision["latest"] != version["latest"]:
-        result["goals"] = goals
-    elif revision["latest"] != version["latest"]:
-        result["latestGoal"] = latest
+    result.update(_goal_delta(revision, version, goals, latest))
     if not revision or revision["permissions"] != version["permissions"]:
         result["toolPermissions"] = permissions
+        result["taskState"] = state
     return result
 
 

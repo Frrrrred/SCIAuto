@@ -3,7 +3,9 @@ from dataclasses import dataclass
 import importlib
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 
 storage = None
 frozen_version = None
@@ -99,3 +101,35 @@ def open_project(library, key):
             worker = {"state":"verified","version":version}
         project.check(lease)
         return {"project":project.id,"worker":worker}
+
+
+def _show_directory(path):
+    if sys.platform == "win32":
+        os.startfile(str(path), "open")
+        return
+    if sys.platform == "darwin":
+        opener = "/usr/bin/open"
+    elif sys.platform.startswith("linux") and (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+        opener = "/usr/bin/xdg-open"
+    else:
+        raise ValueError("当前环境没有可用的本机文件管理器。")
+    subprocess.run([opener, str(path)], check=True, timeout=8, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def open_project_folder(library, key):
+    """Only the service resolves the directory. Never accept a client path or a default alias."""
+    if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key):
+        raise ValueError("请选择有效的本机工程。")
+    bind = os.getenv("SCIAUTO_BIND_HOST", "").strip()
+    if os.getenv("SCIAUTO_CONTAINER_MODE") == "1" or bind not in ("", "127.0.0.1"):
+        raise ValueError("当前服务没有本机桌面权限，请从本机打开工程目录。")
+    with library.lane_reader(key) as (project, lease, _):
+        if not library._valid_project_dir(project.path):
+            raise ValueError("工程目录已移除或变化，请刷新后重试。")
+        project.check(lease)
+        try:
+            _show_directory(project.path)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError("无法确认文件管理器已接收请求，请检查本机目录和访问权限。") from exc
+        return {"project":project.id, "requested":True}
