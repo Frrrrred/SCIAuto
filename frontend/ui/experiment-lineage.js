@@ -261,6 +261,6 @@ export function Lineage({check,links,disabled}) {
     steps.map(step=>h(Step,{key:step.node,step,check,selected:!unknown && step.node===focus,focus:setFocus})),
     check.metrics.map(metricEvidence),check.nodes.map(runtimeEvidence),
     !unknown && h(Button,{size:"sm",variant:"outline",type:"button","data-experiment-action":"links",
-      disabled,onClick:links},"核对关联成果"),
+      disabled,onClick:links},"核对基准版本关联成果"),
     check.lineage.links && h(LinkedResults,{links:check.lineage.links}));
 }

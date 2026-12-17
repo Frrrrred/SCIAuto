@@ -498,6 +498,7 @@ test("evidence is collapsed, keeps exact bindings and runtime digests and perfor
   assert.deepEqual(v.calls.map(c=>c.kind),["list","check"]);
   assert.ok(!("includeLinks" in v.calls[1]));
   assert.ok(v.action("links") && !v.action("links").disabled);
+  assert.equal(v.action("links").textContent,"核对基准版本关联成果");
   assert.ok(v.action("reuse"));
 });
 
