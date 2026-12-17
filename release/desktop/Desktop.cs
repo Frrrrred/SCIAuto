@@ -2203,8 +2203,13 @@ internal static partial class Desktop {
             Online = online;
             Endpoint = mode + "  ·  " + port;
             Text = !online.HasValue ? "检查中" : online.Value ? "运行中" : "未启动";
-            AccessibleName = "SCIAuto，" + Endpoint + "，本地服务" + Text;
+            AccessibleName = "SCIAuto，" + Endpoint + "，" + PortStatus;
+            if (IsLink) AccessibleName += "，打开健康诊断";
             Invalidate();
+        }
+
+        string PortStatus {
+            get { return !Online.HasValue ? "检查中" : Online.Value ? "端口可达" : "端口不通"; }
         }
 
         protected override void OnPaint(PaintEventArgs e) {
@@ -2216,10 +2221,10 @@ internal static partial class Desktop {
             TextRenderer.DrawText(g, Endpoint, detail, new Rectangle(x, unit * 3 / 4, Width - x, unit / 2),
                 StudioMenu.Muted, StudioMenu.TextFlags);
             int pad = unit / 2, dot = unit / 5;
-            int label = TextRenderer.MeasureText(g, Text, detail, new Size(Width, Height),
+            int label = TextRenderer.MeasureText(g, PortStatus, detail, new Size(Width, Height),
                 TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width;
             var status = new Rectangle(0, 0, Width - pad, Height);
-            TextRenderer.DrawText(g, Text, detail, status, StudioMenu.Ink, StudioMenu.TextFlags | TextFormatFlags.Right);
+            TextRenderer.DrawText(g, PortStatus, detail, status, StudioMenu.Ink, StudioMenu.TextFlags | TextFormatFlags.Right);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             using (var brush = new SolidBrush(Online == true && !SystemInformation.HighContrast
                     ? Color.FromArgb(52,211,153) : StudioMenu.Muted))
@@ -2291,7 +2296,8 @@ internal static partial class Desktop {
         Action onReconfigure,
         Action onRestartBackend,
         Action onExitTrayOnly,
-        Action onStopAndExit
+        Action onStopAndExit,
+        Action onHealth = null
     ) {
         var menu = new ContextMenuStrip();
         var labels = new Font("Microsoft YaHei UI", 9.5f);
@@ -2302,6 +2308,11 @@ internal static partial class Desktop {
         StudioMenu.Style(menu, labels, row / 6);
         menu.MaximumSize = menu.MinimumSize = new Size(size.Width, 0);
         var header = new TrayHeader(size.Width - 8, row);
+        if (onHealth != null) {
+            header.IsLink = true;
+            header.ToolTipText = "健康诊断  Ctrl+Shift+H";
+            header.Click += (s, e) => { menu.Close(); onHealth(); };
+        }
         menu.Items.Add(header);
         menu.Items.Add(new ToolStripSeparator());
         // Never hold up the context menu while connecting to a stopped service.
@@ -2679,6 +2690,14 @@ internal static partial class Desktop {
 
         static string BuildDesktopBridgeInitScript(bool allowDevTools) {
             string allowDevLit = allowDevTools ? "true" : "false";
+            var assembly = typeof(Desktop).Assembly;
+            var version = assembly.GetName().Version;
+            var config = (AssemblyConfigurationAttribute)Attribute.GetCustomAttribute(
+                assembly, typeof(AssemblyConfigurationAttribute));
+            var build = config == null ? "" : config.Configuration ?? "";
+            string versionLit = version == null || version.ToString(3) == "0.0.0"
+                ? "null" : "'" + version.ToString(3) + "'";
+            string buildLit = Regex.IsMatch(build, @"\A[0-9a-fA-F]{64}\z") ? "'" + build + "'" : "null";
             return @"(function() {
   if (window !== window.top || window.location.protocol !== 'http:' || window.location.hostname !== '127.0.0.1') {
     return;
@@ -2730,6 +2749,8 @@ internal static partial class Desktop {
     isDesktopApp: true,
     supportsLocalImageBuild: true,
     supportsLoopbackDiagnostics: true,
+    version: " + versionLit + @",
+    build: " + buildLit + @",
     platform: 'win32',
     refreshSession: function() { return callHost('refresh-session', {}); },
     pickDirectory: function(initialPath) { return callHost('pick-directory', { initialPath: initialPath || '' }); },
@@ -2781,7 +2802,10 @@ internal static partial class Desktop {
       }
     }
     if (mod && !e.altKey) {
-      if (!e.shiftKey && lower === 'n') {
+      if (e.shiftKey && lower === 'h') {
+        e.preventDefault();
+        if (!e.repeat) emitAppShortcut({ action: 'health' });
+      } else if (!e.shiftKey && lower === 'n') {
         e.preventDefault();
         emitAppShortcut({ action: 'new-task' });
       } else if (!e.shiftKey && lower === 'w') {
@@ -3190,6 +3214,21 @@ internal static partial class Desktop {
             }
         }
 
+        internal async Task<bool> ShowHealthAsync() {
+            var session = currentBaseUrl;
+            int page = documentGeneration;
+            if (session == null || !CurrentDocument(session, page) || statusOverlay.Visible) return false;
+            ShowAndNavigate(null, null, false);
+            if (!CurrentDocument(session, page)) return false;
+            const string script = @"(() => {
+                if (!window.sciautoDesktop) return false;
+                return !window.dispatchEvent(new CustomEvent('sciauto-desktop-shortcut',
+                    {cancelable:true, detail:{action:'health'}}));
+            })()";
+            string result = await webView.CoreWebView2.ExecuteScriptAsync(script);
+            return result == "true" && CurrentDocument(session, page);
+        }
+
         internal void ShowAndNavigate(Uri baseUrl, string routePath, bool preserveIfSameOriginRoot) {
             if (!Visible) Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
@@ -3331,7 +3370,8 @@ internal static partial class Desktop {
                 () => SafeReconfigure(),
                 () => SafeRestartBackend(),
                 () => ShutdownTray(false),
-                () => ShutdownTray(true)
+                () => ShutdownTray(true),
+                ShowHealth
             );
             trayIcon = new NotifyIcon {
                 Icon = appIcon,
@@ -3348,6 +3388,18 @@ internal static partial class Desktop {
             wakeThread.Start();
 
             if (!startHidden) uiSync.Post(_ => SafeNavigate("/", false), null);
+        }
+
+        async void ShowHealth() {
+            if (closing) return;
+            try {
+                if (mainWindow != null && !mainWindow.IsDisposed && await mainWindow.ShowHealthAsync()) return;
+            } catch (Exception) {
+                // The document or the WebView may have closed while the script was queued.
+            }
+            if (!closing) MessageBox.Show(
+                "未找到可诊断的桌面工作台。请在工作台的设置或总控中打开健康诊断。若无法启动，请从启动页进入本机连接诊断。",
+                "SCIAuto · 健康诊断", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         void EnsureWindowInstance() {

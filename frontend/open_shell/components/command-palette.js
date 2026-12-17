@@ -1,4 +1,6 @@
 import { PROXY_KEYWORDS } from "../../ui/local-proxy.js";
+import { isVisibleProject } from "../api/workbench-loader.js";
+import { taskState } from "../store/task-state.js";
 export const searchShortcut = globalThis.sciautoDesktop?.platform === "darwin" ? "⌘K" : "Ctrl+K";
 // Clean-room MIT Cross-Project Command Palette & Global Search Modal (Ctrl+K / Cmd+K).
 // Queries `/local/navigation` across all local research projects, pinned tasks, sessions, and surfaces.
@@ -75,26 +77,53 @@ function projectLocation(path) {
   return tail && tail.index > 0 ? "…" + tail[0] : path;
 }
 
+export function incompleteInventoryMessage(count) {
+  if (count === undefined || count === 0) return "";
+  return Number.isSafeInteger(count) && count > 0 ? count + " 个项目未能核实" : "无法核实项目覆盖范围";
+}
+
+function taskSearchRow(task) {
+  return {
+    key: JSON.stringify(["chat", task.project, task.id]),
+    icon: task.pinned ? SparklesSvg : CommentPinSvg,
+    title: task.title || "未命名对话",
+    subtitle: [task.projectTitle || "本地会话", taskState(task).label].filter(Boolean).join(" · "),
+    badge: task.pinned ? "置顶" : "对话", project: task.project, chat: task.id,
+  };
+}
+
+function projectSearchRow(project) {
+  return {
+    key: "project-" + project.id, icon: FolderSvg,
+    title: project.title || project.id, subtitle: projectLocation(project.workdir), location: project.workdir,
+    badge: "项目", project: project.id,
+  };
+}
+
+function searchableTask(task, archived) {
+  // A task can match the search even when its parent title does not.
+  return task?.project && task.id && !task.archived && !archived.has(task.project);
+}
+
+function addTaskRows(groups, projects, tasks) {
+  const archived = new Set(projects.filter(p => p?.archived).map(p => p.id));
+  for (const task of tasks) {
+    if (searchableTask(task, archived)) groups[task.pinned ? "pinned" : "tasks"].push(taskSearchRow(task));
+  }
+}
+
+function addLibraryRows(groups, data) {
+  if (!data) return;
+  const { projects = [], tasks = [] } = data;
+  addTaskRows(groups, projects, tasks);
+  for (const project of projects) {
+    if (project?.id && isVisibleProject(project)) groups.projects.push(projectSearchRow(project));
+  }
+}
+
 function buildRows(data, query) {
   const groups = { pinned: [], projects: [], tasks: [], quick: [] };
-  for (const task of data?.tasks || []) {
-    if (!task?.project || !task.id) continue;
-    const pinned = Boolean(task.pinned);
-    groups[pinned ? "pinned" : "tasks"].push({
-      key: JSON.stringify(["chat", task.project, task.id]),
-      icon: pinned ? SparklesSvg : CommentPinSvg,
-      title: task.title || "未命名对话", subtitle: task.projectTitle || "本地会话",
-      badge: pinned ? "置顶" : "对话", project: task.project, chat: task.id,
-    });
-  }
-  for (const project of data?.projects || []) {
-    if (!project?.id || project.personal || String(project.title || "").startsWith(".personal-")) continue;
-    groups.projects.push({
-      key: "project-" + project.id, icon: FolderSvg,
-      title: project.title || project.id, subtitle: projectLocation(project.workdir), location: project.workdir,
-      badge: "项目", project: project.id,
-    });
-  }
+  addLibraryRows(groups, data);
   const term = query.toLowerCase();
   for (const item of QUICK_SURFACES) {
     if (term && ![item.label, item.hint, item.path, ...item.keywords || []].some(value => value?.toLowerCase().includes(term))) continue;
@@ -137,12 +166,12 @@ function SearchScopes({active, groups, change}) {
 }
 
 function SearchOption({row, index, selected, activate, select}) {
-  return h("li", {role:"option", id:"sciauto-search-result-" + index, "aria-selected":selected,
+  return h("li", {role:"option", id:"sciauto-search-result-" + index, "aria-selected":selected, title:row.title,
     className:"sciauto-search-option", onClick:() => activate(row), onMouseEnter:() => select(index)},
     h(row.icon || CommentPinSvg, {className:"size-4 shrink-0 text-muted-foreground"}),
     h("span", {className:"sciauto-search-name"},
       h("strong", {className:"truncate"}, row.title),
-      row.subtitle && h("span", { className: "truncate", title: row.location }, row.subtitle)),
+      row.subtitle && h("span", { className: "truncate", title: row.location || row.subtitle }, row.subtitle)),
     h("span", {className:"sciauto-search-kind"}, row.badge),
   );
 }
@@ -157,6 +186,7 @@ function PaletteSession({ request, onClose, onSelectProjectChat, onSelectSurface
   const current = result?.query === term && result.request === request ? result : null;
   const loading = request && !current && scopeTab !== "quick";
   const error = scopeTab !== "quick" && current?.error;
+  const partial = scopeTab !== "quick" && incompleteInventoryMessage(current?.unavailableProjects);
   const groups = React.useMemo(() => buildRows(current, term), [current, term]);
   const flatRows = groups[scopeTab];
   const boundedCursor = flatRows.length ? Math.min(cursorIdx, flatRows.length - 1) : 0;
@@ -173,7 +203,8 @@ function PaletteSession({ request, onClose, onSelectProjectChat, onSelectSurface
       try {
         const data = await request("navigation", {query:term});
         if (!Array.isArray(data?.projects) || !Array.isArray(data?.tasks)) throw Error("无法读取项目和对话");
-        if (alive) setResult({query:term, request, projects:data.projects, tasks:data.tasks});
+        if (alive) setResult({query:term, request, projects:data.projects, tasks:data.tasks,
+          unavailableProjects:data.unavailableProjects});
       } catch (err) {
         if (alive) setResult({query:term, request, error:err?.message || "检索失败"});
       }
@@ -245,6 +276,8 @@ function PaletteSession({ request, onClose, onSelectProjectChat, onSelectSurface
       error && h("div", { role: "alert", className: "sciauto-banner-error rounded-lg px-2.5 py-1.5" },
         error, h(Button, { size:"sm", variant:"ghost", onClick: () => setResult(null) }, "重试")),
       loading && h("p", { role: "status", className: "text-[11px] text-muted-foreground" }, "正在搜索项目和对话…"),
+      partial && h("div", { role:"status", className:"text-[11px] text-muted-foreground" }, partial,
+        h(Button, {size:"sm", variant:"ghost", "aria-label":"重新搜索项目和对话", onClick:()=>setResult(null)}, "重试")),
       flatRows.length > 0
         ? h(
             "ul",
@@ -253,7 +286,7 @@ function PaletteSession({ request, onClose, onSelectProjectChat, onSelectSurface
               key:row.key, row, index, selected:index === boundedCursor, activate, select:setCursorIdx,
             })),
           )
-        : !loading && !error &&
+        : !loading && !error && !partial &&
           h(
             "div",
             { className: "sciauto-empty-graphic" },

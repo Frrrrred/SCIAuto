@@ -153,7 +153,7 @@ function RuleEditor({ project, pid, cid, session, windowDrafts, request, writabl
           h("span", { className: "sciauto-chip font-mono" }, `最近可确认发送 ${(ruleHits.sentHits || []).length} 条`),
         ),
         h("p",{className:"text-muted-foreground"},"格式冲突时，会话优先于项目，项目优先于全局。"),
-        ruleHits.sentHits?.length>0 && h("details",null,
+        ruleHits.sentHits?.length>0 && h("details",{className:"sciauto-disclosure"},
           h("summary",{className:"cursor-pointer text-muted-foreground"},"最近可确认发送的规则来源"),
           ruleHits.sentHits.map((hit,i)=>h("p",{key:i,className:"break-all font-mono"},ruleSource(hit)))),
         (ruleHits.hits || []).length > 0

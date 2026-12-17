@@ -72,6 +72,10 @@ function drawerPatch(state, patch) {
 
 export function createWorkbenchStore(initialSnapshot = null, initialRoute = null) {
   const persisted = initialSnapshot ? {} : readSavedLayout();
+  // Embedded snapshots may carry only the active project. An explicitly empty
+  // inventory, in contrast, is authoritative after an archive or removal.
+  const project = initialSnapshot?.activeProject;
+  const embedded = project?.id && !project.archived && !project.personal ? [project] : [];
   let state = {
     theme: "dark",
     themeVer: null,
@@ -81,7 +85,7 @@ export function createWorkbenchStore(initialSnapshot = null, initialRoute = null
       projectId: initialSnapshot?.activeProject?.id || "",
       chatId: initialSnapshot?.session?.id || "",
     },
-    projects: initialSnapshot?.projects || [],
+    projects: initialSnapshot?.projects ?? embedded,
     activeProject: initialSnapshot?.activeProject || null,
     session: initialSnapshot?.session || null,
     railSnap: initialSnapshot?.rail || null,
@@ -97,7 +101,8 @@ export function createWorkbenchStore(initialSnapshot = null, initialRoute = null
     chatFilter: "all",
     chatSearch: "",
     permPreset: initialSnapshot?.session?.toolPermissions?.preset || "inherit",
-    inboxCount: 0,
+    inboxCount: null,
+    inboxCoverage: null,
     homeModel: initialSnapshot?.session?.model || "",
     effortSelection: null,
     agentMode: initialSnapshot?.session?.options?.mode === "plan" ? "plan" : "single",

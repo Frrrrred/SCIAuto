@@ -187,7 +187,8 @@ test("typing while conversation details load keeps the draft with the selected c
     return {version:"v", items:[]};
   }), store, drafts);
   drafts.setDraft("", "", "start");
-  const ready = loader.open("p", "invalid");
+  // A landing draft may follow the default selection only if no chat was requested.
+  const ready = loader.open("p");
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(store.getSnapshot().session, null);
   assert.equal(loader.draftChatId, "a");
@@ -335,11 +336,16 @@ test("same-project overview preserves missing fields and accepts zero and false 
   monitor = gate.promise;
   const stale = loader.loadOverview("a");
   monitor = {totalActive:0,safeMode:false};
-  mission = {ok:true};
+  mission = {ok:true,summary:{inboxCount:0},coverage:{complete:true,unavailableProjects:0,unavailableSources:[]}};
   await loader.loadOverview("a");
   gate.resolve({totalActive:4,safeMode:true});
   await stale;
   assert.equal(store.getSnapshot().inboxCount,0);
+  assert.equal(store.getSnapshot().inboxCoverage.complete,true);
+  mission = {ok:true};
+  await loader.loadOverview("a");
+  assert.equal(store.getSnapshot().inboxCount,null);
+  assert.equal(store.getSnapshot().inboxCoverage,null);
   assert.deepEqual(store.getSnapshot().procSummary,{totalActive:0,safeMode:false});
 });
 

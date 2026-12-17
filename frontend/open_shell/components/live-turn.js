@@ -1,5 +1,6 @@
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { humanizeToolName, LiveExecutionHud } from "../../ui/live-execution-hud.js";
+import { taskState } from "../store/task-state.js";
 
 const React=react(), h=React.createElement;
 
@@ -18,7 +19,7 @@ export function useConversationScroll({ session, routeState, outgoing }, key) {
     const feed = ref.current;
     if (chat && feed && follow.current && (session || pending)) feed.scrollTop = feed.scrollHeight;
   }, [chat,key,pending,session?.preview,session?.messages,session?.goals,paused]);
-  const live = pending || session?.active || session?.goals?.some(g=>g.status==="running");
+  const live = pending || taskState(session).running || session?.goals?.some(g=>g.status==="running");
   function onScroll() {
     const feed = ref.current;
     if (!feed || !chat) return;
@@ -47,7 +48,7 @@ function ToolProgress({steps,open}) {
       h("button",{type:"button",className:"sciauto-live-jump",onClick:open},"打开会话查看授权请求"));
 }
 
-export function LiveTurn({pending,preview,echoed,planSteps,onOpenLiveChat}) {
+export function LiveTurn({pending,preview,echoed,planSteps,onOpenLiveChat,phase}) {
   if(!pending && !preview) return null;
   const prompt=preview?.prompt || pending?.prompt;
   const text=preview?.text ?? preview?.content;
@@ -57,6 +58,7 @@ export function LiveTurn({pending,preview,echoed,planSteps,onOpenLiveChat}) {
     prompt && !echoed && h("article",{className:"sciauto-msg-user","data-turn-prompt":"true"},prompt),
     preview && h(ToolProgress,{steps:preview.steps,open}),
     text && h("article",{className:"sciauto-msg-assistant","data-turn-reply":"true",dir:"auto"},text),
+    phase ? h("div",{className:"sciauto-live-phase",role:"status"},phase) :
     preview && (preview.focus || preview.activeTool || preview.step) ?
       h(LiveExecutionHud,{preview,planSteps,streaming:true}) :
       h("div",{className:"sciauto-live-phase",role:"status"},

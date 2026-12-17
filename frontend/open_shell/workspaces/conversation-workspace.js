@@ -14,6 +14,7 @@ import { CollapsibleThinkingCard } from "../../ui/prose-craft.js";
 import { humanizeToolName } from "../../ui/live-execution-hud.js";
 import { GoalActivity, SpecialTurnEcho } from "../components/goal-activity.js";
 import { LiveTurn } from "../components/live-turn.js";
+import { taskState } from "../store/task-state.js";
 import { extractTurnArtifacts, ArtifactInlineCard } from "../../ui/generative-artifacts.js";
 import { PierreSplitDiffReviewer, OpenSessionChangesSummaryBar } from "../../ui/split-diff-reviewer.js";
 import { AnimatedHeroEmblem, RadialContextMeter, IllustratedStarterDeck } from "../components/visual-graphics.js";
@@ -826,11 +827,12 @@ function TeamResults({goal,...access}) {
     opinions.map(opinion=>h(Opinion,{key:JSON.stringify([opinion.role,opinion.model]),opinion,goal,access})));
 }
 
-function UnconfirmedTurn({sending,onRefresh,onRelease}) {
+function UnconfirmedTurn({sending,onRefresh,onRelease,previousGrant}) {
   const [confirm,setConfirm] = React.useState(false);
   return h("section",{role:"status",className:"sciauto-rail-card space-y-2 text-sm"},
-    h("strong",null,"上次请求没有收到完整回复"),
-    h("p",null,"远端可能已执行请求或计费。请先核对供应商记录和工具执行结果，以免重复操作。"),
+    h("strong",null,previousGrant || "上次请求没有收到完整回复"),
+    h("p",null,previousGrant ? "旧授权下的请求尚未确认结束，当前授权无法停止或解除该请求。请核对原任务后刷新。"
+      : "远端可能已执行请求或计费。请先核对供应商记录和工具执行结果，以免重复操作。"),
     confirm && h("p",null,"只解除当前对话的本地占用，不会重新发送请求或取消远端操作。草稿和附件会保留。"),
     h("div",{className:"flex flex-wrap gap-2"},
       confirm && onRelease
@@ -899,7 +901,9 @@ export function ConversationWorkspace({
   const last = messages.at(-1);
   const pending = outgoing && !outgoing.kind && outgoing.project === activeProject?.id && outgoing.chat === (session?.id || "") &&
     outgoing.priorTurn === last?.turn ? outgoing : null;
-  const livePreview = (session?.active && session.preview) || pending?.preview;
+  const state = taskState(session);
+  const livePreview = state.status==="unknown" ? null : (session?.active && session.preview) || pending?.preview;
+  const phase = ["awaiting_human","queued","stopping"].includes(state.status) ? state.label : null;
   const prompt = livePreview?.prompt || pending?.prompt;
   const echoed = last?.role === "user" && last.content === prompt && (!last.turn || last.turn === session?.stopId);
   const sessionArtifacts = React.useMemo(() => extractTurnArtifacts(messages), [messages]);
@@ -950,7 +954,7 @@ export function ConversationWorkspace({
     h(ModelComparison,{key:JSON.stringify([activeProject?.id,session?.id]),goals}),
     goals.filter(goal=>goal.status!=="running").map(goalCard),
 
-    messages.length === 0 && goals.length === 0 && !session?.active && !livePreview && !pending
+    messages.length === 0 && goals.length === 0 && state.status==="idle" && !livePreview && !pending
       ? h(
           "section",
           { "data-hero-greeting": "true", className: "space-y-3 py-1" },
@@ -1275,10 +1279,13 @@ export function ConversationWorkspace({
 
     goals.filter(goal=>goal.status==="running").map(goalCard),
     session?.active === "unknown" && h(UnconfirmedTurn,{
-      key:JSON.stringify([activeProject?.id,session.id,session.unconfirmedJob]),
-      sending,onRefresh:onRefreshSession,onRelease:onReleaseUnconfirmed,
+      key:JSON.stringify([activeProject?.id,session.id,session.unconfirmedJob,state.reason]),
+      previousGrant:state.reason==="previous_grant" && state.label,
+      sending,onRefresh:onRefreshSession,onRelease:state.reason==="previous_grant" ? null : onReleaseUnconfirmed,
     }),
-    h(LiveTurn,{pending,preview:livePreview,echoed,planSteps,onOpenLiveChat}),
+    state.status!=="idle" && !pending && !livePreview && session?.active!=="unknown" &&
+      h("p",{role:"status","data-conversation-state":state.status,className:"text-xs text-muted-foreground"},state.label),
+    state.status!=="unknown" && h(LiveTurn,{pending,preview:livePreview,echoed,planSteps,onOpenLiveChat,phase}),
     h(SpecialTurnEcho,{outgoing,session,project:activeProject?.id}),
     h(ToolPermissionGateCard, { key:JSON.stringify([activeProject?.id,session?.id]), pendingTools,
       onAnswer:writable ? onAnswerTool : null, onRefresh:onRefreshSession }),

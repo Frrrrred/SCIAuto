@@ -36,6 +36,7 @@ const INBOX_KIND_LABELS = {
   micro_skill_candidate: "经验待审",
   dag_breakpoint: "门禁断点",
   automation_alert: "巡检提醒",
+  unknown_job: "状态待核对",
 };
 
 const STATUS_LABELS = {
@@ -43,6 +44,10 @@ const STATUS_LABELS = {
   stopping: "正在停止",
   cancelled: "已取消",
   interrupted: "已中断",
+  unknown: "状态待核对",
+  failed: "已失败",
+  stopped: "已停止",
+  done: "已结束",
   queued: "排队中",
   stalled: "进展停滞",
   awaiting_human: "待确认",
@@ -78,6 +83,8 @@ function primaryResolveLabel(item) {
 }
 
 function MissionLink({item,open,workflow,project,inbox=false}) {
+  if (item.archived) return h("span",{className:"sciauto-mc-sub"},
+    (item.projectArchived?"课题":"会话")+"已归档，请先取消归档再定位。");
   if (!item.chatId) return null;
   if (workflow && item.workflowId && item.projectId)
     return h(Button,{size:"sm",variant:"outline","data-open-workflow":item.workflowId,
@@ -268,8 +275,98 @@ function RuleDelete({ rule, busy, onConfirm }) {
       onClick:() => { setConfirming(false); onConfirm(); }}, "确认删除"));
 }
 
-function missionJob(m,project) {
-  return JSON.stringify([m.projectId || project,m.chatId,m.stopId]);
+const INBOX_LIMIT=50;
+const missionStatus=m=>m.taskState?.status || m.status;
+const isRunning=m=>missionStatus(m)==="running";
+const natural=n=>Number.isSafeInteger(n) && n>=0;
+
+function legacyInbox(result) {
+  const {summary,inbox,coverage}=result;
+  if (summary.inboxCount===undefined || summary.inboxCount===inbox.length) return result;
+  // Older servers can report a stale count. Keep identifiable rows, never claim full coverage.
+  return {...result,summary:{...summary,inboxCount:inbox.length},
+    coverage:{...coverage,complete:false,unavailableSources:["旧版待办统计"]}};
+}
+
+function validPage(page,rows,count) {
+  const {offset,limit,total,nextOffset}=page;
+  if (![offset,limit,total].every(natural) || !limit || total!==count) return false;
+  const end=Math.min(total,offset+limit);
+  return offset<=Math.max(0,total-1) && end-offset===rows.length &&
+    nextOffset===(end<total?end:null);
+}
+
+const records=rows=>Array.isArray(rows) && rows.every(row=>row && typeof row==="object" && !Array.isArray(row));
+
+function checkScope(result,projectFilter) {
+  if (!result?.ok || !result.summary || !records(result.missions) || !records(result.inbox))
+    throw Error("总控数据不完整，请刷新重试");
+  if (projectFilter && [...result.inbox,...result.missions].some(row=>row.projectId!==projectFilter))
+    throw Error("返回数据与所选课题范围不符，请刷新后核对");
+}
+
+function checkRunning({missionPage:page,summary,missions},missionOffset) {
+  if (!page && (missionOffset===null || summary.allMissionCount===undefined)) return;
+  if (missionOffset===null || page?.filter!=="running" || !missions.every(isRunning)
+      || !validPage(page,missions,summary.activeCount)) throw Error("运行状态与分页不一致，请刷新核对");
+}
+
+async function readSnapshot(request,project,projectFilter,inboxOffset,missionOffset) {
+  const result=await request("mission-control",{project,op:"snapshot",
+    args:{projectFilter,inboxOffset,inboxLimit:INBOX_LIMIT,
+      ...(missionOffset!==null && {missionFilter:"running",missionOffset})}});
+  checkScope(result,projectFilter);
+  checkRunning(result,missionOffset);
+  if (!result.inboxPage) return legacyInbox(result);
+  if (!validPage(result.inboxPage,result.inbox,result.summary.inboxCount))
+    throw Error("待办条数与分页不一致，请刷新核对");
+  return result;
+}
+
+async function readAutomations(request,project,op,field) {
+  const reply=await request("automations",{project,op,args:{}});
+  if (!reply?.ok || !records(reply[field])) throw Error("无法读取完整数据");
+  if (reply.recentRuns!=null && !records(reply.recentRuns)) throw Error("巡检记录不完整");
+  return reply;
+}
+
+async function readPanel(label,pending) {
+  try { return {data:await pending}; }
+  catch (err) { return {data:null,error:label+" · "+(err?.message || "读取失败")}; }
+}
+
+function coverageWarning(coverage) {
+  if (!coverage || coverage.complete===true) return "";
+  const {unavailableProjects:n,unavailableSources:sources}=coverage;
+  const missing=n>0 ? n+" 个课题" : "部分来源";
+  const detail=Array.isArray(sources) && sources.length ? "（"+sources.join("、")+"）" : "";
+  return missing+detail+"未能完整读取，待办和近期任务仅显示已读取项，请重试。";
+}
+
+function MissionPager({page,busy,move,label}) {
+  if (!page || page.total<=page.limit) return null;
+  const {offset,total,nextOffset,limit}=page;
+  const last=Math.floor((total-1)/limit)*limit;
+  const button=(name,target)=>h(Button,{size:"sm",variant:"outline","aria-label":label+name,
+    disabled:busy || target===offset || target===null,onClick:()=>move(target)},name);
+  return h("div",{className:"sciauto-mc-inbox-actions"},
+    h("span",{className:"sciauto-mc-sub",role:"status"},(offset+1)+"–"+(nextOffset ?? total)+" / "+total),
+    button("首页",0),button("上一页",Math.max(0,offset-limit)),
+    button("下一页",nextOffset),button("末页",last));
+}
+
+function stopIdentityMatches(m,snapshot) {
+  // Legacy, unpaged replies had no separate task state. A modern reply must bind both IDs.
+  if (m.taskState===undefined) return !snapshot.inboxPage && !snapshot.missionPage;
+  return m.taskState?.status==="running" && m.taskState.running!==false && m.taskState.job===m.stopId;
+}
+
+function missionJob(m,snapshot) {
+  if (!isRunning(m) || (m.kind && m.kind!=="session")) return null;
+  const identity=[m.projectId,m.chatId,m.stopId];
+  if (!identity.every(id=>typeof id==="string" && id.trim())) return null;
+  if (String(m.id).startsWith("session:") && m.id!=="session:"+m.projectId+":"+m.chatId) return null;
+  return stopIdentityMatches(m,snapshot) ? JSON.stringify(identity) : null;
 }
 
 export function MissionAndAutomationsHub({
@@ -281,17 +378,19 @@ export function MissionAndAutomationsHub({
   onOpenSession,
   onOpenWorkflow,
   onSummaryChange,
+  HealthDiagnostics,
 }) {
   const [section, setSection] = React.useState(initialSection || "all");
   React.useEffect(() => {
-    if (initialSection) setSection(initialSection);
+    if (initialSection && initialSection!==section) selectSection(initialSection);
   }, [initialSection]);
-  const [scopePid, setScopePid] = React.useState("");
+  const [scope,setScope]=React.useState({});
+  const scopePid=scope.owner===project?.id && projects.some(p=>p.id===scope.pid) ? scope.pid : "";
   const activePid = scopePid || project?.id || projects[0]?.id || "";
   const [mcData, setMcData] = React.useState(null);
   const [autoData, setAutoData] = React.useState({ items: [], recentRuns: [] });
   const [templates, setTemplates] = React.useState([]);
-  const [loadError, setLoadError] = React.useState("");
+  const [errors,setErrors]=React.useState({});
   const summaryRef = React.useRef(onSummaryChange);
   summaryRef.current = onSummaryChange;
   const latest = React.useRef(0);
@@ -315,7 +414,7 @@ export function MissionAndAutomationsHub({
     if (section === "inbox" && reviewId) {
       revealPanel(reviewRow.current);
     }
-  }, [section, reviewId]);
+  }, [section, reviewId, mcData?.inboxPage?.offset]);
   const [editingRule, setEditingRule] = React.useState(null);
   const [receiptDrawer, setReceiptDrawer] = React.useState(null);
   const [expandedRuns,setExpandedRuns]=React.useState(false);
@@ -354,39 +453,59 @@ export function MissionAndAutomationsHub({
   const [runningRule,setRunningRule]=React.useState("");
   const listProject=projects.length>1 ? scopePid : activePid;
 
-  const reloadAll = React.useCallback(async () => {
-    if (typeof request !== "function") return;
-    const seq = ++latest.current;
+  const offset=React.useRef(0);
+  const runningOffset=React.useRef(null);
+  const displayed=React.useRef(null);
+  const [progressStale,setProgressStale]=React.useState(false);
+
+  function publishMissions(mc) {
+    const jobs=new Set((mc?.missions || []).map(m=>missionJob(m,mc)));
+    if (mc) setStopRequests(prev=>prev.size ? new Set([...prev].filter(key=>jobs.has(key))) : prev);
+    offset.current=mc?.inboxPage?.offset ?? offset.current;
+    if (mc?.missionPage) runningOffset.current=mc.missionPage.offset;
+    displayed.current=mc;
+    setMcData(mc);
+    setProgressStale(false);
+    if (!scopePid) summaryRef.current?.(mc?.summary ?? null,mc?.coverage ?? null);
+  }
+
+  function publishRules(rules) {
+    const inScope=row=>!scopePid || row.projectId===scopePid;
+    const items=(rules?.items || []).filter(inScope);
+    const recentRuns=(rules?.recentRuns || []).filter(inScope);
+    const owner=reportOwner.current;
+    if (owner && !recentRuns.some(r=>r.projectId===owner.projectId && r.id===owner.runId)) hideReport();
+    if (rules) setEditingRule(cur=>cur && items.some(it=>it.id===cur.id && it.projectId===cur.projectId) ? cur : null);
+    setAutoData({items,recentRuns,ready:Boolean(rules)});
+  }
+
+  function readPanels(page,pageOnly) {
+    const snapshot=readPanel("总控",readSnapshot(request,activePid,scopePid,page,runningOffset.current));
+    if (pageOnly) return Promise.all([snapshot]);
+    return Promise.all([
+      snapshot,
+      readPanel("定时规则",readAutomations(request,listProject,"list","items")),
+      readPanel("巡检模板",readAutomations(request,activePid,"templates","templates")),
+    ]);
+  }
+
+  const reloadAll = React.useCallback(async (page=offset.current,pageOnly=false) => {
+    if (view.current!==reloadAll || typeof request!=="function") return;
+    const seq=++latest.current;
+    offset.current=page;
     reading.current=true;
     setRefreshing(true);
     try {
-      const [mc, rules, catalog] = await Promise.all([
-        request("mission-control", { project: activePid, op:"snapshot", args:{projectFilter:scopePid} }),
-        request("automations", { project: listProject, op:"list", args:{} }),
-        request("automations", { project: activePid, op:"templates", args:{} }),
-      ]);
-      if (seq !== latest.current) return;
-      if (!mc?.ok || !mc.summary || !Array.isArray(mc.inbox) || !Array.isArray(mc.missions)
-          || !rules?.ok || !Array.isArray(rules.items) || !catalog?.ok || !Array.isArray(catalog.templates)) {
-        throw Error("总控数据不完整，请刷新重试");
+      const [mc,rules,catalog]=await readPanels(page,pageOnly);
+      if (seq!==latest.current || view.current!==reloadAll) return;
+      if (pageOnly) {
+        setErrors(prev=>({...prev,mission:mc.error}));
+      } else {
+        publishRules(rules.data);
+        setTemplates(catalog.data?.templates || []);
+        setErrors({rules:rules.error,catalog:catalog.error,mission:mc.error});
       }
-      const inScope = row => !scopePid || row.projectId === scopePid;
-      const jobs = new Set(mc.missions.filter(m=>m.status==="running").map(m=>missionJob(m,activePid)));
-      setStopRequests(prev=>prev.size ? new Set([...prev].filter(key=>jobs.has(key))) : prev);
-      setMcData(mc);
-      const items=rules.items.filter(inScope), recentRuns=(rules.recentRuns || []).filter(inScope);
-      const owner=reportOwner.current;
-      if (owner && !recentRuns.some(r=>r.projectId===owner.projectId && r.id===owner.runId)) hideReport();
-      setEditingRule(cur=>cur && items.some(it=>it.id===cur.id && it.projectId===cur.projectId) ? cur : null);
-      setAutoData({items,recentRuns});
-      setTemplates(catalog.templates);
-      setLoadError("");
-      if (!scopePid) summaryRef.current?.(mc.summary);
-    } catch (err) {
-      if (seq === latest.current) {
-        hideReport();
-        setLoadError(err?.message || "读取总控台失败");
-      }
+      publishMissions(mc.data);
     } finally {
       if (seq===latest.current) {
         reading.current=false;
@@ -394,16 +513,61 @@ export function MissionAndAutomationsHub({
       }
     }
   }, [request, activePid, scopePid, listProject, visibility]);
+
   const view=React.useRef(reloadAll);
-  view.current=reloadAll;
+  React.useLayoutEffect(()=>{
+    view.current=reloadAll;
+    offset.current=0;
+    runningOffset.current=section==="running" ? 0 : null;
+    reading.current=false;
+    displayed.current=null;
+    setProgressStale(false);
+    setBusyId("");
+    setRunningRule("");
+    setStopRequests(new Set());
+    return ()=>{ view.current=null; latest.current++; };
+  },[reloadAll]);
+
+  function canAct() {
+    return request && view.current===reloadAll && !actionPending.current;
+  }
+
+  function currentSnapshot() {
+    return canAct() && !reading.current && mcData && displayed.current===mcData;
+  }
 
   function refresh() {
-    if (reading.current || actionPending.current) return;
+    if (reading.current || !canAct()) return;
     return reloadAll();
   }
 
-  React.useEffect(() => {
-    setLoadError("");
+  function selectSection(next) {
+    setSection(next);
+    const running=next==="running";
+    if (running===(runningOffset.current!==null)) return;
+    if (running && !mcData?.inboxPage && mcData) return;
+    runningOffset.current=running ? 0 : null;
+    return reloadAll(offset.current,Boolean(mcData) && !reading.current);
+  }
+
+  function moveRunning(page) {
+    if (!currentSnapshot() || !natural(page)) return;
+    runningOffset.current=page;
+    return reloadAll(offset.current,true);
+  }
+
+  async function movePage(page,review="") {
+    if (!currentSnapshot() || !natural(page)) return;
+    setReviewId(review);
+    const fromRunning=runningOffset.current!==null;
+    if (review) setSection("inbox");
+    runningOffset.current=null;
+    if (page!==offset.current || fromRunning) await reloadAll(page,true);
+  }
+
+  React.useLayoutEffect(() => {
+    if (scope.pid && !scopePid) setScope({});
+    setErrors({});
     setMcData(null);
     setAutoData({items:[], recentRuns:[]});
     setTemplates([]);
@@ -422,7 +586,6 @@ export function MissionAndAutomationsHub({
     setInboxNotes({});
     setBanner(null);
     reloadAll();
-    return () => { latest.current++; };
   }, [reloadAll]);
 
   React.useEffect(() => {
@@ -470,7 +633,7 @@ export function MissionAndAutomationsHub({
 
   const claimKey = item => `${item.id}:${item.memoryRevision}`;
   async function handleResolveInbox(item, decision = "approve") {
-    if (!request || actionPending.current) return;
+    if (!currentSnapshot() || !canInlineResolve(item)) return;
     const claimType = decision === "approve" ? claimChoices[claimKey(item)] : undefined;
     if (item.needsClassification && decision === "approve" && !claimType) {
       setBanner({ tone: "error", text: "请先核对证据并选择记忆类型。" });
@@ -515,26 +678,27 @@ export function MissionAndAutomationsHub({
           ...(item.kind === "ask_question" && {answers}),
         },
       });
+      if (view.current!==reloadAll) return;
       const submittedTurn = item.kind === "ask_question" || item.kind === "plan_approval";
       if (!res?.ok || (submittedTurn && res.result?.status && res.result.status !== "done")) {
         throw Error(res?.result?.notice || "待办处理未完成，请刷新后核对");
       }
-      if (res?.targetChatId && onOpenSession) {
+      if (res?.targetChatId && onOpenSession && !item.archived) {
         onOpenSession(item.projectId || activePid, res.targetChatId);
       }
       await reloadAll();
     } catch (err) {
-      setBanner({ tone: "error", text: err?.message || "处理收件箱事项失败" });
+      if (view.current===reloadAll) setBanner({ tone: "error", text: err?.message || "处理收件箱事项失败" });
     } finally {
-      setBusyId("");
+      if (view.current===reloadAll) setBusyId("");
     }
   }
 
   async function handleCreateAutomation(ev) {
     ev?.preventDefault?.();
-    if (!request || actionPending.current) return;
+    if (!canAct()) return;
     const schedRow = SCHEDULE_OPTIONS.find(([k]) => k === newSched);
-    if (!tplRow || !activePid || !schedRow || loadError) return;
+    if (!tplRow || !activePid || !schedRow || !autoData.ready) return;
     if (newTpl === "literature_watch" && !newParam.trim()) {
       setBanner({tone:"error", text:"请输入要追踪的文献主题。"});
       return;
@@ -568,12 +732,12 @@ export function MissionAndAutomationsHub({
     } catch (err) {
       if (view.current===reloadAll) setBanner({ tone: "error", text: err?.message || "创建自动化规则失败" });
     } finally {
-      setBusyId("");
+      if (view.current===reloadAll) setBusyId("");
     }
   }
 
   async function changeRule(item, op, changes = {}) {
-    if (!request || actionPending.current) return;
+    if (!canAct()) return;
     setBusyId(item.id);
     if (op==="run-now") setRunningRule(item.id);
     setBanner(null);
@@ -597,8 +761,8 @@ export function MissionAndAutomationsHub({
     } catch (err) {
       if (view.current===reloadAll) setBanner({tone:"error", text:err?.message || "巡检操作失败"});
     } finally {
-      setRunningRule("");
-      setBusyId("");
+      if (view.current===reloadAll) setRunningRule("");
+      if (view.current===reloadAll) setBusyId("");
     }
   }
 
@@ -615,7 +779,7 @@ export function MissionAndAutomationsHub({
   }
 
   async function handleOpenReceiptDrawer(event, runId, artifactPath = "", projId = activePid, offset) {
-    if (!request || actionPending.current) return;
+    if (!canAct()) return;
     const owner={opener:event?.currentTarget || event?.target || reportOwner.current?.opener,runId,projectId:projId};
     reportOwner.current=owner;
     if (offset===undefined) setReceiptDrawer(null);
@@ -637,37 +801,46 @@ export function MissionAndAutomationsHub({
     } catch (err) {
       if (reportOwner.current===owner) setBanner({ tone: "error", text: err?.message || "读取巡检报告失败" });
     } finally {
-      setBusyId("");
+      if (view.current===reloadAll) setBusyId("");
     }
   }
 
-  async function handleStopMissionSession(m) {
-    if (!request || !m.chatId || !m.stopId || actionPending.current) return;
-    const job=missionJob(m,activePid);
-    if (stopRequests.has(job)) return;
+  async function handleStopMissionSession(m,job) {
+    if (!currentSnapshot() || !job || missionJob(m,mcData)!==job || stopRequests.has(job)) return;
     setBusyId(m.id);
     setBanner(null);
     try {
-      const result=await request("stop-turn", { project: m.projectId || activePid, chat: m.chatId, job: m.stopId });
+      const result=await request("stop-turn", { project: m.projectId, chat: m.chatId, job: m.stopId });
+      if (view.current!==reloadAll) return;
       if (result?.requested!==true) throw Error("未收到停止确认，请刷新后核对任务状态。");
       setStopRequests(prev=>new Set(prev).add(job));
       await reloadAll();
     } catch (err) {
-      setBanner({ tone: "error", text: err?.message || "请求停止任务失败" });
+      if (view.current===reloadAll) setBanner({ tone: "error", text: err?.message || "请求停止任务失败" });
     } finally {
-      setBusyId("");
+      if (view.current===reloadAll) setBusyId("");
     }
   }
 
-  const { summary, inbox = [], missions = [] } = mcData || {};
-  const ready = Boolean(summary && !loadError);
-  const count = value => ready && Number.isFinite(value) ? String(value) : "—";
-  const showInbox = ready && (section === "all" || section === "inbox");
-  const runningOnly = section === "running";
-  const activeMissions = missions.filter(m => m.status === "running");
-  const shownMissions = runningOnly ? activeMissions : missions;
-  const showMissions = ready && (section === "all" || section === "missions" || runningOnly);
-  const showAutomations = ready && (section === "all" || section === "automations");
+  const { summary, inbox = [], missions = [], inboxPage, missionPage, coverage } = mcData || {};
+  const partial=coverageWarning(coverage);
+  const loadError=[errors.mission,partial,errors.rules,errors.catalog].filter(Boolean).join(" · ");
+  const ready=Boolean(summary);
+  const count=value=>{
+    if (!ready || progressStale) return "—";
+    if (!partial) return String(value);
+    return value ? "≥"+value : "—";
+  };
+  const total=count(summary?.inboxCount ?? inbox.length);
+  const showInbox=ready && (section==="all" || section==="inbox");
+  const runningOnly=section==="running";
+  const activeMissions=missions.filter(isRunning);
+  const runningCount=count(inboxPage && natural(summary.activeCount) ? summary.activeCount : activeMissions.length);
+  const recentCount=count(summary?.missionCount ?? missions.length);
+  const shownMissions=runningOnly ? activeMissions : missions;
+  const showMissions=ready && (section==="all" || section==="missions" || runningOnly);
+  const showAutomations=autoData.ready && (section==="all" || section==="automations");
+  const locked=Boolean(busyId || refreshing || progressStale);
   const watching=runningRule || autoData.recentRuns.some(runningPatrol);
   useProgramRefresh(watching && JSON.stringify([activePid,scopePid]), async current=>{
     if (current() && !reading.current) await reloadAll();
@@ -680,12 +853,15 @@ export function MissionAndAutomationsHub({
   const live=showMissions && !refreshing && !busyId && shownMissions.some(m=>m.kind==="dag" && activeProgram(m.programProgress));
   const progressError=useProgramRefresh(live && JSON.stringify([activePid,scopePid]),async current=>{
     const seq=latest.current;
-    const data=await request("mission-control",{project:activePid,op:"snapshot",args:{projectFilter:scopePid}});
+    const result=await readPanel("总控",readSnapshot(request,activePid,scopePid,offset.current,runningOffset.current));
     if (!current() || seq!==latest.current || reading.current || actionPending.current) return;
-    if (!data?.ok || !data.summary || !Array.isArray(data.missions) || !Array.isArray(data.inbox))
-      throw Error("未读取到任务进度");
-    setMcData(data);
-    if (!scopePid) summaryRef.current?.(data.summary);
+    if (result.error) {
+      displayed.current=null;
+      setProgressStale(true);
+      if (!scopePid) summaryRef.current?.(null,null);
+      throw Error(result.error);
+    }
+    publishMissions(result.data);
   });
 
   return h(
@@ -704,11 +880,11 @@ export function MissionAndAutomationsHub({
           h("span", null, "总控与自动化"),
         ),
       ),
-      h(MissionShortcuts, {section, onSelect:setSection, rows:[
-        ["inbox", "待办事项", count(inbox.length)],
-        ["running", "运行中", count(activeMissions.length)],
-        ["missions", "全部任务", count(missions.length)],
-        ["automations", "定时规则", count(autoData.items.length)],
+      h(MissionShortcuts, {section, onSelect:selectSection, rows:[
+        ["inbox", "待办事项", total],
+        ["running", "运行中", runningCount],
+        ["missions", "近期任务", recentCount],
+        ["automations", "定时规则", autoData.ready ? String(autoData.items.length) : "—"],
       ]}),
       h(
         "div",
@@ -719,7 +895,7 @@ export function MissionAndAutomationsHub({
             {
               "aria-label": "按课题筛选总控范围",
               value: scopePid,
-              disabled: Boolean(busyId), onChange: (e) => setScopePid(e.target.value),
+              disabled: Boolean(busyId), onChange: (e) => setScope({owner:project?.id,pid:e.target.value}),
               className: "sciauto-mc-input",
             },
             h("option", { value: "" }, "全部科研课题"),
@@ -729,13 +905,15 @@ export function MissionAndAutomationsHub({
           Button,
           { size: "sm", variant: "outline", disabled:refreshing || Boolean(busyId), onClick:refresh },
           h(RefreshSvg, { className: "size-3.5" }),
-          refreshing?"刷新中…":loadError?"重试":"刷新",
+          refreshing?"刷新中…":loadError || progressStale?"重试":"刷新",
         ),
       ),
+      HealthDiagnostics && h(HealthDiagnostics,{key:activePid,request,project:activePid,compact:true}),
     ),
 
     !mcData && !loadError && h("p", {role:"status", className:"sciauto-mc-empty"}, "正在读取项目进度…"),
     loadError && h("p", {role:"alert", className:"sciauto-banner-error"}, loadError),
+    progressStale && h("p",{role:"alert",className:"sciauto-banner-error"},"总控暂不可达，当前为上次进度，请重试后处理待办。"),
     banner &&
       h(
         "p",
@@ -755,11 +933,13 @@ export function MissionAndAutomationsHub({
         h(
           "div",
           { className: "sciauto-mc-section-head" },
-          h("strong", null, `待办收件箱 (${inbox.length})`),
-          h("span", { className: "sciauto-mc-sub" }, "集中处理方案、提问、工具授权和巡检提醒"),
+          h("strong", null, `待办收件箱 (${total})`),
+          inboxPage?.total>inboxPage?.limit
+            ? h(MissionPager,{page:inboxPage,busy:locked,move:movePage,label:"待办"})
+            : h("span", { className: "sciauto-mc-sub" }, "集中处理方案、提问、工具授权和巡检提醒"),
         ),
         inbox.length === 0
-          ? h("p", { className: "sciauto-mc-empty" }, "收件箱已清空，当前无阻塞研究进度的待确认事项。")
+          ? h("p", { className: "sciauto-mc-empty" }, partial || progressStale ? "已读取范围内暂无待办，仍有状态待核对。" : "当前范围内暂无待办。")
           : h(
               "ul",
               { className: "sciauto-mc-inbox-list" },
@@ -860,7 +1040,7 @@ export function MissionAndAutomationsHub({
                           size: "sm",
                           variant: "default",
                           "data-inbox-resolve": item.id,
-                          disabled: Boolean(busyId) || (item.needsClassification && !claimChoices[claimKey(item)]),
+                          disabled: locked || (item.needsClassification && !claimChoices[claimKey(item)]),
                           onClick: () => handleResolveInbox(item, item.kind === "automation_alert" ? "dismiss" : "approve"),
                         },
                         h(CheckSvg, { className: "size-3.5" }),
@@ -872,7 +1052,7 @@ export function MissionAndAutomationsHub({
                         {
                           size: "sm",
                           variant: "outline",
-                            disabled: Boolean(busyId),
+                          disabled: locked,
                           onClick: () => handleResolveInbox(item, "reject"),
                         },
                         item.kind === "plan_approval" ? "退回修订" : item.kind === "dag_breakpoint" ? "暂停门禁" : "拒绝",
@@ -892,22 +1072,26 @@ export function MissionAndAutomationsHub({
         h(
           "div",
           { className: "sciauto-mc-section-head" },
-          h("strong", null, `${runningOnly ? "运行中的任务" : "任务进度"} (${shownMissions.length})`),
+          h("strong", null, runningOnly ? "运行中的任务 ("+runningCount+")" : "近期任务进度 ("+recentCount+")"),
+          runningOnly && h(MissionPager,{page:missionPage,busy:locked,move:moveRunning,label:"运行任务"}),
           runningOnly
-            ? h(Button, {size:"sm", variant:"outline", onClick:() => setSection("missions")}, "查看全部任务")
-            : h("span", { className: "sciauto-mc-sub" }, "查看会话、工作流和智能体的进度与改动"),
+            ? h(Button, {size:"sm", variant:"outline", onClick:() => selectSection("missions")}, "查看近期任务")
+            : h("span", { className: "sciauto-mc-sub" }, "此处仅展示近期任务，运行中与待办按所选范围汇总"),
         ),
         progressError && h("p",{role:"status",className:"sciauto-mc-sub"},progressError),
         shownMissions.length === 0
-          ? h("p", { className: "sciauto-mc-empty", role:"status" }, runningOnly ? "当前没有正在运行的任务。" : "暂无活跃或近期研究会话。")
+          ? h("p", { className: "sciauto-mc-empty", role:"status" }, refreshing ? "正在读取任务进度…" :
+            runningOnly ? "已读取范围内暂无运行项。" : "暂无可展示的近期任务。")
           : h(
               "div",
               { className: "sciauto-mc-grid" },
               shownMissions.map((m) => {
+                const unknown=missionStatus(m)==="unknown";
                 const prog = m.stepProgress || { done: 0, total: 0, label: "待命" };
                 const pct = prog.total > 0 ? Math.min(100, Math.round((prog.done / prog.total) * 100)) : 0;
                 const ds = m.diffStats || { filesChanged: 0, additions: 0, deletions: 0 };
-                const stopping = stopRequests.has(missionJob(m,activePid));
+                const job=missionJob(m,mcData);
+                const stopping=stopRequests.has(job);
                 return h(
                   "article",
                   { key: `${m.projectId}:${m.id}`, "data-mission-card": m.id, className: "sciauto-mc-card" },
@@ -915,10 +1099,10 @@ export function MissionAndAutomationsHub({
                     "div",
                     { className: "sciauto-mc-card-top" },
                     h("span", { className: "sciauto-mc-sub" }, `${m.projectTitle || "科研课题"} · ${m.model || "模型"}`),
-                    h("span", { className: "sciauto-mc-status-pill", "data-tone": m.status }, m.workflowLabel || STATUS_LABELS[m.status] || m.status),
+                    h("span", { className: "sciauto-mc-status-pill", "data-tone": missionStatus(m) }, m.taskState?.label || m.workflowLabel || STATUS_LABELS[missionStatus(m)] || missionStatus(m)),
                   ),
                   h("strong", { className: "sciauto-mc-title" }, m.title),
-                  h(
+                  (!unknown || m.stepProgress) && h(
                     "div",
                     { className: "sciauto-mc-progress-row" },
                     h(
@@ -929,7 +1113,7 @@ export function MissionAndAutomationsHub({
                     h("code", { className: "sciauto-mc-code" }, prog.label,m.kind==="dag" && prog.total>0?" 个节点":""),
                   ),
                   m.kind==="dag" && h(ProgramProgress,{value:m.programProgress}),
-                  h("p", { className: "sciauto-mc-focus" }, m.focus || "等待下一步指令"),
+                  h("p", { className: "sciauto-mc-focus" }, m.focus || (unknown ? "请核对最近的执行记录" : "等待下一步指令")),
                   h(
                     "div",
                     { className: "sciauto-mc-card-foot" },
@@ -950,30 +1134,26 @@ export function MissionAndAutomationsHub({
                     h(
                       "div",
                       { className: "sciauto-mc-inbox-actions" },
-                      m.chatId && m.stopId &&
-                        m.status === "running" &&
+                      job &&
                         h(
                           Button,
                           {
                             size: "sm",
                             variant: "outline",
-                            disabled: Boolean(busyId) || stopping,
-                            onClick: () => handleStopMissionSession(m),
+                            disabled: locked || stopping,
+                            onClick: () => handleStopMissionSession(m,job),
                           },
                           stopping ? "已请求停止" : "停止运行",
                         ),
                       m.pendingInboxId &&
-                        inbox.some((it) => it.id === m.pendingInboxId) &&
+                        (natural(m.pendingInboxOffset) || inbox.some((it) => it.id === m.pendingInboxId)) &&
                         h(
                           Button,
                           {
                             size: "sm",
                             variant: "default",
-                            disabled: busyId === m.pendingInboxId,
-                            onClick: () => {
-                              setReviewId(m.pendingInboxId);
-                              setSection("inbox");
-                            },
+                            disabled: locked,
+                            onClick: () => movePage(m.pendingInboxOffset ?? offset.current,m.pendingInboxId),
                           },
                           "查看待办",
                         ),
@@ -996,7 +1176,7 @@ export function MissionAndAutomationsHub({
           h("strong", null, `定时规则 (${autoData.items.length})`),
           h("span", { className: "sciauto-mc-sub" }, editingRule?"正在编辑规则":"软件运行时按计划检查，也可立即运行"),
         ),
-        !editingRule && h(
+        !editingRule && !errors.catalog && h(
           "form",
           { onSubmit: handleCreateAutomation, className: "sciauto-mc-create-card" },
           h(
@@ -1065,7 +1245,7 @@ export function MissionAndAutomationsHub({
               }),
             h(
               Button,
-              { type: "submit", size: "sm", variant: "default", disabled: Boolean(busyId || !tplRow || !activePid || loadError) },
+              { type: "submit", size: "sm", variant: "default", disabled: Boolean(busyId || !tplRow || !activePid) },
               h(PlusSvg, { className: "size-3.5" }),
               "添加定时规则",
             ),
@@ -1239,7 +1419,7 @@ export function MissionAndAutomationsHub({
           ),
       ),
 
-    ready && receiptDrawer &&
+    receiptDrawer &&
       h(
         "section",
         {

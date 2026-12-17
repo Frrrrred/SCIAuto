@@ -142,11 +142,22 @@ function expiredSession(error) {
     error.message === "请从本机 SCIAuto 启动窗口打开");
 }
 
+// Report the original window and connection state. A refresh here could mask
+// the fault or replay a probe against a different instance.
+function healthFailure(error) {
+  const failure = Error("未获得有效的工作台诊断结果。");
+  if (Number.isInteger(error?.status)) failure.status = error.status;
+  if (error?.transportFailure) failure.transportFailure = true;
+  if (failure.status === 403 && error.code === "window_session_expired") failure.code = error.code;
+  return failure;
+}
+
 export async function rpcRequest(action, data = {}, signal) {
   const token = windowToken();
   try {
     return await sendRpc(action, data, signal, token);
   } catch (error) {
+    if (action === "health" && error?.name !== "AbortError") throw healthFailure(error);
     if (!canReconnect(error, signal)) throw error;
     const expired = expiredSession(error);
     if (!expired && !error.transportFailure) throw error;
@@ -169,6 +180,7 @@ async function sendRpc(action, data, signal, token) {
   const options = {
     method: "POST",
     cache: "no-store",
+    ...(action === "health" ? {redirect:"error"} : {}),
     signal,
     headers: {
       "Content-Type": binary ? "application/octet-stream" : "application/json",
@@ -181,7 +193,7 @@ async function sendRpc(action, data, signal, token) {
   try {
     response = await fetch("/local/" + action, options);
   } catch (error) {
-    if (!canReconnect(error, signal)) throw error;
+    if (signal?.aborted || error?.name === "AbortError") throw error;
     throw Object.assign(Error("工作台连接中断，请稍后重试。"), {transportFailure:true});
   }
   return decodeRpc(response, action, data);
@@ -189,6 +201,9 @@ async function sendRpc(action, data, signal, token) {
 
 async function decodeRpc(response, action, data) {
   const ct = String(response.headers?.get?.("Content-Type") || "").toLowerCase();
+  if (action === "health" && ct.split(";")[0].trim() !== "application/json") {
+    throw Object.assign(Error("诊断响应格式不兼容。"), {status:response.status});
+  }
   if (response.ok && (STREAM_DOWNLOAD_ACTIONS.has(action) || (ct && !ct.includes("application/json")))) {
     const rawDisp = response.headers?.get?.("Content-Disposition") || "";
     const utf8Part = rawDisp.split("filename*=UTF-8''")[1];

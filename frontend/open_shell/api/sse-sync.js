@@ -1,5 +1,6 @@
 // Coalesced SSE event synchronizer (prevents 4x RPC storms on rapid turn/tool ticks).
 import { draftKey } from "../store/draft-store.js";
+import { projectWithTask, sameTaskState } from "../store/task-state.js";
 
 const isHandoff = ev => ev?.topic === "handoff" || ev?.topic === "session-handoff";
 
@@ -69,21 +70,30 @@ function permissionPhase(steps) {
   return steps?.findLast?.(s=>s.status==="waiting" || s.status==="running")?.status;
 }
 
+function updateSession(store,session,data,patch={}) {
+  const activeProject=store.getSnapshot().activeProject;
+  if (data.taskState) session.taskState=data.taskState;
+  else if (data.active!==undefined && session.taskState?.raw!==data.active) delete session.taskState;
+  const project=projectWithTask(activeProject,session);
+  store.patch({...patch,session,...(activeProject!==project && {activeProject:project})});
+}
+
 function showChatPreview(scope, session, sent, data) {
   const {project,chat,store,loader} = scope;
   if (session?.id !== chat || session.project !== project) return;
+  const changed=data.taskState && !sameTaskState(data.taskState,session.taskState);
   if (previewRetired(data,session.stopId)) {
     // A stopped or unknown job can still have an active status. Fail closed
     // before any slower history read, including when the stop grant changes.
-    if (!session.preview && !session.stopId) return;
+    if (!session.preview && !session.stopId && !changed) return;
     if (sent) updateEntry(scope,sent,{retired:true});
-    store.patch({session:{...session,active:data.active,stopId:null,preview:null}});
+    updateSession(store,{...session,active:data.active,stopId:null,preview:null},data);
     return loader.loadSession(project,chat);
   }
-  if (!data.preview) return;
+  if (!data.preview && !changed) return;
   const next={...session,active:data.active,stopId:data.stopId,preview:data.preview};
-  store.patch({session:next});
-  const waiting=permissionPhase(data.preview.steps)==="waiting";
+  updateSession(store,next,data);
+  const waiting=permissionPhase(data.preview?.steps)==="waiting";
   const hasRequest=session.toolPermissions?.calls?.some(r=>r.job===data.stopId && r.status==="pending");
   if (data.stopId && waiting!==Boolean(hasRequest)) return refreshProgress(scope,next);
 }
@@ -142,11 +152,12 @@ async function refreshProgress(scope,session) {
   const fields=progressFields(session,data,revision);
   // Invalid deltas invalidate only this reader's cursor. The next read requests a scoped snapshot.
   scope.progress=fields && {...fields,revision:data.revision};
-  if (!fields || (fields.goals===session.goals && fields.toolPermissions===session.toolPermissions)) return;
-  const patch={session:{...session,...fields}};
+  const changed=data.taskState && !sameTaskState(data.taskState,session.taskState);
+  if (!fields || (!changed && fields.goals===session.goals && fields.toolPermissions===session.toolPermissions)) return;
+  const patch={};
   if (fields.toolPermissions!==session.toolPermissions)
     patch.permPreset=fields.toolPermissions.preset || "inherit";
-  store.patch(patch);
+  updateSession(store,{...session,...fields},data,patch);
 }
 
 function needsPreview(scope) {

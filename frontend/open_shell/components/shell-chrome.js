@@ -2,9 +2,12 @@
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { ProcessMonitorTrigger } from "./sciauto-process-monitor.js";
+import { HealthDiagnostics } from "./health-diagnostics.js";
 import { catalogModel, effortForModel } from "../../ui/chat-state.mjs";
 import { checkPendingHome, checkPendingTurn, resolveReviewerModel, REVIEWER_UNAVAILABLE,
-  taskStatusLabel, promptMode, adaptiveWarning, ADAPTIVE_LIMITS, MAX_EXTRA_MODELS } from "../api/turn-submit.js";
+  promptMode, adaptiveWarning, ADAPTIVE_LIMITS, MAX_EXTRA_MODELS } from "../api/turn-submit.js";
+import { isVisibleProject } from "../api/workbench-loader.js";
+import { taskState } from "../store/task-state.js";
 import { makeIntent } from "../api/rpc-client.js";
 import { DEFAULT_ROLE_TOKENS, MIN_ROLE_TOKENS, changeTeamOption, changeTeamPrice, teamOptionError } from "../api/team-options.js";
 import { StudioModelPicker } from "../../ui/model-picker.js";
@@ -55,7 +58,7 @@ import {
   RefreshSvg,
   MoreHorizontalSvg,
 } from "./sciauto-icons.js";
-import { WORKSPACE_INFO, searchShortcut } from "./command-palette.js";
+import { WORKSPACE_INFO, incompleteInventoryMessage, searchShortcut } from "./command-palette.js";
 import { PRIMARY_WORKSPACES, PERMISSION_PRESETS, SLASH_COMMANDS, MENTION_SCOPES } from "../router/spa-router.js";
 import { RadialContextMeter } from "../components/visual-graphics.js";
 import { PROSE_FONTS, RESPONSE_STYLES, readProseCraft, writeProseCraft, syncProseCraftDom } from "../../ui/prose-craft.js";
@@ -72,12 +75,11 @@ function formatCompactTokens(n) {
   return String(Math.round(num));
 }
 
-function TaskStatusGlyph({ chat, isSelected = false, className = "size-3.5 shrink-0" }) {
-  if (chat?.active === "unknown") return h(StatusIdleCircleSvg, { className });
-  if (chat?.active) {
+function TaskStatusGlyph({ chat, state = taskState(chat), className = "size-3.5 shrink-0" }) {
+  if (state.running) {
     return h(StatusRunningRingSvg, { className: `${className} sciauto-spin-slow text-foreground`.trim() });
   }
-  if (Number(chat?.turnCount) > 0 || chat?.status === "done" || chat?.unread || isSelected) {
+  if (state.status === "done") {
     return h(StatusDoneCircleSvg, { className: `${className} text-muted-foreground`.trim() });
   }
   return h(StatusIdleCircleSvg, { className: `${className} text-muted-foreground`.trim() });
@@ -96,6 +98,7 @@ function TaskTreeRow({
   chat,
   curPid,
   isSelected,
+  selectedTask,
   menuOpen,
   writable,
   request,
@@ -108,9 +111,8 @@ function TaskTreeRow({
   onReloadArchives,
   onError,
 }) {
-  const statusLabel = typeof chat?.active === "string" ? taskStatusLabel(chat.active) : chat?.active
-    ? "运行中"
-    : chat?.updatedLabel || (isSelected ? "当前任务" : "就绪");
+  const state = taskState(chat);
+  const title = chat.title || "未命名任务";
   return h(
     "li",
     { ...sortableProps, "data-session-popover-host": chat.id, className: "sciauto-popover-anchor sciauto-task-item" },
@@ -122,19 +124,25 @@ function TaskTreeRow({
         {
           type: "button",
           "data-active": String(isSelected),
+          ref: isSelected ? selectedTask : undefined,
+          "data-sidebar-chat": chat.id,
+          "data-task-state": state.status,
+          "aria-current": isSelected ? "true" : undefined,
+          title,
+          ...sortHint(writable),
           onClick: () => onSelectChat?.(chat.id),
           className: "sciauto-chat-row sciauto-task-hit",
         },
         h(
           "span",
           { className: "sciauto-task-line1" },
-          h(TaskStatusGlyph, { chat, isSelected }),
-          h("span", { className: "truncate sciauto-task-title" }, chat.title || "未命名任务"),
+          h(TaskStatusGlyph, { state }),
+          h("span", { className: "truncate sciauto-task-title" }, title),
         ),
         h(
           "span",
           { className: "sciauto-task-submeta" },
-          h("span", { className: "truncate" }, statusLabel),
+          h("span", { className: "truncate" }, state.label),
           h(
             "span",
             { className: "sciauto-task-host" },
@@ -238,8 +246,8 @@ function TaskTreeRow({
             onClick: async () => {
               onToggleMenu("");
               try {
-                await request("archive", { project: curPid, chat: chat.id, archived: true });
-                await onMutateChats?.();
+                await archiveItem(request, curPid, chat.id);
+                await onMutateChats?.(chat.id);
                 await onReloadArchives?.();
               } catch (err) {
                 onError?.(err?.message || "归档会话失败");
@@ -273,11 +281,17 @@ function TaskTreeRow({
   );
 }
 
-function banner(tone, text, label, onClick) {
+function banner(tone, text, label, onClick, extra) {
   const role = tone === "error" ? "alert" : "status";
   const color = tone === "error" ? "sciauto-banner-error" : tone === "warn" ? "sciauto-banner-warn" : "sciauto-banner-ok";
   return h("div", { role, className: color + " flex items-center justify-between gap-2 border-b px-4 py-1 text-xs" },
-    h("span", null, text), h(Button, {size:"sm", variant:"ghost", onClick}, label));
+    h("span", null, text), extra, h(Button, {size:"sm", variant:"ghost", onClick}, label));
+}
+
+function healthAction(store, error) {
+  if (!/工作台连接中断|窗口身份已失效|工作台拒绝访问|初始化工作台失败|请从本机 SCIAuto 启动窗口打开|无法核实工程清单/.test(error)) return null;
+  return h(Button, {size:"sm", variant:"ghost", "data-health-action":"diagnose",
+    onClick:() => store.patch({healthOpen:true})}, "工作台健康检查");
 }
 
 function StorageNotice({request,view,jumpSurface}) {
@@ -298,7 +312,7 @@ function StorageNotice({request,view,jumpSurface}) {
 }
 
 export function WorkbenchNotices({store, request, onOpenChat, storageView, jumpSurface, draftStore, sending, loadSession, stopping}) {
-  const {activeProject, session, noticeBanner, errorBanner} = store.getSnapshot();
+  const {activeProject, session, noticeBanner, errorBanner, healthOpen} = store.getSnapshot();
   const pending = activeProject?.pendingHome;
   const item = pending?.find(p => p.id === session?.id) || pending?.[0];
   const selected = item && item.id === session?.id;
@@ -314,7 +328,10 @@ export function WorkbenchNotices({store, request, onOpenChat, storageView, jumpS
       selected ? () => checkPendingHome(store, request, item) : () => onOpenChat(item.id)),
     storageView && h(StorageNotice,{request,view:storageView,jumpSurface}),
     noticeBanner && banner(noticeBanner.tone, noticeBanner.text, "知道了", () => store.patch({noticeBanner:null})),
-    errorBanner && banner("error", errorBanner, "关闭", () => store.patch({errorBanner:""})));
+    errorBanner && banner("error", errorBanner, "关闭", () => store.patch({errorBanner:""}),
+      !healthOpen && healthAction(store, errorBanner)),
+    healthOpen && h(HealthDiagnostics, {request, project:activeProject?.id, autoOpen:true,
+      onClose:() => store.patch({healthOpen:false})}));
 }
 
 function useCompactLayout(store) {
@@ -350,15 +367,92 @@ export function DrawerBackdrop({store}) {
     "aria-label":rightCollapsed?"收起导航":"收起右栏",onClick:close});
 }
 
+function matchesProject(chat, pid) {
+  return chat?.id && !chat.archived && (!Object.hasOwn(chat, "project") || chat.project === pid);
+}
+
+function activityMatch(chat) {
+  const state = taskState(chat);
+  return state.running || state.needsAttention || chat.unread;
+}
+
 function sidebarGroups(chats, filter, search, curPid) {
   const pinnedChats = [], projectChats = [], query = search.trim().toLowerCase();
   for (const chat of Array.isArray(chats) ? chats : []) {
-    if (!chat?.id || (Object.hasOwn(chat, "project") && chat.project !== curPid)) continue;
-    if (filter === "attention" && !chat.active && !chat.unread) continue;
+    if (!curPid || !matchesProject(chat, curPid)) continue;
+    if (filter === "attention" && !activityMatch(chat)) continue;
     if (query && !String(chat.title || "未命名会话").toLowerCase().includes(query)) continue;
     (chat.pinned ? pinnedChats : projectChats).push(chat);
   }
   return { pinnedChats, projectChats };
+}
+
+async function archiveItem(request, project, chat) {
+  const receipt = await request("archive", { project, chat, archived: true });
+  if (receipt?.archived !== true) throw Error("归档结果未确认，请刷新归档箱核对。");
+}
+
+function sortHint(writable) {
+  return writable ? { "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown",
+    "aria-description": "拖动或按 Alt 加上、下方向键调整顺序" } : {};
+}
+
+function inboxBadgeContent(count, complete) {
+  if (!Number.isSafeInteger(count) || count < 0 || typeof complete !== "boolean")
+    return { text: "?", title: "待办数量尚未核实" };
+  if (!complete) return { text: count ? count + "+" : "?", title: "部分项目或来源不可达，已核实 " + count + " 项待办" };
+  return count ? { text: String(count), title: "待办 " + count + " 项" } : null;
+}
+
+function InboxBadge({ count, coverage }) {
+  const badge = inboxBadgeContent(count, coverage?.complete);
+  if (!badge) return null;
+  const { title, text } = badge;
+  return h("span", { "data-inbox-badge": "true", title, "aria-label": title,
+    className: "sciauto-inbox-badge" }, text);
+}
+
+function focusRow(row) {
+  row?.focus?.({ preventScroll: true });
+  row?.scrollIntoView?.({ block: "nearest" });
+}
+
+function workspaceKey(event, close) {
+  if (event.isComposing) return;
+  const items = Array.from(event.currentTarget.childNodes).filter(node => node.tagName === "BUTTON");
+  const index = items.indexOf(event.target);
+  const last = items.length - 1;
+  const next = { ArrowDown: index === last ? 0 : index + 1, ArrowUp: index > 0 ? index - 1 : last, Home: 0, End: last };
+  if (event.key !== "Escape" && !Object.hasOwn(next, event.key)) return;
+  event.preventDefault();
+  event.stopPropagation?.();
+  if (event.key === "Escape") close();
+  else focusRow(items[next[event.key]]);
+}
+
+function currentProject(opened, pid) {
+  return opened && opened.id === pid && !opened.archived ? opened : null;
+}
+
+function sidebarInventory(rows, opened, pid) {
+  const current = currentProject(opened, pid);
+  const projects = (rows ?? [current]).filter(p => p?.id && isVisibleProject(p));
+  // A personal task may be opened directly without making its private directory
+  // a sortable, cloneable or archivable project.
+  if (current?.personal) {
+    const activeProject = { ...current, title: "个人任务" };
+    return { projects, activeProject, tree: [activeProject, ...projects] };
+  }
+  const activeProject = projects.some(p => p.id === pid) ? current : null;
+  return { projects, activeProject, tree: projects };
+}
+
+function archiveRows(response) {
+  if (Array.isArray(response)) return { projects: [], tasks: response };
+  const { projects = [], tasks = [] } = response || {};
+  if ((!response?.projects && !response?.tasks) || !Array.isArray(projects) || !Array.isArray(tasks))
+    throw Error("无法核实归档列表，请重新打开归档箱。");
+  return { projects, tasks, partial: incompleteInventoryMessage(response.unavailableProjects) };
 }
 
 function useSidebarArchives(request, setRailErr) {
@@ -375,14 +469,15 @@ function useSidebarArchives(request, setRailErr) {
     if (!request) return;
     const token = latest.current = {};
     setRailErr("");
+    setArchiveBundle({ projects: [], tasks: [], loading: true });
     try {
       const res = await request("archives", {});
       if (latest.current !== token) return;
-      const projects = Array.isArray(res?.projects) ? res.projects : [];
-      const tasks = Array.isArray(res?.tasks) ? res.tasks : Array.isArray(res) ? res : [];
-      setArchiveBundle({ projects, tasks });
+      setArchiveBundle(archiveRows(res));
     } catch (err) {
-      if (latest.current === token) setRailErr(err?.message || "读取归档箱失败");
+      if (latest.current !== token) return;
+      setArchiveBundle({ projects: [], tasks: [], failed: true });
+      setRailErr(err?.message || "读取归档箱失败");
     }
   }
 
@@ -456,12 +551,13 @@ function useSidebarSorting({ writable, request, curPid, onMutateProjects, onMuta
       "data-sidebar-project": entry.project,
       onKeyDown(e) {
         if (!writable || !e.altKey || !["ArrowUp", "ArrowDown"].includes(e.key)) return;
+        // A boundary keystroke on a task must not reorder the enclosing project.
+        e.stopPropagation?.();
         const row = e.currentTarget;
         const up = e.key === "ArrowUp";
         const other = (up ? row?.previousElementSibling : row?.nextElementSibling)?.dataset;
         if (other?.sidebarGroup !== group) return;
         e.preventDefault?.();
-        e.stopPropagation?.();
         const neighbor = {kind, group, id:other.sidebarItem, project:other.sidebarProject};
         if (up) move(entry, neighbor);
         else move(neighbor, entry);
@@ -474,16 +570,17 @@ export function LeftNavigationRail({
   theme,
   routeSurface,
   routeSubSection = "",
-  projects = [],
-  activeProject = null,
-  curPid,
+  projects: inventory,
+  activeProject: opened = null,
+  curPid: requestedPid,
   curCid,
   filteredChats,
   chatFilter,
   chatSearch = "",
   writable,
   request: bridge,
-  inboxCount = 0,
+  inboxCount = null,
+  inboxCoverage = null,
   onToggleTheme,
   onOpenCommandPalette,
   onSelectWorkspace,
@@ -510,6 +607,28 @@ export function LeftNavigationRail({
   const [pinnedOpen, setPinnedOpen] = React.useState(true);
   const [projectsOpen, setProjectsOpen] = React.useState(true);
   const [filterOpen, setFilterOpen] = React.useState(false);
+  const { projects, activeProject, tree } = React.useMemo(() => sidebarInventory(inventory, opened, requestedPid),
+    [inventory, opened, requestedPid]);
+  const curPid = activeProject?.id || "";
+  const namedProject = curPid && !activeProject.personal;
+  const switcher = React.useRef(null), currentMenuRow = React.useRef(null);
+  const filterToggle = React.useRef(null), filterInput = React.useRef(null);
+  const activeFolder = React.useRef(null), selectedTask = React.useRef(null);
+
+  React.useLayoutEffect(() => {
+    if (wsMenuOpen) focusRow(currentMenuRow.current);
+  }, [wsMenuOpen]);
+  React.useLayoutEffect(() => {
+    if (filterOpen) filterInput.current?.focus?.();
+  }, [filterOpen]);
+  React.useLayoutEffect(() => {
+    setProjectsOpen(true);
+    setPinnedOpen(true);
+  }, [curPid, curCid]);
+  React.useLayoutEffect(() => {
+    if (projectsOpen || pinnedOpen)
+      (selectedTask.current || activeFolder.current)?.scrollIntoView?.({ block: "nearest" });
+  }, [curPid, curCid, projectsOpen, pinnedOpen]);
 
   React.useEffect(() => {
     if ((!menuChatId && !wsMenuOpen) || typeof window === "undefined") return;
@@ -564,7 +683,7 @@ export function LeftNavigationRail({
     [filteredChats, activeProject?.chats, chatFilter, chatSearch, curPid]);
 
   const taskRow = (chat, group) => h(TaskTreeRow, {
-    key: JSON.stringify([curPid,chat.id]), chat, curPid, isSelected: curCid === chat.id, menuOpen: menuChatId === chat.id,
+    key: JSON.stringify([curPid,chat.id]), chat, curPid, isSelected: curCid === chat.id, selectedTask, menuOpen: menuChatId === chat.id,
     writable, request, sortableProps: makeSidebarSortable("tasks", chat.id, group),
     onSelectChat, onStartRename: setEditingChat, onMutateChats, onForkChat,
     onToggleMenu: cid => setMenuChatId(prev => prev === cid ? "" : cid),
@@ -582,6 +701,8 @@ export function LeftNavigationRail({
         {
           type: "button",
           "aria-label": "切换研究空间与工程",
+          ref: switcher, "data-sciauto-tip": activeProject?.title,
+          "aria-haspopup": "menu",
           "aria-expanded": wsMenuOpen,
           onClick: () => setWsMenuOpen((v) => !v),
           className: "sciauto-workspace-switcher",
@@ -598,7 +719,9 @@ export function LeftNavigationRail({
       wsMenuOpen &&
         h(
           "div",
-          { role: "menu", "aria-label": "研究空间菜单", className: "sciauto-workspace-menu" },
+          { role: "menu", "aria-label": "研究空间菜单", className: "sciauto-workspace-menu",
+            style: { maxHeight: "calc(100dvh - 5rem)", overflowY: "auto" },
+            onKeyDown: event => workspaceKey(event, () => { setWsMenuOpen(false); switcher.current?.focus?.(); }) },
           h("div", { className: "sciauto-menu-caption" }, "项目"),
           projects.map((p) =>
             h(
@@ -607,9 +730,14 @@ export function LeftNavigationRail({
                 key: p.id,
                 type: "button",
                 role: "menuitem",
+                ref: p.id === curPid ? currentMenuRow : undefined,
+                "data-switch-project": p.id,
+                "aria-current": p.id === curPid ? "true" : undefined,
+                title: p.title || p.id,
                 onClick: () => {
                   setWsMenuOpen(false);
                   if (p.id !== curPid) onSelectProject?.(p.id);
+                  else focusRow(selectedTask.current || activeFolder.current);
                 },
                 className: "sciauto-menu-row",
               },
@@ -617,13 +745,13 @@ export function LeftNavigationRail({
                 "span",
                 { className: "flex min-w-0 items-center gap-2" },
                 h(FolderSvg, { className: "size-3.5 shrink-0 text-muted-foreground" }),
-                h("span", { className: "truncate" }, p.title),
+                h("span", { className: "truncate" }, p.title || p.id),
               ),
               p.id === curPid && h(CheckSvg, { className: "size-3.5 shrink-0 text-foreground" }),
             ),
           ),
           h("div", { className: "sciauto-menu-divider" }),
-          curPid &&
+          namedProject &&
             onOpenProjectFolder &&
             h(
               "button",
@@ -654,7 +782,7 @@ export function LeftNavigationRail({
               },
               h("span", { className: "flex items-center gap-2" }, h(FolderPlusSvg, { className: "size-3.5" }), "新建项目"),
             ),
-          curPid &&
+          namedProject &&
             writable &&
             onCloneProject &&
             h(
@@ -672,7 +800,7 @@ export function LeftNavigationRail({
               },
               h("span", { className: "flex items-center gap-2" }, h(CopyCloneSvg, { className: "size-3.5" }), "复制项目"),
             ),
-          curPid &&
+          namedProject &&
             writable &&
             request &&
             projects.length > 1 &&
@@ -684,7 +812,7 @@ export function LeftNavigationRail({
                 onClick: async () => {
                   setWsMenuOpen(false);
                   try {
-                    await request("archive", { project: curPid, chat: null, archived: true });
+                    await archiveItem(request, curPid, null);
                     await onMutateProjects?.();
                     if (showArchives) await loadArchives();
                   } catch (err) {
@@ -695,7 +823,7 @@ export function LeftNavigationRail({
               },
               h("span", { className: "flex items-center gap-2" }, h(ArchiveBoxSvg, { className: "size-3.5" }), "归档项目"),
             ),
-          curPid &&
+          namedProject &&
             writable &&
             projects.length > 1 &&
             onDeleteProject &&
@@ -807,8 +935,7 @@ export function LeftNavigationRail({
           h(TargetSvg, { className: "size-4 shrink-0" }),
           h("span", { className: "truncate" }, "总控与自动化"),
         ),
-        Number(inboxCount) > 0 &&
-          h("span", { "data-inbox-badge": "true", className: "sciauto-inbox-badge" }, String(inboxCount)),
+        h(InboxBadge, { count: inboxCount, coverage: inboxCoverage }),
       ),
       PRIMARY_WORKSPACES.map(([path, label]) => {
         const IconComp = WORKSPACE_INFO[path]?.icon || CommentPinSvg;
@@ -949,12 +1076,14 @@ export function LeftNavigationRail({
               {
                 type: "button",
                 "aria-label": "筛选当前项目任务",
+                ref: filterToggle,
                 "data-sciauto-tip": "按关键字筛选任务",
                 "aria-expanded":filterOpen || Boolean(chatSearch),
                 onClick: () => {
                   if (chatSearch) onSetChatSearch?.("");
                   setFilterOpen(!filterOpen && !chatSearch);
                   setProjectsOpen(true);
+                  setPinnedOpen(true);
                 },
                 className: `sciauto-icon-action size-6 ${filterOpen || chatSearch ? "sciauto-icon-action-active" : ""}`.trim(),
               },
@@ -969,14 +1098,23 @@ export function LeftNavigationRail({
             h(SearchLensSvg, { className: "size-3" }),
             h("input", {
               "aria-label": "搜索研究会话",
+              ref: filterInput,
               placeholder: "筛选对话…",
               value: chatSearch,
               onChange: (e) => onSetChatSearch?.(e.target.value),
               onKeyDown: e => {
-                if (e.key !== "Escape" || e.isComposing) return;
+                if (e.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter") {
+                  const first = pinnedChats[0] || projectChats[0];
+                  if (first) { e.preventDefault(); onSelectChat?.(first.id); }
+                  return;
+                }
+                if (e.key !== "Escape") return;
                 e.preventDefault();
+                e.stopPropagation?.();
                 onSetChatSearch?.("");
                 setFilterOpen(false);
+                filterToggle.current?.focus?.();
               },
             }),
           ),
@@ -1000,18 +1138,20 @@ export function LeftNavigationRail({
                 h(FolderPlusSvg, { className: "size-3.5 shrink-0 text-muted-foreground" }),
                 h("span", { className: "truncate text-xs font-medium text-foreground" }, "新建项目"),
               ),
-            activeProject &&
+            tree.map(p => p.id === curPid ?
               h(
                 "div",
-                { ...makeSidebarSortable("projects", activeProject.id, "projects"), className: "sciauto-project-group" },
+                { key: p.id, ...(namedProject && makeSidebarSortable("projects", p.id, "projects")), className: "sciauto-project-group" },
                 h(
                   "div",
-                  { className: "sciauto-project-folder-row" },
+                  { className: "sciauto-project-folder-row", ref: activeFolder, tabIndex: 0,
+                    title: activeProject.title || p.title || p.id, role: "group", "aria-current": "true",
+                    ...sortHint(writable && namedProject) },
                   h(
                     "span",
                     { className: "flex min-w-0 items-center gap-1.5" },
                     h(FolderSvg, { className: "size-3.5 shrink-0 text-muted-foreground" }),
-                    h("span", { className: "truncate font-medium text-foreground" }, activeProject.title),
+                    h("span", { className: "truncate font-medium text-foreground" }, activeProject.title || p.title || p.id),
                   ),
                   h("span", { className: "sciauto-host-tag" }, "Local"),
                 ),
@@ -1030,23 +1170,21 @@ export function LeftNavigationRail({
                             : "暂无对话")
                       : null,
                 ),
-              ),
-            projects
-              .filter((p) => p.id !== curPid)
-              .map((p) =>
+              ) :
                 h(
                   "button",
                   {
                     key: p.id,
                     type: "button",
+                    title: p.title || p.id,
+                    ...sortHint(writable),
                     ...makeSidebarSortable("projects", p.id, "projects"),
                     onClick: () => onSelectProject?.(p.id),
                     className: "sciauto-project-inactive-row",
                   },
                   h(FolderSvg, { className: "size-3.5 shrink-0 text-muted-foreground" }),
-                  h("span", { className: "truncate" }, p.title),
-                ),
-              ),
+                  h("span", { className: "truncate" }, p.title || p.id),
+                )),
           ),
       ),
     ),
@@ -1068,7 +1206,8 @@ export function LeftNavigationRail({
               },
               h(ArchiveBoxSvg, { className: "size-3.5" }),
               h("span", null, "归档"),
-              totalArchiveCount > 0 && h("span", { className: "sciauto-badge-dot" }, String(totalArchiveCount)),
+              totalArchiveCount > 0 && h("span", { className: "sciauto-badge-dot" },
+                String(totalArchiveCount) + (archiveBundle.partial ? "+" : "")),
             )
           : h("span", null),
         h(ReleaseBadgeModalTrigger, {
@@ -1108,6 +1247,8 @@ export function LeftNavigationRail({
 }
 
 function ArchiveList({ archiveBundle, request, loadArchives, onMutateProjects, onMutateChats, setRailErr, curPid, projects }) {
+  if (archiveBundle.loading) return h("div", { role:"status", className:"px-2 py-1 text-[11px] text-muted-foreground" }, "正在读取归档…");
+  if (archiveBundle.failed) return null;
   const names = new Map(projects.map(p => [p.id, p.title]));
   const valid = id => typeof id === "string" && id.trim() === id && id.length > 0;
 
@@ -1124,7 +1265,7 @@ function ArchiveList({ archiveBundle, request, loadArchives, onMutateProjects, o
         const reply = await request("archive", { project, chat, archived:false });
         if (reply?.archived !== false) throw Error("恢复结果未确认，请刷新归档箱。");
         await loadArchives();
-        if (!isTask) await onMutateProjects?.();
+        if (onMutateProjects) await onMutateProjects(project, chat);
         else if (project === curPid) await onMutateChats?.();
       } catch (err) {
         setRailErr(err?.message || "恢复归档失败");
@@ -1145,6 +1286,9 @@ function ArchiveList({ archiveBundle, request, loadArchives, onMutateProjects, o
 
   const items = [...archiveBundle.projects.map((p,i) => entry(p,false,i)),
     ...archiveBundle.tasks.map((row,i) => entry(row,true,i))];
+  if (archiveBundle.partial) items.unshift(h("li", { key:"incomplete", role:"status",
+    className:"flex items-center justify-between px-2 py-1 text-[11px] text-muted-foreground" },
+    archiveBundle.partial, h(Button, {size:"sm", variant:"ghost", "aria-label":"重新读取归档", onClick:loadArchives}, "重试")));
   return h("ul", { className:"mt-1.5 max-h-36 space-y-1 overflow-y-auto" },
     items.length ? items : h("li", { className:"px-2 py-1 text-[11px] text-muted-foreground" }, "暂无归档"));
 }
@@ -1231,9 +1375,9 @@ export function TopResearchHeader({
 
   const openTabs = React.useMemo(() => {
     if (!Array.isArray(chats) || chats.length === 0) return [];
-    const byId = new Map(chats.map((c) => [c.id, c]));
+    const byId = new Map(chats.filter(c => matchesProject(c, curPid)).map((c) => [c.id, c]));
     return tabIds.map((id) => byId.get(id)).filter(Boolean);
-  }, [chats, tabIds]);
+  }, [chats, tabIds, curPid]);
 
   const handleCloseTab = (task) => {
     const idx = openTabs.findIndex((t) => t.id === task.id);
@@ -1250,7 +1394,7 @@ export function TopResearchHeader({
     const act = detail.action;
     if (!openTabs.length) return;
     if (act === "close-tab") {
-      const activeTask = openTabs.find((t) => t.id === curCid) || openTabs[0];
+      const activeTask = openTabs.find((t) => t.id === curCid);
       if (activeTask) handleCloseTab(activeTask);
     } else if (act === "select-tab-index") {
       const idx = Number(detail.index);
@@ -1354,7 +1498,7 @@ export function TopResearchHeader({
                     "data-sciauto-tip": c.title || "未命名任务",
                     className: "sciauto-task-pill",
                   },
-                  h(TaskStatusGlyph, { chat: c, isSelected: active, className: "size-3 shrink-0" }),
+                  h(TaskStatusGlyph, { chat: c, className: "size-3 shrink-0" }),
                   h("span", { className: "truncate" }, c.title || "未命名任务"),
                 ),
                 h(

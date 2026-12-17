@@ -30,7 +30,7 @@ test("dashboard counts navigate to their matching lists and preserve unsaved rul
   assert.ok(find("data-mission-card","run"));
   assert.ok(!find("data-mission-card","wait"));
   assert.ok(!find("data-automations-panel","true"));
-  await click(button(box, "全部任务2"));
+  await click(button(box, "近期任务2"));
   assert.ok(find("data-mission-card","wait"));
   await click(button(box, "待办事项0"));
   assert.ok(find("data-attention-inbox","true"));
@@ -42,11 +42,11 @@ test("dashboard counts navigate to their matching lists and preserve unsaved rul
   assert.ok(find("data-mission-card","run"));
 });
 
-test("empty running filter offers a direct way back to all missions", async t => {
+test("empty running filter offers a direct way back to recent missions", async t => {
   const {find,box} = await dashboard(t, [{id:"wait",status:"queued"}]);
   await click(button(box,"运行中0"));
-  assert.match(box.textContent,/没有正在运行/);
-  await click(button(box,"查看全部任务"));
+  assert.match(box.textContent,/已读取范围内暂无运行项/);
+  await click(button(box,"查看近期任务"));
   assert.ok(find("data-mission-card","wait"));
 });
 

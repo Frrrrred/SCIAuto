@@ -10,7 +10,7 @@ import { TerminalDrawer } from "./sciauto-terminal-drawer.js";
 import * as eventStreamMod from "./sciauto-event-stream.js";
 import { useProjectDownloads } from "./components/project-downloads.js";
 import { bootstrapWindowAuth, rpcRequest, createScopedRpcClient } from "./api/rpc-client.js";
-import { createWorkbenchLoader, loadInitialSelection, projectActions } from "./api/workbench-loader.js";
+import { createWorkbenchLoader, inboxSnapshot, loadInitialSelection, projectActions } from "./api/workbench-loader.js";
 import { agentControls, chooseComposerModel, createConversation, changePermissionPreset, dispatchWorkbenchPrompt, openRewind, requiresModelCatalog, readOnlyPrompt, sendModel, stageDraftFiles, changeComposerEffort, composerEffort, stopPhase, stopTurn } from "./api/turn-submit.js";
 import { subscribeSession } from "./api/sse-sync.js";
 import { canReleaseTurn, releaseUnconfirmedTurn, revealPendingDraft } from "./api/turn-submit.js";
@@ -18,6 +18,7 @@ import { useConversationScroll } from "./components/live-turn.js";
 import { createWorkbenchStore, computeContextBreakdown } from "./store/workbench-store.js";
 import { createDraftStore, draftKey, recoverHomeDraft } from "./store/draft-store.js";
 import { useWindowDrafts } from "./store/window-drafts.js";
+import { taskState } from "./store/task-state.js";
 import { PRIMARY_WORKSPACES, RIGHT_TABS, parseRoute, currentRoute, navigateTo, navigateWorkspace } from "./router/spa-router.js";
 import { AccessibleTabs } from "./components/tabs.js";
 import { SplitResizer } from "./components/split-resizer.js";
@@ -84,16 +85,26 @@ function useSessionStatus({ session, activeProject, railSnap, routeState, outgoi
   const {tools:pendingTools,pendingToolsCount} = useSessionTools(activeProject?.id,session);
   const turnDecision = session?.turnDecision || null;
   const handoffBoot = session?.handoffBootstrap && !dismissed[key] ? session.handoffBootstrap : null;
-  const livePreview = session?.active && session?.preview ? session.preview : null;
+  const phase = taskState(session).status;
+  const livePreview = phase !== "unknown" && session?.active && session?.preview ? session.preview : null;
   const gatedWfCount = inlineWfs.reduce((acc, w) => acc + (Array.isArray(w.gatedNodes) ? w.gatedNodes.length : w.status === "awaiting_human_gate" ? 1 : 0), 0);
   const staleWfCount = inlineWfs.reduce((acc, w) => acc + (Array.isArray(w.staleNodes) ? w.staleNodes.length : 0), 0);
   const isPlanReady = session?.options?.mode === "plan" && turnDecision?.kind === "proceed" && !session.active;
   const recentToolErrors = (Array.isArray(messages.at(-1)?.tools) ? messages.at(-1).tools : []).filter((t) => String(t?.value || t?.result || "").includes('"ok": false') || t?.isError).length;
   const circuitTripped = Boolean(session?.preview?.circuitBreaker?.tripped || session?.circuitBreaker?.tripped) || recentToolErrors >= 3;
   const reviewPendingCount = (railSnap?.evolution?.microCandidates?.length || 0) + (railSnap?.memory?.hypothesisProposals?.length || 0);
-  const isHomeEmpty = routeState.surface === "/" && !outgoing?.[key] && messages.length === 0 && goals.length === 0 && !session?.active && !session?.pendingTurn && !handoffBoot && gatedWfCount === 0 && pendingTools.length === 0 && !turnDecision && !isPlanReady && !circuitTripped;
+  const isHomeEmpty = routeState.surface === "/" && !outgoing?.[key] && messages.length === 0 && goals.length === 0 && phase === "idle" && !session?.pendingTurn && !handoffBoot && gatedWfCount === 0 && pendingTools.length === 0 && !turnDecision && !isPlanReady && !circuitTripped;
   return { messages, goals, pendingTools, pendingToolsCount, turnDecision, handoffBoot, dismissBootstrap, livePreview,
     gatedWfCount, staleWfCount, isPlanReady, recentToolErrors, circuitTripped, reviewPendingCount, isHomeEmpty };
+}
+
+function startupError(error) {
+  const {transportFailure, status, code, message} = error || {};
+  if (transportFailure) return "工作台连接中断，未能读取项目。";
+  if (status === 403) return code === "window_session_expired"
+    ? "当前窗口身份已失效，请先保留未保存的内容。" : "工作台拒绝访问，请核对窗口来源和权限。";
+  if (status) return "初始化工作台失败，请核对当前服务。";
+  return message || "初始化工作台失败";
 }
 
 function useWorkbenchStartup({ initialSnapshot, store, req, loader, applyThemeDom, liveRef }) {
@@ -106,7 +117,7 @@ function useWorkbenchStartup({ initialSnapshot, store, req, loader, applyThemeDo
     applyThemeDom("dark");
     loadInitialSelection({request:req, store, loader, applyThemeDom, isCurrent:() => mounted})
       .catch(err => {
-        if (mounted) store.patch({ errorBanner: err?.message || "初始化工作台失败" });
+        if (mounted) store.patch({ errorBanner: startupError(err) });
       })
       .finally(() => { if (mounted) setOpening(false); });
 
@@ -123,7 +134,11 @@ function useWorkbenchStartup({ initialSnapshot, store, req, loader, applyThemeDo
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); store.patch((s) => ({ cmdPaletteOpen: !s.cmdPaletteOpen, tourOpen: false })); }
       else if ((e.ctrlKey || e.metaKey) && e.key === ",") { e.preventDefault(); desktopActRef.current?.("preferences"); }
     };
-    const onDesktopShortcut = (ev) => desktopActRef.current?.(ev?.detail?.action, ev?.detail);
+    const onDesktopShortcut = (ev) => {
+      const action = ev?.detail?.action;
+      if (action === "health" && desktopActRef.current) ev.preventDefault?.();
+      desktopActRef.current?.(action, ev?.detail);
+    };
     const unmountTips = typeof window !== "undefined" ? mountStudioTooltipSystem() : null;
     if (typeof window !== "undefined") {
       window.addEventListener("popstate", onPop);
@@ -161,7 +176,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
   const state = React.useSyncExternalStore(store.subscribe, store.getSnapshot);
 
   const [selection, selectArtifact] = React.useState(null);
-  const { inboxCount } = state;
+  const { inboxCount, inboxCoverage } = state;
   const {
     theme, themeVer, routeState, projects, activeProject, session, railSnap, attentionQueue, catalog, watermarks,
     sealedPaths, rightTab, rightWidthPx, leftCollapsed, rightCollapsed, chatFilter, chatSearch, permPreset, homeModel, agentMode,
@@ -292,6 +307,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
     if (act === "new-task") handleNewChat();
     else if (act === "command-palette") store.patch((s) => ({ cmdPaletteOpen: !s.cmdPaletteOpen, tourOpen: false }));
     else if (act === "preferences") jumpSurface("/settings");
+    else if (act === "health") store.patch({healthOpen:true});
   };
   const lock = React.useMemo(()=>({current:false}), [view,curPid,curCid]);
   const settings = {writable,ownsSelection,curPid,curCid,session,store,lock,canUseCatalog,catalog,req,loadSession};
@@ -323,7 +339,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
     { "data-open-workbench": "true", "data-left-collapsed": String(leftCollapsed), "data-right-collapsed": String(rightCollapsed), "data-wide-split": String(isWideSplit), className: "sciauto-open-shell", style: { "--right-dock-w": `${effectiveRightWidthPx}px` } },
     h(DrawerBackdrop,{store}),
     h(LeftNavigationRail, {
-      theme, routeSurface: routeState.surface, routeSubSection: routeState.subSection, projects, activeProject, curPid, curCid, chatFilter, chatSearch, writable, request: req, inboxCount,
+      theme, routeSurface: routeState.surface, routeSubSection: routeState.subSection, projects, activeProject, curPid, curCid, chatFilter, chatSearch, writable, request: req, inboxCount, inboxCoverage,
       ...projectActions({ request: req, store, loader, ownsSelection, navigateProject, curPid, curCid }),
       onToggleTheme: async () => {
         const next = theme === "dark" ? "light" : "dark";
@@ -381,7 +397,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
         routeState.surface === "/mission-control"
           ? h(MissionAutomationsWorkspace, {
               key: curPid, project: activeProject, projects, initialSection: routeState.subSection || "all", request: req,
-              onSummaryChange: (sum) => ownsSelection() && store.patch({ inboxCount: Number(sum?.inboxCount) || 0 }),
+              onSummaryChange: (sum, coverage) => ownsSelection() && store.patch(inboxSnapshot(sum, coverage)),
               onOpenSession: (pid, cid) => navigateProject(pid, cid, true),
               onOpenWorkflow: openWorkflow,
             })

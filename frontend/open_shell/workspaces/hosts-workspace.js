@@ -20,6 +20,7 @@ import {
 import { readDirectories, observedPath, reconcileSelection } from "../../ui/host-watch.mjs";
 import { QuotaObservation } from "../../ui/quota-observation.js";
 import { DownloadPanel, useProjectDownloads } from "../components/project-downloads.js";
+import { openProjectFolder } from "../api/workbench-loader.js";
 import { ModalDialog } from "../components/modal-dialog.js";
 import { isScientificPreviewFile, ScientificFileViewer } from "../components/science-viewers-open.js";
 import { RemoteWorkflow } from "./remote-workflow.js";
@@ -632,7 +633,7 @@ function HostSession({ project, session, writable = true, request, onNavigateSur
             {
               size: "sm",
               variant: "outline",
-              onClick: () => request?.("host-open", { project: pid }),
+              onClick: async () => setBanner(await openProjectFolder(request, pid)),
               className: "rounded-full gap-1",
             },
             h(ExternalSvg, { className: "size-3.5" }),

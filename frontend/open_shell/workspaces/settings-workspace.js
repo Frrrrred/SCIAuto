@@ -15,6 +15,7 @@ import { OpenTicketsPanel } from "../components/git-and-tickets-open.js";
 import { SkillDirectory, useSkillCatalog } from "./skills-workspace.js";
 import { ModelProviderManagerPanel } from "../../ui/model-picker.js";
 import { createEnvironmentView, EnvironmentChecks, useEnvironment } from "../../ui/environment-checks.js";
+import { HealthDiagnostics } from "../components/health-diagnostics.js";
 import { ReleaseCenterPanel } from "../../ui/release-center.js";
 import { parseRoute } from "../router/spa-router.js";
 
@@ -417,6 +418,7 @@ export function CapabilitiesAndSettingsWorkspace({
         key:pid, projectId: pid,
         writable,
       }),
+    sectionTab === "environment" && h(HealthDiagnostics,{key:"health:"+pid, request, project:pid}),
     sectionTab === "environment" && resolvingProject && h("p",{role:"status",className:"text-xs text-muted-foreground"},"正在读取项目权限…"),
     sectionTab === "environment" && !resolvingProject && h(EnvironmentChecks, {
       key:pid, environment, writable, taskReturn, onManageModels:() => selectTab("models"),

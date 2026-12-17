@@ -1,6 +1,28 @@
 import { draftKey } from "../store/draft-store.js";
+import { projectWithTask } from "../store/task-state.js";
 
-export const isVisibleProject = p => p && !p.personal && !String(p.title || "").startsWith(".personal-");
+export const isVisibleProject = p => p && !p.personal && !p.archived && !String(p.title || "").startsWith(".personal-");
+
+export function inboxSnapshot(summary, coverage) {
+  const count = summary?.inboxCount;
+  if (!Number.isSafeInteger(count) || count < 0) return {inboxCount:null, inboxCoverage:null};
+  return {inboxCount:count, inboxCoverage:typeof coverage?.complete === "boolean" ? coverage : null};
+}
+
+function verifyFolderRequest(project, receipt) {
+  if (!project || receipt?.project !== project || receipt.requested !== true || receipt.ok === false)
+    throw Error("未确认打开项目目录的请求，请检查本机文件管理器。");
+}
+
+export async function openProjectFolder(request, project) {
+  try {
+    const receipt = await request?.("open-project-folder", {project});
+    verifyFolderRequest(project, receipt);
+    return {tone:"ok", text:"已请求本机文件管理器打开项目目录。"};
+  } catch (error) {
+    return {tone:"error", text:error?.message || "打开项目目录失败，请检查目录权限。"};
+  }
+}
 
 function sameScope(a, b) {
   return Boolean(a && b && a.id === b.id && a.project === b.project &&
@@ -24,7 +46,8 @@ function keepNewerPreview(incoming, before, live) {
   // An old active snapshot cannot revive a stream already retired or superseded.
   if (live.stopId !== incoming.stopId) return incoming.stopId === before.stopId ? live : incoming;
   if (before.preview === live.preview || !liveJob(live)) return incoming;
-  return olderPreview(incoming.preview, live.preview) ? {...incoming, preview:live.preview} : incoming;
+  if (!olderPreview(incoming.preview, live.preview)) return incoming;
+  return {...incoming,preview:live.preview,...(live.taskState && {taskState:live.taskState})};
 }
 
 function interruptedRead(err) {
@@ -52,20 +75,40 @@ export async function loadInitialSelection({ request, store, loader, applyThemeD
   if (!Array.isArray(inventory) || inventory.some(p => typeof p?.id !== "string" || !p.id.trim()))
     throw Error("无法核实工程清单，请刷新工作台。");
   const projects = inventory.filter(isVisibleProject);
-  if (!projects.length) {
+  const route = store.getSnapshot().routeState;
+  if (!projects.length && !route.projectId && !route.chatId) {
     const fallback = await request("ensure-project", {});
     if (!isCurrent()) return;
-    if (fallback?.id) projects.push(fallback);
+    if (typeof fallback?.id !== "string" || !fallback.id.trim() || !isVisibleProject(fallback))
+      throw Error("无法核实默认工程，请刷新工作台。");
+    projects.push(fallback);
   }
   store.patch({ projects });
-  const route = store.getSnapshot().routeState;
-  const selected = projects.find(p => p.id === route.projectId);
-  const pid = selected?.id || projects[0]?.id;
-  if (pid && !loader.current) await loader.open(pid, selected ? route.chatId : "");
+  if (route.chatId && !route.projectId) throw Error("未找到会话所属工程，请重新选择。");
+  const pid = route.projectId || projects[0]?.id;
+  if (pid && !loader.current) await loader.open(pid, route.chatId || "");
 }
 
 // A completed sidebar edit may refresh only the selection that started it.
 export function projectActions({ request, store, loader, ownsSelection, navigateProject, curPid, curCid }) {
+  const selection = loader?.current;
+
+  async function restored(pid, cid) {
+    // A rejected deep link has no activeProject, so ownsSelection() is false.
+    // Recover only the still-failed owner and never navigate on a stale reply.
+    if (selection !== loader.current) return;
+    const raw = await request("projects", {});
+    if (selection !== loader.current) return;
+    if (!Array.isArray(raw)) throw Error("未能核实工程清单，请刷新后检查恢复结果。");
+    store.patch({projects:raw.filter(isVisibleProject)});
+    if (ownsSelection()) {
+      if (pid === curPid) return loader.open(curPid, curCid);
+      return;
+    }
+    if (selection?.pid !== pid || selection.verified || !store.getSnapshot().catalog?.error) return;
+    if (!cid || selection.cid === cid) return loader.open(selection.pid, selection.cid);
+  }
+
   async function refresh(pid, cid, notice) {
     if (!ownsSelection()) return;
     const raw = await request("projects", {});
@@ -97,11 +140,15 @@ export function projectActions({ request, store, loader, ownsSelection, navigate
     onCreateProject: name => change("create", { name }),
     onCloneProject: title => change("clone-project", { project: curPid, title }, "已复制项目「"+title+"」"),
     onDeleteProject: confirmName => change("delete-project", { project: curPid, confirmName }, "已删除项目「"+confirmName+"」"),
-    onOpenProjectFolder: pid => request("host-open", { project: pid }).catch(err => {
-      if (ownsSelection()) store.patch({ errorBanner: err?.message || "打开目录失败" });
-    }),
-    onMutateChats: deleted => ownsSelection() && loader.open(curPid, deleted === curCid ? "" : curCid),
-    onMutateProjects: () => refresh(curPid, curCid),
+    onOpenProjectFolder: async pid => {
+      if (!ownsSelection() || !pid || pid !== curPid) return;
+      const notice = await openProjectFolder(request, pid);
+      if (ownsSelection()) store.patch(notice.tone === "ok"
+        ? {errorBanner:"", noticeBanner:notice} : {errorBanner:notice.text, noticeBanner:null});
+    },
+    onMutateChats: removed => ownsSelection() && (removed && removed === curCid
+      ? navigateProject(curPid, "") : loader.open(curPid, curCid)),
+    onMutateProjects: (pid, cid) => pid ? restored(pid, cid) : refresh(curPid, curCid),
   };
 }
 
@@ -138,7 +185,7 @@ export function createWorkbenchLoader(client, store, drafts) {
         totalActive: monitor.totalActive ?? null,
         safeMode: monitor.safeMode ?? procSummary.safeMode,
       }}),
-      ...(mission?.ok && { inboxCount: Number(mission.summary?.inboxCount) || 0 }),
+      ...(mission?.ok ? inboxSnapshot(mission.summary, mission.coverage) : {inboxCoverage:null}),
     }));
   }
 
@@ -197,6 +244,8 @@ export function createWorkbenchLoader(client, store, drafts) {
       ]));
       if (stale || owner !== current) return;
       const [incoming, project] = data;
+      if (incoming?.archived || project?.archived)
+        throw Error("该工程或会话已归档，请先在侧栏恢复。");
       const session = afterRewind ? incoming : keepNewerPreview(incoming, before, store.getSnapshot().session);
       if (session?.id !== cid || session.project !== pid) throw new Error("读取的会话与当前选择不符");
       if (afterRewind && (project?.id !== pid || !project.chats?.some(c => c.id === cid)))
@@ -204,10 +253,8 @@ export function createWorkbenchLoader(client, store, drafts) {
       const rawPreset = session.toolPermissions?.preset;
       owner.verified = true;
       const summary = project || store.getSnapshot().activeProject;
-      const chat = summary?.chats?.find(item => item.id === cid);
-      const changed = chat && Object.hasOwn(session,"active") && session.active !== chat.active;
-      const activeProject = changed ? { ...summary, chats: summary.chats.map(item =>
-        item === chat ? { ...item, active:session.active } : item) } : summary;
+      const activeProject = projectWithTask(summary,session);
+      const changed = activeProject !== summary;
       store.patch(state => ({ session, permPreset: rawPreset || "inherit",
         ...((afterRewind || changed) && { activeProject }),
         ...(state.stoppingTurns?.length && { stoppingTurns: state.stoppingTurns.filter(turn =>
@@ -243,10 +290,13 @@ export function createWorkbenchLoader(client, store, drafts) {
       const { stale, data: opened } = await client.scopedRequest("project", "open", { project: pid });
       if (stale || current !== owner) return;
       if (opened?.id !== pid || !Array.isArray(opened.chats)) throw Error("读取的工程与当前选择不符");
-      const cid = opened.chats?.some(c => c.id === owner.cid) ? owner.cid : opened.chats?.[0]?.id || "";
+      if (opened.archived) throw Error("该工程已归档，请先在侧栏恢复工程。");
+      const cid = owner.cid || opened.chats[0]?.id || "";
       const route=store.getSnapshot().routeState;
       if (route?.workflowId && route.projectId===pid && route.chatId!==cid)
         throw Error("未找到该流程的原会话，请返回总控刷新任务。");
+      if (owner.cid && !opened.chats.some(c => c.id === owner.cid))
+        throw Error("找不到指定会话，可能已归档或删除，请重新选择会话。");
       const { pid: draftPid, cid: draftCid } = draftOwner();
       if (!draftPid) landing = null;
       owner.cid = cid;
@@ -273,7 +323,8 @@ export function createWorkbenchLoader(client, store, drafts) {
     current = { pid, cid, verified: false };
     const keepSession = project?.id === pid && session?.id === cid;
     store.patch({ catalog: null, switchingModel:false, errorBanner: "", ...clearedRail(),
-      ...(project?.id !== pid && { activeProject: null, procSummary: { totalActive: 0, safeMode: false }, inboxCount: 0 }),
+      ...(project?.id !== pid && { activeProject: null, procSummary: { totalActive: 0, safeMode: false }, ...inboxSnapshot() }),
+      ...(!keepSession && {chatFilter:"all",chatSearch:""}),
       ...(!keepSession && { session: null, permPreset: "inherit", sideChatContextFile: "",
         sideChatOpen: false, sideChatSeed: "", manuscriptVerified: false, noticeBanner: null }) });
     pending = knownChat ? loadSession(pid, cid) : loadProject(current);

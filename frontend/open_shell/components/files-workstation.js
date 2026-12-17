@@ -15,6 +15,7 @@ import {
 } from "./sciauto-icons.js";
 import { DownloadPanel, useProjectDownloads } from "./project-downloads.js";
 import { initializeResearchFiles, readFileAsBase64 } from "../api/rpc-client.js";
+import { openProjectFolder } from "../api/workbench-loader.js";
 import { OnlineFileEditorModal, verifiedSource } from "./online-file-editor.js";
 import { RetainedDrafts, useDraftStorage } from "./editor-draft-storage.js";
 import { EmptyStateGraphic } from "../components/visual-graphics.js";
@@ -439,7 +440,7 @@ function FileTabs({s,show}) {
       tabs.map(([id,label])=>h("button",{key:id,type:"button",role:"tab","aria-selected":s.subMode===id,
         "data-active":String(s.subMode===id),onClick:()=>show({tab:id}),className:"sciauto-segmented-btn"},label))),
     s.pid && h(Button,{size:"icon-sm", variant:"ghost", "aria-label":"在操作系统文件管理器中打开课题目录",
-      title:"打开宿主机课题文件夹",onClick:()=>s.request?.("host-open",{project:s.pid}).catch(err=>report(s,err,"打开宿主目录失败"))},
+      title:"打开宿主机课题文件夹",onClick:async()=>s.setStatusBanner(await openProjectFolder(s.request,s.pid))},
       h(ExternalSvg,{className:"size-3.5"})));
 }
 

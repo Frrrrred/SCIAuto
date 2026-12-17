@@ -16,6 +16,8 @@ async function request(op, payload = {}) {
   if(op==="projects") return projects;
   if(op==="open") return projects.find(p=>p.id===project);
   if(op==="conversation") return {project,id:chat,messages:[]};
+  if(op==="mission-control") return {ok:true, summary:{inboxCount:0},
+    coverage:{complete:true, unavailableProjects:0, unavailableSources:[]}};
   if(op==="paper-state") return {works:[]};
   if(op==="research-desk") return {rev:4,source:chat+" "+payload.kind,bibtex:{rev:2,source:"@book{one}"}};
   if(op==="bib-keys") return [{key:"one"}];
