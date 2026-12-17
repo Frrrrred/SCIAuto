@@ -336,30 +336,47 @@ def _recorded_inputs(root, state, step, expected, version):
     return paths
 
 
-def _inspect_node(root, state, key, result, files, owners):
-    step = dag._resolved_step(state["retryActions"][key], state)
+def _legacy_inputs(root, step, state, files, recorded):
+    # Aggregate receipts cannot localize a changed input.
+    try:
+        version, inputs = dag._input_identity(root, step, state, with_hashes=True, read_digest=files.digest)
+    except (FileNotFoundError, ValueError):
+        return None
+    return inputs if version == recorded else None
+
+
+def _inspect_node(root, state, key, result, files, owners, bindings):
+    step = dag._resolved_step(state["retryActions"][key], state, bindings=bindings)
     outputs = result.get("outputDigests", {})
     expected = result.get("inputDigests")
     changes = []
-    valid = expected is not None
-    if valid:
+    if expected is not None:
         paths = _recorded_inputs(root, state, step, expected, result["inputSha"])
         _check_python_reads(step, expected)
         changes.extend(_compare(root, files, key, "input", expected, owners, paths))
     else:
-        # Legacy aggregate receipts cannot localize a changed input.
-        try:
-            version, inputs = dag._input_identity(root, step, state, with_hashes=True, read_digest=files.digest)
-            valid = version == result["inputSha"]
-            if valid:
-                expected = inputs
-        except (FileNotFoundError, ValueError):
-            pass
-        if valid:
+        expected = _legacy_inputs(root, step, state, files, result["inputSha"])
+        if expected is not None:
             _check_python_reads(step, expected)
     changes.extend(_compare(root, files, key, "output", outputs, owners))
-    valid = valid and not changes and set(step.get("outputs", ())).issubset(outputs)
+    valid = expected is not None and not changes and set(step.get("outputs", ())).issubset(outputs)
     return _row(key, step, result, expected, outputs), valid, changes
+
+
+def _incoming(after, inputs, producers, bindings, template):
+    # An ordering constraint and a file hand-off can coexist on the same edge.
+    parents = {node: dict(node=node, after=True, files=[]) for node in after}
+    if bindings:
+        # Equal resolved values can mask different parameter positions or templates.
+        digest = dag_receipts.digest(template)
+        for node in bindings:
+            parents.setdefault(node, dict(node=node, after=False, files=[]))["referenceSha256"] = digest
+    for path, sha in sorted(inputs.items()):
+        producer = producers.get(normcase(path))
+        if producer and producer[1] == sha:
+            key = producer[0]
+            parents.setdefault(key, dict(node=key, after=False, files=[]))["files"].append(path)
+    return [parents[key] for key in sorted(parents)]
 
 
 def inspect_files(project, state, files):
@@ -368,23 +385,23 @@ def inspect_files(project, state, files):
     outputs = state.get("outputDigests", {})
     owners = {normcase(p): key for key in state["done"] for p in outputs.get(key, {})}
     rows, changes, changed = [], [], []
-    producers, dependencies = {}, {}
+    producers, dependencies, incoming = {}, {}, {}
     for key in state["done"]:
-        row, valid, differences = _inspect_node(project.path, state, key, results[key], files, owners)
+        bindings = set()
+        row, valid, differences = _inspect_node(project.path, state, key, results[key], files, owners, bindings)
         rows.append(row)
         changes.extend(differences)
-        parents = set(state["tasks"][key].get("after", ()))
-        # Also follow files passed across waves without an explicit 'after'.
-        for path, sha in (row["inputs"] or {}).items():
-            producer = producers.get(normcase(path))
-            if producer and producer[1] == sha:
-                parents.add(producer[0])
+        incoming[key] = _incoming(state["tasks"][key].get("after", ()), row["inputs"] or {}, producers,
+                                  bindings, state["retryActions"][key].get("args"))
+        parents = {edge["node"] for edge in incoming[key]}
+        if not parents <= dependencies.keys():
+            raise DependencyIssue(key)
         dependencies[key] = parents
         if not valid or parents.intersection(changed):
             changed.append(key)
         for path, sha in row["outputs"].items():
             producers[normcase(path)] = key, sha
-    return dict(rows=rows, changedNodes=changed, changes=changes, dependencies=dependencies)
+    return dict(rows=rows, changedNodes=changed, changes=changes, dependencies=dependencies, incoming=incoming)
 
 
 def report(project, state, revision, *, full=False, trace=None, batch=None):

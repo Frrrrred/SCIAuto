@@ -5,7 +5,8 @@ import re
 import sqlite3
 
 from sciauto.contracts import DomainError
-from workbench import dag_executor as dag, experiment_comparison, experiment_snapshot, process_monitor, rule_files
+from workbench import (dag_executor as dag, experiment_comparison, experiment_lineage, experiment_snapshot,
+                       process_monitor, rule_files)
 import local_experiment_fork as drafts
 import local_experiment_store as store
 
@@ -20,7 +21,7 @@ _FIELDS = {
     "reuse": {"versionId": _HASH},
     "fork": {"versionId": _HASH, "intent": _ID},
 }
-_OPTIONAL = {"list": {"offset"}, "record": {"label"}}
+_OPTIONAL = {"list": {"offset"}, "record": {"label"}, "check": {"includeLinks"}}
 
 
 def _invalid():
@@ -28,6 +29,8 @@ def _invalid():
 
 
 def _validate_options(args):
+    if type(args.get("includeLinks", False)) is not bool:
+        raise _invalid()
     offset = args.get("offset", 0)
     if type(offset) is not int or not 0 <= offset <= 2**31-1:
         raise _invalid()
@@ -100,16 +103,41 @@ def _unavailable(reason):
     return dict(status="unverified", reason=reason, reusable=False, changedNodes=[], changes=[])
 
 
-def _current(ctx, saved):
+def _current(ctx, saved, trace=None):
     state = _source(ctx, saved)
     if not state:
         return _unavailable("原流程已更新或不可读，仅展示记录时的证据。"), None
-    live = experiment_snapshot.capture(ctx[0], state, saved["workflowRevision"])
+    options = {} if trace is None else {"trace": trace}
+    live = experiment_snapshot.capture(ctx[0], state, saved["workflowRevision"], **options)
     if not _source(ctx, saved):
         return _unavailable("核对期间流程已变化，请刷新。"), None
-    if live["reusable"] and live != saved:
+    if (live["reusable"] and live != saved) or (live["status"] == "changed" and live["nodes"] != saved["nodes"]):
         return _unavailable("当前证据与历史记录不一致，请重新记录。"), None
-    return {k: live[k] for k in ("status", "reason", "reusable", "changedNodes", "changes")}, state
+    return live, state
+
+
+def _status(live):
+    return {k: live[k] for k in ("status", "reason", "reusable", "changedNodes", "changes")}
+
+
+def _recheck(ctx, saved, state, trace):
+    # A linked scan or another version's full file check may have taken time.
+    with _access(ctx) as (db, _):
+        _require_source(ctx, saved)
+        experiment_snapshot.check_publication(db, state, trace)
+
+
+def _check(ctx, record, include_links):
+    saved = record["snapshot"]
+    trace = {}
+    live, state = _current(ctx, saved, trace)
+    graph = experiment_lineage.project(record, live, trace)
+    if include_links and graph["status"] != "unverified":
+        import local_experiment_links
+        graph["links"] = local_experiment_links.links(ctx, saved, live, trace)
+        _recheck(ctx, saved, state, trace)
+    return dict(item=store.summary(record), current=_status(live), nodes=saved["nodes"],
+                metrics=saved["metrics"], lineage=graph)
 
 
 def _reference(record):
@@ -126,10 +154,10 @@ def _reference(record):
 
 
 def _one(ctx, op, args, record):
+    if op == "check":
+        return _check(ctx, record, args.get("includeLinks", False))
     snap = record["snapshot"]
     current, state = _current(ctx, snap)
-    if op == "check":
-        return dict(item=store.summary(record), current=current, nodes=snap["nodes"], metrics=snap["metrics"])
     if not current["reusable"] or not snap["reusable"]:
         raise DomainError("experiment_unverified", current["reason"], http_status=409)
     if op == "reuse":
@@ -138,10 +166,20 @@ def _one(ctx, op, args, record):
     return dict(draft, versionId=record["id"], intent=args["intent"])
 
 
+@contextmanager
+def _comparison_side(ctx, saved):
+    trace = {}
+    live, state = _current(ctx, saved, trace)
+    checked = live["status"] in ("verified", "changed")
+    yield _status(live), trace["incoming"] if checked else None
+    if checked:
+        _recheck(ctx, saved, state, trace)
+
+
 def _compare(ctx, args, left, right):
-    result = experiment_comparison.compare(left, right)
-    return dict(result, leftId=args["leftId"], rightId=args["rightId"],
-                left=_current(ctx, left)[0], right=_current(ctx, right)[0])
+    with _comparison_side(ctx, left) as (a, before), _comparison_side(ctx, right) as (b, after):
+        result = experiment_lineage.compare(left, right, before, after)
+        return dict(result, leftId=args["leftId"], rightId=args["rightId"], left=a, right=b)
 
 
 def _dispatch(ctx, op, args):

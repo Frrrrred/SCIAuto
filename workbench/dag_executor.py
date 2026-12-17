@@ -267,13 +267,15 @@ def _resolve_node_dataflow_args(value, lookup, *, preview=False) -> object:
     return value
 
 
-def _resolved_step(step, state, *, preview=False):
+def _resolved_step(step, state, *, preview=False, bindings=None):
     @cache
     def current(node):
         return _current_result(state, node)
 
     def lookup(match):
         node, path = match.groups()
+        if bindings is not None:
+            bindings.add(node)
         result = current(node)
         if result and _binding_may_be_truncated(state, node, result, path):
             if preview:

@@ -271,8 +271,12 @@ def _verified(project, state, revision, trace):
     if changed:
         return dict(status="changed", reason=_CHANGED, changedNodes=[k for k in state["done"] if k in changed],
                     changes=changes, nodes=nodes)
+    # Preserve the v1 recipe identity of old snapshots. Runtime bindings participate in
+    # impact analysis, while the v1 fingerprint covered only ordering and file edges.
+    recipe = {key: [e["node"] for e in edges if e["after"] or e["files"]]
+              for key, edges in trace["incoming"].items()}
     return dict(status="verified", reason=_VERIFIED, reusable=True, nodes=nodes,
-                fingerprint=_fingerprint(nodes, trace["dependencies"]), metrics=metrics)
+                fingerprint=_fingerprint(nodes, recipe), metrics=metrics)
 
 
 def _review(project, state, revision, trace):

@@ -289,10 +289,15 @@ def _duplicate(left,right):
             and is_digest(left.get("fingerprint")) and left["fingerprint"] == right.get("fingerprint"))
 
 
-def compare(left,right):
+def compare(left,right, *, changed_nodes=None):
     """Left is the reference. A matching fingerprint is a candidate, never a reuse decision."""
     a,b = ({public_node(node["id"]):node for node in side["nodes"]} for side in (left,right))
-    changes = list(islice(_changes(a,b),_MAX_CHANGES+1))
+    differences = _changes(a,b)
+    changes = list(islice(differences,_MAX_CHANGES+1))
+    if changed_nodes is not None:
+        # Display truncation must never truncate propagation through the DAG.
+        changed_nodes.update(row["node"] for row in changes)
+        changed_nodes.update(row["node"] for row in differences)
     limited = any(r.get("issue")=="limit" for side in (left,right) for r in side.get("metrics",[]))
     if limited:
         metrics = [_unverified("","","指标文件数量超限")]

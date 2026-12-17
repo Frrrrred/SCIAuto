@@ -90,7 +90,14 @@ class OfflineRecovery(TestCase):
         self.assertNotEqual(items[0]["id"], second["id"])
         self.assertEqual(items[0]["duplicateOf"], items[1]["id"])
         self.assertEqual(items[0]["workflowRevision"], second["workflowRevision"])
-        self.assertTrue(self.action("check", versionId=items[0]["id"])["current"]["reusable"])
+        checked = self.action("check", versionId=items[0]["id"], includeLinks=True)
+        self.assertTrue(checked["current"]["reusable"])
+        self.assertEqual(checked["lineage"]["versionId"], linked[second["id"]])
+        self.assertEqual(checked["lineage"]["steps"][1]["parents"], [dict(node="read", after=True, files=[])])
+        from sciauto.contracts import DomainError
+        with self.assertRaises(DomainError) as exc:
+            self.action("check", versionId=second["id"], includeLinks=True)
+        self.assertEqual(exc.exception.code, "experiment_missing")
         self.assertIn("metrics.json", self.action("reuse",versionId=items[0]["id"])["reference"])
         for path, sha in original.items():
             if path != ".sciauto/project.sqlite3":
