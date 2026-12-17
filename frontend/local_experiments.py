@@ -1,0 +1,179 @@
+"""Session-scoped DAG observations and explicit, revalidated result references."""
+from contextlib import contextmanager
+import json
+import re
+import sqlite3
+
+from sciauto.contracts import DomainError
+from workbench import dag_executor as dag, experiment_comparison, experiment_snapshot, process_monitor, rule_files
+import local_experiment_fork as drafts
+import local_experiment_store as store
+
+
+_HASH = re.compile("[0-9a-f]{64}")
+_ID = re.compile("[0-9a-f]{32}")
+_FIELDS = {
+    "list": {},
+    "record": {"workflowId": dag.WF_ID_RE, "workflowRevision": _HASH},
+    "check": {"versionId": _HASH},
+    "compare": {"leftId": _HASH, "rightId": _HASH},
+    "reuse": {"versionId": _HASH},
+    "fork": {"versionId": _HASH, "intent": _ID},
+}
+_OPTIONAL = {"list": {"offset"}, "record": {"label"}}
+
+
+def _invalid():
+    return DomainError("experiment_request", "实验版本请求格式不符，请重新选择流程或版本。", http_status=422)
+
+
+def _validate_options(args):
+    offset = args.get("offset", 0)
+    if type(offset) is not int or not 0 <= offset <= 2**31-1:
+        raise _invalid()
+    label = args.get("label", "")
+    if not isinstance(label, str) or len(label) > 80 or not label.isprintable():
+        raise _invalid()
+    if experiment_comparison.sensitive_name(label) or experiment_comparison.sensitive_name(args.get("workflowId", "")):
+        raise _invalid()
+
+
+def _validate(key, args, op):
+    fields = dict(_FIELDS[op], chat=_ID)
+    if args.keys() - fields.keys() - _OPTIONAL.get(op, set()) - {"action"}:
+        raise _invalid()
+    for name, pattern in dict(fields, project=_ID).items():
+        value = key if name == "project" else args.get(name)
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            raise _invalid()
+    _validate_options(args)
+    if op == "compare" and args["leftId"] == args["rightId"]:
+        raise _invalid()
+
+
+@contextmanager
+def _access(ctx, *, write=False):
+    project, lease, jobs, chat, scope = ctx
+    with project.transaction(write=write) as db:
+        project.authorize(db, lease, "write" if write else "read")
+        jobs._chat(db, lease, chat)
+        experiment_snapshot.require_access(project)
+        yield db, scope
+
+
+def _source(ctx, spec):
+    project, lease, _, chat, _ = ctx
+    try:
+        state = drafts.checkpoint(project, spec["workflowId"])
+    except (DomainError, ValueError):
+        return None
+    if not state or state.get("chatId") != chat or state.get("actor") != lease.sid:
+        return None
+    if dag.workflow_revision(state) == spec["workflowRevision"]:
+        dag.check_workflow_scope(project.path, state, lease, chat)
+        return state
+
+
+def _require_source(ctx, spec):
+    state = _source(ctx, spec)
+    if not state:
+        raise DomainError("experiment_stale", "原流程不存在或版本已变化，请刷新流程。", http_status=409)
+    return state
+
+
+def _record(ctx, args):
+    project = ctx[0]
+    _require_source(ctx, args)
+    with rule_files.directory(project.path, [".sciauto", "workflows"], project), \
+            dag.workflow_lock(project.path, args["workflowId"]):
+        state = _require_source(ctx, args)
+        trace = {}
+        observation = experiment_snapshot.capture(project, state, args["workflowRevision"], trace=trace)
+        with _access(ctx, write=True) as (db, scope):
+            _require_source(ctx, args)
+            if observation["reusable"]:
+                experiment_snapshot.check_publication(db, state, trace)
+            return store.append(db, scope, args.get("label", "").strip(), observation)
+
+
+def _unavailable(reason):
+    return dict(status="unverified", reason=reason, reusable=False, changedNodes=[], changes=[])
+
+
+def _current(ctx, saved):
+    state = _source(ctx, saved)
+    if not state:
+        return _unavailable("原流程已更新或不可读，仅展示记录时的证据。"), None
+    live = experiment_snapshot.capture(ctx[0], state, saved["workflowRevision"])
+    if not _source(ctx, saved):
+        return _unavailable("核对期间流程已变化，请刷新。"), None
+    if live["reusable"] and live != saved:
+        return _unavailable("当前证据与历史记录不一致，请重新记录。"), None
+    return {k: live[k] for k in ("status", "reason", "reusable", "changedNodes", "changes")}, state
+
+
+def _reference(record):
+    snap = record["snapshot"]
+    outputs = []
+    lines = ["SCIAuto 已核验本地结果引用（仅限声明的输入、输出与执行回执，未独立复现或核验当前依赖包）",
+             "实验版本 "+record["id"], "流程 "+snap["workflowId"], "流程修订 "+snap["workflowRevision"]]
+    for node in snap["nodes"]:
+        role = "计算输出" if node["tool"] == "sciauto_run_python" else "辅助写入"
+        for path, sha in node["outputs"].items():
+            outputs.append(dict(path=path, sha256=sha))
+            lines.append(f'{role} {node["id"]} · {json.dumps(path, ensure_ascii=False)}  SHA-256 {sha}')
+    return dict(versionId=record["id"], reference="\n".join(lines), outputs=outputs)
+
+
+def _one(ctx, op, args, record):
+    snap = record["snapshot"]
+    current, state = _current(ctx, snap)
+    if op == "check":
+        return dict(item=store.summary(record), current=current, nodes=snap["nodes"], metrics=snap["metrics"])
+    if not current["reusable"] or not snap["reusable"]:
+        raise DomainError("experiment_unverified", current["reason"], http_status=409)
+    if op == "reuse":
+        return _reference(record)
+    draft = drafts.create(ctx[0], ctx[1], state, snap["workflowRevision"], args["intent"], snapshot=snap)
+    return dict(draft, versionId=record["id"], intent=args["intent"])
+
+
+def _compare(ctx, args, left, right):
+    result = experiment_comparison.compare(left, right)
+    return dict(result, leftId=args["leftId"], rightId=args["rightId"],
+                left=_current(ctx, left)[0], right=_current(ctx, right)[0])
+
+
+def _dispatch(ctx, op, args):
+    with _access(ctx) as (db, scope):
+        if op == "list":
+            return store.page(db, scope, args.get("offset", 0))
+        if op == "compare":
+            left, right = (store.get(db, scope, args[k])["snapshot"] for k in ("leftId", "rightId"))
+        elif "versionId" in args:
+            record = store.get(db, scope, args["versionId"])
+    if op == "record":
+        return _record(ctx, args)
+    if op == "compare":
+        return _compare(ctx, args, left, right)
+    return _one(ctx, op, args, record)
+
+
+def handle(lib, key, args):
+    op = args["action"].strip().removeprefix("workflow-experiment-")
+    _validate(key, args, op)
+    with lib.lane_reader(key) as (project, lease, jobs):
+        if op in ("record", "fork"):
+            project.check(lease, "write")
+            if getattr(lib, "safe_mode", False) or process_monitor.project_safe_mode(project.path):
+                raise PermissionError("安全模式下不能记录实验或创建草稿。")
+        ctx = project, lease, jobs, args["chat"], store.scope_key(lease, args["chat"])
+        try:
+            reply = _dispatch(ctx, op, args)
+            with _access(ctx):
+                return dict(reply, ok=True)
+        except (DomainError, PermissionError):
+            raise
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+            raise DomainError("experiment_inconsistent", "实验版本或文件无法核对，请检查项目存储并刷新。",
+                              http_status=409) from exc

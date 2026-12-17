@@ -224,17 +224,25 @@ def require_access(project):
         raise PermissionError("工程存在活动盲锁，暂不可访问实验版本和产物。")
 
 
-def _finish(project, state, revision, trace, launcher):
+def check_publication(db, state, trace):
+    """Recheck signatures and conflicting writers after acquiring the publication transaction."""
     files = trace["fileCheck"]
     paths = [rel for _, _, rel in files.files.values()]
-    require_access(project)
+    dag_receipts.require_settled(db, paths)
+    dag_receipts.require_idle(db, paths)
+    for key in state["done"]:
+        workflow_evidence._receipt_result(db, state, key)
+    if trace["launcher"] != _launcher():
+        raise ValueError("运行环境已变化")
     files.finish()
+
+
+def _finish(project, state, revision, trace, launcher):
+    require_access(project)
+    trace["launcher"] = launcher
     with project.transaction() as db:
-        dag_receipts.require_settled(db, paths)
-        dag_receipts.require_idle(db, paths)
-        for key in state["done"]:
-            workflow_evidence._receipt_result(db, state, key)
-    if dag.workflow_revision(state) != revision or launcher != _launcher():
+        check_publication(db, state, trace)
+    if dag.workflow_revision(state) != revision:
         raise ValueError
 
 
@@ -267,7 +275,7 @@ def _verified(project, state, revision, trace):
                 fingerprint=_fingerprint(nodes, trace["dependencies"]), metrics=metrics)
 
 
-def _review(project, state, revision):
+def _review(project, state, revision, trace):
     if state.get("status") == "failed" or "failed" in state.get("nodeStates", {}).values():
         return dict(status="failed", reason="原流程记录执行失败，仅保留失败历史。")
     if state.get("status") != "complete":
@@ -277,14 +285,13 @@ def _review(project, state, revision):
     if any(state.get(k) for k in ("pending", "runningNodes", "legacyUnknown", "skippedNodes")):
         raise ValueError
     require_access(project)
-    trace = {}
     report = workflow_evidence.report(project, state, revision, full=True, trace=trace)
     if report["status"] not in ("changed", "verified"):
         raise ValueError
     return _verified(project, state, revision, trace)
 
 
-def capture(project, state, revision):
+def capture(project, state, revision, *, trace=None):
     """The caller owns the project lease and must bind this exact checkpoint before publication."""
     snapshot = dict(workflowId="", workflowRevision=None, status="unverified", reason=_UNVERIFIED,
                     changedNodes=[], changes=[], reusable=False, fingerprint=None, nodes=[], metrics=[])
@@ -293,7 +300,7 @@ def capture(project, state, revision):
             return snapshot
         snapshot.update(workflowId=state["id"], workflowRevision=dag.workflow_revision(state))
         if snapshot["workflowRevision"] == revision:
-            snapshot.update(_review(project, state, revision))
+            snapshot.update(_review(project, state, revision, {} if trace is None else trace))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError, RecursionError,
             sqlite3.Error, SyntaxError, DomainError):
         pass  # Never include private payloads or raw exception text in a public manifest.

@@ -427,6 +427,11 @@ def _handle_recompute(lib, key, args):
     return local_workflow_recompute.handle(lib, key, args)
 
 
+def _handle_experiment(lib, key, args):
+    import local_experiments
+    return local_experiments.handle(lib, key, args)
+
+
 def register_actions(reg) -> None:
     from .registry import RpcActionSpec
 
@@ -435,6 +440,9 @@ def register_actions(reg) -> None:
     reg.register(RpcActionSpec("workflow-create", _handle_workflow_create, access_mode="write", domain="workflows"))
     reg.register(RpcActionSpec("workflow-topology", _handle_workflow_topology, access_mode="read", domain="workflows"))
     reg.register(RpcActionSpec("workflow-results-batch", _handle_results_batch, access_mode="read", domain="workflows"))
+    for op in ("list", "record", "check", "compare", "reuse", "fork"):
+        mode = "write" if op in ("record", "fork") else "read"
+        reg.register(RpcActionSpec("workflow-experiment-"+op, _handle_experiment, access_mode=mode, domain="workflows"))
     reg.register(RpcActionSpec("workflow-node", _handle_workflow_node, access_mode="write", domain="workflows"))
     for action in ("workflow-recompute-preview", "workflow-recompute", "workflow-recompute-result",
                    "workflow-recompute-change-preview", "workflow-recompute-change",
