@@ -191,19 +191,20 @@ def validate(phases, *, inspect_digests=False, inspect_lineage=False, inspect_re
 
 
 def run(root, archive, expected, host, *, viewport=None, inspect_digests=False, inspect_lineage=False,
-        inspect_reuse=False, inspect_variant=False):
+        inspect_reuse=False, inspect_variant=False, inspect_snapshot=False):
     root = root.resolve(strict=True)
     if any(root.iterdir()):
         raise ValueError("A new, empty working directory is required")
     digests = extract(archive, expected, root/"payload")
+    inspect_variant = inspect_variant or inspect_snapshot
     inspect_reuse = inspect_reuse or inspect_variant
     inspect_lineage = inspect_lineage or inspect_reuse
     inspect_digests = inspect_digests or inspect_reuse
     options = dict(viewport=viewport, inspectDigests=inspect_digests, inspectLineage=inspect_lineage,
-                   inspectReuse=inspect_reuse)
+                   inspectReuse=inspect_reuse, inspectSnapshot=inspect_snapshot)
     phases = [_phase(root, stage, host.resolve(strict=True), options) for stage in _stages(inspect_variant)]
     if inspect_variant:
-        phases[-1]["variantProof"] = read_variant(root, phases[-1])
+        phases[-1]["variantProof"] = read_variant(root, phases[-1], inspect_snapshot=inspect_snapshot)
     validate(phases, inspect_digests=inspect_digests, inspect_lineage=inspect_lineage, inspect_reuse=inspect_reuse,
              inspect_variant=inspect_variant)
     receipt = dict(digests=digests, stages=phases, runtime=sys.version.split()[0],

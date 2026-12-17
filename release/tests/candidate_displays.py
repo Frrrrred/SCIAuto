@@ -4,6 +4,7 @@ python -B -m release.tests.candidate_displays --archive PACKAGE --sha256 SHA256 
 Add --lineage for C5 evidence and downstream impact checks, including the changed-input stage.
 Use --reuse for C5.2 to include those checks and assess the draft without executing it.
 Use --variant for C5.3 to add a fifth session running only the approved temporary copy.
+Use --snapshot for C5.4 to compare the approved, executed and reopened input and environment evidence.
 Use --legacy-c41 only to check a previous package that predates expandable comparisons.
 The window comes from the distribution. CSS viewports and DPR are emulated in WebView2.
 No OS resolution or system scaling changes are made.
@@ -43,11 +44,10 @@ def validate_display(captures, phase, viewport):
             raise AssertionError(f"Wrong screenshot digest for {name}")
 
 
-def _case(root, archive, expected, host, size, inspect, lineage, reuse, variant):
+def _case(root, archive, expected, host, size, **checks):
     dest = root/str(size[0])
     dest.mkdir()
-    receipt = runner.run(dest, archive, expected, host, viewport=size, inspect_digests=inspect,
-                         inspect_lineage=lineage, inspect_reuse=reuse, inspect_variant=variant)
+    receipt = runner.run(dest, archive, expected, host, viewport=size, **checks)
     for phase in receipt["stages"]:
         validate_display(dest/phase["stage"]/"captures", phase, size)
     return dict(viewport=size, shots=sum(len(p["captures"]) for p in receipt["stages"]),
@@ -55,7 +55,8 @@ def _case(root, archive, expected, host, size, inspect, lineage, reuse, variant)
                 receipt=f"{size[0]}/receipt.json", sha256=runner.checksum(dest/"receipt.json"))
 
 
-def run(root, archive, expected, *, legacy=False, lineage=False, reuse=False, variant=False):
+def run(root, archive, expected, *, legacy=False, lineage=False, reuse=False, variant=False, snapshot=False):
+    variant = variant or snapshot
     reuse = reuse or variant
     lineage = lineage or reuse
     if legacy and lineage:
@@ -69,10 +70,11 @@ def run(root, archive, expected, *, legacy=False, lineage=False, reuse=False, va
     cases = []
     for size in SIZES:
         print("WebView2 viewport and DPR", *size, flush=True)
-        cases.append(_case(root, archive, expected, host, size, not legacy, lineage, reuse, variant))
+        cases.append(_case(root, archive, expected, host, size, inspect_digests=not legacy, inspect_lineage=lineage,
+                           inspect_reuse=reuse, inspect_variant=variant, inspect_snapshot=snapshot))
     report = dict(source="Packaged SCIAuto window, wheel and local HTTP, WebView2 CDP viewport/DPR emulation",
                   packageSha256=expected, driverSha256=runner.checksum(host), expandedDigests=not legacy,
-                  lineage=lineage, reuse=reuse, variant=variant, cases=cases)
+                  lineage=lineage, reuse=reuse, variant=variant, snapshot=snapshot, cases=cases)
     (root/"displays.json").write_text(json.dumps(report, indent=2), encoding="utf8")
     return report
 
@@ -87,6 +89,8 @@ if __name__ == "__main__":
     mode.add_argument("--lineage", action="store_true")
     mode.add_argument("--reuse", action="store_true")
     mode.add_argument("--variant", action="store_true")
+    mode.add_argument("--snapshot", action="store_true")
     options = parser.parse_args()
     run(options.output.resolve(), options.archive.resolve(strict=True), options.sha256,
-        legacy=options.legacy_c41, lineage=options.lineage, reuse=options.reuse, variant=options.variant)
+        legacy=options.legacy_c41, lineage=options.lineage, reuse=options.reuse,
+        variant=options.variant, snapshot=options.snapshot)

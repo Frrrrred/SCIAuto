@@ -1,10 +1,13 @@
-"""Reopen a synthetic C5.3 comparison independently after the packaged window exits."""
+"""Reopen a synthetic comparison independently after the packaged window exits."""
 from contextlib import closing
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
+from pathlib import Path
 import re
 import sqlite3
+import sys
 from zipfile import ZipFile
 
 from .candidate_session import INPUT, PROJECT, program
@@ -19,17 +22,56 @@ def _sha(data):
     return sha256(data).hexdigest()
 
 
+def _token(value):
+    return _sha(json.dumps(value, sort_keys=True, separators=(",",":"), ensure_ascii=False).encode())
+
+
+def _conda(folder, reported):
+    prefix = folder.parent if folder.name.casefold() in ("scripts","bin") else folder
+    if not (prefix/"conda-meta").exists():
+        return dict(condaStatus="absent",condaCount=0,condaSha256=None)
+    # Only bind a reported Conda digest and count here. Do not inspect private package metadata.
+    _require(reported.get("condaStatus")=="present", "unverified Conda environment")
+    count,token = reported.get("condaCount"),reported.get("condaSha256")
+    _require(type(count) is int and count>0, "Conda count")
+    _require(type(token) is str and re.fullmatch("[0-9a-f]{64}",token), "Conda metadata")
+    return dict(condaStatus="present",condaCount=count,condaSha256=token)
+
+
+def _environment(reported):
+    # The native runner always selects this interpreter and drops CUDA variables in profile().
+    path = os.path.normcase(os.path.abspath(sys.executable))
+    stat = os.stat(path)
+    identity = (path,stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns)
+    cuda = ("CUDA_VISIBLE_DEVICES","NVIDIA_VISIBLE_DEVICES","CUDA_DEVICE_ORDER","CUDA_PATH","CUDA_HOME")
+    expected = dict(schemaVersion=1, launcherStamp=_sha(json.dumps(identity).encode()),
+                    launcherPathSha256=_sha(os.fsencode(path)), executableSha256=_sha(Path(path).read_bytes()),
+                    pythonVersion=sys.version.split()[0],platform=sys.platform,
+                    cudaConfigSha256=_token(dict.fromkeys(cuda)),cudaVisibility="unset",
+                    **_conda(Path(path).parent,reported))
+    return dict(expected,environmentSha256=_token(expected))
+
+
+def snapshot_fields(manifest, summary, original_size):
+    isolation = dict(schemaVersion=1,inputBytes=len(INPUT),originalBytes=original_size,chunkBytes=1048576,
+                     policy="declared-local-v1",digest="sha256")
+    environment = _environment(manifest.get("environment",{}))
+    for field,expected in (("isolation",isolation),("environment",environment)):
+        _require(_token(manifest.get(field))==_token(summary.get(field))==_token(expected), "snapshot "+field)
+    visible = {k:v for k,v in environment.items() if k!="schemaVersion"}
+    return dict(visible,**{k:isolation[k] for k in ("inputBytes","originalBytes","chunkBytes")})
+
+
 def _payload(raw, summary):
     result = summary.copy()
     _require(result.pop("archiveSha256", None)==_sha(raw), "archive checksum")
-    encoded = json.dumps(result, sort_keys=True, separators=(",",":"), ensure_ascii=False).encode()
     with ZipFile(BytesIO(raw)) as archive:
         data = json.loads(archive.read("manifest.json"))
         names = data["files"]
         _require(len(archive.namelist())==len(names)+1 and set(archive.namelist())==set(names)|{"manifest.json"},
                  "unexpected or repeated member")
         files = {name:archive.read(name) for name in names}
-    _require(data["format"]=="sciauto.experiment-variant.v1" and data["comparisonSha256"]==_sha(encoded),
+    _require(data["format"]=="sciauto.experiment-variant.v1" and data["comparisonSha256"]==_token(result),
              "unbound comparison")
     _require(data["id"]==result["id"] and json.loads(files["comparison.json"])==result, "comparison record")
     _require(names=={p:_sha(b) for p,b in files.items()}, "file checksums")
@@ -65,7 +107,7 @@ def _duration(milliseconds):
     return "未记录" if milliseconds is None else f"{milliseconds} 毫秒"
 
 
-def check_bundle(raw, summary, identity, expected_script, before, after):
+def check_bundle(raw, summary, identity, expected_script, before, after, *, inspect_snapshot=False):
     manifest,files = _payload(raw,summary)
     _require(all(manifest[key]==value for key,value in identity.items()), "source and draft identity")
     _require(files["before/variant_run.json"]==before and files["after/variant_run.json"]==after, "paired outputs")
@@ -75,11 +117,14 @@ def check_bundle(raw, summary, identity, expected_script, before, after):
     output = dict(path="variant_run.json",beforeSha256=_sha(before),afterSha256=_sha(after))
     _require(summary["outputs"]==[output], "recorded output hashes")
     cost = "原实验 "+_duration(summary["cost"]["originalMs"])+" · 副本 "+_duration(elapsed)
-    return dict(id=summary["id"],versionId=identity["versionId"],beforeSha256=_sha(before),costText=cost,
-                afterSha256=_sha(after),archiveSha256=_sha(raw))
+    proof = dict(id=summary["id"],versionId=identity["versionId"],beforeSha256=_sha(before),costText=cost,
+                 afterSha256=_sha(after),archiveSha256=_sha(raw))
+    if inspect_snapshot:
+        proof["snapshot"] = snapshot_fields(manifest,summary,len(before))
+    return proof
 
 
-def read_variant(root, phase):
+def read_variant(root, phase, *, inspect_snapshot=False):
     folder = root/"projects"/PROJECT
     path = folder/".sciauto/project.sqlite3"
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as db:
@@ -94,7 +139,8 @@ def read_variant(root, phase):
                     sourceWorkflowRevision=phase["reuseProof"]["before"]["revisions"][version])
     # Threshold 2 has the same expected JSON as the independently run base control.
     return check_bundle(raw,summary,identity,phase["guardedScriptSha256"],
-                        (folder/"variant_run.json").read_bytes(),(folder/"base_run.json").read_bytes())
+                        (folder/"variant_run.json").read_bytes(),(folder/"base_run.json").read_bytes(),
+                        inspect_snapshot=inspect_snapshot)
 
 
 def validate_variant(phase):
@@ -106,7 +152,13 @@ def validate_variant(phase):
     _require(result["beforeSha256"]==phase["outputs"]["variant_run"] and result["versionId"]==phase["ids"][0],
              "source version or digest")
     _require(phase["status"]=="verified", "source no longer verified")
-    _require(set(phase["captures"])=={"protection.png","preview.png","result.png","recent.png"}, "screenshots")
-    actions = [s for s in ui["steps"] if s.startswith(("variant-", "approve-", "run-"))]
-    _require(actions==["variant-open","variant-preview","variant-run","variant-close","variant-reopen","variant-recent"],
-             "unexpected approval, execution or reopen sequence")
+    shots = {"protection.png","preview.png","result.png","recent.png"}
+    expected = ["variant-open","variant-preview","variant-run","variant-close","variant-reopen","variant-recent"]
+    if "snapshot" in result:
+        for stage,after in (("preview","variant-preview"),("result","variant-run"),("recent","variant-recent")):
+            action = "snapshot-"+stage
+            shots.add(action+".png")
+            expected.insert(expected.index(after)+1, action)
+    _require(set(phase["captures"])==shots,"screenshots")
+    actions = [s for s in ui["steps"] if s.startswith(("variant-", "snapshot-", "approve-", "run-"))]
+    _require(actions==expected,"unexpected approval, execution or reopen sequence")

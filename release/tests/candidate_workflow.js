@@ -1,7 +1,7 @@
 // Runs against the unmodified packaged workbench. Drive real controls, never replace requests.
 (() => {
   "use strict";
-  const {stage,chat,scripts,viewport,inspectDigests,inspectLineage,reviewDraft,variantCode}=/*INPUT*/null;
+  const {stage,chat,scripts,viewport,inspectDigests,inspectLineage,reviewDraft,variantCode,inspectSnapshot}=/*INPUT*/null;
   let sha=null,lineage,reuse,variant;
   const q=selector=>document.querySelector(selector);
   const action=name=>q('[data-experiment-action="'+name+'"]');
@@ -331,17 +331,66 @@
     }
     return result;
   }
+  function shownSnapshot(el,name) {
+    check(el?.getClientRects().length && el.innerText,"missing "+name);
+    return el.innerText;
+  }
+  function displayedEnvironment(details) {
+    const {platform,pythonVersion,condaStatus,condaCount,cudaVisibility}=details.dataset;
+    const env={platform,pythonVersion,condaStatus,condaCount:condaCount===""?null:Number(condaCount),cudaVisibility};
+    const conda=condaStatus==="present"?condaCount+" 项":condaStatus==="absent"?"未检出":"未核实";
+    const expected="环境快照 · Windows · Python "+pythonVersion+" · Conda "+conda+" · CUDA 未设置";
+    check(shownSnapshot(details.querySelector("summary"),"runtime")===expected,"wrong environment summary");
+    check(details.innerText.includes("GPU 可用性和独立复现均未验证"),"missing evidence limit");
+    for (const key of ["environmentSha256","launcherStamp","launcherPathSha256","executableSha256",
+                       "cudaConfigSha256","condaSha256"]) {
+      const span=details.querySelector('[data-variant-hash="'+key+'"]');
+      if (key==="condaSha256" && condaStatus!=="present") {
+        check(!span,"unexpected Conda hash");
+        env[key]=null;
+      } else {
+        env[key]=shownSnapshot(span,key);
+        check(/^[a-f0-9]{64}$/.test(env[key]),"incomplete runtime hash");
+      }
+    }
+    return env;
+  }
+  async function captureSnapshot(parent,stage) {
+    const preview=stage==="preview";
+    const panel=parent.querySelector('[data-variant-integrity="'+(preview?"preview":"result")+'"]');
+    const checks=shownSnapshot(panel?.querySelector("[data-variant-checks]"),"isolation");
+    check(checks===(preview?"将按":"已完成")+"流式 SHA-256 核对 · 输入只读 · 仅允许声明输出","wrong isolation");
+    const details=panel.querySelector("details[data-variant-environment]");
+    check(details && !details.open,"environment disclosure");
+    const action="snapshot-"+stage;
+    await click(action,()=>details.querySelector("summary"));
+    await until(action,()=>details.open);
+    const data=displayedEnvironment(details);
+    data.chunkBytes=Number(panel.dataset.chunkBytes);
+    for (const side of ["input","original"]) {
+      const text=shownSnapshot(panel.querySelector('[data-variant-bytes="'+side+'"]'),"bytes");
+      check(/^[1-9][0-9]*$/.test(text),"wrong byte count");
+      data[side+"Bytes"]=Number(text);
+    }
+    await snap(action,panel);
+    return data;
+  }
   async function trial(versionId) {
     const assessment=await until("eligible for copy",()=>q('[data-reuse-assessment="eligible"]'));
     check(assessment.dataset.versionId===versionId,"wrong variant source");
     await snap("protection",checkProtection());
     await click("variant-open",()=>variantAction("open"));
     await editThreshold();
+    const approved=inspectSnapshot && await captureSnapshot(variantPanel("preview"),"preview");
     await click("variant-run",()=>variantAction("run"));
     const result=await until("isolated result",()=>variantPanel("result"));
     const saved=visibleResult(result.querySelector("[data-variant-result]"),versionId);
     checkProtection();
     await snap("result",result);
+    if (inspectSnapshot) {
+      const executed=await captureSnapshot(result.querySelector("[data-variant-result]"),"result");
+      check(JSON.stringify(executed)===JSON.stringify(approved),"changed environment or scope");
+    }
     await click("variant-close",()=>variantAction("close"));
     await until("closed",()=>!variantPanel("result"));
     await click("variant-reopen",()=>variantAction("open"));
@@ -351,6 +400,11 @@
     check(JSON.stringify(visibleResult(entry,versionId))===JSON.stringify(saved),"reopened comparison changed");
     checkProtection();
     await snap("recent",entry);
+    if (inspectSnapshot) {
+      const reopened=await captureSnapshot(entry,"recent");
+      check(JSON.stringify(reopened)===JSON.stringify(approved),"reopened evidence changed");
+      saved.snapshot=approved;
+    }
     sha=saved.beforeSha256;
     variant=saved;
   }

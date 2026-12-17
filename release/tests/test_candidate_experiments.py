@@ -13,6 +13,33 @@ from zipfile import ZipFile
 
 
 class CandidateExperiments(unittest.TestCase):
+    def test_snapshot_keeps_existing_stages_and_requests_the_strict_archive_check(self):
+        from release.tests import candidate_experiments as runner
+        from unittest.mock import patch
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.object(runner,"extract",return_value={}), patch.object(runner,"_phase",return_value={}) as phase, \
+                patch.object(runner,"validate"), patch.object(runner,"read_variant",return_value={}) as read:
+            runner.run(folder, folder/"app", "fixture", Path(__file__), inspect_snapshot=True)
+        self.assertEqual([call.args[1] for call in phase.call_args_list],
+                         ["record","reopen","blocked","restored","variant"])
+        self.assertEqual(phase.call_args.args[-1], dict(viewport=None,inspectDigests=True,inspectLineage=True,
+                                                       inspectReuse=True,inspectSnapshot=True))
+        self.assertIs(read.call_args.kwargs["inspect_snapshot"],True)
+
+    def test_guarded_copy_digest_matches_both_packaged_protocols(self):
+        from hashlib import sha256
+        from unittest.mock import patch
+        from release.tests.candidate_session import INPUT, guarded_script_digest
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder/"cases.json").write_bytes(INPUT)
+        def current(code,origin,*,inputs,outputs,checkpoint_id):
+            self.assertEqual(origin,folder)
+            self.assertEqual((inputs,outputs,checkpoint_id),(["cases.json"],["variant_run.json"],"variant_run"))
+            return "protected"
+        for guard,expected in [(lambda code,origin:"legacy","legacy"),(current,"protected")]:
+            with self.subTest(protocol=expected),patch("workbench.program_runtime.guarded_copy",guard):
+                self.assertEqual(guarded_script_digest(folder),sha256(expected.encode()).hexdigest())
+
     def test_variant_requires_protection_explicit_approval_and_reopening(self):
         from release.tests.candidate_variant import validate_variant
         proof = dict(draft="pending",historicalMs=12,recordsSha256="f"*64)
@@ -24,6 +51,16 @@ class CandidateExperiments(unittest.TestCase):
                    captures={p+".png":"hash" for p in ("protection","preview","result","recent")},
                    ui=dict(variant=result,steps=clicks))
         validate_variant(row)
+        evidence = dict(result, snapshot={"inputBytes":9})
+        recorded = clicks[:2]+["snapshot-preview","variant-run","snapshot-result"]+clicks[3:]+["snapshot-recent"]
+        captures = {**row["captures"], **{"snapshot-"+s+".png":"hash" for s in ("preview","result","recent")}}
+        full = dict(row, variantProof=evidence, captures=captures, ui=dict(variant=evidence,steps=recorded))
+        validate_variant(full)
+        for missing in (dict(captures=row["captures"]), dict(ui=dict(variant=result,steps=recorded)),
+                        dict(ui=dict(variant=evidence,steps=recorded[:-1])),
+                        dict(ui=dict(variant=evidence,steps=clicks+["snapshot-preview","snapshot-result","snapshot-recent"]))):
+            with self.subTest(missing=missing),self.assertRaises(AssertionError):
+                validate_variant(dict(full,**missing))
         for changes in ({"variantProof":dict(result,id="8"*32)},{"captures":{}},{"status":"changed"},
                         {"reuseProof":dict(before=proof,after=dict(proof,recordsSha256="0"*64))},
                         {"ui":dict(row["ui"],steps=clicks[1:])},{"ui":dict(row["ui"],steps=clicks+["variant-run"])},
@@ -57,16 +94,18 @@ class CandidateExperiments(unittest.TestCase):
                                     outputs=["variant_run.json"],codeSha256=checksum(code.encode()),checkpointId="variant_run"),
                                dict(id="verify",tool="sciauto_read_file",inputs=["variant_run.json"],outputs=[])],
                         executions=[dict(node="evaluate",transport="host",inputSha256="e"*64,elapsedMs=140)])
-        def check(data,summary,payload):
+        def check(data,summary,payload,strict=False):
             raw = BytesIO()
             with ZipFile(raw,"w") as z:
                 z.writestr("manifest.json",json.dumps(data))
                 for key,value in payload.items():
                     z.writestr(key,value)
             summary = dict(summary,archiveSha256=checksum(raw.getvalue()))
-            return check_bundle(raw.getvalue(),summary,identity,"e"*64,before,after)
+            return check_bundle(raw.getvalue(),summary,identity,"e"*64,before,after,inspect_snapshot=strict)
         self.assertEqual(check(manifest,result,files)["afterSha256"],checksum(after))
         self.assertEqual(check(manifest,result,files)["costText"],"原实验 12 毫秒 · 副本 140 毫秒")
+        with self.assertRaisesRegex(AssertionError,"snapshot"):
+            check(manifest,result,files,True)
         bad_time = deepcopy(manifest)
         bad_time["executions"][0]["elapsedMs"] = 999
         with self.assertRaises(AssertionError):
@@ -83,6 +122,58 @@ class CandidateExperiments(unittest.TestCase):
         swapped = files|{"before/variant_run.json":after,"after/variant_run.json":before}
         with self.assertRaises(AssertionError):
             check(dict(manifest,files={p:checksum(b) for p,b in swapped.items()}),result,swapped)
+
+    def test_snapshot_rejects_consistent_but_inaccurate_bytes_policy_and_environment(self):
+        from hashlib import sha256
+        from unittest.mock import patch
+        from release.tests.candidate_variant import snapshot_fields
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        exe = folder/"python.exe"
+        exe.write_bytes(b"test interpreter")
+        path = os.path.normcase(str(exe.resolve()))
+        stat = exe.stat()
+        def digest(value):
+            return sha256(json.dumps(value,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        stamp = sha256(json.dumps([path,stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns]).encode()).hexdigest()
+        names = ("CUDA_VISIBLE_DEVICES","NVIDIA_VISIBLE_DEVICES","CUDA_DEVICE_ORDER","CUDA_PATH","CUDA_HOME")
+        env = dict(schemaVersion=1,platform=sys.platform,pythonVersion=sys.version.split()[0],
+                   launcherPathSha256=sha256(os.fsencode(path)).hexdigest(),launcherStamp=stamp,
+                   executableSha256=sha256(exe.read_bytes()).hexdigest(),cudaVisibility="unset",
+                   cudaConfigSha256=digest(dict.fromkeys(names)),condaStatus="absent",condaSha256=None,condaCount=0)
+        isolation = dict(inputBytes=9,originalBytes=202,schemaVersion=1,chunkBytes=1048576,
+                         digest="sha256",policy="declared-local-v1")
+        record = dict(isolation=isolation,environment=dict(env,environmentSha256=digest(env)))
+        with patch.object(sys,"executable",str(exe)):
+            shown = snapshot_fields(record,record,202)
+            self.assertEqual(shown,dict({k:v for k,v in record["environment"].items() if k!="schemaVersion"},
+                                        inputBytes=9,originalBytes=202,chunkBytes=1048576))
+            for key in isolation:
+                bad = dict(record,isolation=dict(isolation,**{key:True if key=="schemaVersion" else "wrong"}))
+                with self.subTest(field=key),self.assertRaises(AssertionError):
+                    snapshot_fields(bad,bad,202)
+            for key in env:
+                altered = dict(env, **{key:"0"*64})
+                bad = dict(record,environment=dict(altered,environmentSha256=digest(altered)))
+                with self.subTest(field=key),self.assertRaises(AssertionError):
+                    snapshot_fields(bad,bad,202)
+            for field in ("isolation","environment"):
+                bad = dict(record, **{field:{}})
+                with self.subTest(missing=field),self.assertRaises(AssertionError):
+                    snapshot_fields(record,bad,202)
+            exe.write_bytes(b"changed")
+            with self.assertRaises(AssertionError):
+                snapshot_fields(record,record,202)
+
+    def test_failed_conda_review_cannot_justify_a_completed_copy(self):
+        from release.tests.candidate_variant import _conda
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder/"conda-meta").mkdir()
+        bound = dict(condaStatus="present",condaCount=1,condaSha256="c"*64)
+        self.assertEqual(_conda(folder/"Scripts",bound),bound)
+        for change in (dict(condaStatus="unverified"),dict(condaCount=0),dict(condaCount=True),
+                       dict(condaSha256="short"),dict(condaSha256=0)):
+            with self.subTest(change=change),self.assertRaises(AssertionError):
+                _conda(folder,dict(bound,**change))
 
     def test_variant_adds_a_separate_session_after_read_only_citation(self):
         from release.tests import candidate_experiments as runner
@@ -104,7 +195,8 @@ class CandidateExperiments(unittest.TestCase):
         with patch.object(runner,"extract",return_value={}), patch.object(runner,"_phase",return_value={}) as phase, \
                 patch.object(runner,"validate") as validate:
             runner.run(folder, folder/"app", "fixture", Path(__file__), inspect_reuse=True)
-        self.assertEqual(phase.call_args.args[-1],dict(viewport=None,inspectDigests=True,inspectLineage=True,inspectReuse=True))
+        self.assertEqual(phase.call_args.args[-1],dict(viewport=None,inspectDigests=True,inspectLineage=True,
+                                                      inspectReuse=True,inspectSnapshot=False))
         self.assertEqual(validate.call_args.kwargs, dict(inspect_digests=True,inspect_lineage=True,inspect_reuse=True,
                                                         inspect_variant=False))
 
@@ -243,7 +335,7 @@ class CandidateExperiments(unittest.TestCase):
     def test_legacy_package_cannot_request_lineage(self):
         from release.tests import candidate_displays as displays
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for option in ("lineage","reuse","variant"):
+        for option in ("lineage","reuse","variant","snapshot"):
             with self.subTest(option=option), self.assertRaisesRegex(ValueError, "legacy"):
                 displays.run(root/"out", root/"bad.zip", "0"*64, legacy=True, **{option:True})
         self.assertFalse((root/"out").exists())
@@ -352,7 +444,7 @@ class CandidateExperiments(unittest.TestCase):
         with patch.object(displays.os,"name","nt"):
             with self.assertRaises(ValueError):
                 displays.run(root/"missing", marker, "0"*64)
-            for options in ({}, {"lineage":True}, {"legacy":True}, {"reuse":True}, {"variant":True}):
+            for options in ({}, {"lineage":True}, {"legacy":True}, {"reuse":True}, {"variant":True}, {"snapshot":True}):
                 with self.subTest(options=options), self.assertRaises(FileExistsError):
                     displays.run(root, marker, runner.checksum(marker), **options)
         self.assertFalse((root/"missing").exists())

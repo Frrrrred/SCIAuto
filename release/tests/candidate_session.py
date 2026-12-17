@@ -1,6 +1,7 @@
 """One bounded Windows session. The parent provides only a disposable, unpacked application."""
 from contextlib import contextmanager
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -250,13 +251,19 @@ def reuse_snapshot(folder):
 def guarded_script_digest(folder):
     """Rebuild the exact payload without running or preparing a checkpoint."""
     from workbench import program_checkpoint, program_runtime
-    args = program("variant_run",2)["args"]
+    node = program("variant_run",2)
+    args = node["args"]
     name,code = args["checkpoint_id"],args["code"]
     path = ".sciauto-progress/"+hashlib.sha256(name.encode()).hexdigest()+".bin"
     payload = json.dumps([1,name,"python",code,{"cases.json":digest(folder/"cases.json")}], sort_keys=True)
     instrumented = program_runtime.instrument("python",code,path,hashlib.sha256(payload.encode()).hexdigest(),
                                               program_checkpoint.MAX_STATE)
-    return hashlib.sha256(program_runtime.guarded_copy(instrumented,folder).encode()).hexdigest()
+    guard = program_runtime.guarded_copy
+    # C5.3 has a two-argument guard. Never retry after an error from a newer guard.
+    scope = dict(inputs=node["inputs"], outputs=node["outputs"], checkpoint_id=name)
+    options = scope if "inputs" in inspect.signature(guard).parameters else {}
+    wrapped = guard(instrumented,folder,**options)
+    return hashlib.sha256(wrapped.encode()).hexdigest()
 
 
 def exercise(lib, host, dest, folder, values):
