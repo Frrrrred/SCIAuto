@@ -87,7 +87,9 @@ function sections(trigger,tasks,skills,fuzzyMentions=[]){
     items:fuzzyMentions.slice(0,12).map(m=>({
       id:`${m.kind}:${m.value}`,
       kind:"fuzzy-mention",
-      mentionToken:"@"+m.kind+":"+encodeURIComponent(m.value)+(m.kind==="memory" && m.version ? "#"+encodeURIComponent(m.version) : ""),
+      mentionToken:(m.kind==="file" || m.kind==="folder")
+        ? m.mentionToken || "@"+m.kind+":"+encodeURIComponent(m.value).replaceAll(")", "%29")
+        : "@"+m.kind+":"+encodeURIComponent(m.value)+(m.kind==="memory" && m.version ? "#"+encodeURIComponent(m.version) : ""),
       label:m.label,
       primary:m.label,
       secondary:m.detail||m.kind,

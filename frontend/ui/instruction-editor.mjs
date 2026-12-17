@@ -68,6 +68,7 @@ export class InstructionEditor {
   }
 
   change(text){
+    if(!this.state.data?.version||this.state.readFailed||this.state.data.canWrite===false)return;
     this.edits++;
     this.update({text});
     clearTimeout(this.timer);
@@ -86,18 +87,29 @@ export class InstructionEditor {
   }
 
   async save(){
-    if(!this.dirty()||this.state.conflict)return;
+    if(!this.dirty()||this.state.conflict||this.state.readFailed||this.state.data?.canWrite===false)return;
     const {data,text}=this.state;
     this.saving=true;
     try{
       const saved=await this.request("save-agent-file",{version:data.version,content:text});
+      if(typeof saved?.version!=="string"||!saved.version.trim()||saved.version==="absent"||
+        saved.version===data.version||saved.content!==text)throw Error("写入回执与草稿不符，已保留草稿");
       this.update({data:saved,text:this.state.text===text?saved.content:this.state.text,error:""});
     }finally{this.saving=false;}
   }
 
   async read(discard){
     const edits=this.edits;
-    const latest=await this.request("agent-file",{});
+    let latest;
+    try{
+      latest=await this.request("agent-file",{});
+      if(typeof latest?.version!=="string"||!latest.version.trim()||typeof latest.content!=="string")
+        throw Error("未收到完整规则，请重新读取");
+      this.update({readFailed:false});
+    }catch(error){
+      this.update({readFailed:true});
+      throw error;
+    }
     if(this.edits!==edits || (!discard && this.dirty())){
       if(latest.version!==this.state.data?.version){
         throw Object.assign(new Error("磁盘版本已改变，可复制草稿后重新载入。"),{status:409});

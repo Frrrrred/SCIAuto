@@ -215,7 +215,9 @@ def build_rail_snapshot_fast(lib, target_key: str, chat_id: str, args: dict) -> 
         custom_agents = sub_base | {"skills": local_home_skills.catalog(project, lease, lib.member_key, skip_final_check=True)} if not is_personal else {"items": [], "canWrite": False, "skills": []}
 
         host_inst = lib.agent_file()
-        rules = instruction_layers.inspect_rules(project, lease, target_paths=list(args.get("targetPaths") or ()), prompt_text="", host_text=host_inst.get("content", ""), chat_text=chat_inst.get("content", ""))
+        rules = instruction_layers.inspect_rules(project, lease, target_paths=list(args.get("targetPaths") or ()),
+                                                 prompt_text="", host_text=host_inst.get("content", ""),
+                                                 project_text=proj_inst["content"], chat_text=chat_inst.get("content", ""))
         builtin_profs = subagent_profiles.builtin_summaries(ws)
         import local_host_desktop
         from workbench import dag_executor, experience_evolver, memory_fabric, process_handoff
@@ -500,23 +502,22 @@ class _LabRequest:
         return _fabric_proposal_listing(ws)[0]
 
     def rules(self):
-        from workbench import instruction_layers, turns
+        from workbench import instruction_layers, session_plan
 
         project, lease, jobs = self.selected
-        args, chat_id, lib = self.args, self.chat_id, self.lib
-        resolved = instruction_layers.inspect_rules(
-            project, lease, target_paths=list(args.get("targetPaths") or ()),
-            prompt_text=str(args.get("prompt") or ""), host_text=lib.agent_file().get("content", ""),
-            chat_text=str(args.get("chatText") or ""),
-        )
-        actual = []
+        args, chat_id = self.args, self.chat_id
+        actual, chat_text = [], ""
         if args.get("chat"):
             with project.transaction() as db:
                 jobs._chat(db, lease, chat_id)
-                if turns.exists(db, "instruction_receipts"):
-                    row = db.execute("SELECT r.sources FROM instruction_receipts r JOIN jobs j ON j.id=r.job WHERE j.chat=? AND j.actor=? AND j.generation=? ORDER BY j.rowid DESC LIMIT 1", (chat_id, lease.sid, lease.generation)).fetchone()
-                    if row:
-                        actual = json.loads(row[0])
+                chat_text = instruction_layers.current(db, lease, chat_id)
+                actual = session_plan._latest_sent_hits(db, lease, chat_id)
+        defaults = jobs.read_layers()
+        resolved = instruction_layers.inspect_rules(
+            project, lease, target_paths=list(args.get("targetPaths") or ()),
+            prompt_text=str(args.get("prompt") or ""), host_text=defaults.get("host", ""),
+            project_text=defaults.get("project", ""), chat_text=str(args.get("chatText", chat_text) or ""),
+        )
         project.check(lease)
         return {**resolved, "sentHits": actual}
 

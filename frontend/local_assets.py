@@ -380,6 +380,7 @@ def _compute_source_stamp(home: Path) -> str:
     candidates = [
         HERE.parent / "release/SCIAutoTray.ico",
         HERE / "legacy_assets.py",
+        HERE / "open_shell/store/rule-editor.js",
         home / "module-index.json",
         home / "baseline.json",
         home / "views/baseline.json",

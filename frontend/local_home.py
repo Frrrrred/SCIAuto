@@ -448,7 +448,8 @@ def _turn_attachments(project, lease, secret, items, official_inputs, pages):
 
 def prepare_turn(project, lease, secret, text, folder, files, *, library=None, sources=None,
                  max_prompt_bytes=None, chat="", memory_sources=None, official_inputs=None,
-                 reuse_turn_history=False, allow_turn_refs=True, allow_page_selection=True):
+                 reuse_turn_history=False, allow_turn_refs=True, allow_page_selection=True,
+                 mention_context=None):
     eff_limit = max_prompt_bytes or (DEFAULT_TURN_PROMPT_BYTES if project is not None else local_members.LIMIT)
     validate_draft(text, files, max_draft_bytes=max_prompt_bytes, max_text_bytes=eff_limit)
     from local_official_inputs import PageSelectionError, page_selection
@@ -485,10 +486,17 @@ def prepare_turn(project, lease, secret, text, folder, files, *, library=None, s
     turn_sources = []
     if project is not None and "@" in text:
         from workbench.interactive_controls import expand_mention_tokens
-        blocks.extend(expand_mention_tokens(project.path,text,chat_id=chat,lease=lease,skill_resolver=resolve_plain,
-                                           strict=True,memory_sources=memory_sources,skill_sources=turn_sources,
-                                           reuse_turn_history=reuse_turn_history,
-                                           allow_turn_refs=allow_turn_refs)["blocks"])
+        expanded = expand_mention_tokens(project.path,text,chat_id=chat,lease=lease,skill_resolver=resolve_plain,
+                                         strict=True,memory_sources=memory_sources,skill_sources=turn_sources,
+                                         reuse_turn_history=reuse_turn_history,allow_turn_refs=allow_turn_refs)
+        blocks.extend(expanded["blocks"])
+        if mention_context is not None:
+            # Only the strict resolver can supply these paths. A directory listing is
+            # protected on dispatch, but its children are not selected rule targets.
+            if expanded["mentionedFiles"]:
+                mention_context["ruleTargetPaths"] = list(dict.fromkeys(expanded["mentionedFiles"]))
+            if expanded.get("mentionedPaths"):
+                mention_context["mentionedPaths"] = expanded["mentionedPaths"]
     blocks.extend(local_home_skills.instructions(project, lease, secret, text, skills, resolve=resolve, sources=turn_sources))
     prompt = finish_context(project, lease, text, blocks, max_prompt_bytes=eff_limit)
     if sources is not None:
@@ -675,7 +683,10 @@ def enqueue_home(library,project,lease,jobs,revision,model,intent,text,folder,fi
     sources=[]
     explicit=[]
     inputs = [] if model.startswith("ccs-via-official--") else None
-    snapshots,prompt=prepare_turn(project,lease,library.member_key,text,folder,files,library=library,sources=sources,memory_sources=explicit,official_inputs=inputs)
+    mention_context = {}
+    snapshots,prompt=prepare_turn(project,lease,library.member_key,text,folder,files,library=library,
+                                  sources=sources,memory_sources=explicit,official_inputs=inputs,
+                                  mention_context=mention_context)
     catalog=library.manager.catalogue(library.endpoint)
     choice=local_models.published(catalog,revision,model)
     import local_host_desktop
@@ -687,6 +698,7 @@ def enqueue_home(library,project,lease,jobs,revision,model,intent,text,folder,fi
     turn={
         "draft":text,
         "files":snapshots,
+        **mention_context,
         "skillSources":sources,
         "reviewerPolicy":reviewer_policy(policy,catalog),
         "handoffPolicy":policy_snapshot,

@@ -42,6 +42,8 @@ class Task:
     tool_offer_recorded: Event = field(default_factory=Event, compare=False, repr=False)
     agent_memory: object = field(default=None, compare=False, repr=False)
     history_paths: frozenset[str] = field(default_factory=frozenset, compare=False, repr=False)
+    history_mentions: tuple = field(default_factory=tuple, compare=False, repr=False)
+    rule_paths: frozenset[str] = field(default_factory=frozenset, compare=False, repr=False)
 
 
 def _with_agent_memory(task, body, focus):
@@ -100,7 +102,8 @@ def _official_mode(task):
     # (including decisions, relays and expanded inputs) default to a fresh thread.
     allowed = {"draft", "options", "files", "memorySources", "skillSources",
                "handoffPolicy", "reviewerPolicy", "receiptIntent", "allowPartialMaxTokens"}
-    context = (task.history_paths, harness_chat.binding.get(), turn.get("memorySources"), turn.get("skillSources"))
+    context = (task.history_paths, getattr(task, "history_mentions", ()), harness_chat.binding.get(),
+               turn.get("memorySources"), turn.get("skillSources"))
     if turn.keys() - allowed or any(context):
         return ""
     draft = turn.get("draft", task.user_draft if task.user_draft is not None else task.prompt)
@@ -405,13 +408,21 @@ class Jobs:
         from .event_log import get_workspace_guard_lock
         files=(task.turn or {}).get("files",()) if business else ()
         paths={f["stagedPath"] for f in files if isinstance(f,dict) and "stagedPath" in f}
-        protected=business and (paths or task.history_paths)
+        mentions = (*task.rule_paths, *(task.turn or {}).get("mentionedPaths", ())) if business else ()
+        protected=business and (paths or task.history_paths or mentions or task.history_mentions)
         guard=get_workspace_guard_lock(self.project.path) if protected else nullcontext()
         with guard, self.manager.admit(task.catalogue.endpoint), self.project.transaction(write=True) as db:
             self._check(db,task)
             if business:
                 if protected:
                     _check_staged(self.project.path,paths,task.history_paths)
+                if mentions or task.history_mentions:
+                    from . import workspace_mentions
+                    try:
+                        workspace_mentions.check_paths(self.project.path, mentions)
+                        workspace_mentions.check_history(self.project.path, task.history_mentions)
+                    except PermissionError as error:
+                        raise AccessDenied("本轮或历史工程引用已受保护，已停止本次发送") from error
                 if (task.turn or {}).get("teamSkills"):
                     raise AccessDenied("旧任务使用了已移除的团队技能")
                 memory_policy.context(db,task.lease,(task.turn or {}).get("memorySources",[]))
@@ -427,9 +438,6 @@ class Jobs:
         with self.project.transaction() as db:
             self._check(db,task)
         prompt=_current_prompt(task)
-        # Personal chats share the instructions database. Finish the grant check
-        # before opening the personal store's recovery transaction.
-        defaults = self.read_layers()
         cat = task.catalogue
         owner = stack.enter_context(self.manager.connect(cat.endpoint))
         if process_key(owner) != cat.process:
@@ -444,21 +452,26 @@ class Jobs:
             draft = (task.turn or {}).get("draft", task.prompt)
             sources=set()
             history = compaction.history(db,task.lease,task.chat,_reference_draft(task),source_turns=sources)
-            task=replace(task,history_paths=turns.staged_paths(db,sources))
+            task=replace(task,history_paths=turns.staged_paths(db,sources),
+                         history_mentions=turns.mentioned_paths(db,sources))
             memory=memory_policy.context(db,task.lease,(task.turn or {}).get("memorySources",[]))
         history.append({"role":"user","content":prompt+memory})
-        with self.project.transaction(write=True) as db:
+        # Read after model negotiation, outside the personal store's write transaction.
+        defaults = self.read_layers()
+        with get_workspace_guard_lock(self.project.path), self.project.transaction(write=True) as db:
             self._check(db,task)
             layers = instruction_layers.active(db,task.lease,task.chat,defaults)
             turn_files = (task.turn or {}).get("files") or []
             targets = [f.get("path") or f.get("name","") for f in turn_files if isinstance(f,dict)]
+            targets.extend((task.turn or {}).get("ruleTargetPaths", ()))
             resolved = instruction_layers.resolve_hierarchical_instructions(
-                workspace_path=self.project.path, project=self.project, target_paths=targets, prompt_text=draft)
-            instructions = instruction_layers.render(layers)
-            if resolved["rendered"]:
-                instructions = "\n\n".join(filter(None,(instructions,resolved["rendered"])))
+                workspace_path=self.project.path, project=self.project, target_paths=targets, prompt_text=draft,
+                host_text=layers.get("host", ""), project_text=defaults.get("project"),
+                chat_text=layers.get("chat", ""))
+            instructions = resolved["rendered"]
+            task = replace(task,rule_paths=instruction_layers.source_paths(resolved["hits"]))
             body = message_body(task.model,history,instructions)
-            instruction_layers.record(db,task.id,layers,resolved["hits"])
+            instruction_layers.record(db,task.id,{},resolved["hits"])
             db.execute("UPDATE jobs SET status='armed' WHERE id=?", (task.id,))
         from . import harness_rules
         from .services import context_slots

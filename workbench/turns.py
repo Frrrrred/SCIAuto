@@ -290,6 +290,18 @@ def history_jobs(db):
     return source
 
 
+def mentioned_paths(db, source_turns):
+    """Check selected historical user drafts independently of staged attachments."""
+    if not source_turns or not exists(db, "conversation_turns"):
+        return ()
+    from .workspace_mentions import historical_refs
+    rows = db.execute("""SELECT draft FROM conversation_turns
+                         WHERE job IN (SELECT value FROM json_each(?))
+                           AND (instr(draft, '@file:') OR instr(draft, '@folder:'))""",
+                      (json.dumps(list(source_turns)),))
+    return tuple(dict.fromkeys(ref for row in rows for ref in historical_refs(row[0])))
+
+
 def staged_paths(db,source_turns):
     """Inspect only attachment paths from the history selected by this read transaction."""
     if not source_turns or not exists(db,"conversation_turns"):

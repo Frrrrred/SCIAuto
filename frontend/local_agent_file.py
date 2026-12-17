@@ -9,10 +9,11 @@ import local_skill_store as store
 from workbench.project import Busy
 
 NAME = "AGENTS.md"
+PROJECT_PATH = ".sciauto/" + NAME
 LIMIT = fs.LIMIT
 PREVIOUS = "AGENTS.previous"
 PENDING = "AGENTS.pending"
-CONFLICT = "主机指令已在其他窗口或磁盘更改。可复制草稿，再载入磁盘版本。"
+CONFLICT = "指令已在其他窗口或磁盘更改。可复制草稿，再载入磁盘版本。"
 
 
 def snapshot(raw):

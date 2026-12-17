@@ -768,11 +768,12 @@ def _latest_sent_hits(db, lease, chat_id: str) -> list:
     if not chat_id or not turns.exists(db, "instruction_receipts"):
         return []
     row = db.execute(
-        "SELECT r.sources FROM instruction_receipts r JOIN jobs j ON j.id=r.job "
-        "WHERE j.chat=? AND j.actor=? AND j.generation=? ORDER BY j.rowid DESC LIMIT 1",
+        "SELECT r.sources FROM jobs j LEFT JOIN instruction_receipts r ON j.id=r.job "
+        "WHERE j.chat=? AND j.actor=? AND j.generation=? AND j.status IN ('sent','done') "
+        "ORDER BY j.rowid DESC LIMIT 1",
         (chat_id, lease.sid, lease.generation),
     ).fetchone()
-    return json.loads(row[0]) if row else []
+    return json.loads(row[0]) if row and row[0] else []
 
 
 def list_personas(db) -> list[dict]:
@@ -881,6 +882,7 @@ def _selected_rail_snapshot(backend, target_key, project, lease, chat_id, args):
         target_paths=list(args.get("targetPaths") or ()),
         prompt_text="",
         host_text=host_inst.get("content", ""),
+        project_text=proj_inst.get("content", ""),
         chat_text=db_part["chatInst"].get("content", ""),
     )
     builtin_profs = subagent_profiles.builtin_summaries(ws)

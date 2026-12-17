@@ -213,6 +213,7 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
         explicit=[]
         inputs = [] if model.startswith("ccs-via-official--") else None
         user_draft = decision is None and relay is None
+        mention_context = {}
         if relay is not None:
             # Stored handoff text can quote @file: syntax. It has no authority to expand attachments.
             attachments,text=[],prompt
@@ -220,6 +221,7 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
             attachments, text = local_home.prepare_turn(
                 project, lease, library.member_key, prompt, None, refs, library=library, sources=sources,
                 chat=chat, memory_sources=explicit, official_inputs=inputs,
+                mention_context=mention_context,
                 reuse_turn_history=user_draft, allow_turn_refs=user_draft, allow_page_selection=user_draft)
         text=local_delegation.with_role(project,lease,jobs,chat,text)
         cat = library.manager.catalogue(library.endpoint)
@@ -232,6 +234,7 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
         turn = {
             "draft": prompt,
             "files": attachments,
+            **mention_context,
             "options": core_options,
             "skillSources": sources,
             "reviewerPolicy": reviewer_policy(policy, cat),

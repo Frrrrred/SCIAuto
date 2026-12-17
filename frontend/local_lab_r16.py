@@ -230,7 +230,9 @@ def _r16_interactive(lib, target_key, op, args):
             with project.transaction() as db:
                 row = jobs._chat(db, lease, chat_id)
         if op == "r16-mentions":
-            return _r16_mentions(ws, lease, chat_id, args)
+            result = _r16_mentions(ws, lease, chat_id, args)
+            project.check(lease)
+            return result
         import local_host_skills
         import local_panel_model
 
@@ -240,11 +242,12 @@ def _r16_interactive(lib, target_key, op, args):
         if not model_id:
             return {"ephemeral": True, "available": False, "answer": "当前没有选中的可用模型"}
         memory_sources = []
+        mentioned_paths = []
         return interactive_controls.run_side_chat(
-            memory_sources=memory_sources,
+            memory_sources=memory_sources, mentioned_paths=mentioned_paths,
             requester=lambda messages, system: local_panel_model.side_answer(
                 lib, project, lease, jobs, chat_id, model_id, expected_label, messages, system,
-                memory_sources=memory_sources),
+                memory_sources=memory_sources, mentioned_paths=mentioned_paths),
             lease=lease, skill_resolver=lambda slug: local_host_skills.resolved(lib, project, lease, slug),
             workspace_path=ws, chat_id=chat_id or "ephemeral", question=_text_arg(args, "question"),
             context_file=_text_arg(args, "contextFile"), selection=_text_arg(args, "selection"), turn_id=_text_arg(args, "turnId"),

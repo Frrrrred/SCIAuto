@@ -140,14 +140,15 @@ def _collect_files_and_folders(root: Path, max_entries: int = 1200) -> tuple[lis
     folders: list[str] = []
     count = 0
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_WALK_DIRS and not d.startswith(".sciauto"))
         dp = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_WALK_DIRS and not d.startswith(".")
+                             and not is_reparse_or_link(dp / d) and not os.path.lexists(dp / d / ".sciauto"))
         if dp != root:
             if not is_reparse_or_link(dp):
                 folders.append(dp.relative_to(root).as_posix())
         for fn in sorted(filenames):
             fp = dp / fn
-            if is_reparse_or_link(fp):
+            if fn.startswith(".") or is_reparse_or_link(fp):
                 continue
             files.append(fp.relative_to(root).as_posix())
             count += 1
@@ -363,17 +364,21 @@ def search_fuzzy_mentions(
             scored.append((sc, item))
     scored.sort(key=lambda pair: (-pair[0], pair[1]["kind"], pair[1]["value"]))
     cap = max(1, min(int(limit or 20), 60))
-    return {"items": [it for _, it in scored[:cap]], "query": q_clean, "kind": kind or "all"}
-
-
-def _safe_read_workspace_file(root: Path, rel_path: str, max_chars: int = 12000) -> str | None:
-    from . import manuscript_io
-    try:
-        path,_=manuscript_io.check_path(root,rel_path,write=False)
-        if not path.is_file(): return None
-        with path.open("r",encoding="utf-8-sig",errors="replace") as source:return source.read(max_chars)
-    except (OSError,ValueError):
-        return None
+    items = []
+    # Allow one extra composer page of rejected candidates while keeping the
+    # absolute I/O ceiling of 60 path snapshots per lookup.
+    for _, item in scored[:min(60, cap + 8)]:
+        if len(items) >= cap:
+            break
+        if item["kind"] in ("file", "folder"):
+            from . import workspace_mentions
+            try:
+                item = workspace_mentions.suggestion(root, item)
+            except (OSError, ValueError):
+                # A cached name never proves current authorization or availability.
+                continue
+        items.append(item)
+    return {"items": items, "query": q_clean, "kind": kind or "all"}
 
 
 def _resolve_mention_skill(root, slug, resolver, strict):
@@ -398,12 +403,13 @@ def expand_mention_tokens(
     """Expand `@file:...`, `@folder:...`, `@agent:...`, `@memory:...`, `@turn:...` tokens into read-only blocks."""
     raw = str(text or "")
     if workspace_path is None or "@" not in raw:
-        return {"augmentedPrompt": raw, "blocks": [], "mentionedAgents": [], "mentionedFiles": []}
+        return {"augmentedPrompt": raw, "blocks": [], "mentionedAgents": [], "mentionedFiles": [], "mentionedPaths": []}
     root = Path(workspace_path).resolve()
-    pattern = re.compile(r"@(file|folder|skill|agent|memory|turn):([^\s,，。；;)\]]+)")
+    from . import workspace_mentions
     blocks: list[str] = []
     agents: list[str] = []
     files: list[str] = []
+    paths: list[str] = []
     seen_skills = set()
     skill_sources = [] if skill_sources is None else skill_sources
     memories_cache: list[dict[str, str]] | None = None
@@ -411,22 +417,21 @@ def expand_mention_tokens(
     reuse = allow_turn_refs and reuse_turn_history and chat_id and lease
     reused = _reused_turn_ids(root, chat_id, lease, raw) if reuse else set()
 
-    for match in pattern.finditer(raw):
+    for match in workspace_mentions.MENTION_PATTERN.finditer(raw):
         from urllib.parse import unquote
         mkind, mval = match.group(1), unquote(match.group(2).strip())
         count=len(blocks)
-        if mkind == "file":
-            body = _safe_read_workspace_file(root, mval)
-            if body is not None:
-                files.append(mval)
-                blocks.append(f"【引用文件 {mval}】\n{body}")
-        elif mkind == "folder":
-            clean_d = mval.replace("\\", "/").strip("/")
-            from .agent_tools import resolve_workspace_path
-            dp,_=resolve_workspace_path(root,clean_d,allow_root=True)
-            if root in dp.parents and dp.is_dir() and not is_reparse_or_link(dp):
-                children = sorted(p.name + ("/" if p.is_dir() else "") for p in dp.iterdir() if not p.name.startswith("."))[:80]
-                blocks.append(f"【引用目录 {clean_d}】\n" + ", ".join(children))
+        if mkind in ("file", "folder"):
+            try:
+                rel, block, selected = workspace_mentions.expand(root, mkind, match[2], raw[match.end():match.end()+255])
+            except (OSError, ValueError) as error:
+                if strict:
+                    raise ValueError("工程引用已改变、不明确或不可用，请重新选择：" + match[0]) from error
+                continue
+            if mkind == "file":
+                files.append(rel)
+            paths.extend(selected)
+            blocks.append(block)
         elif mkind == "agent":
             if mval in agents:
                 continue
@@ -475,6 +480,7 @@ def expand_mention_tokens(
         "blocks": blocks,
         "mentionedAgents": agents,
         "mentionedFiles": files,
+        "mentionedPaths": list(dict.fromkeys(paths)),
     }
 
 
@@ -523,6 +529,7 @@ def run_side_chat(
     lease=None,
     skill_resolver=None,
     memory_sources=None,
+    mentioned_paths=None,
 ) -> dict:
     """Execute an ephemeral `/btw` Side Chat query WITHOUT mutating `jobs`, `messages`, or main KV cache."""
     q_text = str(question or "").strip()
@@ -531,9 +538,11 @@ def run_side_chat(
     root = Path(workspace_path).resolve() if workspace_path else None
     ctx_parts: list[str] = []
     if root and context_file:
-        snippet = _safe_read_workspace_file(root, context_file, max_chars=8000)
-        if snippet:
-            ctx_parts.append(f"【当前聚焦文件 {context_file}】\n{snippet}")
+        from . import workspace_mentions
+        rel, focused = workspace_mentions.focused_file(root, context_file)
+        ctx_parts.append(focused)
+        if mentioned_paths is not None:
+            mentioned_paths.append(rel)
     if selection and str(selection).strip():
         ctx_parts.append(f"【当前选中片段】\n{str(selection).strip()[:4000]}")
     if root and turn_id:
@@ -548,6 +557,8 @@ def run_side_chat(
 
     expanded = expand_mention_tokens(root, q_text, chat_id=chat_id, lease=lease,
                                      skill_resolver=skill_resolver, strict=True, memory_sources=memory_sources)
+    if mentioned_paths is not None:
+        mentioned_paths.extend(expanded["mentionedPaths"])
     user_payload = expanded["augmentedPrompt"]
     if ctx_parts:
         user_payload = "\n\n".join(ctx_parts) + "\n\n【旁路问题】\n" + user_payload

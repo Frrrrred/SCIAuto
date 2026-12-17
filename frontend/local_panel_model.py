@@ -50,7 +50,7 @@ def propose(library, choice, program, annotation, guard):
     return response(stop,blocks,model,receipt)
 
 
-def side_answer(library,project,lease,jobs,chat,model_id,label,messages,system,*,memory_sources=()):
+def side_answer(library,project,lease,jobs,chat,model_id,label,messages,system,*,memory_sources=(),mentioned_paths=()):
     from uuid import uuid4
     from workbench import memory_policy, request_scope
     from workbench.event_log import get_workspace_guard_lock
@@ -69,13 +69,17 @@ def side_answer(library,project,lease,jobs,chat,model_id,label,messages,system,*
         with project.transaction() as db:
             check(db)
     def send(write):
-        if not memory_sources:
+        if not memory_sources and not mentioned_paths:
             guard()
             return write()
         # Revalidate after obtaining the connection, before bytes leave the host.
         with get_workspace_guard_lock(project.path), project.transaction(write=True) as db:
             check(db)
-            memory_policy.context(db, lease, memory_sources)
+            if memory_sources:
+                memory_policy.context(db, lease, memory_sources)
+            if mentioned_paths:
+                from workbench import workspace_mentions
+                workspace_mentions.check_paths(project.path, mentioned_paths)
             write()
     if memory_sources:
         with get_workspace_guard_lock(project.path), project.transaction() as db:

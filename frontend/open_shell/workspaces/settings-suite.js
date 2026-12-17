@@ -3,6 +3,7 @@
 // 2. Visual Topology Tiles + Collapsible Drawers for MCP Connectors & SSH Hosts
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { AccessibleTabs } from "../components/tabs.js";
+import { rulePanelKey, ruleSource, useRules } from "../store/rule-editor.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { LayersSvg, ShieldCheckSvg, PlusSvg, SaveSvg, PlugMcpSvg, ServerNodeSvg, RefreshSvg,
   TrashSvg, CloseXSvg, ActivityPulseSvg } from "./sciauto-icons.js";
@@ -15,42 +16,18 @@ import { ConnectionDrawer, SshHostForm, dropSshHost, emptyHost, filled, putSshHo
 const React = react(),
   h = React.createElement;
 
-function checkedRules(snapshot) {
-  if (!filled(snapshot?.version) || typeof snapshot.content !== "string")
-    throw Error("未收到完整规则，请重新读取");
-  return {version:snapshot.version, content:snapshot.content, original:snapshot.content, canWrite:snapshot.canWrite!==false};
-}
-
-function useRules(request, op, scope, writable, onMutated) {
-  const s=useCard({content:""},[request,op,scope?.project,scope?.chat]);
-  const read=()=>run(s,async()=>checkedRules(await request(op,scope)));
-  React.useLayoutEffect(()=>{
-    if (scope && request) read();
-  },[s.lease]);
-  const editable=Boolean(s.version && writable && s.canWrite);
-  const dirty=!!s.version && s.original!==s.content;
-  function save() {
-    if (!editable || !dirty) return;
-    run(s,async()=>{
-      const saved=checkedRules(await request("save-"+op,{...scope, version:s.version,content:s.content}));
-      if (saved.content!==s.content) throw Error("返回的规则与草稿不符，已保留草稿");
-      onMutated?.();
-      return {...saved,banner:notice("已保存")};
-    });
-  }
-  return {...s,editable,dirty,read,save};
-}
-
 export function ThreeLayerInstructionsPanel(props) {
   const pid=props.project?.id || "",cid=props.session?.id || "";
-  return h(RuleEditor,{...props,key:JSON.stringify([pid,cid]),pid,cid});
+  const key=rulePanelKey(props);
+  return h(RuleEditor,{...props,key,pid,cid});
 }
 
-function RuleEditor({ project, pid, cid, request, writable = true, onMutated, onDirty }) {
-  const [layer,setLayer] = React.useState(pid ? "project" : "host");
-  const host = useRules(request,"agent-file",{},writable,onMutated);
-  const projectRules = useRules(request,"project-instructions",pid && {project:pid},writable,onMutated);
-  const chatFile = useRules(request,"chat-instructions",pid && cid && {project:pid,chat:cid},writable,onMutated);
+function RuleEditor({ project, pid, cid, session, windowDrafts, request, writable = true, onMutated, onDirty }) {
+  const [layer,setLayer] = React.useState(pid && !project.personal ? "project" : "host");
+  const editor = {request,windowDrafts,project,session,writable,onMutated};
+  const host = useRules(editor,"agent-file",{});
+  const projectRules = useRules(editor,"project-instructions",pid && !project.personal && {project:pid});
+  const chatFile = useRules(editor,"chat-instructions",pid && cid && {project:pid,chat:cid});
   const current = {host,project:projectRules,chat:chatFile}[layer];
   const [probePath, setProbePath] = React.useState("");
   const [ruleHits, setRuleHits] = React.useState(null);
@@ -58,12 +35,15 @@ function RuleEditor({ project, pid, cid, request, writable = true, onMutated, on
   const [banner, setBanner] = React.useState(null);
   const dirty = host.dirty || projectRules.dirty || chatFile.dirty;
   React.useLayoutEffect(()=>{ onDirty?.(dirty); }, [dirty,onDirty]);
-  const noScope=layer==="project" ? !pid : layer==="chat" && (!pid || !cid);
+  const noScope=layer==="project" ? !pid || project.personal : layer==="chat" && (!pid || !cid);
   const loaded=!!current.version;
-  const canInspect=!!(pid && request && !busy && !dirty && projectRules.version && host.version && (!cid || chatFile.version));
+  const canInspect=!!(pid && request && !busy && !dirty && (project.personal || projectRules.version)
+    && host.version && (!cid || chatFile.version));
+  const inspection=React.useRef(0);
   async function inspectEffectiveRules(e) {
     e?.preventDefault?.();
     if (!canInspect) return;
+    const revision=++inspection.current;
     setBusy(true);
     setRuleHits(null);
     setBanner(null);
@@ -73,16 +53,13 @@ function RuleEditor({ project, pid, cid, request, writable = true, onMutated, on
         op: "r12-rules-inspect",
         args: {
           chat: cid,
-          targetPaths: probePath
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean),
-          chatText: chatFile.content || "",
+          targetPaths: probePath.trim() ? [probePath.trim()] : [],
         },
       });
-      setRuleHits(res);
+      if (!Array.isArray(res?.hits)) throw Error("未收到完整规则来源，请重试");
+      if (revision===inspection.current) setRuleHits(res);
     } catch (err) {
-      setBanner({ tone: "error", text: err?.message || "透视生效指令规则失败" });
+      if (revision===inspection.current) setBanner({ tone: "error", text: err?.message || "透视生效指令规则失败" });
     } finally {
       setBusy(false);
     }
@@ -121,9 +98,12 @@ function RuleEditor({ project, pid, cid, request, writable = true, onMutated, on
         ),
       ),
       h(Banner,{value:current.banner}),
-      noScope ? h("p",{className:"text-muted-foreground"},layer==="project"?"请先选择项目。":"请先在左侧选择会话。")
+      layer==="project" && !noScope && h("p",{className:"text-muted-foreground"},
+        "仅写入 .sciauto/AGENTS.md。根目录的 AGENTS.md 和 SCIAuto.md 独立生效。"),
+      noScope ? h("p",{className:"text-muted-foreground"},layer==="project"
+        ? project?.personal?"个人空间使用全局规则。":"请先选择项目。" : "请先在左侧选择会话。")
         : !loaded ? current.banner
-          ? h(Button,{size:"sm",variant:"outline",onClick:current.read},"重新读取")
+          ? h(Button,{size:"sm",variant:"outline",onClick:()=>current.read()},"重新读取")
           : h("p",{role:"status",className:"text-muted-foreground"},request?"正在读取规则…":"规则服务不可用")
         : h("textarea", {
             "aria-label": "三层科研指令编辑框",
@@ -131,13 +111,15 @@ function RuleEditor({ project, pid, cid, request, writable = true, onMutated, on
             disabled: busy || current.busy || !current.editable,
             value: current.content,
             onChange: (e) => {
-              current.update({content:e.target.value,banner:null});
+              current.change(e.target.value);
               setRuleHits(null);
               setBanner(null);
             },
             placeholder: "# 项目规则\n- 统计检验需附上效应量与置信区间…",
             className: "w-full font-mono text-xs leading-relaxed",
           }),
+      current.dirty && h(Button,{size:"sm",variant:"ghost",disabled:current.busy,
+        onClick:()=>current.read(true)},"放弃草稿并重读"),
     ),
     pid &&
       h(
@@ -153,7 +135,7 @@ function RuleEditor({ project, pid, cid, request, writable = true, onMutated, on
             mode: "file",
             ariaLabel: "测试规则命中文件路径",
             value: probePath,
-            onChange: value=>{setProbePath(value);setRuleHits(null);setBanner(null);},
+            onChange: value=>{inspection.current++;setProbePath(value);setRuleHits(null);setBanner(null);},
             placeholder: "选择或输入工程文件路径检测生效规则…",
           }),
         ),
@@ -168,8 +150,12 @@ function RuleEditor({ project, pid, cid, request, writable = true, onMutated, on
           "div",
           { className: "flex items-center justify-between" },
           h("strong", { className: "text-foreground" }, `命中生效规则 (${(ruleHits.hits || []).length})`),
-          h("span", { className: "sciauto-chip font-mono" }, `已注入会话 ${(ruleHits.sentHits || []).length} 条`),
+          h("span", { className: "sciauto-chip font-mono" }, `最近可确认发送 ${(ruleHits.sentHits || []).length} 条`),
         ),
+        h("p",{className:"text-muted-foreground"},"格式冲突时，会话优先于项目，项目优先于全局。"),
+        ruleHits.sentHits?.length>0 && h("details",null,
+          h("summary",{className:"cursor-pointer text-muted-foreground"},"最近可确认发送的规则来源"),
+          ruleHits.sentHits.map((hit,i)=>h("p",{key:i,className:"break-all font-mono"},ruleSource(hit)))),
         (ruleHits.hits || []).length > 0
           ? h(
               "ul",
@@ -178,8 +164,8 @@ function RuleEditor({ project, pid, cid, request, writable = true, onMutated, on
                 h(
                   "li",
                   { key: hit.id || hit.source || idx, className: "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" },
-                  h("span", { className: "font-medium text-foreground" }, hit.title || hit.source || hit.layer || `规则 #${idx + 1}`),
-                  h("code", { className: "font-mono text-[10px] text-muted-foreground" }, [hit.layer, hit.glob || hit.scope].filter(Boolean).join(" · ") || "全局生效"),
+                  h("span", { className: "break-all font-medium text-foreground" }, ruleSource(hit) || hit.title || hit.source || hit.layer || `规则 #${idx + 1}`),
+                  h("code", { className: "break-all font-mono text-[10px] text-muted-foreground" }, [hit.scope, hit.triggerReason || hit.glob].filter(Boolean).join(" · ") || "全局生效"),
                 ),
               ),
             )

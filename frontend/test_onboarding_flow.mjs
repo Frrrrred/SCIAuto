@@ -1103,6 +1103,23 @@ async function mentionDesk(t,lookup,conversation) {
   return {...ui,calls,async type(value){ui.input().value=value;ui.input().fire("input");await tick();}};
 }
 
+test("file and folder mentions accept Chinese input and preserve pinned tokens through IME and Tab",async t=>{
+  const item={kind:"file",value:"观察/结果 A，50%.csv",mentionToken:"@file:观察/结果%20A%EF%BC%8C50%25.csv#v1-123"};
+  const ui=await mentionDesk(t,(_project,{scope})=>({items:[scope==="file"?item:
+    {kind:"folder",value:"观察 A)"}]}));
+  await ui.type("分析 @file:观察/结果");
+  await t.waitFor(()=>assert.ok(ui.box.textContent.includes(item.value)));
+  assert.equal(ui.calls.at(-1).query,"观察/结果");
+  ui.input().fire("keydown",{key:"Enter",isComposing:true});await tick();
+  assert.equal(ui.input().value,"分析 @file:观察/结果");
+  ui.input().fire("keydown",{key:"Tab"});await tick();
+  assert.equal(ui.input().value,"分析 "+item.mentionToken+" ");
+  await ui.type("分析 @folder:观察");
+  await t.waitFor(()=>assert.ok(ui.box.textContent.includes("观察 A)")));
+  ui.input().fire("keydown",{key:"Tab"});await tick();
+  assert.equal(ui.input().value,"分析 @folder:"+encodeURIComponent("观察 A")+"%29 ");
+});
+
 test("the live composer pins selected memory versions without rewriting typed or legacy references",async t=>{
   const ui=await mentionDesk(t,(_project,{query})=>({items:[query==="new"
     ? {kind:"memory",value:"a#1",version:"v1/a",label:"核准记忆",mentionToken:"@memory:a%231"}

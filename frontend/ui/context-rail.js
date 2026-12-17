@@ -67,6 +67,7 @@ function InlineScopeInstructionEditor({ label, ariaPrefix, request, project, cha
     return () => editor.flush?.();
   }, [editor]);
   const isDirty = typeof editor.dirty === "function" ? editor.dirty() : false;
+  const canEdit = writable && !!state.data?.version && state.data.canWrite !== false && !state.readFailed;
   async function saveNow() {
     await editor.flush?.();
     emitContextUpdated();
@@ -83,18 +84,19 @@ function InlineScopeInstructionEditor({ label, ariaPrefix, request, project, cha
     h("textarea", {
       "aria-label": `${ariaPrefix}行内编辑`,
       value: state.text ?? "",
-      disabled: !writable || state.busy,
+      disabled: !canEdit || state.busy,
       rows: 3,
-      placeholder: chat ? "输入仅对当前会话生效的临时约束、格式或实验口径…" : "输入跨会话共享的工程级学科规范（SCIAUTO.md）…",
+      placeholder: chat ? "输入仅对当前会话生效的临时约束、格式或实验口径…" : "输入跨会话共享的工程级学科规范…",
       onChange: (e) => editor.change(e.target.value),
       onBlur: () => isDirty && saveNow(),
       className: "w-full resize-y rounded-lg border bg-background px-2.5 py-1.5 text-xs leading-relaxed text-foreground",
     }),
     state.error && h("div", { role: "alert", className: "flex flex-wrap items-center justify-between gap-1.5 text-xs" },
       h("span", null, state.error),
+      state.readFailed && h(Button, { type:"button", size:"sm", variant:"outline", onClick:()=>editor.refresh() }, "重新读取"),
       state.conflict && h(Button, { type: "button", size: "sm", variant: "outline", onClick: () => editor.reloadDisk?.() }, "载入最新磁盘版")),
     writable && h("div", { className: "flex items-center justify-end gap-1.5" },
-      h(Button, { type: "button", size: "sm", variant: isDirty ? "secondary" : "ghost", "aria-label": `保存${ariaPrefix}`, disabled: state.busy, onClick: saveNow, className: "h-6.5 rounded-full px-2.5 text-[11px]" }, isDirty ? "保存指令" : "已同步")),
+      h(Button, { type: "button", size: "sm", variant: isDirty ? "secondary" : "ghost", "aria-label": `保存${ariaPrefix}`, disabled: !canEdit || state.busy, onClick: saveNow, className: "h-6.5 rounded-full px-2.5 text-[11px]" }, isDirty ? "保存指令" : canEdit ? "已同步" : "保存指令")),
   );
 }
 
@@ -226,7 +228,7 @@ export function LivePersonaCard({ persona, project, session, request, writable, 
     h("div", { className: "flex items-center gap-1.5" },
       h("h3", { className: "text-xs font-semibold text-foreground" }, "人格与指令"),
       h("span", { className: "rounded-full bg-muted px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground tabular-nums" }, `${hits.length} 层生效`)),
-    sentHits.length > 0 && h("span", { title: sentHits.map((s) => `${s.scope}:${String(s.sha256 || "").slice(0, 8)}`).join(", "), className: "rounded-full border border-border/60 bg-muted/40 px-2 py-0.2 text-[10px] text-muted-foreground" }, `上轮已注入 ${sentHits.length} 层`),
+    sentHits.length > 0 && h("span", { title: sentHits.map((s) => `${s.scope}:${String(s.sha256 || "").slice(0, 8)}`).join(", "), className: "rounded-full border border-border/60 bg-muted/40 px-2 py-0.2 text-[10px] text-muted-foreground" }, `最近可确认发送 ${sentHits.length} 层`),
     hits.length > 0 && h("div", { className: "mt-2 flex flex-wrap gap-1" },
       hits.map((it, idx) => h("span", { key: `${it.scope}-${idx}`, title: `${it.path || it.scope} (${it.triggerReason || it.trigger || "active"})`, className: "inline-flex items-center gap-1 rounded-full border border-border/60 bg-background/70 px-2 py-0.5 text-[10px]" },
         h("span", { className: "font-medium text-foreground/90" }, SCOPE_LABELS[it.scope] || it.scope),
@@ -264,8 +266,8 @@ export function LivePersonaCard({ persona, project, session, request, writable, 
     h("div", { className: "mt-2.5 space-y-1.5" },
       scopeRow("chat", "当前会话指令", chatContent || "未设置（点击右侧就地编写）", "展开会话指令编辑器"),
       openScope === "chat" && project?.id && session?.id && h(InlineScopeInstructionEditor, { label: "当前会话指令（优先于工程与主机指令）", ariaPrefix: "会话指令", request, project: project.id, chat: session.id, writable, onSaved: onMutated }),
-      !project?.personal && scopeRow("project", "工程共享指令", projContent || "未编写 AGENTS.md / SCIAuto.md 工程准则", "展开工程指令编辑器"),
-      openScope === "project" && project?.id && h(InlineScopeInstructionEditor, { label: "工程级共享指令（AGENTS.md / SCIAuto.md）", ariaPrefix: "工程指令", request, project: project.id, chat: null, writable: writable && persona?.projectInstruction?.canWrite !== false, onSaved: onMutated })),
+      !project?.personal && scopeRow("project", "工程共享指令", projContent || "未编写 .sciauto/AGENTS.md 工程准则", "展开工程指令编辑器"),
+      openScope === "project" && project?.id && !project.personal && h(InlineScopeInstructionEditor, { label: "工程级共享指令（仅写入 .sciauto/AGENTS.md）", ariaPrefix: "工程指令", request, project: project.id, chat: null, writable: writable && persona?.projectInstruction?.canWrite !== false, onSaved: onMutated })),
   );
 }
 

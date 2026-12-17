@@ -255,6 +255,7 @@ export function createSettingsView() {
 
 export function CapabilitiesAndSettingsWorkspace({
   settingsView,
+  windowDrafts,
   resolvingProject = false,
   taskReturn,
   initialSection,
@@ -425,7 +426,7 @@ export function CapabilitiesAndSettingsWorkspace({
     }),
     (sectionTab === "instructions" || draftOpen) &&
       h("div",{hidden:sectionTab!=="instructions"},
-        h(ThreeLayerInstructionsPanel, {project,session,request,writable,onMutated,onDirty:setDraftOpen})),
+        h(ThreeLayerInstructionsPanel, {project,session,request,writable,onMutated,windowDrafts,onDirty:setDraftOpen})),
     sectionTab === "connectors" &&
       h(ConnectorsAndRemoteComputePanel, {
         onManageHosts:standalone ? null : ()=>manageConnection("ssh"),

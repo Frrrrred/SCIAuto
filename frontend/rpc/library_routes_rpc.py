@@ -484,21 +484,23 @@ def project_instructions(lib, key):
     import local_agent_file
 
     with lib.selected(key) as (project, lease, _):
-        return local_agent_file.consume(project, lease) | {"canWrite": lease.role == "owner"}
+        if project.path == lib.personal_path:
+            return local_agent_file.snapshot(None) | {"canWrite": False, "path": None}
+        return local_agent_file.consume(project, lease) | {
+            "canWrite": lease.role == "owner", "path": local_agent_file.PROJECT_PATH,
+        }
 
 
 def save_project_instructions(lib, key, version, content):
     import local_agent_file
-    from workbench import instruction_layers
-
     data = local_agent_file.encoded(version, content)
     with lib.selected(key) as (project, lease, _):
-        res = local_agent_file.write(project, lease, version, data) | {"canWrite": True}
-        if (project.path / "AGENTS.md").is_file() or (project.path / "SCIAuto.md").is_file():
-            try:
-                instruction_layers.write_project_instructions(project.path, content)
-            except OSError:
-                pass
+        if project.path == lib.personal_path:
+            raise PermissionError("个人空间没有独立的项目指令，请在全局规则中编辑")
+        # The version only authorizes replacing this member. Root files have independent owners.
+        res = local_agent_file.write(project, lease, version, data) | {
+            "canWrite": True, "path": local_agent_file.PROJECT_PATH,
+        }
     lib._publish_event("rail", project=str(key or ""))
     return res
 

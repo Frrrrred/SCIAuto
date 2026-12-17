@@ -3,6 +3,7 @@
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import * as iconsMod from "./sciauto-icons.js";
+import { rulePanelKey, ruleSource, useRules } from "../open_shell/store/rule-editor.js";
 
 const React = react(),
   h = React.createElement;
@@ -204,6 +205,65 @@ export function LiveExecutionHud({
   );
 }
 
+function canEditProjectRules({writable,project,persona,request}) {
+  return !!(writable && project?.id && !project.personal && project.role!=="reader" && request
+    && persona?.projectInstruction?.canWrite !== false);
+}
+
+function ruleSources(persona) {
+  const sources = Array.isArray(persona?.hits) ? persona.hits : persona?.layers;
+  if (!Array.isArray(sources) || !sources.length) return null;
+  return h("div",{className:"sciauto-hud-tools-row"},
+    sources.map((item,index)=>h("span",{key:item.path || index, title:ruleSource(item),
+      className:"sciauto-hud-tool-chip max-w-full"},
+      h("span",{className:"truncate"},(item.path || item.scope)+(item.active===false ? " (未启用)" : "")))));
+}
+
+function ruleEditForm(rules, close) {
+  const disabled = rules.busy || !rules.editable;
+  async function save() {
+    if (await rules.save()) close();
+  }
+  return h("div",{className:"sciauto-hud-rail-edit"},
+    h("p",{className:"sciauto-hud-rail-hint"},"仅写入 .sciauto/AGENTS.md"),
+    h("textarea",{"aria-label":"编辑工程级规则指令",rows:4,value:rules.content,
+      disabled,onChange:e=>rules.change(e.target.value),
+      placeholder:"输入跨会话共享的学科规范与统计口径…",className:"sciauto-hud-rail-input"}),
+    h("div",{className:"flex flex-wrap gap-1"},
+      rules.dirty && h(Button,{size:"sm",variant:"ghost",disabled:rules.busy,
+        onClick:()=>rules.read(true)},"放弃草稿并重读"),
+      h(Button,{size:"sm",variant:"default",disabled:disabled || !rules.dirty,
+        onClick:save},"保存规则")));
+}
+
+function ruleCardHeader(rules, open, toggle) {
+  return h("div",{className:"sciauto-hud-rail-head"},
+    h("strong",null,"人格与规则"),
+    rules.hasDraft && h("span",{role:"status",className:"sciauto-hud-rail-hint"},"未保存"),
+    toggle && h(Button,{size:"sm",variant:"ghost",disabled:rules.busy,onClick:toggle},
+      open ? "收起" : "修订指令"));
+}
+
+function ruleNotice(banner) {
+  return banner && h("p",{role:banner.tone==="error"?"alert":"status",className:"sciauto-hud-rail-hint"},
+    banner.text);
+}
+
+function ProjectRuleCard(props) {
+  const canEdit = canEditProjectRules(props);
+  const rules = useRules({...props,writable:canEdit},"project-instructions",{project:props.project?.id},true);
+  const [open, setOpen] = React.useState(false);
+  async function toggle() {
+    if (open) setOpen(false);
+    else if (rules.dirty || await rules.read()) setOpen(true);
+  }
+  return h("article", {"data-rail-card":"rules",className:"sciauto-rail-card"},
+    ruleCardHeader(rules, open, canEdit ? toggle : null),
+    ruleSources(props.persona),
+    ruleNotice(rules.banner),
+    open && canEdit && rules.version && ruleEditForm(rules,()=>setOpen(false)));
+}
+
 export function OpenContextFourCardRail({
   project,
   session,
@@ -211,18 +271,14 @@ export function OpenContextFourCardRail({
   writable = true,
   request,
   onMutated,
+  windowDrafts,
 }) {
   const [newStep, setNewStep] = React.useState("");
-  const [editingRule, setEditingRule] = React.useState(false);
-  const [ruleText, setRuleText] = React.useState("");
   const [openLaneId, setOpenLaneId] = React.useState("");
   const [busy, setBusy] = React.useState(false);
 
   const plan = railSnap?.plan || { steps: [], summary: { total: 0, completed: 0 }, revision: 0 };
   const steps = Array.isArray(plan.steps) ? plan.steps : [];
-  const layers = Array.isArray(railSnap?.persona?.layers)
-    ? railSnap.persona.layers
-    : [{ scope: "project", path: "AGENTS.md", active: true }];
   const memory = railSnap?.memory;
   const entries = memory?.proposals ?? memory?.fabric?.proposed;
   const proposals = memory?.hypothesisProposals;
@@ -282,35 +338,6 @@ export function OpenContextFourCardRail({
     }
   }
 
-  async function openRuleEditor() {
-    if (editingRule) {
-      setEditingRule(false);
-      return;
-    }
-    if (project?.id && typeof request === "function") {
-      try {
-        const res = await request("project-instructions", { project: project.id });
-        setRuleText(String(res?.content || ""));
-      } catch {
-        setRuleText("");
-      }
-    }
-    setEditingRule(true);
-  }
-
-  async function saveRuleText() {
-    if (!project?.id || typeof request !== "function" || busy) return;
-    setBusy(true);
-    try {
-      const cur = await request("project-instructions", { project: project.id }).catch(() => ({ version: "" }));
-      await request("save-project-instructions", { project: project.id, version: cur?.version || "", content: ruleText });
-      setEditingRule(false);
-      onMutated?.();
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return h(
     "div",
     { "data-four-card-context-rail": "true", className: "sciauto-hud-rail-stack" },
@@ -355,46 +382,10 @@ export function OpenContextFourCardRail({
     ),
 
     /* Card 2: 人格与规则 (AGENTS.md & Instruction Hierarchy) */
-    h(
-      "article",
-      { "data-rail-card": "rules", className: "sciauto-rail-card" },
-      h(
-        "div",
-        { className: "sciauto-hud-rail-head" },
-        h("strong", null, "人格与规则"),
-        writable &&
-          h(
-            Button,
-            { size: "sm", variant: "ghost", onClick: openRuleEditor },
-            editingRule ? "收起" : "修订指令",
-          ),
-      ),
-      h(
-        "div",
-        { className: "sciauto-hud-tools-row" },
-        layers.map((ly, li) =>
-          h(
-            "span",
-            { key: ly.path || li, className: "sciauto-hud-tool-chip" },
-            `${ly.path || ly.scope || "AGENTS.md"}${ly.active === false ? " (未启用)" : ""}`,
-          ),
-        ),
-      ),
-      editingRule &&
-        h(
-          "div",
-          { className: "sciauto-hud-rail-edit" },
-          h("textarea", {
-            "aria-label": "编辑工程级规则指令",
-            rows: 4,
-            value: ruleText,
-            onChange: (e) => setRuleText(e.target.value),
-            placeholder: "输入跨会话共享的学科规范与统计口径…",
-            className: "sciauto-hud-rail-input",
-          }),
-          h(Button, { size: "sm", variant: "default", disabled: busy, onClick: saveRuleText }, "保存规则"),
-        ),
-    ),
+    h(ProjectRuleCard, {
+      key: rulePanelKey({windowDrafts, project, session, writable}),
+      project, session, writable, request, onMutated, windowDrafts, persona:railSnap?.persona,
+    }),
 
     /* Card 3: 受监督记忆 (Supervised Memory Proposals) */
     h(

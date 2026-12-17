@@ -106,6 +106,22 @@ test("autocomplete binds the selected memory revision and leaves legacy and file
   assert.deepEqual(f.picks,["@memory:a%231#v1%2Fx","@memory:old","@file:raw.csv"]);
 });
 
+test("legacy editor preserves the backend's versioned file and directory mention tokens", async t=>{
+  const f=field(t);
+  const tokens=[];
+  for (const kind of ["file","folder"]) {
+    const mentionToken="@"+kind+":观察%20A#v1-123";
+    tokens.push(mentionToken);
+    await f.trigger(kind);
+    f.fire();
+    f.requests.at(-1).resolve({items:[{kind,value:"观察 A",label:kind,mentionToken}]});
+    await tick();
+    f.pick(kind);
+    await tick();
+  }
+  assert.deepEqual(f.picks,tokens);
+});
+
 test("project or chat changes immediately remove previously selectable references", async t=>{
   const f=field(t);
   await f.trigger("");

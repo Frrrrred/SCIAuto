@@ -405,7 +405,7 @@ class Library(DesktopApi):
                 self.manager,
                 recovery_lease=lease,
                 read_instructions=lambda: self.instructions(project, lease),
-                read_layers=lambda: self.instruction_defaults(project, lease),
+                read_layers=lambda: self.instruction_defaults(project, lease, root_fallback=False),
             )
             jobs.science_connector = lambda selected, values, expected, guard: _mod("local_mcp").run_science(
                 project, lease, selected, values, expected, guard, self.connector_trust(selected["name"])
@@ -758,16 +758,19 @@ class Library(DesktopApi):
     def instructions(self, project, lease):
         return "\n\n".join(text for text in self.instruction_defaults(project, lease).values() if text)
 
-    def instruction_defaults(self, project, lease):
+    def instruction_defaults(self, project, lease, *, root_fallback=True):
         from workbench import instruction_layers
 
         values = {"host": self.agent_file()["content"]}
         if project.path != self.personal_path:
             ctrl_text = _mod("local_agent_file").consume(project, lease)["content"]
-            if not ctrl_text:
+            if not ctrl_text and root_fallback:
                 ctrl_text = instruction_layers.read_project_instructions(project.path, project).get("content", "")
                 project.check(lease)
             values["project"] = ctrl_text
+        elif not root_fallback:
+            # The personal control file is already included as the host layer.
+            values["project"] = ""
         return values
 
     def completions(self, cursor):

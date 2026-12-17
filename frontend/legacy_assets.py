@@ -114,6 +114,13 @@ def add_manuscript_controls(generated):
         generated["sciauto-"+module+".js"]=(HERE/("ui/"+module+".js")).read_text(encoding="utf8")
 
 
+def add_rule_editor(generated):
+    generated["sciauto-rule-editor.js"] = (OPEN_SHELL_DIR / "store/rule-editor.js").read_text(encoding="utf8")
+    generated["sciauto-live-execution-hud.js"] = (HERE / "ui/live-execution-hud.js").read_text(
+        encoding="utf8"
+    ).replace("../open_shell/store/rule-editor.js", "./sciauto-rule-editor.js")
+
+
 def product_files(home):
     import local_agent_skills
     import local_alignment_view
@@ -239,7 +246,7 @@ def product_files(home):
     generated["sciauto-mission-and-automations.js"] = (HERE / "ui/mission-and-automations.js").read_text(
         encoding="utf8"
     ).replace("../open_shell/components/tabs.js", "./sciauto-tabs.js")
-    generated["sciauto-live-execution-hud.js"] = (HERE / "ui/live-execution-hud.js").read_text(encoding="utf8")
+    add_rule_editor(generated)
     generated["sciauto-generative-artifacts.js"] = (HERE / "ui/generative-artifacts.js").read_text(encoding="utf8")
     generated["sciauto-inline-selection-edit.js"] = (HERE / "ui/inline-selection-edit.js").read_text(encoding="utf8")
     generated["sciauto-split-diff-reviewer.js"] = (HERE / "ui/split-diff-reviewer.js").read_text(encoding="utf8")

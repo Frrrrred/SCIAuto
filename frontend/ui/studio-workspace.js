@@ -246,12 +246,12 @@ export function CompactSources({ instructionSources, skillSources, memorySources
         h(
           "span",
           {
-            key: "inst-" + item.scope,
-            "data-sciauto-tip": `${scopeNames[item.scope] || item.scope}指令 SHA-256: ${item.sha256}`,
+            key: "inst-" + (item.path || item.scope) + "-" + item.sha256,
+            "data-sciauto-tip": `${item.path || scopeNames[item.scope] || item.scope} SHA-256: ${item.sha256}`,
             "data-full-sha": item.sha256,
             className: "inline-flex items-center gap-1 rounded-full border bg-muted/40 px-2 py-0.5 text-[11px]",
           },
-          h("span", null, (scopeNames[item.scope] || item.scope) + "指令"),
+          h("span", null, scopeNames[item.scope] ? scopeNames[item.scope] + "指令" : item.scope),
           h("code", { className: "font-mono tabular-nums text-foreground/80" }, formatShortDigest(item.sha256)),
         ),
       ),

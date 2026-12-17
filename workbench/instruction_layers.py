@@ -14,6 +14,18 @@ PRIORITY = "以下是用户当前保存的写作与输出偏好。格式冲突�
 def fingerprint(content):
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
+
+def _rule_access(root):
+    from . import agent_tools, hooks
+    locks = hooks._list_blind_locks_readonly(Path(root), strict=True)
+    return lambda relative: not agent_tools._is_blind_locked_nfc_nfd(relative, locks)
+
+
+def source_paths(hits):
+    """Canonical files behind the outbound rules, including merged aliases."""
+    return frozenset(source["path"] for hit in hits for source in (hit, *hit.get("duplicates", ()))
+                     if source["path"] not in {"host", "chat", "user"})
+
 def current(db, lease, chat):
     if turns.exists(db, "chat_instructions"):
         row = db.execute("SELECT content FROM chat_instructions WHERE chat=? AND actor=? AND generation=?",
@@ -135,6 +147,7 @@ def resolve_hierarchical_instructions(
     target_paths: list[str] | tuple[str, ...] = (),
     prompt_text: str = "",
     host_text: str = "",
+    project_text: str | None = None,
     user_text: str = "",
     chat_text: str = "",
     project=None,
@@ -142,24 +155,24 @@ def resolve_hierarchical_instructions(
     """Resolve `host -> user -> root SCIAuto.md -> subdir SCIAuto.md -> .sciauto/rules/*.md -> chat`
     with `trigger: always | glob | model_decision` progressive disclosure and SHA-256 receipts.
     """
-    sections: list[str] = []
-    hits: list[dict] = []
+    # One record determines both the outbound text and its receipt. Later (more specific)
+    # rules win when identical bodies occur at different scopes. Retain all source paths.
+    unique: dict[str, tuple[dict, str]] = {}
     seen_files: set[Path] = set()
 
     def _add_hit(scope_label: str, path_label: str, trigger: str, reason: str, body: str):
-        clean = str(body or "").strip()
+        clean = str(body or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
         if not clean:
             return
-        sections.append(f"【{scope_label} ({path_label})】\n{clean}")
-        hits.append(
-            {
-                "scope": scope_label,
-                "path": path_label,
-                "trigger": trigger,
-                "triggerReason": reason,
-                "sha256": fingerprint(clean),
-            }
-        )
+        digest = fingerprint(clean)
+        hit = {"scope": scope_label, "path": path_label, "trigger": trigger,
+               "triggerReason": reason, "sha256": digest}
+        if digest in unique:
+            previous, _ = unique.pop(digest)
+            copies = previous.pop("duplicates", [])
+            copies.append(previous)
+            hit["duplicates"] = copies
+        unique[digest] = hit, clean
 
     if host_text.strip():
         _add_hit("主机指令", "host", "always", "host_default", host_text)
@@ -168,24 +181,23 @@ def resolve_hierarchical_instructions(
 
     if workspace_path is not None:
         root = Path(workspace_path)
+        allowed = _rule_access(root)
         def rule_text(relative):
+            if not allowed(relative):
+                return None
             _, data = rule_files.read(root, relative, project)
             if data is not None:
                 return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
             return None
-        seen_root_hashes: set[str] = set()
         for rel_candidate in ("AGENTS.md", "SCIAuto.md", ".sciauto/AGENTS.md"):
+            if not allowed(rel_candidate):
+                continue
             cand_path = root / rel_candidate
-            raw_txt = rule_text(rel_candidate)
+            # The editor's authorized snapshot can include a recoverable pre-publish version.
+            raw_txt = (project_text if rel_candidate == ".sciauto/AGENTS.md" and project_text is not None
+                       else rule_text(rel_candidate))
             if raw_txt is not None:
-                clean_txt = raw_txt.strip()
-                if not clean_txt:
-                    continue
-                digest = fingerprint(clean_txt)
                 seen_files.add(cand_path)
-                if digest in seen_root_hashes:
-                    continue
-                seen_root_hashes.add(digest)
                 _add_hit("工程根契约", rel_candidate, "always", "workspace_root", raw_txt)
 
         # Walk ancestor directories of active target_paths for directory-scoped AGENTS.md / SCIAuto.md
@@ -243,7 +255,12 @@ def resolve_hierarchical_instructions(
     if chat_text.strip():
         _add_hit("会话指令", "chat", "always", "active_chat", chat_text)
 
-    rendered = (PRIORITY + "\n\n" + "\n\n".join(sections)) if len(sections) > 1 else (sections[0] if sections else "")
+    hits = [hit for hit, _ in unique.values()]
+    sections = [f"【{hit['scope']} ({hit['path']})】\n{body}" for hit, body in unique.values()]
+    if len(hits) == 1 and hits[0]["path"] in ("host", "chat"):
+        rendered = next(iter(unique.values()))[1]
+    else:
+        rendered = (PRIORITY + "\n\n" if len(sections) > 1 else "") + "\n\n".join(sections)
     return {"rendered": rendered, "hits": hits}
 
 
@@ -251,7 +268,10 @@ def read_project_instructions(workspace_path: str | Path | None, project=None) -
     """Unified reader checking root `AGENTS.md`, `SCIAuto.md`, and `.sciauto/AGENTS.md`."""
     if workspace_path is None:
         return {"exists": False, "content": "", "version": "absent", "path": "AGENTS.md"}
+    allowed = _rule_access(workspace_path)
     for rel in ("AGENTS.md", "SCIAuto.md", ".sciauto/AGENTS.md"):
+        if not allowed(rel):
+            continue
         _, raw = rule_files.read(workspace_path, rel, project)
         if raw is not None:
             text = raw.decode("utf-8-sig", errors="replace")
@@ -306,7 +326,10 @@ def preview_external_agent_rules(workspace_path: str | Path | None, project=None
         ("GEMINI.md", "antigravity"),
     )
     out = []
+    allowed = _rule_access(workspace_path)
     for fname, eco in candidates:
+        if not allowed(fname):
+            continue
         status, raw = rule_files.read(workspace_path, fname, project)
         if status == "missing":
             continue
@@ -319,8 +342,10 @@ def preview_external_agent_rules(workspace_path: str | Path | None, project=None
 
 
 def inspect_rules(project, lease, **options):
+    from .event_log import get_workspace_guard_lock
     project.check(lease)
-    result = resolve_hierarchical_instructions(workspace_path=project.path, project=project, **options)
-    result["externalCandidates"] = preview_external_agent_rules(project.path, project)
+    with get_workspace_guard_lock(project.path):
+        result = resolve_hierarchical_instructions(workspace_path=project.path, project=project, **options)
+        result["externalCandidates"] = preview_external_agent_rules(project.path, project)
     project.check(lease)
     return result

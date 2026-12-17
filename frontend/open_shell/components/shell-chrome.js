@@ -1714,9 +1714,11 @@ function mentionChoices(suffix, hits) {
     token, label: token, desc, keepOpen: true,
   }));
   const items = (Array.isArray(hits) ? hits : []).map(hit => {
+    const value = hit.kind === "file" || hit.kind === "folder"
+      ? encodeURIComponent(hit.value).replaceAll(")", "%29") : hit.value;
     const token = hit.kind === "memory" && hit.value && hit.version
       ? "@memory:"+encodeURIComponent(hit.value)+"#"+encodeURIComponent(hit.version)+" "
-      : (hit.mentionToken || "@"+hit.kind+":"+hit.value) + " ";
+      : (hit.mentionToken || "@"+hit.kind+":"+value) + " ";
     const label = String(hit.label || "").startsWith("@") ? hit.label : "@"+hit.kind+":"+(hit.label || hit.value);
     return { token, label, desc: hit.subtitle || hit.kind || "工程引用" };
   });
@@ -1747,7 +1749,7 @@ function useComposerChoices({ draft, onSetDraft, projectId, sessionId, writable,
   const [index, select] = React.useState(0), [dismissed, dismiss] = React.useState(null);
   const selection = React.useMemo(() => ({ client: mentionClient, project: projectId, chat: sessionId }),
     [mentionClient, mentionOwner, projectId, sessionId, writable]);
-  const suffix = draft.match(/(?:^|\s)@([a-zA-Z0-9_./:-]{0,32})$/)?.[1] ?? null;
+  const suffix = draft.match(/(?:^|\s)@([^\s@#]{0,256})$/u)?.[1] ?? null;
   const hits = useMentionHits(selection, suffix, mentionHits);
   const items = completionChoices(draft, suffix, hits);
   React.useEffect(() => select(0), [selection, draft, items.length]);
