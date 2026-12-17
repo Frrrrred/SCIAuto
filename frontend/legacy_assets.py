@@ -226,7 +226,8 @@ def product_files(home):
     generated["sciauto-context-rail-ext.js"] = (HERE / "ui/context-rail-ext.js").read_text(encoding="utf8")
     generated["sciauto-side-chat.js"] = (HERE / "ui/side-chat.js").read_text(encoding="utf8")
     generated["sciauto-dag-workflow.js"] = (HERE / "ui/dag-workflow.js").read_text(encoding="utf8")
-    for module in ("experiment-history.js", "experiment-lineage.js", "experiment-reuse.js", "program-progress.js", "program-review.js",
+    for module in ("experiment-history.js", "experiment-lineage.js", "experiment-reuse.js", "experiment-variant.js",
+                   "program-progress.js", "program-review.js",
                    "workflow-recompute.js", "workflow-versions.js", "workflow-publication.js", "semantic-comparison.js"):
         generated[module] = (HERE / "ui" / module).read_text(encoding="utf8")
     generated["sciauto-process-monitor.js"] = (HERE / "ui/process-monitor.js").read_text(encoding="utf8")

@@ -1,7 +1,7 @@
 """Shared UI resources used by both the workbench builder and desktop packaging."""
 
 SHARED_OPEN_UI = tuple("""
-    icons.js event-stream.js chat-state.mjs dag-workflow.js experiment-history.js experiment-lineage.js experiment-reuse.js
+    icons.js event-stream.js chat-state.mjs dag-workflow.js experiment-history.js experiment-lineage.js experiment-reuse.js experiment-variant.js
     program-progress.js program-review.js workflow-recompute.js workflow-versions.js workflow-publication.js semantic-comparison.js context-rail-ext.js dynamic-mcp.js
     side-chat.js process-monitor.js environment-checks.js environment-build.js mac-typst.js science-packages.js local-proxy.js terminal-drawer.js prose-craft.js model-picker.js
     ecosystem-manager.js release-center.js studio-primitives.js mission-and-automations.js live-execution-hud.js

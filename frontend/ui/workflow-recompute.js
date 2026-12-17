@@ -83,7 +83,7 @@ function checkResult(result,expected) {
   if (expected && !sameSet(result.nodes,expected)) throw Error("重算结果与确认范围不符。");
 }
 
-async function checkedZip(payload,result) {
+export async function checkedZip(payload,result) {
   if (payload?.resultId!==result.id || payload.sha256!==result.archiveSha256 ||
       typeof payload.base64!=="string" || !/^[^/\\:\0]+\.zip$/i.test(payload.name))
     throw Error("对比包与所选重算记录不符。");

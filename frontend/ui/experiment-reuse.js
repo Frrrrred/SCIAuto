@@ -1,6 +1,7 @@
 // Read-only, advisory checks. Only WorkflowBody owns execution and its approval receipts.
 import {n as react} from "./sciauto-jsx-runtime.js";
 import {t as Button} from "./sciauto-button-primitive.js";
+import {ExperimentVariant} from "./experiment-variant.js";
 
 const React=react(),h=React.createElement;
 const muted="text-[11px] text-muted-foreground";
@@ -113,6 +114,17 @@ function matchingNodes(outputs,graph) {
   return outputs.every(o=>tools.has(o.node) && (!tools.get(o.node) || tools.get(o.node)===expected[o.role]));
 }
 
+function validFileOutputs(outputs,graph) {
+  if (!Array.isArray(outputs) || !outputs.length) return false;
+  if (!outputs.every(o=>outputValid(o) && o.role==="compute") || !matchingNodes(outputs,graph)) return false;
+  return new Set(outputs.map(o=>o.path)).size===outputs.length;
+}
+
+function fileEvidence({status,reasons,copyEvidence},graph) {
+  if (status!=="unverified" || reasons.length!==1 || reasons[0]!=="coverage") return null;
+  return hash(copyEvidence?.sourceWorkflowRevision) && validFileOutputs(copyEvidence.outputs,graph)?copyEvidence:null;
+}
+
 async function assess(props,item,previous) {
   const args={versionId:item.versionId};
   if (previous) Object.assign(args,{purpose:"reference",reviewId:previous.reviewId});
@@ -191,7 +203,7 @@ function usePreview(props) {
     return ()=>{pending.current=view.current=null;};
   },[]);
   const {page,item,result}=state;
-  return {state,close,search,active,
+  return {state,close,search,active:()=>active() && !pending.current,
     select:selected=>read("assessing",()=>assess(props,selected),{page,item:selected}),
     cite:()=>read("citing",()=>assess(props,item,result),{page,item,result})};
 }
@@ -262,29 +274,46 @@ function Citation({text,active}) {
       h("span",{role:"status",className:muted},notice || "待审流程未执行，未写入历史结果。")));
 }
 
-function Assessment({view,busy}) {
-  const {result,phase}=view.state;
+function assessmentSummary(result) {
+  if (result.status==="eligible") return h(Evidence,{result});
+  return h("p",{className:muted},result.reasons.map(code=>
+    Object.hasOwn(reasons,code)?reasons[code]:"未能核对该条件").join("、") || "请重新检查原实验。");
+}
+
+function Assessment({view,busy,context}) {
+  const {result,phase,item}=view.state;
   const eligible=result.status==="eligible";
+  const files=fileEvidence(result,context.graph);
+  const evidence=eligible?result:files && {...files,versionId:result.versionId,metrics:[]};
   return h("div",{className:"min-w-0 space-y-1","data-reuse-assessment":result.status,"data-version-id":result.versionId},
     h("p",{role:"status"},statuses[result.status]),
-    eligible?h(Evidence,{result}):h("p",{className:muted},result.reasons.map(code=>
-      Object.hasOwn(reasons,code)?reasons[code]:"未能核对该条件").join("、") || "请重新检查原实验。"),
-    phase==="cited"?h(Citation,{text:result.reference,active:view.active}):eligible && button("cite","生成历史引用",view.cite,busy));
+    assessmentSummary(result),
+    phase==="cited"?h(Citation,{text:result.reference,active:view.active}):eligible && button("cite","生成历史引用",view.cite,busy),
+    files && h("p",null,"无可比较指标，仅对照输出文件。不能生成历史引用。"),
+    evidence && phase!=="citing" && h(ExperimentVariant,{key:result.reviewId || result.versionId,context,
+      source:item.workflowId,evidence,active:view.active}));
+}
+
+function searchControls(view,busy,locked) {
+  const {phase}=view.state;
+  return h("div",{className:row},
+      button("search",phase==="idle"?"查找重复计算":"重新查找",()=>view.search(0),busy),
+      phase!=="idle" && button("close","收起",view.close,locked),
+      progress[phase] && h("span",{role:"status",className:muted},progress[phase]));
 }
 
 function Preview(props) {
   const view=usePreview(props);
   const {phase,page,result}=view.state;
-  const busy=Object.hasOwn(progress,phase);
+  const busy=Object.hasOwn(progress,phase) || props.variantBusy;
+  const protectedOutputs=props.graph.outputProtection?.blocked===true;
   return h("div",{"data-experiment-reuse":phase,"aria-busy":busy,className:"min-w-0 space-y-1 text-[11px]",
     style:{overflowWrap:"anywhere"}},
-    h("div",{className:row},
-      button("search",phase==="idle"?"查找重复计算":"重新查找",()=>view.search(0),busy),
-      phase!=="idle" && button("close","收起",view.close),
-      busy && h("span",{role:"status",className:muted},progress[phase])),
+    searchControls(view,busy,props.variantBusy),
     phase==="error" && h("p",{role:"alert"},view.state.changed?"原实验证据或流程已变化，请重新核对后再引用。":
-      "本次核对未完成。请重新查找，或按原流程审批运行。"),
+      "本次核对未完成，请重新查找。"),
     page && h(Candidates,{view,busy}),
-    result && h(Assessment,{view,busy}),
-    h("p",{className:muted},"候选仅供核对。请先确认输出路径，另存或备份后从上方原入口审批。重跑可能覆盖原实验文件，不能自动证明独立复现。"));
+    result && h(Assessment,{view,busy,context:props}),
+    h("p",{className:muted},protectedOutputs?"候选仅供核对，副本运行不能自动证明独立复现。":
+      "候选仅供核对。请先确认输出路径，另存或备份后从上方原入口审批。重跑可能覆盖原实验文件，不能自动证明独立复现。"));
 }

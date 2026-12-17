@@ -4,6 +4,7 @@ import { ProgramReview, scriptReview } from "./program-review.js";
 import { useRecompute, ClaimComparison } from "./workflow-recompute.js";
 import { ExperimentHistory } from "./experiment-history.js";
 import { ExperimentReuse } from "./experiment-reuse.js";
+import { OutputProtection } from "./experiment-variant.js";
 export { ClaimComparison, readTopology, currentEvidence, reviewNodes };
 import { t as Button } from "./sciauto-button-primitive.js";
 import * as _studioPrim from "./studio-primitives.js";
@@ -797,6 +798,8 @@ function EvidenceStatus({data,changedNodes,busy,onCheck,canExport,canInspect}) {
 
 function WorkflowBody({downloads,project,session,request,writable,workflows,pickedId,setPickedId,loadList,problem,retry,nodeEditor,setNodeEditor,history}) {
   const [topology,setTopology]=React.useState(null);
+  const [variantBusy,setVariantBusy]=React.useState(false);
+  const protectedOutputs=topology?.outputProtection?.blocked===true;
   const [inspected,setInspected]=React.useState(null);
   const [failure,setError]=React.useState("");
   const [busy,setBusy]=React.useState(false);
@@ -878,6 +881,7 @@ function WorkflowBody({downloads,project,session,request,writable,workflows,pick
   }
 
   async function runNodeOp(nodeId, nodeOp, extra = {}) {
+    if (protectedOutputs && ["run","resume_workflow","run_next_wave"].includes(nodeOp)) return;
     if (!project?.id || !pickedId || !request || pending.current || (!writable && nodeOp!=="inspect")) return;
     const stamp=++revision.current;
     pending.current=true;
@@ -919,7 +923,10 @@ function WorkflowBody({downloads,project,session,request,writable,workflows,pick
       if (nodeOp!=="inspect") await loadList(pickedId);
       return stamp===revision.current;
     } catch (err) {
-      if (stamp===revision.current) setError(err?.message || "执行工作流节点操作失败");
+      if (stamp===revision.current && err?.code==="experiment_protected") {
+        setTopology(prev=>({...prev,outputProtection:{blocked:true,paths:[]}}));
+        setError("已阻止可能覆盖原实验文件的运行，请刷新流程后重新核对。");
+      } else if (stamp===revision.current) setError(err?.message || "执行工作流节点操作失败");
     } finally {
       if (stamp===revision.current) {executing.current=false;pending.current=false;setBusy(false);}
     }
@@ -1018,7 +1025,7 @@ function WorkflowBody({downloads,project,session,request,writable,workflows,pick
             },
             workflows.map((w) => h("option", { key: w.id, value: w.id }, workflowLabel(w))),
           ),
-        !review && !recompute.reviewing && !needsRestore && writable &&
+        !review && !recompute.reviewing && !needsRestore && !variantBusy && writable &&
           pickedId &&
           h(
             Button,
@@ -1047,17 +1054,18 @@ function WorkflowBody({downloads,project,session,request,writable,workflows,pick
           h(Button, { size: "sm", variant: "outline", disabled: busy,
             onClick: () => runNodeOp("", "recover_checkpoint", {workflowRevision:recovering}) }, busy ? "正在核对进度…" : "刷新进度"),
         canRun && !live && !executing.current && curWf.status==="ready" && checkpoint.workflowRevision && curWf.pendingNodes?.length>1 &&
-          h(Button, {size:"sm", variant:"outline", disabled:busy, title:"执行当前可并行的一批步骤，保存进度后暂停",
+          h(Button, {size:"sm", variant:"outline", disabled:busy || protectedOutputs || variantBusy, title:"执行当前可并行的一批步骤，保存进度后暂停",
             onClick:()=>runNodeOp("", "run_next_wave", checkpoint)}, "仅运行一批"),
         (executing.current || canRun) &&
-          h(Button, { size: "sm", variant: "secondary", disabled: busy || live, onClick: () => runNodeOp("", "resume_workflow", checkpoint) },
+          h(Button, { size: "sm", variant: "secondary", disabled: busy || live || protectedOutputs || variantBusy, onClick: () => runNodeOp("", "resume_workflow", checkpoint) },
             executing.current || live ? "执行中…" : "▶ 运行就绪步骤"),
       ),
     ),
+    canRun && protectedOutputs && h(OutputProtection,{value:topology.outputProtection}),
     canRun && !busy && !live && !problem && !nodeEditor && !needsRestore && !recompute.reviewing &&
-      h(ExperimentReuse,{project,session,request,workflow:curWf,graph:topology,pending}),
+      h(ExperimentReuse,{project,session,request,workflow:curWf,graph:topology,pending,downloads,variantBusy,setVariantBusy}),
     h(ExperimentHistory,{store:history,project,session,request,writable,workflow:curWf,graph:topology,loadList,
-      blocked:Boolean(busy || review || recompute.reviewing || problem)}),
+      blocked:Boolean(busy || variantBusy || review || recompute.reviewing || problem)}),
     !recompute.reviewing && curWf?.status==="complete" && curWf.id===pickedId && curWf.workflowRevision && topology?.status==="complete" &&
       h(EvidenceStatus,{data:evidence,changedNodes,busy,onCheck:checkEvidence,
         canInspect:!!session?.id && (!curWf.chatId || curWf.chatId===session.id),
@@ -1157,7 +1165,7 @@ function WorkflowBody({downloads,project,session,request,writable,workflows,pick
         ),
         h("span", { className: "text-[11px] text-muted-foreground" }, "暂无流程"),
       ),
-    topology && !recompute.reviewing && h(DagTopologyGraph, { topology, changedNodes, writable:writable && !review && !needsRestore, onNodeAction: runNodeOp,
+    topology && !recompute.reviewing && h(DagTopologyGraph, { topology, changedNodes, writable:writable && !review && !needsRestore && !variantBusy, onNodeAction: runNodeOp,
       workflowRevision:topology.workflowRevision || curWf?.workflowRevision }),
     !review && !recompute.reviewing && inspected &&
       h(

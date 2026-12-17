@@ -1,6 +1,7 @@
 // Render the shipped workflow panel against raw Library.lab_resources replies from a temporary local project.
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
+import {createHash} from "node:crypto";
 import {createInterface} from "node:readline";
 import test from "node:test";
 import {fileURLToPath} from "node:url";
@@ -58,12 +59,14 @@ async function localProject(t) {
   return {target,calls,request,settled};
 }
 
-test("real local RPC: two retained DAGs compare, yield a bound reference and create only a pending draft",
+test("real local RPC: compare DAGs, cite, keep the draft pending and export a separate approved variant",
   {timeout:60000},async t=>{
     if(process.permission && !process.permission.has("child"))return t.skip("Local Python fixture needs subprocess access");
     const client=await localProject(t);
     if(!client)return;
     const {target,calls,request,settled}=client;
+    const exports=[];
+    const downloads={enqueueExport(...args){exports.push(args);return true;}};
     const {root,box,find}=mount(t);
     const replies=action=>calls.filter(c=>c.args.action===action).map(c=>c.result);
     async function click(id) {
@@ -76,7 +79,7 @@ test("real local RPC: two retained DAGs compare, yield a bound reference and cre
     }
     for(const id of ["first","second"]) {
       root.render(h(InlineWorkflowsPanel,{project:{id:target.project},session:{id:target.chat},
-        request,writable:true,showBuilder:true,initialWorkflowId:id}));
+        request,downloads,writable:true,showBuilder:true,initialWorkflowId:id}));
       await settled();
       await click("open");
       await click("record");
@@ -156,5 +159,49 @@ test("real local RPC: two retained DAGs compare, yield a bound reference and cre
       assert.ok(cited.includes(token),token);
     assert.equal(replies("workflow-experiment-cite").length,1);
     assert.equal(replies("workflow-experiment-fork").length,1);
+    assert.deepEqual(opened.outputProtection,{blocked:true,paths:["second.json"]});
+    assert.ok(find("data-output-protection","blocked"));
+    const variant=async name=>{
+      const control=find("data-variant-action",name);
+      assert.ok(control && !control.disabled,name+" "+box.textContent.slice(-600));
+      control.fire("click");
+      await settled();
+    };
+    await variant("open");
+    const seed=find("data-variant-param","calculate.seed");
+    assert.equal(String(seed.value),"17");
+    seed.value="18";seed.fire("input");await settled();
+    assert.ok(!find("data-variant-action","run"));
+    await variant("preview");
+    assert.match(find("data-variant-code","calculate").textContent,/seed = 18/);
+    assert.equal(replies("workflow-experiment-variant-run").length,0);
+    await variant("run");
+    const [derived]=replies("workflow-experiment-variant-run");
+    assert.equal(derived.result.outputs[0].beforeSha256,output.sha256);
+    assert.equal(Number(derived.result.metrics[0].delta),0);
+    assert.ok(find("data-variant-result",derived.result.id));
+    await variant("close");
+    await variant("open");
+    assert.ok(find("data-variant-recent","true"));
+    assert.equal(exports.length,0);
+    await variant("download");
+    // ZIP verification completes asynchronously in WebCrypto after the RPC has settled.
+    await new Promise((resolve,reject)=>{
+      const deadline=Date.now()+5000;
+      const check=()=>{
+        if (exports.length) return resolve();
+        if (Date.now()>deadline) return reject(Error(box.textContent.slice(-600)));
+        setTimeout(check,10);
+      };
+      check();
+    });
+    assert.equal(exports.length,1);
+    const [[name,blob,mime]]=exports;
+    assert.equal(name,"variant-"+derived.result.id+".zip");
+    assert.equal(mime,"application/zip");
+    const bytes=Buffer.from(await blob.arrayBuffer());
+    assert.deepEqual(Array.from(bytes.subarray(0,4)),[80,75,3,4]);
+    assert.equal(createHash("sha256").update(bytes).digest("hex"),derived.result.archiveSha256);
+    assert.equal(replies("workflow-experiment-variant-run").length,1);
     assert.ok(!calls.some(c=>c.args.action==="workflow-node"));
   });
