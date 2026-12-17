@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -25,7 +26,20 @@ if str(_REPO) not in sys.path:
 class _InstallerTempDir(TemporaryDirectory):
     """WebView2 can briefly keep its private profile open after the test executable exits."""
 
+    @staticmethod
+    def _empty_working_directory(root):
+        # A WebView2 child may retain the probe's working directory after its
+        # contents are gone. Never broaden that exception to an arbitrary tree.
+        try:
+            if os.name != "nt" or root.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return False
+            return not any(root.iterdir())
+        except OSError:
+            return False
+
     def transient_target(self, locked):
+        if locked == Path(self.name):
+            return self._empty_working_directory(locked)
         # A finished WebView2 probe can briefly retain its own mapped image.
         if locked.parent == Path(self.name) and locked.name in {"DraftExit.exe", "HealthBridge.exe", "WorkbenchProbe.exe"}:
             return True
@@ -694,6 +708,34 @@ class LocalSetupInstallerTest(unittest.TestCase):
                         with self.assertRaises(PermissionError):
                             tmp.cleanup()
                         self.assertEqual(wait.called, folder != "projects")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows working directory locks")
+    def test_probe_cleanup_retries_only_its_empty_root_and_reports_a_persistent_lock(self):
+        tmp = _InstallerTempDir()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        child = root / "nested"
+        child.mkdir()
+        self.assertFalse(tmp.transient_target(root))
+        self.assertFalse(tmp.transient_target(child))
+        self.assertFalse(tmp.transient_target(root.parent))
+        # Windows keeps the working directory open until this child exits.
+        with subprocess.Popen([sys.executable, "-I", "-B", "-S", "-c", "import sys; sys.stdin.read()"],
+                              cwd=root, stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as owner:
+            with mock.patch("time.sleep") as wait:
+                with self.assertRaises(PermissionError):
+                    tmp.cleanup()
+                self.assertEqual(50, wait.call_count)
+            self.assertFalse(child.exists())
+            attrs = mock.Mock(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            with mock.patch.object(Path, "lstat", return_value=attrs):
+                self.assertFalse(tmp.transient_target(root))
+            with mock.patch.object(Path, "iterdir", side_effect=PermissionError):
+                self.assertFalse(tmp.transient_target(root))
+            with mock.patch("time.sleep", side_effect=lambda _: owner.communicate(timeout=15)) as wait:
+                tmp.cleanup()
+                wait.assert_called()
+        self.assertFalse(root.exists())
 
     @unittest.skipUnless(sys.platform == "win32", "Windows probe image locks")
     def test_probe_cleanup_retries_only_its_own_executable_and_never_ignores_a_lock(self):
