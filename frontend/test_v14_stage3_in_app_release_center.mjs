@@ -316,6 +316,8 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
     assert.match(fallback.textContent, /SHA-256/);
     assert.match(fallback.textContent, /Docker/);
     assert.match(fallback.textContent, /默认关闭/);
+    assert.match(fallback.textContent, /未提供/);
+    assert.doesNotMatch(fallback.textContent, /本地工作区源码|隔离试用/);
     assert.doesNotMatch(fallback.textContent, /无需开启聚合/);
 
     const rpcCalls = [];
@@ -353,6 +355,11 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
     assert.match(box.textContent, /desktop\.env/);
     assert.match(box.textContent, /1\.0\.0/);
     assert.match(box.textContent, /2c84924c15ce/);
+    for (const name of ["applicationCommit", "wheelSha256"]) {
+      const field = box.findAll((n) => n.getAttribute?.("data-release-fingerprint") === name);
+      assert.equal(field[0]?.textContent, SAMPLE_RELEASE_PAYLOAD.runtime[name]);
+    }
+    assert.doesNotMatch(box.textContent, /隔离试用|安装记录/);
     assert.match(box.textContent, /离线零遥测/);
     assert.match(box.textContent, /无损/);
     assert.match(box.textContent, /0 外部工具依赖/);
@@ -379,6 +386,18 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
     assert.equal(externalFetchCalls, 0);
     assert.match(box.textContent, /Self-Contained Multi-Protocol Budget Gateway/);
     assert.match(box.textContent, /0 external tool dependencies/);
+    const previous = doc.createElement("div");
+    doc.body.appendChild(previous);
+    const oldRuntime = { buildSource: "setup-profile", wheelSha256: SAMPLE_RELEASE_PAYLOAD.runtime.wheelSha256 };
+    rtMod.createRoot(previous).render(h(relMod.ReleaseCenterPanel, {
+      request: async () => ({ ...SAMPLE_RELEASE_PAYLOAD, runtime: oldRuntime }),
+    }));
+    await tick();
+    await tick();
+    assert.match(previous.textContent, /安装记录/);
+    assert.match(previous.textContent, /未提供/);
+    assert.ok(previous.textContent.includes(oldRuntime.wheelSha256));
+    assert.doesNotMatch(previous.textContent, /隔离试用/);
   } finally {
     globalThis.document = prevDoc;
     Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
@@ -422,7 +441,10 @@ test("V14 Stage 3.2: ReleaseBadgeModalTrigger opens and closes Release Center di
     root.render(
       h(relMod.ReleaseBadgeModalTrigger, {
         project: null,
-        request: async () => SAMPLE_RELEASE_PAYLOAD,
+        request: async () => ({
+          ...SAMPLE_RELEASE_PAYLOAD,
+          runtime: { ...SAMPLE_RELEASE_PAYLOAD.runtime, isolatedTrial: true, buildSource: "trial" },
+        }),
         onNavigateWorkspace: (r, t) => jumps.push([r, t]),
       }),
     );
@@ -439,6 +461,13 @@ test("V14 Stage 3.2: ReleaseBadgeModalTrigger opens and closes Release Center di
     const dialogs = doc.body.findAll((n) => n.getAttribute?.("data-release-modal") === "true");
     assert.equal(dialogs.length, 1, "Clicking version pill must open Release Center dialog");
     assert.equal(dialogs[0].getAttribute("role"), "dialog");
+    const trial = () => dialogs[0].findAll((n) => n.getAttribute?.("data-release-trial") === "true")[0];
+    assert.equal(trial()?.textContent, "隔离试用");
+    assert.ok(dialogs[0].textContent.includes(SAMPLE_RELEASE_PAYLOAD.runtime.applicationCommit));
+    assert.ok(dialogs[0].textContent.includes(SAMPLE_RELEASE_PAYLOAD.runtime.wheelSha256));
+    dialogs[0].findAll((n) => n.getAttribute?.("data-release-lang-btn") === "en")[0].dispatchEvent({ type: "click" });
+    await tick();
+    assert.equal(trial()?.textContent, "Isolated trial");
 
     // Clicking a workspace jump inside modal navigates AND closes modal
     const modelJump = dialogs[0].findAll((n) => n.getAttribute?.("data-release-jump-route") === "settings")[0];

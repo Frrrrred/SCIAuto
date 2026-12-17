@@ -3872,6 +3872,9 @@ form.bg-chat-input .sciauto-studio-model-trigger {
 .sciauto-release-fingerprint {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
   gap: 0.25rem;
   padding: 0.12rem 0.48rem;
   border-radius: 7px;
@@ -3879,6 +3882,13 @@ form.bg-chat-input .sciauto-studio-model-trigger {
   color: var(--muted-foreground);
   border: 1px solid var(--sciauto-studio-float-border);
   background-color: color-mix(in oklab, var(--muted) 30%, transparent);
+}
+
+.sciauto-release-fingerprint code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  user-select: all;
 }
 
 .sciauto-release-mono {

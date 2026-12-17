@@ -1400,13 +1400,25 @@ def render_changelog_markdown() -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _build_hash(value: Any, length: int) -> str:
+    """Reject placeholders and arbitrary setup fields before they reach the UI."""
+    if not isinstance(value, str) or len(value) != length or value == "0" * length:
+        return ""
+    return value.lower() if re.fullmatch("[0-9a-fA-F]+", value) else ""
+
+
 def build_release_center_payload(*, runtime_meta: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build 100% offline zero-telemetry payload for `/local/release-info` and in-app Release Center."""
     meta = dict(runtime_meta or {})
-    in_container = bool(meta.get("containerMode")) or (
-        os.environ.get("SCIAUTO_CONTAINER_MODE", "").strip() == "1" or Path("/.dockerenv").exists()
-    )
-    mode_label = str(meta.get("engineMode") or ("local-docker" if in_container else "local-python"))
+    trial = meta.get("isolatedTrial") is True
+    if trial:
+        in_container, mode_label, source = False, "trial", "trial"
+    else:
+        in_container = bool(meta.get("containerMode")) or (
+            os.environ.get("SCIAUTO_CONTAINER_MODE", "").strip() == "1" or Path("/.dockerenv").exists()
+        )
+        mode_label = str(meta.get("engineMode") or ("local-docker" if in_container else "local-python"))
+        source = "setup-profile" if meta.get("hasSetupProfile") else "unknown"
     ver = PRODUCT_VERSION
     return {
         "ok": True,
@@ -1417,8 +1429,10 @@ def build_release_center_payload(*, runtime_meta: dict[str, Any] | None = None) 
             "engineMode": mode_label,
             "containerMode": in_container,
             "hostPairBridged": bool(meta.get("hostPairBridged")),
-            "applicationCommit": str(meta.get("applicationCommit") or ""),
-            "wheelSha256": str(meta.get("wheelSha256") or ""),
+            "isolatedTrial": trial,
+            "buildSource": source,
+            "applicationCommit": _build_hash(meta.get("applicationCommit"), 40),
+            "wheelSha256": _build_hash(meta.get("wheelSha256"), 64),
             "offlineZeroTelemetry": True,
             "volumesProtected": True,
             "zeroExternalProxyDependency": True,

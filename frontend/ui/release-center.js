@@ -103,9 +103,11 @@ const UI_COPY = {
     zeroTelemetry: "离线零遥测 (0 Telemetry)",
     volumesSafe: "保留项目数据卷",
     zeroExtDep: "0 外部代理依赖",
-    commitLabel: "构建指纹",
-    wheelLabel: "轮子 SHA-256",
-    localBuild: "本地工作区源码",
+    commitLabel: "构建提交",
+    wheelLabel: "Wheel SHA-256",
+    missingBuild: "未提供",
+    trialLabel: "隔离试用",
+    installRecord: "安装记录",
     filterAll: "全部里程碑版本",
     filterTip: "按里程碑版本号筛选更新记录",
     refreshLabel: "刷新运行态",
@@ -151,7 +153,9 @@ const UI_COPY = {
     zeroExtDep: "0 External Proxy Dependencies",
     commitLabel: "Build Commit",
     wheelLabel: "Wheel SHA-256",
-    localBuild: "Local Workspace Source",
+    missingBuild: "Unavailable",
+    trialLabel: "Isolated trial",
+    installRecord: "Installation record",
     filterAll: "All Milestone Releases",
     filterTip: "Filter changelog entries by release version",
     refreshLabel: "Refresh Status",
@@ -239,9 +243,16 @@ async function copyTextSafe(text) {
   return false;
 }
 
-function shortHash(raw, len = 12) {
-  const s = String(raw || "").trim();
-  return s ? s.slice(0, len) : "";
+function buildFingerprint(field, label, value, missing) {
+  // Older servers can return unvalidated profile fields and placeholder digests.
+  const size = field === "applicationCommit" ? 40 : 64;
+  const valid = typeof value === "string" && value.length === size &&
+    /^[a-f0-9]+$/i.test(value) && !/^0+$/.test(value);
+  return h(
+    "span", { className: "sciauto-release-fingerprint" },
+    label,
+    h("code", { className: "sciauto-release-mono", "data-release-fingerprint": field }, valid ? value : missing),
+  );
 }
 
 export function ReleaseCenterPanel({
@@ -320,9 +331,6 @@ export function ReleaseCenterPanel({
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => setCopiedKey(""), 1800);
   };
-
-  const commitShort = shortHash(rt.applicationCommit, 12);
-  const wheelShort = shortHash(rt.wheelSha256, 12);
 
   return h(
     "section",
@@ -415,6 +423,11 @@ export function ReleaseCenterPanel({
       h(
         "div",
         { className: "sciauto-release-badges-row" },
+        rt.isolatedTrial === true && h(
+          "span",
+          { "data-release-trial": "true", className: "sciauto-release-status-pill", "data-tone": "primary" },
+          copy.trialLabel,
+        ),
         h(
           "span",
           { className: "sciauto-release-status-pill", "data-tone": "primary" },
@@ -440,19 +453,11 @@ export function ReleaseCenterPanel({
           { className: "sciauto-release-status-pill", "data-tone": "neutral" },
           copy.zeroExtDep,
         ),
-        h(
-          "span",
-          { className: "sciauto-release-fingerprint" },
-          `${copy.commitLabel}: `,
-          h("code", { className: "sciauto-release-mono" }, commitShort || copy.localBuild),
+        rt.isolatedTrial !== true && rt.buildSource === "setup-profile" && h(
+          "span", { className: "sciauto-release-status-pill", "data-tone": "neutral" }, copy.installRecord,
         ),
-        wheelShort &&
-          h(
-            "span",
-            { className: "sciauto-release-fingerprint" },
-            `${copy.wheelLabel}: `,
-            h("code", { className: "sciauto-release-mono" }, wheelShort),
-          ),
+        buildFingerprint("applicationCommit", copy.commitLabel, rt.applicationCommit, copy.missingBuild),
+        buildFingerprint("wheelSha256", copy.wheelLabel, rt.wheelSha256, copy.missingBuild),
       ),
     ),
 

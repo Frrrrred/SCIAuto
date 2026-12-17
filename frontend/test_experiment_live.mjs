@@ -88,7 +88,14 @@ test("real local RPC: two retained DAGs compare, yield a bound reference and cre
     await click("compare");
     const comparison=replies("workflow-experiment-compare").at(-1);
     assert.deepEqual([comparison.leftId,comparison.rightId],[left.id,right.id]);
-    assert.match(find("data-experiment-comparison","true").textContent,/seed.*17.*7/);
+    const panel=find("data-experiment-comparison","true");
+    assert.match(panel.textContent,/accuracy.*seed.*17.*7/);
+    assert.match(panel.textContent,/基准当前核对通过.*对照当前核对通过/);
+    assert.equal(panel.textContent.split(comparison.left.reason).length,2,"show the shared verification limitations once");
+    const digests=panel.all().filter(n=>n.attrs["data-experiment-digest"]==="true");
+    const expected=comparison.differences.flatMap(d=>[d.before,d.after]).filter(v=>/^[a-f0-9]{64}$/.test(v));
+    assert.ok(expected.length>0);
+    assert.deepEqual(digests.map(n=>n.textContent),expected);
     await click("verify");
     const checked=find("data-experiment-check","verified");
     assert.match(checked.textContent,/accuracy/);

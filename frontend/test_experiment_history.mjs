@@ -24,6 +24,17 @@ const fork=({versionId,intent})=>({ok:true,versionId,intent,workflowId:"wf_"+int
   status:"ready",replayed:false});
 const settle=async()=>{await tick();await tick();};
 
+function testClipboard(t) {
+  const previous=Object.getOwnPropertyDescriptor(globalThis,"navigator");
+  const clipboard={writeText:async()=>{throw Error("denied");}};
+  Object.defineProperty(globalThis,"navigator",{value:{clipboard},configurable:true});
+  t.after(()=>{
+    if (previous) Object.defineProperty(globalThis,"navigator",previous);
+    else delete globalThis.navigator;
+  });
+  return clipboard;
+}
+
 async function screen(t,respond=()=>undefined,options={}) {
   const ui=mount(t),calls=[],ops=[],graphDraft={};
   const request=async(name,{project,op,args})=>{
@@ -105,6 +116,74 @@ test("comparison keeps exact deltas, missing metrics and changed inputs distinct
   assert.match(panel.textContent,/基准当前核对通过/);
   assert.match(v.box.textContent,/当前流程图仅有历史完成记录，尚未核实当前文件与执行回执/);
   assert.ok(!v.action("reuse") || v.action("reuse").disabled);
+});
+
+test("comparison leads with precise metrics and warns of changes before collapsed SHA-256 details",async t=>{
+  const path="输入/中文 目录."+("long_file_".repeat(16))+"图像.mrc";
+  const differences=[
+    {node:"n",field:"inputs."+path,before:leftId,after:rightId},
+    {node:"n",field:"outputs.结果.json",before:null,after:rev},
+    {node:"n",field:"runtime.launcherPathSha256",before:rightId,after:null},
+    {node:"n",field:"codeSha256",before:rev,after:rightId},
+    {node:"n",field:"argsSha256",before:leftId,after:rev},
+    {node:"n",field:"parameters.seed",before:17,after:18},
+  ];
+  const v=await screen(t,kind=>kind==="compare"?{...compare,differences}:undefined);
+  await v.click("open");await v.click("compare");
+  const panel=v.find("data-experiment-comparison","true");
+  const details=panel.all().find(n=>n.tagName==="DETAILS");
+  assert.ok(details && !("open" in details.attrs),"full digests use a closed native disclosure");
+  const summary=details.firstChild;
+  assert.equal(summary.tagName,"SUMMARY");
+  assert.match(summary.textContent,/SHA-256.*5 项/);
+  const compact=panel.childNodes.filter(n=>n!==details).map(n=>n.textContent).join("")+summary.textContent;
+  assert.doesNotMatch(compact,/[a-f0-9]{64}/);
+  assert.match(compact,/RMSE.*0\.00000000000000001.*缺少可比指标.*seed.*17.*18/);
+  assert.match(compact,/上游已有变更.*输入 1.csv.*缺失/);
+  assert.match(compact,/仅显示部分/);
+  assert.ok(details.textContent.includes(path));
+  assert.match(details.textContent,/结果.json.*launcherPathSha256.*代码摘要.*参数摘要/);
+  const hashes=details.all().filter(n=>n.attrs["data-experiment-digest"]==="true");
+  assert.deepEqual(hashes.map(n=>n.textContent),[leftId,rightId,rev,rightId,rev,rightId,leftId,rev]);
+  assert.equal(details.all().filter(n=>n.tagName==="BUTTON").length,hashes.length);
+});
+
+test("copying a comparison digest preserves every digit and keeps a manual fallback without a new RPC",async t=>{
+  const before="a".repeat(63)+"0",after="a".repeat(63)+"1";
+  const differences=[{node:"eval",field:"inputs.对照 1.csv",before,after}];
+  const v=await screen(t,kind=>kind==="compare"?{...compare,differences}:undefined);
+  await v.click("open");await v.click("compare");
+  const details=v.find("data-experiment-digests","true");
+  assert.ok(details);
+  const clipboard=testClipboard(t);
+  const buttons=details.all().filter(n=>n.tagName==="BUTTON");
+  assert.equal(buttons.length,2);
+  assert.match(buttons[0].attrs["aria-label"],/基准.*eval.*对照 1.csv/);
+  assert.match(buttons[1].attrs["aria-label"],/对照.*eval.*对照 1.csv/);
+  buttons[0].fire("click");await settle();
+  assert.match(details.textContent,/Ctrl\+C/);
+  assert.ok(details.textContent.includes(before));
+  const copied=[];
+  clipboard.writeText=async value=>copied.push(value);
+  for(const button of buttons){button.fire("click");await settle();}
+  assert.deepEqual(copied,[before,after]);
+  const notices=details.all().filter(n=>n.attrs.role==="status");
+  assert.deepEqual(notices.map(n=>n.textContent),["已复制对照摘要。"]);
+  assert.deepEqual(v.calls.map(c=>c.kind),["list","compare"]);
+  await v.click("verify");
+  assert.ok(!v.action("copy-hash"));
+});
+
+test("empty metrics, ordinary parameters and incomplete hashes do not create empty disclosures",async t=>{
+  const differences=[{node:"n",field:"parameters.shuffle",before:true,after:false},
+    {node:"n",field:"runtime.version",before:"3.12.14",after:"3.13.17"},
+    {node:"n",field:"argsSha256",before:"bad",after:null}];
+  const v=await screen(t,kind=>kind==="compare"?{...compare,metrics:[],differences}:undefined);
+  await v.click("open");await v.click("compare");
+  const panel=v.find("data-experiment-comparison","true");
+  assert.match(panel.textContent,/暂无.*指标/);
+  assert.match(panel.textContent,/shuffle.*true.*false.*3\.12\.14.*3\.13\.17.*bad/);
+  assert.ok(!panel.all().some(n=>n.tagName==="DETAILS" || n.tagName==="BUTTON"));
 });
 
 test("rechecking before reuse shows the actual scope and loses stale references on invalidation",async t=>{
@@ -259,13 +338,7 @@ test("unavailable metrics do not invalidate verified file provenance, and copyin
   const ref=v.find("data-experiment-reference","true");
   let selected=false;
   ref.select=()=>{selected=true;};
-  const previous=Object.getOwnPropertyDescriptor(globalThis,"navigator");
-  const clipboard={writeText:async()=>{throw Error("denied");}};
-  Object.defineProperty(globalThis,"navigator",{value:{clipboard},configurable:true});
-  t.after(()=>{
-    if (previous) Object.defineProperty(globalThis,"navigator",previous);
-    else delete globalThis.navigator;
-  });
+  const clipboard=testClipboard(t);
   await v.click("copy");
   assert.ok(selected);
   assert.match(v.box.textContent,/Ctrl\+C/);

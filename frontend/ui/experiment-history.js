@@ -135,21 +135,65 @@ function Current({name,value}) {
 const fieldNames={inputs:"输入",outputs:"输出",parameters:"参数",runtime:"运行环境",argsSha256:"参数摘要",
   codeSha256:"代码摘要",tool:"工具",node:"节点"};
 const scalar=value=>["string","number","boolean"].includes(typeof value)?String(value):"—";
-function difference(row,i) {
+function describeChange(row) {
   const [key,...path]=row.field.split(".");
-  return h("p",{key:i},row.node," · ",fieldNames[key] || "其他",path.length?" "+path.join("."):"",
-    " · ",scalar(row.before)," → ",scalar(row.after));
+  const kind=Object.hasOwn(fieldNames,key)?fieldNames[key]:"其他";
+  const title=row.node+" · "+kind+(path.length?" "+path.join("."):"");
+  return {...row,kind,title};
+}
+
+function Digest({row,side,feedback}) {
+  const value=row[side],name=side==="before"?"基准":"对照";
+  if (!hash(value)) return h("p",{className:muted},name," · ",scalar(value));
+  const [notice,setNotice]=feedback;
+  const label="复制"+name+" SHA-256 · "+row.title;
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(value);
+      setNotice({label,text:"已复制"+name+"摘要。"});
+    } catch { setNotice({label,text:"请选中完整摘要，按 Ctrl+C 复制。"}); }
+  }
+  return h("div",{className:rowClass},
+    h("span",{className:muted},name),
+    h("span",{"data-experiment-digest":"true",className:"min-w-0 flex-1 font-mono",
+      style:{userSelect:"all",overflowWrap:"anywhere"}},value),
+    action("copy-hash","复制",copy,false,{"data-digest-side":side,"aria-label":label}),
+    notice?.label===label && h("span",{role:"status",className:muted,style:{flexBasis:"100%"}},notice.text));
+}
+
+function Changes({differences}) {
+  const feedback=React.useState(null);
+  const digests=[],other=[];
+  for (const row of differences) {
+    const target=hash(row.before) || hash(row.after)?digests:other;
+    target.push(describeChange(row));
+  }
+  const kinds=[...new Set(digests.map(row=>row.kind))];
+  return h(React.Fragment,null,
+    other.map((row,i)=>h("p",{key:i},row.title," · ",scalar(row.before)," → ",scalar(row.after))),
+    digests.length>0 && h("details",{"data-experiment-digests":"true",className:"min-w-0 space-y-1"},
+      h("summary",{className:muted+" cursor-pointer"},"SHA-256 差异 · ",digests.length," 项 · ",kinds.join("、")),
+      digests.map((row,i)=>h("div",{key:i,"data-experiment-difference":"true",className:"min-w-0 space-y-1"},
+        h("p",{"data-experiment-field":"true"},row.title),
+        h(Digest,{row,side:"before",feedback}),h(Digest,{row,side:"after",feedback})))));
+}
+
+function ComparisonStatus({left,right}) {
+  if (left.status==="verified" && right.status==="verified" && left.reason===right.reason)
+    return h("p",null,"基准当前核对通过 · 对照当前核对通过",left.reason && " · "+left.reason);
+  return h(React.Fragment,null,h(Current,{name:"基准",value:left}),h(Current,{name:"对照",value:right}));
 }
 
 function Comparison({result}) {
-  return h("div",{"data-experiment-comparison":"true",className:"space-y-1 text-[11px]"},
-    h(Current,{name:"基准",value:result.left}),h(Current,{name:"对照",value:result.right}),
+  return h("div",{"data-experiment-comparison":"true",className:"min-w-0 space-y-1 text-[11px]"},
+    h(ComparisonStatus,{left:result.left,right:result.right}),
     result.duplicate && h("p",null,duplicateNote),
+    result.truncated && h("p",{role:"status",className:muted},"仅显示部分差异，请分别核对两个版本。"),
     h("p",null,"基准 → 对照 · 差值为对照减基准"),
-    result.differences.map(difference),
-    result.metrics.map((m,i)=>h("p",{key:i},m.node && m.node+" · ",m.metric," ",m.unit," · ",scalar(m.before)," → ",scalar(m.after),
-      m.delta==null?" · "+(m.reason || "不可比较"):" · 差值 "+scalar(m.delta))),
-    result.truncated && h("p",{role:"status",className:muted},"仅显示部分差异，请分别核对两个版本。"));
+    !result.metrics.length && h("p",{className:muted},"暂无已记录的指标。"),
+    result.metrics.map((m,i)=>h("p",{key:i,"data-experiment-metric":"true"},m.node && m.node+" · ",m.metric," ",m.unit,
+      " · ",scalar(m.before)," → ",scalar(m.after),m.delta==null?" · "+(m.reason || "不可比较"):" · 差值 "+scalar(m.delta))),
+    h(Changes,{differences:result.differences}));
 }
 
 function files(kind,paths) {

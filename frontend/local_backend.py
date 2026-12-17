@@ -156,6 +156,23 @@ def _provider_status(hub, pair, live, problem=None):
     return status
 
 
+def _release_setup_profile():
+    import json
+
+    state = os.environ.get("SCIAUTO_DESKTOP_STATE")
+    if state:
+        root = Path(state)
+    elif os.name == "nt":
+        root = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "SCIAuto/state"
+    else:
+        root = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "sciauto-desktop"
+    try:
+        profile = json.loads((root / "setup-profile.json").read_text("utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return profile if isinstance(profile, dict) else {}
+
+
 class Library(DesktopApi):
     def __init__(self, root, paths, endpoint=None, *, worker_release=None):
         turns = _ensure_turns()
@@ -585,32 +602,30 @@ class Library(DesktopApi):
         return _mod("local_ecosystem_rpc").handle_ecosystem_rpc(self, project=project, op=op, args=args)
 
     def release_info_rpc(self, project="", op="snapshot", args=None):
-        import json
-        from sciauto import route_policy
         from workbench import release_catalog
 
         _ = (project, op, args)
+        # The isolated process binds its verified pair before serving requests.
+        # An incomplete binding must never fall through to another installation.
+        if hasattr(self, "_trial_build"):
+            build = self._trial_build if isinstance(self._trial_build, dict) else {}
+            return release_catalog.build_release_center_payload(runtime_meta={
+                "isolatedTrial": True,
+                "applicationCommit": build.get("applicationCommit"),
+                "wheelSha256": build.get("wheelSHA256"),
+            })
+
+        from sciauto import route_policy
         reg_srv = route_policy.registered_server(self.endpoint) if self.endpoint is not None else None
         pair = getattr(self, "_host_pair", None) or getattr(reg_srv, "host_pair", None)
-        runtime_meta: dict = {"hostPairBridged": pair is not None}
-        try:
-            if os.name == "nt":
-                st_base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "SCIAuto/state"
-            else:
-                st_base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "sciauto-desktop"
-            prof_file = Path(os.environ.get("SCIAUTO_DESKTOP_STATE") or st_base) / "setup-profile.json"
-            if prof_file.is_file():
-                prof = json.loads(prof_file.read_text("utf-8-sig"))
-                if isinstance(prof, dict):
-                    if prof.get("mode"):
-                        runtime_meta["engineMode"] = str(prof["mode"])
-                    if prof.get("applicationCommit"):
-                        runtime_meta["applicationCommit"] = str(prof["applicationCommit"])
-                    if prof.get("wheelSHA256"):
-                        runtime_meta["wheelSha256"] = str(prof["wheelSHA256"])
-        except (OSError, ValueError):
-            pass
-        return release_catalog.build_release_center_payload(runtime_meta=runtime_meta)
+        profile = _release_setup_profile()
+        return release_catalog.build_release_center_payload(runtime_meta={
+            "hostPairBridged": pair is not None,
+            "hasSetupProfile": bool(profile),
+            "engineMode": profile.get("mode"),
+            "applicationCommit": profile.get("applicationCommit"),
+            "wheelSha256": profile.get("wheelSHA256"),
+        })
 
     def model_providers_rpc(self, project="", op="status", args=None):
         from sciauto import route_policy
