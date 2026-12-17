@@ -5,7 +5,12 @@ import json
 import os
 import re
 import unicodedata
+from contextlib import nullcontext
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
+
+from sciauto.public_http import use_system_proxy
+from .search_diagnostics import ResponseError, check_markup, respect_backoff
 
 SUPPORTED_ACADEMIC_SOURCES = (
     "openalex",
@@ -43,6 +48,7 @@ MCP_TOOLS = [
         "description": (
             f"Search {', '.join(SUPPORTED_ACADEMIC_SOURCES)} concurrently. "
             f"Default sources: {', '.join(DEFAULT_SEARCH_SOURCES)}. "
+            "If every default source fails, try Crossref once. Explicit lists never expand. "
             f"Returns up to {MAX_SEARCH_ITEMS} deduplicated papers, rotating sources when capped. "
             "count is the number returned. See coverage for source status, uniqueCount and omittedCount."
         ),
@@ -209,27 +215,53 @@ _TOOL_ALIASES = {
 }
 
 
-def _default_fetch(url: str, raw: bool = False):
-    use_proxy = os.environ.get("SCIAUTO_USE_SYSTEM_PROXY") == "1"
-    opener = build_opener() if use_proxy else build_opener(ProxyHandler({}))
+def _public_query(query):
+    """Use the native search privacy gate. Keep standalone publication IDs intact."""
+    from .query_privacy import public_query
+
+    if not query:
+        raise ValueError("query is required")
+    if len(query) > 300:
+        raise ValueError("检索词不得超过 300 字符")
+    public = public_query(query)["sanitizedQuery"]
+    if not public:
+        raise ValueError("检索词只包含本地私有信息，请使用公开主题词")
+    return public
+
+
+def _provider_request(url, raw, host):
     headers = {"User-Agent": "SCIAuto-Research-MCP/2.0 (MIT; Academic Research Workbench)"}
-    if not raw and "export.arxiv.org" not in url:
+    if not raw and host != "export.arxiv.org":
         headers["Accept"] = "application/json"
-    from urllib.parse import urlsplit
     # Strip ambient credentials for OpenReview public notes privacy
     req = Request(url, headers=headers)
     if urlsplit(url).netloc=="api.core.ac.uk" and os.environ.get("CORE_API_KEY"):
         req.add_unredirected_header("Authorization","Bearer "+os.environ["CORE_API_KEY"])
-    with opener.open(req, timeout=15) as resp:
+    return req
+
+
+def _default_fetch(url: str, raw: bool = False):
+    opener = build_opener() if use_system_proxy(default=False) else build_opener(ProxyHandler({}))
+    host = urlsplit(url).hostname
+    req = _provider_request(url, raw, host)
+    with (nullcontext() if raw else respect_backoff(url)), opener.open(req, timeout=15) as resp:
+        status = getattr(resp, "status", None)
         data = resp.read(52 * 1024 * 1024)
     if raw:
         return data
-    if "export.arxiv.org" in url:
+    check_markup(data, status)
+    if host == "export.arxiv.org":
         return {"xml": data.decode("utf-8", errors="replace")}
-    return json.loads(data.decode("utf-8", errors="replace"))
+    try:
+        return json.loads(data.decode("utf-8-sig"))
+    except ValueError as exc:
+        raise ResponseError(status) from exc
 
 
 def _call_fetcher(fetcher, url: str, *, raw: bool = False):
+    if not raw:
+        # A response parser's own TypeError must never replay a search request.
+        return fetcher(url)
     try:
         return fetcher(url, raw=raw)
     except TypeError:
@@ -249,7 +281,7 @@ def _norm_doi(val: str) -> str:
 
 
 def _parse_sources(raw_sources) -> list[str]:
-    if not raw_sources or raw_sources == "default":
+    if raw_sources in (None, "", "default"):
         return list(DEFAULT_SEARCH_SOURCES)
     if raw_sources == "all":
         return list(SUPPORTED_ACADEMIC_SOURCES)
@@ -258,8 +290,15 @@ def _parse_sources(raw_sources) -> list[str]:
     elif isinstance(raw_sources, (list, tuple, set)):
         parts = [str(p).strip().lower() for p in raw_sources if str(p).strip()]
     else:
-        parts = list(DEFAULT_SEARCH_SOURCES)
-    alias_map = {"semantic": "semantic_scholar", "s2": "semantic_scholar"}
+        raise ValueError("请提供文献检索来源名称")
+    return _source_names(parts)
+
+
+def _source_names(parts):
+    alias_map = {"semantic": "semantic_scholar", "s2": "semantic_scholar",
+                 "semantic scholar": "semantic_scholar", "europe pmc": "europepmc"}
     resolved = [alias_map.get(p, p) for p in parts]
+    if not resolved or any(not re.fullmatch(r"[a-z0-9_-]{1,48}", name) for name in resolved):
+        raise ValueError("请提供文献检索来源名称，不能使用 URL 或路径")
     return list(dict.fromkeys(resolved))
 

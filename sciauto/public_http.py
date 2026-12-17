@@ -8,6 +8,7 @@ import base64
 from contextlib import closing, contextmanager
 import http.client
 import ipaddress
+import os
 import socket
 import ssl
 from urllib.parse import unquote, urljoin, urlsplit
@@ -57,7 +58,14 @@ def public_ip(host: str, port: int) -> str:
     return public_addresses(host, port)[0]
 
 
+def use_system_proxy(*, default: bool) -> bool:
+    """Explicit process policy for public reads. Preserve each legacy default when unset."""
+    return {"0": False, "1": True}.get(os.environ.get("SCIAUTO_USE_SYSTEM_PROXY"), default)
+
+
 def configured_proxy(host: str, scheme: str = "https") -> str | None:
+    if not use_system_proxy(default=True):
+        return None
     proxies = getproxies()
     value = proxies.get(scheme) or proxies.get("all")
     return None if not value or proxy_bypass(host) else value

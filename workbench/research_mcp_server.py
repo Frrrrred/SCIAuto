@@ -44,6 +44,7 @@ from workbench.mcp_providers.schemas_and_sources import (  # noqa: F401
     _norm_doi,
     _norm_title_key,
     _parse_sources,
+    _public_query,
 )
 from workbench.mcp_providers.source_harvesters import (  # noqa: F401
     _resolve_confined_mcp_dir,
@@ -65,7 +66,7 @@ def package_version():
 
 
 def _search_sources(sources, query, limit, year, fetcher):
-    from workbench.mcp_providers.search_coverage import observe_source
+    from workbench.mcp_providers.search_coverage import failed_source, observe_source
 
     responses = {s: ([], "unsupported", "unsupported source", None, [])
                  for s in sources if s not in SUPPORTED_ACADEMIC_SOURCES}
@@ -77,9 +78,7 @@ def _search_sources(sources, query, limit, year, fetcher):
             try:
                 responses[source] = future.result()
             except Exception as exc:
-                headers = getattr(exc, "headers", None) or {}
-                reason = str(exc)[:200] or type(exc).__name__
-                responses[source] = ([], "failed", reason, headers.get("Retry-After"), [])
+                responses[source] = failed_source(exc, [])
     return responses
 
 
@@ -265,29 +264,38 @@ class _ResearchTools:
     def paper_search(self):
         from uuid import uuid4
         from workbench.mcp_providers.cache import GLOBAL_MCP_CACHE as cache
+        from workbench.mcp_providers.extended_sources import _year_bounds
         from workbench.mcp_providers.search_coverage import search_result
 
-        query = self._text("query").strip()
-        if not query:
-            raise ValueError("query is required")
+        original = self._text("query").strip()
+        query = _public_query(original)
         limit = max(1, min(int(self.args.get("max_results") or DEFAULT_RESULTS_PER_SOURCE), MAX_RESULTS_PER_SOURCE))
         year = self._text("year").strip()
-        sources = _parse_sources(self.args.get("sources"))
+        _year_bounds(year)
+        requested = self.args.get("sources")
+        sources = _parse_sources(requested)
+        defaults = requested in (None, "default", "")
         workspace = self._project if self.fetch_fn is None else None
         key = cache.make_key(
-            "paper_search_coverage_v3",
+            "paper_search_coverage_v4",
             {"q": query, "sources": sources, "limit": limit, "year": year, "project": str(self._project or "")},
             fetcher_tag=cache.fetcher_tag(self.fetch_fn),
         )
         if not self.args.get("bypass_cache"):
             cached = cache.get(key, workspace_path=workspace)
             if isinstance(cached, dict) and cached.get("coverage", {}).get("status") == "complete":
-                return {**cached, "cached": True}
+                return {**cached, "cached": True, "privacyGeneralized": query != original}
         started, search_id = cache.start_search(), uuid4().hex
         responses = _search_sources(sources, query, limit, year, self.fetcher)
+        fallback = []
+        if defaults and all(row[1] == "failed" for row in responses.values()):
+            fallback = ["crossref"]
+            sources.extend(fallback)
+            responses.update(_search_sources(fallback, query, limit, year, self.fetcher))
         result = search_result(query, sources, limit, year, responses, search_id, started)
+        result["coverage"]["fallbackSources"] = fallback
         cache.put(key, result, workspace_path=workspace)
-        return result
+        return {**result, "privacyGeneralized": query != original}
 
     def paper_citation_graph(self):
         from workbench.mcp_providers.citation_graph import citation_graph

@@ -3,6 +3,7 @@ import re
 import xml.etree.ElementTree as ET
 from itertools import islice, zip_longest
 from .schemas_and_sources import MAX_SEARCH_ITEMS, _call_fetcher, _norm_doi, _norm_title_key
+from .search_diagnostics import source_error
 
 
 def _nested(obj, path):
@@ -62,7 +63,17 @@ def response_window(source,url,raw):
     return len(rows),amount
 
 
+def failed_source(exc, calls):
+    details = source_error(exc)
+    if calls:
+        calls[-1].update(details)
+    return [], "failed", details["error"], details["retryAfter"], calls
+
+
 def observe_source(adapter,source,query,limit,year,fetcher):
+    from .extended_sources import _year_bounds
+
+    bounds = _year_bounds(year)
     calls=[]
     def fetch(url,*,raw=False):
         request={"url":url,"rawCount":None,"reportedTotal":None}
@@ -74,13 +85,10 @@ def observe_source(adapter,source,query,limit,year,fetcher):
     try:
         items=adapter(source,query,limit,year,fetch)
     except (OSError,ValueError,TypeError,KeyError,RuntimeError,ET.ParseError) as exc:
-        headers=getattr(exc,"headers",None) or {}
-        return [],"failed",str(exc)[:200] or type(exc).__name__,headers.get("Retry-After"),calls
-    if year:
-        bounds=re.fullmatch(r"(\d{4})(?:-(\d{4}))?",year)
-        if not bounds or int(bounds[1])>int(bounds[2] or bounds[1]):
-            raise ValueError("年份范围无效")
-        items=[item for item in items if str(item.get("year","")).isdigit() and int(bounds[1])<=int(item["year"])<=int(bounds[2] or bounds[1])]
+        return failed_source(exc, calls)
+    if bounds:
+        items = [row for row in items if str(row.get("year", "")).isdigit()
+                 and bounds[0] <= int(row["year"]) <= bounds[1]]
     window = next((q for q in calls if q["rawCount"] is not None), {})
     state = _window_state(window.get("rawCount", len(items)), window.get("reportedTotal"), len(items))
     return items, state, None, None, calls
@@ -130,19 +138,41 @@ def source_window(items, limit):
     return list(islice(ranked, limit))
 
 
+def _failure_metadata(state, requests):
+    if state == "unsupported":
+        return {"errorCode": "unsupported"}
+    if state != "failed":
+        return {}
+    detail = requests[-1] if requests else {}
+    return dict(errorCode=detail.get("errorCode", "provider_error"), httpStatus=detail.get("httpStatus"),
+                skippedDuringBackoff=detail.get("skippedDuringBackoff", False),
+                retryAfterSeconds=detail.get("retryAfterSeconds"))
+
+
+def _attempt(search_id, source, limit, response):
+    provider = "crossref" if source in {"acm", "medrxiv", "biorxiv"} else ("openalex" if source=="base" else source)
+    rows, state, error, retry, requests = response
+    detail = _failure_metadata(state, requests)
+    if detail.get("skippedDuringBackoff"):
+        requests = requests[:-1]
+    count = next((r["rawCount"] for r in requests if r["rawCount"] is not None), len(rows))
+    return dict(id=f"{search_id}/{source}", source=source, provider=provider,
+                state=state, requests=requests, rawCount=count, normalizedCount=len(rows),
+                limit=limit, error=error, retryAfter=retry, **detail)
+
+
 def search_result(query, sources, limit, year, responses, search_id, started):
     attempts, works, errors = [], {}, {}
     for source in sources:
-        provider = "crossref" if source in {"acm", "medrxiv", "biorxiv"} else ("openalex" if source=="base" else source)
-        rows, state, error, retry, requests = responses[source]
-        if error:
-            errors[source] = error
-        attempts.append(dict(id=f"{search_id}/{source}", source=source, provider=provider,
-                             state=state, requests=requests, rawCount=next((r["rawCount"] for r in requests if r["rawCount"] is not None),len(rows)), normalizedCount=len(rows), limit=limit, error=error, retryAfter=retry))
-        for row in rows:
+        attempt = _attempt(search_id, source, limit, responses[source])
+        attempts.append(attempt)
+        if attempt["error"]:
+            errors[source] = attempt["error"]
+        provider = attempt["provider"]
+        for row in responses[source][0]:
             key = _identity(row, provider, len(works))
             work = works.setdefault(key, dict(row, source=source, origins=[]))
-            origin = dict(source=source, provider=provider, attemptId=f"{search_id}/{source}")
+            origin = dict(source=source, provider=provider, attemptId=attempt["id"])
             if origin not in work["origins"]:
                 work["origins"].append(origin)
     items = source_window(list(works.values()), MAX_SEARCH_ITEMS)

@@ -9,13 +9,13 @@ import re
 import socket
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urljoin, urlsplit
+from urllib.parse import urlencode, urljoin
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 from workbench import program_checkpoint, program_environment, runtime_paths
-from . import execution_receipt
+from . import execution_receipt, literature
 
 
 def _run_science_container(ctx, root, cname, timeout_sec, *, code=None, argv=None, notebook=None, progress=None, image=None):
@@ -362,52 +362,43 @@ _FAKE_IP_NETS = (
 )
 
 
-def _assert_public_http_url(url) -> tuple[object, str, int]:
-    parsed = urlsplit(str(url or "").strip())
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise PermissionError("仅允许访问公开的 http/https 学术文献地址")
-    host = parsed.hostname.strip().rstrip(".").lower()
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    try:
-        literal_ip = ipaddress.ip_address(host.split("%", 1)[0])
-    except ValueError:
-        literal_ip = None
-    if literal_ip is not None:
-        if not literal_ip.is_global or any(literal_ip in net for net in (*_BLOCKED_NETS, *_FAKE_IP_NETS)):
-            raise PermissionError("禁止直接访问非公网、回环或保留 IP 地址")
-        return parsed, str(literal_ip), port
-    if "." not in host or host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".lan", ".home")):
-        raise PermissionError("禁止访问本机或内网域名")
+def _verified_address(ip):
+    if (not ip.is_global or ip.is_multicast or ip.is_reserved
+            or any(ip in net for net in (*_BLOCKED_NETS, *_FAKE_IP_NETS))):
+        raise PermissionError("禁止访问回环、内网或受保护的网络地址")
+    return str(ip)
+
+
+def _resolve_academic_host(host, port):
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise URLError(f"无法解析学术域名: {host}") from exc
-    if not infos:
-        raise PermissionError("目标域名未返回有效公网地址")
-    verified_ip: str | None = None
-    fake_ip: str | None = None
+        raise URLError(exc) from exc
+    public, tun = [], []
     for info in infos:
-        ip_str = info[4][0].split("%", 1)[0]
-        ip_obj = ipaddress.ip_address(ip_str)
-        if any(ip_obj in net for net in _FAKE_IP_NETS):
-            if fake_ip is None:
-                fake_ip = ip_str
-            continue
-        if (
-            ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_unspecified
-            or any(ip_obj in net for net in _BLOCKED_NETS)
-            or not ip_obj.is_global
-        ):
-            raise PermissionError("禁止访问回环、内网或受保护的网络地址")
-        if verified_ip is None:
-            verified_ip = ip_str
-    chosen_ip = verified_ip or fake_ip
-    if chosen_ip is None:
+        ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        if any(ip in net for net in _FAKE_IP_NETS):
+            tun.append(str(ip))
+        else:
+            # Validate every answer, including those not chosen for the socket.
+            public.append(_verified_address(ip))
+    if not (public or tun):
         raise PermissionError("目标域名未返回可用的公网 IP 地址")
-    return parsed, chosen_ip, port
+    return (public or tun)[0]
+
+
+def _assert_public_http_url(url) -> tuple[object, str, int]:
+    from workbench.public_search import check_url
+    try:
+        parsed, port = check_url(url)
+    except ValueError:
+        raise PermissionError("请使用不含凭据的标准公开地址") from None
+    host = parsed.hostname.rstrip(".").lower()
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return parsed, _resolve_academic_host(host, port), port
+    return parsed, _verified_address(ip), port
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -454,13 +445,17 @@ def _build_pinned_opener(orig_host: str, pinned_ip: str, port: int):
 
 def _http_get_text(url, timeout=15):
     cur_url = str(url or "").strip()
+    deadline = time.monotonic() + timeout
     for _hop in range(6):
         parsed, pinned_ip, port = _assert_public_http_url(cur_url)
         orig_host = parsed.hostname.strip().rstrip(".")
         req = Request(cur_url, headers={"User-Agent": "SCIAuto/1.0 scientific agent", "Accept-Encoding": "identity"})
         opener = _build_pinned_opener(orig_host, pinned_ip, port)
         try:
-            with opener.open(req, timeout=timeout) as resp:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError()
+            with opener.open(req, timeout=remaining) as resp:
                 return resp.read(3 * 1024 * 1024).decode("utf-8", errors="replace")
         except HTTPError as http_err:
             if http_err.code in (301, 302, 303, 307, 308):
@@ -480,27 +475,32 @@ def _http_get_json(url, timeout=15):
 
 def _search_arxiv(query, limit):
     url = "https://export.arxiv.org/api/query?" + urlencode({"search_query": f"all:{query}", "start": 0, "max_results": limit})
-    xml_text = _http_get_text(url)
+    xml_text = literature.request(_http_get_text, url)
     ns = {"a": "http://www.w3.org/2005/Atom"}
     root = ET.fromstring(xml_text)
+    if root.tag != "{http://www.w3.org/2005/Atom}feed":
+        raise ValueError("无效的 arXiv 检索响应")
     rows = []
-    for entry in root.findall("a:entry", ns):
-        raw_id = (entry.findtext("a:id", "", ns) or "").strip()
+    entries = root.findall("a:entry", ns)
+    for entry in entries[:limit]:
+        if entry.findtext("a:title", "", ns).strip().lower() in ("", "error"):
+            raise ValueError("arXiv 未返回有效的论文记录")
+        raw_id = entry.findtext("a:id", "", ns).strip()
         arxiv_id = raw_id.rsplit("/abs/", 1)[-1]
-        published = (entry.findtext("a:published", "", ns) or "")[:4]
+        published = entry.findtext("a:published", "", ns)[:4]
         rows.append(
             {
                 "source": "arXiv",
                 "arxivId": arxiv_id,
                 "doi": "",
-                "title": " ".join((entry.findtext("a:title", "", ns) or "").split()),
+                "title": " ".join(entry.findtext("a:title", "", ns).split()),
                 "authors": [a.findtext("a:name", "", ns) for a in entry.findall("a:author", ns) if a.findtext("a:name", "", ns)],
                 "year": int(published) if published.isdigit() else None,
-                "abstract": " ".join((entry.findtext("a:summary", "", ns) or "").split())[:900],
+                "abstract": " ".join(entry.findtext("a:summary", "", ns).split())[:900],
                 "oaUrl": raw_id,
             }
         )
-    return rows
+    return rows, len(entries), root.findtext("{*}totalResults")
 
 
 def _tool_literature_search(ctx, args):
@@ -509,77 +509,18 @@ def _tool_literature_search(ctx, args):
         raise ValueError("请输入有效的文献检索词")
     # Office-hours privacy gate: private paths, hashes and unpublished precise numbers never leave the machine
     # in an external query. (Project names are not stripped: they often are the public research topic.)
-    from workbench.memory_dreamer import sanitize_external_search_query
+    from workbench.mcp_providers.query_privacy import public_query
 
-    gate = sanitize_external_search_query(query)
+    gate = public_query(query)
     if not gate["sanitizedQuery"]:
         raise ValueError("检索词只包含本地私有信息（路径、哈希或未发表的精确数值），请改用公开的主题词")
     original_query, query = query, gate["sanitizedQuery"]
     limit = max(1, min(int(args.get("max_results") or 6), 15))
-    papers = []
-    errors = []
-    ctx.guard()
-    try:
-        cr = _http_get_json("https://api.crossref.org/works?" + urlencode({"query.bibliographic": query, "rows": limit}))
-        for item in cr.get("message", {}).get("items", [])[:limit]:
-            years = (item.get("published") or {}).get("date-parts") or [[]]
-            papers.append(
-                {
-                    "source": "Crossref",
-                    "doi": (item.get("DOI") or "").lower(),
-                    "title": next(iter(item.get("title") or []), ""),
-                    "authors": [" ".join(filter(None, (a.get("given"), a.get("family")))) for a in item.get("author", [])[:6]],
-                    "year": next(iter(years[0]), None),
-                }
-            )
-    except Exception as exc:
-        errors.append(f"Crossref: {type(exc).__name__}")
-    ctx.guard()
-    try:
-        oa = _http_get_json(
-            "https://api.openalex.org/works?"
-            + urlencode({"search": query, "per_page": limit, "select": "id,doi,display_name,authorships,publication_year,best_oa_location"})
-        )
-        for item in oa.get("results", [])[:limit]:
-            papers.append(
-                {
-                    "source": "OpenAlex",
-                    "doi": re.sub(r"^https?://(?:dx\.)?doi\.org/", "", str(item.get("doi") or ""), flags=re.I).lower(),
-                    "title": item.get("display_name") or "",
-                    "authors": [a["author"]["display_name"] for a in item.get("authorships", [])[:6] if a.get("author")],
-                    "year": item.get("publication_year"),
-                    "oaUrl": (item.get("best_oa_location") or {}).get("pdf_url") or (item.get("best_oa_location") or {}).get("landing_page_url"),
-                }
-            )
-    except Exception as exc:
-        errors.append(f"OpenAlex: {type(exc).__name__}")
-    ctx.guard()
-    try:
-        epmc = _http_get_json(
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/search?"
-            + urlencode({"query": query, "format": "json", "resultType": "core", "pageSize": limit})
-        )
-        for item in epmc.get("resultList", {}).get("result", [])[:limit]:
-            papers.append(
-                {
-                    "source": "EuropePMC",
-                    "doi": (item.get("doi") or "").lower(),
-                    "pmcid": item.get("pmcid") or "",
-                    "title": item.get("title") or "",
-                    "authors": [x.strip() for x in (item.get("authorString") or "").split(",") if x.strip()][:6],
-                    "year": int(item["pubYear"]) if str(item.get("pubYear", "")).isdigit() else None,
-                    "abstract": (item.get("abstractText") or "")[:900],
-                }
-            )
-    except Exception as exc:
-        errors.append(f"EuropePMC: {type(exc).__name__}")
-    ctx.guard()
-    try:
-        papers.extend(_search_arxiv(query, limit))
-    except Exception as exc:
-        errors.append(f"arXiv: {type(exc).__name__}")
-    return {"ok": bool(papers), "query": query, "count": len(papers), "papers": papers, "warnings": errors,
-            "privacyGeneralized": gate["redacted"], **({"originalQueryLength": len(original_query)} if gate["redacted"] else {})}
+    result = literature.search(ctx.guard, query, limit, _http_get_json, _search_arxiv, args)
+    result["privacyGeneralized"] = gate["redacted"]
+    if gate["redacted"]:
+        result["originalQueryLength"] = len(original_query)
+    return result
 
 
 def _extract_xml_paragraphs(xml_text, needle=""):
@@ -595,58 +536,42 @@ def _extract_xml_paragraphs(xml_text, needle=""):
     return paragraphs[:20]
 
 
+def _arxiv_record(aid):
+    url = "https://export.arxiv.org/api/query?" + urlencode({"id_list": aid})
+    raw = literature.request(_http_get_text, url)
+    if "<!ENTITY" in raw.upper():
+        raise ValueError("不支持含外部实体定义的 XML")
+    entry = ET.fromstring(raw).find("{http://www.w3.org/2005/Atom}entry")
+    if entry is None:
+        raise ValueError("arXiv 未返回记录")
+    found = entry.findtext("{*}id", "").strip().rsplit("/abs/", 1)[-1]
+    if aid not in (found, re.sub(r"v[1-9][0-9]*$", "", found)):
+        raise ValueError("arXiv 标识不匹配")
+    summary = " ".join(entry.findtext("{*}summary", "").split())
+    return dict(ok=bool(summary), source="arXiv", identifier="arXiv:" + aid, excerpts=[summary] if summary else [])
+
+
 def _tool_literature_read(ctx, args):
     ident = (args.get("identifier") or "").strip()
     needle = (args.get("query") or "").strip()
     if not ident:
         raise ValueError("请提供文献标识符（DOI / PMCID / arXiv ID / OA URL / 工程 PDF 路径）")
     ctx.guard()
-    if ctx.project_path and ident.lower().endswith(".pdf") and not ident.startswith(("http://", "https://")):
+    if re.match(r"^https?://", ident, re.I) and not re.match(r"^https?://(?:dx\.)?doi\.org/", ident, re.I):
+        return literature.web_page(ident, needle, _http_get_text)
+    if ctx.project_path and ident.lower().endswith(".pdf"):
         return _tool_read_file(ctx, {"path": ident})
-    if re.fullmatch(r"PMC\d+", ident, flags=re.I):
+    if re.fullmatch(r"PMC[1-9][0-9]*", ident, flags=re.I):
         pmcid = ident.upper()
-        xml_text = _http_get_text(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML")
-        excerpts = _extract_xml_paragraphs(xml_text, needle)
-        return {"ok": bool(excerpts), "identifier": pmcid, "source": "EuropePMC-XML", "excerpts": excerpts}
-    if ident.lower().startswith("arxiv:") or re.fullmatch(r"\d{4}\.\d{4,5}(?:v\d+)?", ident):
-        aid = ident.split(":", 1)[-1]
-        xml_text = _http_get_text("https://export.arxiv.org/api/query?" + urlencode({"id_list": aid}))
-        excerpts = _extract_xml_paragraphs(xml_text, needle)
-        if not excerpts:
-            ns = {"a": "http://www.w3.org/2005/Atom"}
-            summary = ET.fromstring(xml_text).findtext(".//a:summary", "", ns)
-            if summary:
-                excerpts = [" ".join(summary.split())]
-        return {"ok": bool(excerpts), "identifier": f"arXiv:{aid}", "source": "arXiv", "excerpts": excerpts}
-    if ident.startswith(("http://", "https://")):
-        html_or_xml = _http_get_text(ident)
-        if html_or_xml.lstrip().startswith("<") and "<article" in html_or_xml[:2000]:
-            excerpts = _extract_xml_paragraphs(html_or_xml, needle)
-        else:
-            stripped = re.sub(r"(?is)<(script|style)\b.*?>.*?</\1>", " ", html_or_xml)
-            plain = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", stripped)).strip()
-            chunks = [plain[i : i + 700] for i in range(0, min(len(plain), 14000), 700) if plain[i : i + 700]]
-            excerpts = [c for c in chunks if not needle or needle.casefold() in c.casefold()][:15]
-        return {"ok": bool(excerpts), "identifier": ident, "source": "OpenAccess-Web", "excerpts": excerpts}
-    doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", ident, flags=re.I).strip()
-    epmc = _http_get_json(
-        "https://www.ebi.ac.uk/europepmc/webservices/rest/search?"
-        + urlencode({"query": f'DOI:"{doi}"', "format": "json", "resultType": "core", "pageSize": 1})
-    )
-    hit = next(iter(epmc.get("resultList", {}).get("result", [])), None)
-    if hit and hit.get("pmcid"):
-        try:
-            xml_text = _http_get_text(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{hit['pmcid']}/fullTextXML")
-            excerpts = _extract_xml_paragraphs(xml_text, needle)
-            if excerpts:
-                return {"ok": True, "identifier": doi, "pmcid": hit["pmcid"], "source": "EuropePMC-XML", "excerpts": excerpts}
-        except (OSError, URLError, ValueError, ET.ParseError):
-            pass
-    if hit and hit.get("abstractText"):
-        return {"ok": True, "identifier": doi, "source": "EuropePMC-Abstract", "excerpts": [hit["abstractText"][:2500]]}
-    oa = _http_get_json("https://api.openalex.org/works/https://doi.org/" + quote(doi, safe="/"))
-    inv = oa.get("abstract_inverted_index") or {}
-    words = sorted((pos, word) for word, positions in inv.items() for pos in positions)
-    abstract = " ".join(w for _, w in words)
-    return {"ok": bool(abstract), "identifier": doi, "title": oa.get("display_name", ""), "source": "OpenAlex", "excerpts": [abstract] if abstract else []}
+        raw = literature.request(_http_get_text, literature.EUROPE_PMC + pmcid + "/fullTextXML")
+        excerpts = _extract_xml_paragraphs(raw, needle)
+        return dict(ok=bool(excerpts), identifier=pmcid, source="EuropePMC-XML", excerpts=excerpts)
+    record = literature.ARXIV.fullmatch(ident)
+    if record:
+        return _arxiv_record(record[1])
+
+    def read_xml(url):
+        return _extract_xml_paragraphs(_http_get_text(url), needle)
+
+    return literature.read_doi(ident, ctx.guard, _http_get_json, read_xml)
 
