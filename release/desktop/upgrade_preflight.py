@@ -96,7 +96,7 @@ def _runtime(setup, root):
     for key, name in _ARTIFACTS.items():
         if key in raw:
             size += _verified_file(setup, root / name, raw[key])
-    files = setup._wheel_files(wheel)
+    files = setup._wheel_files(wheel, desktop_tools=raw.get("desktopTools"))
     record = setup._record_path(files)
     if not record or record.parts[0] != f'sciauto-{identity["version"]}.dist-info':
         raise ValueError

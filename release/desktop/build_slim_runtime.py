@@ -21,7 +21,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from frontend.workbench_ui import WORKBENCH_UI_FILES  # noqa: E402
-from release.desktop.local_setup import MIRROR_PROFILES, ROLE_DOCKERFILE, local_image_tag, sha256_file  # noqa: E402
+from release.desktop.local_setup import (  # noqa: E402
+    DESKTOP_TOOL_INDEX, MIRROR_PROFILES, ROLE_DOCKERFILE, desktop_tool_index, desktop_tool_paths,
+    local_image_tag, sha256_file,
+)
 from release.desktop.runtime_payload import ROOT_HELPERS  # noqa: E402
 
 # Only pinned, zip-importable pure Python wheels. Keep their original license files.
@@ -35,14 +38,15 @@ def _desktop_files(directory: Path | None) -> dict[str, bytes]:
     if directory is None:
         return {}
     files = {}
-    for name, digest in DESKTOP_TOOLS.items():
+    for path, digest in desktop_tool_paths(DESKTOP_TOOLS).items():
+        name = Path(path).name
         data = (directory / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Desktop tool SHA-256 mismatch: {name}")
-        files["release/desktop/tools/" + name] = data
+        files[path] = data
     # A path-only site file keeps existing packages first. Avoid extracting hundreds
     # of zone files and avoid any dependency on pip or the network on first launch.
-    files["sciauto_desktop_tools.pth"] = "".join(path + "\n" for path in files).encode("ascii")
+    files[DESKTOP_TOOL_INDEX] = desktop_tool_index(files)
     return files
 
 

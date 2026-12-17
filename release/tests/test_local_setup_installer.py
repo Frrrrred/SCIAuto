@@ -119,8 +119,9 @@ class LocalSetupInstallerTest(unittest.TestCase):
                         application_commit="a"*40, distribution_commit="b"*40,
                         platform="linux/amd64", desktop_tools=root)
             pins = {}
-            for module in ("pypdf", "tzdata"):
-                wheel = root / f"{module}-fixture-py3-none-any.whl"
+            for tool in build.DESKTOP_TOOLS:
+                module = tool.split("-")[0]
+                wheel = root / tool
                 with zipfile.ZipFile(wheel, "w") as z:
                     z.writestr(module + "/__init__.py", "source = 'offline'")
                 pins[wheel.name] = hashlib.sha256(wheel.read_bytes()).hexdigest()
@@ -130,11 +131,72 @@ class LocalSetupInstallerTest(unittest.TestCase):
                 wheel.write_bytes(b"invalid")
                 with self.assertRaisesRegex(ValueError, "SHA-256"):
                     build.populate_slim_runtime_dir(**args)
+            projects = root / "projects"
+            projects.mkdir()
             profile = local_setup.provision_local_python_env(
-                runtime_dir=runtime, state_dir=root / "cfg", base_python=Path(sys.executable))
+                runtime_dir=runtime, state_dir=root / "cfg", base_python=Path(sys.executable), projects_dir=projects)
             check = "import pypdf, tzdata; print(pypdf.source, tzdata.source)"
             self.assertEqual(subprocess.check_output(
                 [profile["venvPython"], "-IB", "-c", check], text=True).strip(), "offline offline")
+            again = local_setup.provision_local_python_env(
+                runtime_dir=runtime, state_dir=root / "cfg", base_python=Path(sys.executable), projects_dir=projects)
+            self.assertEqual(again["installedRecordSHA256"], profile["installedRecordSHA256"])
+            from release.desktop import upgrade_preflight
+            upgrade_preflight._runtime(local_setup, runtime)
+            index, = Path(profile["venvDir"]).rglob("sciauto_desktop_tools.pth")
+            original = index.read_bytes()
+            index.write_bytes(b"# locally edited\n")
+            with self.assertRaises(ValueError):
+                local_setup.provision_local_python_env(
+                    runtime_dir=runtime, state_dir=root / "cfg", base_python=Path(sys.executable))
+            self.assertEqual(index.read_bytes(), b"# locally edited\n")
+            index.write_bytes(original)
+            plain = root / "plain"
+            build.populate_slim_runtime_dir(**{**args, "desktop_tools": None, "out_dir": plain})
+            def switch(folder):
+                result = subprocess.run([
+                    sys.executable, "-ISB", folder / "local_setup.py", "configure", "--runtime", folder,
+                    "--state", root / "cfg", "--mode", "local-python", "--python", sys.executable,
+                    "--projects-dir", projects], capture_output=True, timeout=60)
+                return result
+
+            removed = switch(plain)
+            self.assertEqual(removed.returncode, 0, removed.stderr)
+            self.assertFalse(index.exists())
+            index.write_bytes(b"# unrelated\n")
+            self.assertNotEqual(switch(runtime).returncode, 0)
+            self.assertEqual(index.read_bytes(), b"# unrelated\n")
+            index.unlink()
+            restored = switch(runtime)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            self.assertEqual(index.read_bytes(), original)
+
+    def test_desktop_tools_reject_unverified_startup_paths(self):
+        from release.desktop import local_setup as setup
+        name = "pypdf-fixture-py3-none-any.whl"
+        member = "release/desktop/tools/" + name
+        expected = (member + "\n").encode("ascii")
+        pins = {name: hashlib.sha256(b"verified").hexdigest()}
+        index = "sciauto_desktop_tools.pth"
+        with TemporaryDirectory() as tmp:
+            wheel = Path(tmp) / "sample.whl"
+            for entry, data, payload, tools in [
+                (index, b"import sys\n", b"verified", pins),
+                (index, b"../other.whl\n", b"verified", pins),
+                (index, expected, b"changed", pins),
+                (index, expected, b"verified", {}),
+                ("other.pth", expected, b"verified", pins),
+                (index, expected + expected, b"verified", pins),
+                (index, expected, b"verified", {"../other.whl": pins[name]}),
+                (None, None, b"verified", pins),
+            ]:
+                with self.subTest(entry=entry, data=data, tools=tools):
+                    with zipfile.ZipFile(wheel, "w") as out:
+                        out.writestr(member, payload)
+                        if entry:
+                            out.writestr(entry, data)
+                    with self.assertRaises(ValueError):
+                        setup._wheel_files(wheel, desktop_tools=tools)
 
     def test_sanitize_runtime_wheel_strips_tests_and_dev_files(self):
         from release.desktop.build_slim_runtime import sanitize_runtime_wheel

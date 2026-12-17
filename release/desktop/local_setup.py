@@ -497,7 +497,37 @@ def _prepare_venv(chosen: Path, state_dir: Path, venv_dir: Path | None) -> tuple
     return root, *paths
 
 
-def _wheel_files(wheel_path: Path) -> dict[Path, bytes]:
+DESKTOP_TOOL_INDEX = "sciauto_desktop_tools.pth"
+
+
+def desktop_tool_paths(pins):
+    """Only the bundled, zip-importable PDF and timezone wheels belong on sys.path."""
+    if not isinstance(pins, dict):
+        raise ValueError(_CONFLICT)
+    paths = {}
+    for name, digest in pins.items():
+        if not re.fullmatch(r"(pypdf|tzdata)-[a-zA-Z0-9_.+]+-(?:py2\.)?py3-none-any\.whl", name):
+            raise ValueError(_CONFLICT)
+        paths["release/desktop/tools/" + name] = digest
+    return paths
+
+
+def desktop_tool_index(paths):
+    return "".join(path + "\n" for path in sorted(paths)).encode("ascii")
+
+
+def _verify_desktop_tools(contents, pins):
+    paths = desktop_tool_paths(pins)
+    expected = desktop_tool_index(paths) if paths else None
+    if contents.get(Path(DESKTOP_TOOL_INDEX)) != expected:
+        raise ValueError(_CONFLICT)
+    for name, digest in paths.items():
+        data = contents.get(Path(name))
+        if data is None or hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(_CONFLICT)
+
+
+def _wheel_files(wheel_path: Path, *, desktop_tools=None) -> dict[Path, bytes]:
     # Read each member once, including its CRC, before touching the installed packages.
     contents = {}
     with zipfile.ZipFile(wheel_path) as wheel:
@@ -510,6 +540,7 @@ def _wheel_files(wheel_path: Path) -> dict[Path, bytes]:
             contents[rel] = wheel.read(entry)
     if not contents:
         raise ValueError("Empty runtime wheel")
+    _verify_desktop_tools(contents, {} if desktop_tools is None else desktop_tools)
     return contents
 
 
@@ -558,6 +589,8 @@ def _validate_member_part(part):
 
 def _package_member(name):
     rel = Path(name)
+    if name == DESKTOP_TOOL_INDEX:
+        return rel
     if rel.anchor or len(rel.parts) < 2 or rel.as_posix() != name:
         raise ValueError(_CONFLICT)
     for part in rel.parts:
@@ -625,6 +658,9 @@ def _managed_files(purelib):
     roots = [purelib / name for name in _APP_ROOTS]
     roots.extend(purelib.glob("sciauto-*.dist-info"))
     existing = {}
+    index = purelib / DESKTOP_TOOL_INDEX
+    if _local_entry(index):
+        existing[Path(DESKTOP_TOOL_INDEX)] = _single_file(index)
 
     def unreadable(error):
         raise error
@@ -775,9 +811,9 @@ def _update_package_files(purelib, files, undo, existing):
 
 
 def _install_verified_pure_wheel_into_venv(venv_py: Path, wheel_path: Path, purelib: Path, scripts_dir: Path,
-                                          *, rollback=None) -> str | None:
+                                          *, rollback=None, desktop_tools=None) -> str | None:
     """Offline install a SHA-256-verified pure-Python wheel into a verified, isolated venv."""
-    files = _wheel_files(wheel_path)
+    files = _wheel_files(wheel_path, desktop_tools=desktop_tools)
     _check_entry_points(venv_py, scripts_dir)
     purelib.mkdir(parents=True, exist_ok=True)
     scripts_dir.mkdir(parents=True, exist_ok=True)
@@ -947,7 +983,7 @@ def provision_local_python_env(
     path = state_dir / "setup-profile.json"
     with ExitStack() as rollback:
         record_hash = _install_verified_pure_wheel_into_venv(venv_py, wheel_path, purelib, scripts_dir,
-                                                            rollback=rollback)
+                                                            rollback=rollback, desktop_tools=manifest.get("desktopTools"))
         profile.pop("installedRecordSHA256", None)
         if isinstance(record_hash, str):
             profile["installedRecordSHA256"] = record_hash
