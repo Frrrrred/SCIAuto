@@ -146,7 +146,11 @@ def prepare(project, state, revision):
         raise conflict(str(exc)) from exc
     if not trace["changes"]:
         raise conflict("没有能够定位到具体文件的变更，未启动重算。")
-    affected = set(trace["changedNodes"])
+    return prepare_branch(project, state, revision, check, trace, set(trace["changedNodes"]))
+
+
+def prepare_branch(project, state, revision, check, trace, affected):
+    """Materialize one verified branch plan, before making any staged copies."""
     steps, nodes, outputs = _branch(project, state, trace, affected)
     inputs, produced = _dependencies(nodes)
     other_writes = {normcase(path) for row in trace["rows"] if row["id"] not in affected for path in row["outputs"]}

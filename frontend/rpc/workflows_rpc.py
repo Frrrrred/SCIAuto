@@ -86,17 +86,30 @@ def _creation_id(args):
     return wf_id
 
 
+def _existing_creation(ctx, spec, digest):
+    ws, wf_id = ctx.project_path, spec["workflow_id"]
+    if not dag_executor._workflow_file(ws, wf_id).is_file():
+        return None
+    state = dag_executor.load_workflow_state(ws, wf_id, include_relay=False)
+    dag_executor.check_workflow_scope(ws, state, ctx.lease, ctx.chat_id)
+    if digest and state.get("creationDigest") != digest:
+        raise DomainError("creation_conflict", "本次提交与原工作流内容不一致", http_status=409)
+    return state
+
+
 def _save_creation(ctx, spec, execute, digest):
     ws, wf_id = ctx.project_path, spec["workflow_id"]
     with dag_executor.workflow_lock(ws, wf_id):
-        if dag_executor._workflow_file(ws, wf_id).is_file():
-            state = dag_executor.load_workflow_state(ws, wf_id)
-            dag_executor.check_workflow_scope(ws, state, ctx.lease, ctx.chat_id)
-            if digest:
-                if state.get("creationDigest") != digest:
-                    raise DomainError("creation_conflict", "本次提交与原工作流内容不一致", http_status=409)
-                return state, True
+        previous = _existing_creation(ctx, spec, digest)
+        if previous and digest:
+            return previous, True
         state = dag_executor._build_or_merge_workflow_state(ws, ctx, spec)
+        if previous:
+            from workbench import experiment_protection
+            revision = dag_executor.workflow_revision(previous)
+            if revision == dag_executor.workflow_revision(state):
+                return previous, True
+            experiment_protection.preflight(ws, state, revision=revision, checkpoint_only=True)
         if digest:
             state["creationDigest"] = digest
         # Persist the accepted intent before dispatch. Even a lost response or
@@ -148,6 +161,8 @@ def _topology(project, lease, state, *, expected=None, full=False, impact_scope=
         raise DomainError("invalid_scope", "请在原会话中核对指定版本的关联成果。", http_status=422)
     topo = _view(project, state, results_only)
     topo.update(workflowId=state["id"], workflowRevision=revision, objective=state.get("objective", ""))
+    if state.get("pending"):
+        _protect_pending(project, lease, state, topo)
     if state.get("status") == "complete":
         trace = {} if impact_scope else None
         evidence = workflow_evidence.report(project, state, revision, full=full, trace=trace, batch=batch)
@@ -203,6 +218,20 @@ def _preview_history(project, lease, jobs, state, chat):
         return None
     from local_experiments import has_history
     return has_history(project, lease, jobs, chat)
+
+
+def _protect_pending(project, lease, state, result):
+    from workbench import experiment_protection as protection
+    try:
+        with project.transaction() as db:
+            project.authorize(db, lease, "read")
+            paths = protection.conflicts(db, project.path, state)
+    except protection.ProtectionError:
+        paths = []  # The project history cannot be trusted. Keep the ordinary run controls closed.
+    else:
+        if not paths:
+            return
+    result["outputProtection"] = dict(blocked=True, paths=paths)
 
 
 def _handle_workflow_topology(lib, key, args: dict) -> dict:
@@ -458,8 +487,9 @@ def register_actions(reg) -> None:
     reg.register(RpcActionSpec("workflow-create", _handle_workflow_create, access_mode="write", domain="workflows"))
     reg.register(RpcActionSpec("workflow-topology", _handle_workflow_topology, access_mode="read", domain="workflows"))
     reg.register(RpcActionSpec("workflow-results-batch", _handle_results_batch, access_mode="read", domain="workflows"))
-    for op in ("list", "record", "check", "compare", "reuse", "fork", "candidates", "assess", "cite"):
-        mode = "write" if op in ("record", "fork") else "read"
+    for op in ("list", "record", "check", "compare", "reuse", "fork", "candidates", "assess", "cite",
+               "variant-preview", "variant-run", "variant-result"):
+        mode = "write" if op in ("record", "fork", "variant-preview", "variant-run") else "read"
         reg.register(RpcActionSpec("workflow-experiment-"+op, _handle_experiment, access_mode=mode, domain="workflows"))
     reg.register(RpcActionSpec("workflow-node", _handle_workflow_node, access_mode="write", domain="workflows"))
     for action in ("workflow-recompute-preview", "workflow-recompute", "workflow-recompute-result",

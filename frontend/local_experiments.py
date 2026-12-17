@@ -20,6 +20,9 @@ _FIELDS = {
     "record": _FLOW,
     "candidates": _FLOW,
     "assess": dict(_FLOW, versionId=_HASH),
+    "variant-preview": dict(_FLOW, versionId=_HASH),
+    "variant-run": dict(_FLOW, versionId=_HASH),
+    "variant-result": dict(_FLOW, versionId=_HASH, resultId=_ID),
     "cite": dict(_FLOW, versionId=_HASH, reviewId=_HASH, purpose=re.compile("reference")),
     "check": {"versionId": _HASH},
     "compare": {"leftId": _HASH, "rightId": _HASH},
@@ -27,6 +30,7 @@ _FIELDS = {
     "fork": {"versionId": _HASH, "intent": _ID},
 }
 _OPTIONAL = {"list": {"offset"}, "candidates": {"offset"}, "record": {"label"}, "check": {"includeLinks"}}
+_OPTIONAL.update({"variant-preview": {"changes"}, "variant-run": {"changes", "approval"}})
 
 
 def _invalid():
@@ -55,6 +59,9 @@ def _validate(key, args, op):
         if not isinstance(value, str) or not pattern.fullmatch(value):
             raise _invalid()
     _validate_options(args)
+    if op in ("variant-preview", "variant-run"):
+        import local_experiment_variant as variants
+        variants.validate(op, args)
     if op == "compare" and args["leftId"] == args["rightId"]:
         raise _invalid()
 
@@ -189,30 +196,48 @@ def _draft(ctx, db, args):
     return state
 
 
+def _assessed(ctx, draft, record):
+    trace = {}
+    live, source = _current(ctx, record["snapshot"], trace)
+    reply = reuse.assess(draft, record, live, source, trace)
+    # A verified non-measurement file can be compared byte-for-byte in a fresh copy.
+    # It never receives a citation review or an inferred data/sampling identity.
+    if reply["reasons"] == ["coverage"] and not live["metrics"]:
+        outputs = reuse.reference(record, details=True)["outputs"]
+        if all(item["role"] == "compute" for item in outputs):
+            reply["copyEvidence"] = dict(outputs=outputs, sourceWorkflowRevision=live["workflowRevision"])
+    return reply, source, trace
+
+
+def _rebind(ctx, db, args, record, source, trace):
+    if store.get(db, ctx[4], record["id"]) != record:
+        raise DomainError("experiment_stale", "历史记录已变化，请重新核对。", http_status=409)
+    if source:
+        experiment_snapshot.check_publication(db, source, trace)
+        _require_source(ctx, record["snapshot"])
+    return _draft(ctx, db, args)
+
+
 def _review_draft(ctx, op, args):
     with _access(ctx) as (db, scope):
         draft = _draft(ctx, db, args)
         if op == "candidates":
             return reuse.candidates(db, scope, draft, args)
         record = store.get(db, scope, args["versionId"])
-    saved = record["snapshot"]
-    trace = {}
-    live, source = _current(ctx, saved, trace)
-    reply = reuse.assess(draft, record, live, source, trace)
+    reply, source, trace = _assessed(ctx, draft, record)
     # No cached authorization. Rebind both endpoints after potentially lengthy file checks.
-    with _access(ctx) as (db, scope):
-        if store.get(db, scope, record["id"]) != record:
-            raise DomainError("experiment_stale", "历史记录已变化，请重新核对。", http_status=409)
-        if reply["status"] == "eligible":
-            experiment_snapshot.check_publication(db, source, trace)
-            _require_source(ctx, saved)
-        _draft(ctx, db, args)
+    with _access(ctx) as (db, _):
+        checked = reply["status"] == "eligible" or "copyEvidence" in reply
+        _rebind(ctx, db, args, record, source if checked else None, trace)
         if op == "cite":
             return reuse.cite(reply, args, record)
         return reply
 
 
 def _dispatch(ctx, op, args):
+    if op.startswith("variant-"):
+        import local_experiment_variant as variants
+        return variants.request(ctx, op, args)
     if op in ("candidates", "assess", "cite"):
         return _review_draft(ctx, op, args)
     with _access(ctx) as (db, scope):
@@ -233,10 +258,10 @@ def handle(lib, key, args):
     op = args["action"].strip().removeprefix("workflow-experiment-")
     _validate(key, args, op)
     with lib.lane_reader(key) as (project, lease, jobs):
-        if op in ("record", "fork"):
+        if op in ("record", "fork", "variant-preview", "variant-run"):
             project.check(lease, "write")
             if getattr(lib, "safe_mode", False) or process_monitor.project_safe_mode(project.path):
-                raise PermissionError("安全模式下不能记录实验或创建草稿。")
+                raise PermissionError("安全模式下不能记录实验、创建草稿或重跑副本。")
         ctx = project, lease, jobs, args["chat"], store.scope_key(lease, args["chat"])
         try:
             reply = _dispatch(ctx, op, args)

@@ -116,6 +116,12 @@ def _load(project, path, expected):
         data = stream.read(_MAX_JSON + 1)
     if len(data) > _MAX_JSON or sha256(data).hexdigest() != expected:
         raise ValueError("输出过大或摘要不符")
+    return parse_output(data)
+
+
+def parse_output(data):
+    if len(data) > _MAX_JSON:
+        raise ValueError("指标文件超过读取上限")
     return json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_int=_bounded_int,
                       parse_float=_decimal, parse_constant=_decimal)
 
