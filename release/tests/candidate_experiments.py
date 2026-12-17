@@ -110,9 +110,43 @@ def _validate_lineage(phase):
         raise AssertionError("Missing explicit lineage controls")
 
 
-def _validate_captures(phase, inspect_digests, inspect_lineage):
+def _historical_cost(phase):
+    proof = phase.get("reuseProof", {})
+    if not proof.get("before") or proof["before"] != proof.get("after") or proof["before"]["draft"] != phase["draft"]:
+        raise AssertionError("Expected an unchanged draft, execution records and evidence files")
+    elapsed = proof["before"]["historicalMs"]
+    duration = "耗时未记录" if elapsed is None else f"{elapsed} 毫秒"
+    return f"历史计算 1 次 · Python 节点回执合计 {duration} · 墙钟耗时未知，未估算节省时间"
+
+
+def _citation(phase, cost):
+    hashes = phase["ui"]["lineage"]["hashes"]
+    source = phase["outputs"]["variant_run"]
+    return dict(draft=phase["draft"], versionId=phase["ids"][0], outputSha256=source,
+                citationSha256=source, citationVersion=phase["ids"][0], datasetSha256=hashes["datasetSha256"],
+                sampleSha256=hashes["sample"], splitSha256=hashes["split"], historicalCost=cost,
+                sourceSha256=source, sourceWorkflowRevision=phase["reuseProof"]["before"]["revisions"][phase["ids"][0]])
+
+
+def _validate_reuse(phase):
+    ui = phase["ui"]
+    cost = _historical_cost(phase)
+    blocked = phase["stage"]=="blocked"
+    denied = dict(draft=phase["draft"], versionId=phase["ids"][0], status="changed")
+    expected = denied if blocked else _citation(phase, cost)
+    if ui.get("reuse") != expected:
+        raise AssertionError("Citation or assessment does not match the recorded experiment")
+    steps = [s for s in ui["steps"] if s.startswith(("reuse-", "run-", "approve-"))]
+    actions = ["reuse-assess"] if blocked else ["reuse-assess", "reuse-output", "reuse-scope", "reuse-cite"]
+    if steps != actions:
+        raise AssertionError("Unexpected assessment or execution steps")
+
+
+def _validate_captures(phase, inspect_digests, inspect_lineage, inspect_reuse):
     stage = phase["stage"]
     expected = {label+".png" for label in STAGES[stage]}
+    if inspect_reuse:
+        expected.update(("denied.png",) if stage=="blocked" else ("candidates.png","assessment.png","citation.png"))
     if inspect_lineage:
         expected.add("lineage.png")
         if "compare.png" in expected:
@@ -125,11 +159,13 @@ def _validate_captures(phase, inspect_digests, inspect_lineage):
         raise AssertionError("Incomplete native screenshots")
 
 
-def _validate_stage(phase, inspect_digests, inspect_lineage):
+def _validate_stage(phase, inspect_digests, inspect_lineage, inspect_reuse):
     stage = phase["stage"]
-    _validate_captures(phase, inspect_digests, inspect_lineage)
+    _validate_captures(phase, inspect_digests, inspect_lineage, inspect_reuse)
     if inspect_lineage:
         _validate_lineage(phase)
+    if inspect_reuse:
+        _validate_reuse(phase)
     if phase["status"] != ("changed" if stage == "blocked" else "verified"):
         raise AssertionError("Unexpected evidence status")
     approvals = [s for s in phase["ui"]["steps"] if s.startswith("approve-")]
@@ -137,23 +173,26 @@ def _validate_stage(phase, inspect_digests, inspect_lineage):
         raise AssertionError("Unexpected number or target of script approvals")
 
 
-def validate(phases, *, inspect_digests=False, inspect_lineage=False):
+def validate(phases, *, inspect_digests=False, inspect_lineage=False, inspect_reuse=False):
     if [r["stage"] for r in phases] != list(STAGES):
         raise AssertionError("Missing or reordered release stages")
     for phase in phases:
         if any(phase[key] != phases[0][key] for key in ("ids", "draft", "outputs")):
             raise AssertionError("Experiment identity or output changed on restart")
-        _validate_stage(phase, inspect_digests, inspect_lineage)
+        _validate_stage(phase, inspect_digests, inspect_lineage, inspect_reuse and phase["stage"] in ("blocked","restored"))
 
 
-def run(root, archive, expected, host, *, viewport=None, inspect_digests=False, inspect_lineage=False):
+def run(root, archive, expected, host, *, viewport=None, inspect_digests=False, inspect_lineage=False, inspect_reuse=False):
     root = root.resolve(strict=True)
     if any(root.iterdir()):
         raise ValueError("A new, empty working directory is required")
     digests = extract(archive, expected, root/"payload")
-    options = dict(viewport=viewport, inspectDigests=inspect_digests, inspectLineage=inspect_lineage)
+    inspect_lineage = inspect_lineage or inspect_reuse
+    inspect_digests = inspect_digests or inspect_reuse
+    options = dict(viewport=viewport, inspectDigests=inspect_digests, inspectLineage=inspect_lineage,
+                   inspectReuse=inspect_reuse)
     phases = [_phase(root, stage, host.resolve(strict=True), options) for stage in STAGES]
-    validate(phases, inspect_digests=inspect_digests, inspect_lineage=inspect_lineage)
+    validate(phases, inspect_digests=inspect_digests, inspect_lineage=inspect_lineage, inspect_reuse=inspect_reuse)
     receipt = dict(digests=digests, stages=phases, runtime=sys.version.split()[0],
                    verified=datetime.now(timezone.utc).isoformat(), provider="none", scheduled=False)
     (root/"receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf8")

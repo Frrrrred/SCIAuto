@@ -1,8 +1,8 @@
 // Runs against the unmodified packaged workbench. Drive real controls, never replace requests.
 (() => {
   "use strict";
-  const {stage,chat,scripts,viewport,inspectDigests,inspectLineage}=/*INPUT*/null;
-  let sha=null,lineage;
+  const {stage,chat,scripts,viewport,inspectDigests,inspectLineage,reviewDraft}=/*INPUT*/null;
+  let sha=null,lineage,reuse;
   const q=selector=>document.querySelector(selector);
   const action=name=>q('[data-experiment-action="'+name+'"]');
   const field=name=>q('[aria-label="'+name+'"]');
@@ -60,9 +60,10 @@
     await click("lab",()=>q('[data-workspace-nav="/lab"]'));
     await until("loaded",select);
   }
+  const runButton=()=>Array.from(q("[data-inline-dag-panel]").querySelectorAll("button"))
+    .find(n=>n.textContent.includes("运行就绪步骤"));
   async function execute(name) {
-    await click("run-"+name,()=>Array.from(q("[data-inline-dag-panel]").querySelectorAll("button"))
-      .find(n=>n.textContent.includes("运行就绪步骤")));
+    await click("run-"+name,runButton);
     const confirmation=await until("review "+name,()=>field("本批次脚本确认"));
     const source=confirmation.querySelectorAll("[data-review-script] pre");
     check(source.length===1 && source[0].textContent===scripts[name],"different source");
@@ -72,12 +73,15 @@
     await click("approve-"+name,()=>confirmation.querySelector("[data-confirm-program]"));
     await until("completed "+name,()=>select()?.textContent.includes("(2/2)"));
   }
-  async function record(name,label) {
+  async function chooseWorkflow(name,step) {
     if (select().dataset.value!==name) {
       await click("choose",select);
-      await click(name,()=>q('[role=option][data-option-value="'+name+'"]'));
+      await click(step,()=>q('[role=option][data-option-value="'+name+'"]'));
       await until("selected",()=>select()?.dataset.value===name);
     }
+  }
+  async function record(name,label) {
+    await chooseWorkflow(name,name);
     await execute(name);
     if (!history()) await click("open");
     const el=await until("label",()=>field("实验版本说明"));
@@ -216,6 +220,73 @@
     check(!q("[data-experiment-reference]"),"stale reference");
     await snap("blocked",el);
   }
+  function visibleHash(panel,key) {
+    const item=panel.querySelector('[data-reuse-hash="'+key+'"]');
+    check(item && item.getClientRects().length && /^[a-f0-9]{64}$/.test(item.innerText),"incomplete reuse hash");
+    check(item.scrollWidth<=item.clientWidth+1,"reuse hash overflow");
+    return item.innerText;
+  }
+  async function selectCandidate(versionId) {
+    const panel=await until("auto candidates",()=>q('[data-experiment-reuse="candidates"]'));
+    const button=panel.querySelector('[data-reuse-action="assess"][data-match="candidate"][data-version-id="'+versionId+'"]');
+    check(button && !q("[data-reuse-reference]") && !q("[data-reuse-assessment]"),"wrong candidate");
+    if (stage!=="blocked") await snap("candidates",panel);
+    await click("reuse-assess",()=>button);
+  }
+  async function deniedDraft() {
+    const review=await until("denied",()=>q('[data-reuse-assessment="changed"]'));
+    check(!q("[data-reuse-reference]") && !q('[data-reuse-action="cite"]'),"unsafe citation");
+    check(!q("[data-reuse-output]") && !q("[data-reuse-metric]") && !field("本批次脚本确认"),"unsafe evidence");
+    await snap("denied",review.parentElement);
+    return {draft:select().dataset.value,versionId:review.dataset.versionId,status:review.dataset.reuseAssessment};
+  }
+  async function assessDraft(versionId) {
+    const review=await until("eligible",()=>q('[data-reuse-assessment="eligible"]'));
+    check(review.dataset.versionId===versionId && !q("[data-reuse-reference]"),"wrong assessment");
+    const output=review.querySelector('[data-reuse-output="variant_run.json"]');
+    const source=output?.closest("details");
+    check(source && !source.open,"original output details");
+    await click("reuse-output",()=>source.querySelector("summary"));
+    await until("original output",()=>source.open);
+    check(source.innerText.includes(versionId),"wrong output version");
+    const outputSha256=visibleHash(output,"sha256");
+    const sourceWorkflowRevision=visibleHash(source,"sourceWorkflowRevision");
+    check(outputSha256===sha,"wrong original result");
+    const metric=review.querySelector('details[data-reuse-metric="evaluate"]');
+    check(metric && !metric.open && metric.innerText.includes("accuracy"),"reuse metric");
+    await click("reuse-scope",()=>metric.querySelector("summary"));
+    await until("scope visible",()=>metric.open);
+    const scope={};
+    for (const key of ["datasetSha256","splitSha256","sampleSha256","sourceSha256"]) scope[key]=visibleHash(metric,key);
+    const historicalCost=review.querySelector("[data-reuse-cost]").innerText;
+    await snap("assessment",review);
+    return {versionId:review.dataset.versionId,outputSha256,sourceWorkflowRevision,historicalCost,...scope};
+  }
+  async function citeDraft(assessment) {
+    await click("reuse-cite",()=>q('[data-reuse-action="cite"]'));
+    const panel=await until("cited",()=>q('[data-experiment-reuse="cited"]'));
+    const ref=panel.querySelector('textarea[data-reuse-reference="true"]');
+    check(ref?.readOnly && select().dataset.value===reviewDraft,"wrong cited draft");
+    const text=ref.value;
+    for (const token of ["待审流程 "+reviewDraft,"流程 variant_run","未独立复现","流程修订 "+assessment.sourceWorkflowRevision,
+                         "数据 "+assessment.datasetSha256,"样本 "+assessment.sampleSha256,"划分 "+assessment.splitSha256,
+                         "来源 "+assessment.sourceSha256]) check(text.includes(token),"missing scope");
+    const citationVersion=text.match(/实验版本 ([a-f0-9]{64})/)?.[1];
+    const citationSha256=text.match(/"variant_run\.json"\s+SHA-256 ([0-9a-f]{64})/)?.[1];
+    check(citationVersion===assessment.versionId && citationSha256===sha,"wrong citation");
+    await snap("citation",panel);
+    check(!field("本批次脚本确认") && runButton(),"unexpected execution");
+    await reachable(runButton(),"independent run"); // Check the separate action without dispatching.
+    return {...assessment,citationVersion,citationSha256,draft:select().dataset.value};
+  }
+  async function reviewOriginal() {
+    const versionId=field("实验基准版本").dataset.value;
+    await click("close");
+    await chooseWorkflow(reviewDraft,"pick-draft");
+    await selectCandidate(versionId);
+    if (stage==="blocked") return deniedDraft();
+    return citeDraft(await assessDraft(versionId));
+  }
   async function run() {
     await enter();
     if (stage==="record") {
@@ -235,8 +306,9 @@
         /待审.*未执行/.test(document.body.textContent));
       await snap("draft",q("[data-inline-dag-panel]"));
     }
+    if (reviewDraft) reuse=await reviewOriginal();
     const rail=field("科研工程与工作空间导航").offsetWidth;
-    window.__c41={done:true,result:{stage,rail,steps,sha,hitChecks,digests,lineage,viewport:dimensions()}};
+    window.__c41={done:true,result:{stage,rail,steps,sha,hitChecks,digests,lineage,reuse,viewport:dimensions()}};
   }
   window.__c41={};
   run().catch(err=>{

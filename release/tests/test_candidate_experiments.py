@@ -13,6 +13,103 @@ from zipfile import ZipFile
 
 
 class CandidateExperiments(unittest.TestCase):
+    def test_programmatic_reuse_includes_all_earlier_evidence_checks(self):
+        from release.tests import candidate_experiments as runner
+        from unittest.mock import patch
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.object(runner,"extract",return_value={}), patch.object(runner,"_phase",return_value={}) as phase, \
+                patch.object(runner,"validate") as validate:
+            runner.run(folder, folder/"app", "fixture", Path(__file__), inspect_reuse=True)
+        self.assertEqual(phase.call_args.args[-1],dict(viewport=None,inspectDigests=True,inspectLineage=True,inspectReuse=True))
+        self.assertEqual(validate.call_args.kwargs, dict(inspect_digests=True,inspect_lineage=True,inspect_reuse=True))
+
+    def test_changed_candidate_cannot_be_cited_or_dispatched(self):
+        from release.tests.candidate_experiments import _validate_reuse
+        saved = dict(draft="pending",historicalMs=12)
+        phase = dict(stage="blocked",draft="pending",ids=["variant","base"],reuseProof=dict(before=saved,after=saved))
+        ui = dict(steps=["reuse-assess"],reuse=dict(draft="pending",versionId="variant",status="changed"))
+        _validate_reuse(dict(phase,ui=ui))
+        for change in ({"reuse":dict(ui["reuse"],status="eligible")}, {"reuse":dict(ui["reuse"],versionId="base")},
+                       {"steps":["reuse-assess","reuse-cite"]}, {"steps":["reuse-assess","run-draft"]}):
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                _validate_reuse(dict(phase,ui=dict(ui,**change)))
+
+    def test_reuse_requires_original_metric_scope_source_and_unexecuted_draft(self):
+        from release.tests.candidate_experiments import _validate_reuse
+        hashes = dict(sourceSha256="a"*64, datasetSha256="b"*64, sample="c"*64, split="d"*64)
+        binding = dict(draft="draft", versionId="variant", outputSha256="a"*64, citationSha256="a"*64,
+                       sourceWorkflowRevision="e"*64, sourceSha256="a"*64,
+                       citationVersion="variant", datasetSha256="b"*64, sampleSha256="c"*64, splitSha256="d"*64)
+        steps = ["reuse-assess","reuse-output","reuse-scope","reuse-cite"]
+        before = dict(draft="draft", files={"cases.json": ["b"*64, 7]}, operations=4, attempts=4, historicalMs=120,
+                      revisions={"variant":"e"*64})
+        phase = dict(stage="restored", draft="draft", ids=["variant","base"], outputs={"variant_run":"a"*64},
+                     reuseProof=dict(before=before,after=before),
+                     ui=dict(lineage={"hashes":hashes}, steps=steps,
+                             reuse=dict(binding, historicalCost="历史计算 1 次 · Python 节点回执合计 120 毫秒 · 墙钟耗时未知，未估算节省时间")))
+        _validate_reuse(phase)
+        other = dict(before,draft="other")
+        for proof in ({}, dict(before=before,after=dict(before,operations=5)), dict(before=other,after=other)):
+            with self.subTest(proof=proof), self.assertRaises(AssertionError):
+                _validate_reuse(dict(phase, reuseProof=proof))
+        for key in binding:
+            with self.subTest(field=key), self.assertRaises(AssertionError):
+                ui = phase["ui"]
+                _validate_reuse(dict(phase, ui=dict(ui, reuse=dict(ui["reuse"], **{key:"wrong"}))))
+        phase["ui"]["reuse"]["historicalCost"] = "历史计算 1 次 · Python 节点回执合计 耗时未记录 · 墙钟耗时未知，未估算节省时间"
+        with self.assertRaises(AssertionError):
+            _validate_reuse(phase)
+        before["historicalMs"] = None
+        _validate_reuse(phase)
+        for cost in ("", "本次预计节省 10 毫秒", "历史计算 10 毫秒，已节省 10 毫秒", "历史计算 1 次 · 19 毫秒 · 未估算节省时间"):
+            with self.subTest(cost=cost), self.assertRaises(AssertionError):
+                ui = phase["ui"]
+                _validate_reuse(dict(phase, ui=dict(ui, reuse=dict(binding, historicalCost=cost))))
+        for broken in (steps[:-1], steps+["run-draft"], steps+["approve-draft"]):
+            with self.subTest(steps=broken), self.assertRaises(AssertionError):
+                _validate_reuse(dict(phase, ui=dict(phase["ui"], steps=broken)))
+
+    def test_reuse_guard_detects_rewrites_and_execution(self):
+        from release.tests.candidate_session import reuse_snapshot
+        from contextlib import closing
+        import sqlite3
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data = folder/".sciauto"
+        (data/"workflows").mkdir(parents=True)
+        for name in ("cases.json","base_run.json","variant_run.json"):
+            (folder/name).write_text("{}", encoding="utf8")
+        draft = data/"workflows"/"wf_test.json"
+        draft.write_text('{"status":"ready"}', encoding="utf8")
+        with closing(sqlite3.connect(data/"project.sqlite3")) as db:
+            db.execute("CREATE TABLE dag_operations(op TEXT, wf TEXT, state TEXT, node TEXT, result TEXT)")
+            db.execute("INSERT INTO dag_operations VALUES('original','variant_run','done','evaluate',?)",
+                       (json.dumps({"runtime":{"elapsedMs":120}}),))
+            db.execute("CREATE TABLE dag_attempts(seq INTEGER, op TEXT)")
+            db.execute("CREATE TABLE experiment_versions(id TEXT, body TEXT)")
+            db.execute("INSERT INTO experiment_versions VALUES('variant',?)",
+                       (json.dumps({"snapshot":{"workflowRevision":"e"*64}}),))
+            db.commit()
+            before = reuse_snapshot(folder)
+            self.assertEqual(before["historicalMs"],120)
+            self.assertEqual(before["revisions"],{"variant":"e"*64})
+            self.assertEqual(before,reuse_snapshot(folder))
+            artifact = folder/"variant_run.json"
+            stamp = artifact.stat().st_mtime_ns
+            os.utime(artifact,ns=(stamp,stamp+1_000_000_000))
+            self.assertNotEqual(before,reuse_snapshot(folder))
+            before = reuse_snapshot(folder)
+            db.execute("INSERT INTO dag_attempts VALUES(1,'attempt')")
+            db.commit()
+            self.assertNotEqual(before,reuse_snapshot(folder))
+            before = reuse_snapshot(folder)
+            db.execute("INSERT INTO dag_operations(op,wf,state) VALUES('old','variant_run','done')")
+            db.commit()
+            self.assertNotEqual(before,reuse_snapshot(folder))
+            db.execute("INSERT INTO dag_operations(op,wf,state) VALUES('new','wf_test','dispatched')")
+            db.commit()
+            with self.assertRaisesRegex(AssertionError,"operations"):
+                reuse_snapshot(folder)
+
     def test_lineage_keeps_the_original_evidence_when_an_input_changes(self):
         from hashlib import sha256
         from release.tests import candidate_experiments as runner
@@ -61,8 +158,9 @@ class CandidateExperiments(unittest.TestCase):
     def test_legacy_package_cannot_request_lineage(self):
         from release.tests import candidate_displays as displays
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        with self.assertRaisesRegex(ValueError, "legacy"):
-            displays.run(root/"out", root/"bad.zip", "0"*64, legacy=True, lineage=True)
+        for option in ("lineage","reuse"):
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, "legacy"):
+                displays.run(root/"out", root/"bad.zip", "0"*64, legacy=True, **{option:True})
         self.assertFalse((root/"out").exists())
 
     @unittest.skipUnless(os.name == "nt", "Windows process wait")
@@ -169,7 +267,7 @@ class CandidateExperiments(unittest.TestCase):
         with patch.object(displays.os,"name","nt"):
             with self.assertRaises(ValueError):
                 displays.run(root/"missing", marker, "0"*64)
-            for options in ({}, {"lineage":True}, {"legacy":True}):
+            for options in ({}, {"lineage":True}, {"legacy":True}, {"reuse":True}):
                 with self.subTest(options=options), self.assertRaises(FileExistsError):
                     displays.run(root, marker, runner.checksum(marker), **options)
         self.assertFalse((root/"missing").exists())

@@ -226,6 +226,46 @@ def check_database(folder):
     return draft.stem
 
 
+def reuse_snapshot(folder):
+    """Detect re-execution, inherited dispatch, and even byte-identical rewrites."""
+    from contextlib import closing
+    draft = check_database(folder)
+    control = folder/".sciauto"
+    files = [folder/"cases.json", *(folder/(flow+".json") for flow in FLOWS)]
+    files.extend(sorted((control/"workflows").glob("*.json")))
+    evidence = {path.relative_to(folder).as_posix():[digest(path),path.stat().st_mtime_ns] for path in files}
+    with closing(sqlite3.connect((control/"project.sqlite3").as_uri()+"?mode=ro", uri=True)) as db:
+        operations = db.execute("SELECT * FROM dag_operations ORDER BY op").fetchall()
+        attempts = db.execute("SELECT * FROM dag_attempts ORDER BY seq").fetchall()
+        versions = db.execute("SELECT * FROM experiment_versions ORDER BY id").fetchall()
+        revisions = {key:json.loads(body)["snapshot"]["workflowRevision"]
+                     for key,body in db.execute("SELECT id,body FROM experiment_versions")}
+        source, = db.execute("SELECT result FROM dag_operations WHERE wf='variant_run' AND node='evaluate' AND state='done'").fetchall()
+    elapsed = json.loads(source[0])["runtime"].get("elapsedMs")
+    rows = json.dumps([operations,attempts,versions], separators=(",",":")).encode()
+    return dict(draft=draft, files=evidence, operations=len(operations), attempts=len(attempts),
+                revisions=revisions, historicalMs=elapsed, recordsSha256=hashlib.sha256(rows).hexdigest())
+
+
+def exercise(lib, host, dest, folder, values):
+    stage = values["stage"]
+    before = reuse_snapshot(folder) if values.pop("inspectReuse",False) and stage in ("blocked","restored") else None
+    if before:
+        values["reviewDraft"] = before["draft"]
+    with serve(lib, dest) as url:
+        ui = window(host, dest, url, values)
+    if ui["stage"] != stage or ui["rail"] != 252:
+        raise AssertionError("Unexpected desktop stage")
+    confirm_calculations(folder, ui)
+    proof = {}
+    if before:
+        after = reuse_snapshot(folder)
+        if before != after:
+            raise AssertionError("Draft review changed files or execution records")
+        proof["reuseProof"] = dict(before=before, after=after)
+    return ui, proof
+
+
 def main(stage, host, options="{}"):
     dest = ROOT/stage
     lib = runtime()
@@ -233,11 +273,7 @@ def main(stage, host, options="{}"):
     print("Prepared isolated project:", stage, flush=True)
     values = dict(json.loads(options), stage=stage, chat=chat,
                   scripts={key:program(key, value)["args"]["code"] for key, (value, _) in FLOWS.items()})
-    with serve(lib, dest) as url:
-        ui = window(host, dest, url, values)
-    if ui["stage"] != stage or ui["rail"] != 252:
-        raise AssertionError("Unexpected desktop stage")
-    confirm_calculations(folder, ui)
+    ui, proof = exercise(lib, host, dest, folder, values)
     inspect = values.get("inspectDigests") and stage != "blocked"
     result = verify(lib, pid, chat, folder, stage, ui["digests"] if inspect else None)
     for key in ("local_backend", "local_server", "local_experiments", "workbench.experiment_snapshot"):
@@ -246,7 +282,7 @@ def main(stage, host, options="{}"):
     captures = {p.name:digest(p) for p in (dest/"captures").glob("*.png")}
     if not captures:
         raise AssertionError("No native evidence")
-    output = dict(result, stage=stage, ui=ui, captures=captures, closed=True)
+    output = dict(result, stage=stage, ui=ui, captures=captures, closed=True, **proof)
     (dest/"outcome.json").write_text(json.dumps(output, indent=2), encoding="utf8")
     print("Verified", stage, result["status"], len(captures), flush=True)
 
