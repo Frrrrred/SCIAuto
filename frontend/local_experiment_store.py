@@ -3,7 +3,7 @@ import json
 from datetime import datetime, timezone
 
 from sciauto.contracts import DomainError
-from sciauto.json_codec import strict_loads
+from workbench.project_recovery_records import decode as _decode, identity as _identity, scope_key
 from workbench.dag_receipts import digest
 
 
@@ -14,28 +14,8 @@ _SELECT = f"""SELECT id, fingerprint, checksum,
              FROM experiment_versions WHERE scope=?"""
 
 
-def scope_key(lease, chat):
-    return digest(["experiment.v1", lease.project, lease.sid, lease.generation, chat])
-
-
-def _identity(scope, snapshot):
-    # A checkpoint can outlive its files. Deduplicate identical observations,
-    # preserving both evidence loss and recovery instead of rewriting history.
-    return digest([scope, snapshot])
-
-
 def _present(db):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiment_versions'").fetchone()
-
-
-def _decode(row, scope):
-    data = strict_loads(row["body"])
-    snap = data["snapshot"]
-    identity = _identity(scope, snap)
-    if (row["id"] != identity or row["fingerprint"] != snap["fingerprint"] or
-            digest([identity, data]) != row["checksum"]):
-        raise ValueError("invalid experiment version")
-    return dict(data, id=identity)
 
 
 def summary(record):
