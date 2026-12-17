@@ -171,6 +171,24 @@ Path('report/result.json').write_text(str(n))"""
     def policy(self):
         return copy_access.CopyAccess(self.work, self.origin, ["数据 1.csv"], ["report/result.json"], self.slot)
 
+    def test_audit_stops_on_malformed_path_even_if_diagnostic_pipe_breaks(self):
+        from unittest.mock import Mock, patch
+        policy = self.policy()
+        child_os = Mock(wraps=os, devnull=os.devnull)
+        child_os._exit = Mock(side_effect=SystemExit(77))
+        child_os.write = Mock(side_effect=BrokenPipeError)
+        with patch.object(copy_access, "os", child_os):
+            policy.audit("open", ("数据 1.csv", "r", os.O_RDONLY))
+            child_os._exit.assert_not_called()
+            with self.assertRaises(SystemExit):
+                policy.audit("open", ("../outside.txt", "r", os.O_RDONLY))
+            child_os.write.assert_called_once_with(2, b"SCIAUTO_COPY_ACCESS_DENIED\n")
+            child_os._exit.assert_called_once_with(77)
+            policy._platform_probe = True
+            with self.assertRaises(PermissionError):
+                policy.audit("open", (os.devnull, None, os.O_RDONLY))
+            child_os._exit.assert_called_once()
+
     def test_ordinary_open_metadata_and_descriptor_policy(self):
         policy = self.policy()
         self.assertTrue(policy.allows("open", (str(self.input), "r", os.O_RDONLY)))

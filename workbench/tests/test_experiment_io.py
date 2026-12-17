@@ -18,6 +18,17 @@ class Limited(BytesIO):
 
 
 class Streams(TestCase):
+    def test_runtime_must_match_original_facts_before_publication(self):
+        from workbench.workflow_recompute import _execution_facts
+        node = {"id":"calculate"}
+        facts = dict(packageRevision="a"*64,packageProofs=["b"*64],version="3.12.14",timeoutSec=60)
+        result = dict(transport="host",exitCode=0,runtime=facts)
+        self.assertEqual(_execution_facts(node,result,facts),dict(node="calculate",transport="host",**facts))
+        for changed in (dict(transport="staged_docker"),dict(exitCode=1),
+                        *(dict(runtime={k:v for k,v in facts.items() if k != field}) for field in facts)):
+            with self.subTest(changed=changed), self.assertRaises(DomainError):
+                _execution_facts(node,result | changed,facts)
+
     def test_review_follows_the_receipt_length_and_cancellation(self):
         from workbench import reviewed_tables, table_precision, tool_permissions
         data = b"a,b\n" + b"1,2\n"*20
