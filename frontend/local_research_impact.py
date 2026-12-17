@@ -41,7 +41,7 @@ def _origins(trace, links):
     return identities
 
 
-def _adopted_links(db, check, chat, evidence, trace, confirmed):
+def _adopted_links(db, check, chat, evidence, trace, confirmed, *, version_scoped=False):
     workflow = evidence["workflowId"]
     scope = chat, workflow, evidence["workflowRevision"]
     try:
@@ -57,7 +57,12 @@ def _adopted_links(db, check, chat, evidence, trace, confirmed):
         version = record and record["id"]
         if version not in results:
             results[version] = adopted.status(db, scope, record, trace, check, confirmed=confirmed)
-        partial |= record is not None and results[version] == "unverified"
+        # A retired, different-revision or unreadable adoption is not a source for this version.
+        if results[version] == "unverified":
+            if version_scoped:
+                partial = True
+                continue
+            partial |= record is not None
         links[key] = dict(node=owners[key[0]], role="output", affected=results[version] != "current")
     return links, partial
 
@@ -222,7 +227,18 @@ def _manuscripts(db, chat, figures, progress=None, *, only_kind=None):
     return docs, partial
 
 
-def associated_results(project, lease, jobs, chat, evidence, trace):
+def _declared_steps(rows, figures):
+    names = {}
+    def declared(paths):
+        return sorted(names.setdefault(normcase(path), path) for path in paths)
+    steps = [dict(node=r["id"], inputs=declared(r["inputs"] or {}), outputs=declared(r["outputs"]))
+             for r in rows]
+    for figure in figures:
+        figure["declaredPath"] = names[normcase(figure["path"])]
+    return steps
+
+
+def associated_results(project, lease, jobs, chat, evidence, trace, *, version_scoped=False):
     import local_claim_links
     with project.transaction() as db:
         project.authorize(db, lease, "read")
@@ -232,7 +248,7 @@ def associated_results(project, lease, jobs, chat, evidence, trace):
             raise ValueError("请在当前工程完整核对关联成果。")
         check._check_access()
         confirmed = set()
-        links, partial = _adopted_links(db, check, chat, evidence, trace, confirmed)
+        links, partial = _adopted_links(db, check, chat, evidence, trace, confirmed, version_scoped=version_scoped)
         figures, omitted = _figures(db, chat, trace, links)
         progress = {}
         docs, incomplete = _manuscripts(db, chat, figures, progress)
@@ -242,13 +258,7 @@ def associated_results(project, lease, jobs, chat, evidence, trace):
     # Report the original differences separately. Only a fully reconciled adoption
     # can account for a step that no longer matches its first execution receipt.
     pending = [node for node in trace["changedNodes"] if node not in confirmed]
-    names = {}
-    def declared(paths):
-        return sorted(names.setdefault(normcase(path), path) for path in paths)
-    steps = [dict(node=r["id"], inputs=declared(r["inputs"] or {}), outputs=declared(r["outputs"]))
-             for r in trace["rows"]]
-    for figure in figures:
-        figure["declaredPath"] = names[normcase(figure["path"])]
+    steps = _declared_steps(trace["rows"], figures)
     return dict(workflowId=evidence["workflowId"], workflowRevision=evidence["workflowRevision"],
                 checkedAt=evidence["checkedAt"], changes=trace["changes"], changedNodes=trace["changedNodes"],
                 figures=figures, manuscripts=docs, partial=partial or omitted or incomplete or legacy or uncertain,
