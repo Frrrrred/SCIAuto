@@ -2751,6 +2751,23 @@ html[data-theme="dark"] {
   margin-top: 0.5rem;
 }
 
+.sciauto-provider-banner > [data-codex-diagnostics][open] {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+[data-codex-diagnostics] a[data-codex-help] {
+  color: var(--foreground);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+[data-codex-diagnostics] a[data-codex-help]:focus-visible {
+  outline: 2px solid var(--foreground);
+  outline-offset: 2px;
+}
+
 .sciauto-provider-banner {
   display: flex;
   flex-wrap: wrap;

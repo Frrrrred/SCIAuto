@@ -1,6 +1,7 @@
 """A short-lived, isolated Codex stdio session. Never relay raw RPC errors or stderr."""
 from collections import deque
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 import json
 import os
 from queue import Empty, Full, Queue
@@ -12,27 +13,52 @@ import time
 from .identity import attach_win_job_kill_on_close, terminate_process_tree
 
 
+_PROBE = ContextVar("official_model_probe", default=None)
+
+
+@contextmanager
+def probe(details):
+    """Keep each concurrent catalogue request separate from inference and other probes."""
+    token = _PROBE.set(details)
+    try:
+        yield
+    finally:
+        _PROBE.reset(token)
+
+
+def checkpoint(stage, *, source=None):
+    details = _PROBE.get()
+    if details is not None:
+        details["stage"] = stage
+        if source is not None:
+            details["source"] = source
+
+
 class Unavailable(ValueError):
     def __init__(self, status="unsupported"):
         self.status = status
         super().__init__(status)
 
 
-def _receive(pipe, messages, stop):
+def _receive(pipe, client):
     try:
-        while not stop.is_set():
+        while not client.stop.is_set():
             # turn/start can echo the complete inline image inputs.
             line = pipe.readline(32 << 20)
+            if not line:
+                return
             if not line.endswith(b"\n"):
-                break
+                raise ValueError("invalid frame")
             value = json.loads(line)
             if not isinstance(value, dict):
-                break
-            messages.put(value, timeout=2)
-    except (Full, OSError, ValueError, RecursionError):
-        pass
+                raise ValueError("invalid object")
+            client.queue.put(value, timeout=2)
+    except (Full, ValueError, RecursionError):
+        client.reader_status = "protocol_error"
+    except OSError:
+        client.reader_status = "cli_exited"
     finally:
-        stop.set()
+        client.stop.set()
 
 
 class Client:
@@ -44,7 +70,8 @@ class Client:
         self.awaiting_tool = False
         self.heartbeat = None
         self.pending = deque()
-        self.reader = threading.Thread(target=_receive, args=(proc.stdout, self.queue, self.stop), daemon=True)
+        self.reader_status = "cli_exited"
+        self.reader = threading.Thread(target=_receive, args=(proc.stdout, self), daemon=True)
         self.reader.start()
 
     def send(self, message):
@@ -53,7 +80,7 @@ class Client:
             self.proc.stdin.write(raw + b"\n")
             self.proc.stdin.flush()
         except OSError:
-            raise Unavailable("unavailable") from None
+            raise Unavailable("cli_exited") from None
 
     def next_message(self, deadline):
         while time.monotonic() < deadline:
@@ -65,7 +92,7 @@ class Client:
                 msg = self.queue.get(timeout=0.15)
             except Empty:
                 if self.stop.is_set() and self.queue.empty():
-                    break
+                    raise Unavailable(self.reader_status)
                 continue
             if msg.get("method") == "item/tool/call":
                 self.awaiting_tool = True
@@ -74,7 +101,7 @@ class Client:
             elif ("method" in msg and "id" in msg) or msg.get("method") == "model/rerouted":
                 raise Unavailable()
             return msg
-        raise Unavailable("unavailable")
+        raise TimeoutError("Codex response deadline")
 
     def notification(self, deadline):
         return self.pending.popleft() if self.pending else self.next_message(deadline)
@@ -93,19 +120,25 @@ class Client:
                     self.pending.append(msg)
                 continue
             if msg["id"] != self.seq or not isinstance(msg.get("result"), dict):
-                raise Unavailable()
+                error = msg.get("error")
+                if isinstance(error, dict) and error.get("code") in (-32601, -32602):
+                    raise Unavailable("unsupported")
+                raise Unavailable("protocol_error")
             return msg["result"]
 
     def verify(self, url, deadline):
+        checkpoint("initialize")
         self.call("initialize", {
             "clientInfo": {"name":"sciauto", "title":"SCIAuto", "version":"1.0.0"},
             "capabilities": {"experimentalApi":True},
         }, deadline)
         self.send({"method":"initialized"})
+        checkpoint("provider")
         providers = self.call("modelProvider/list", {}, deadline)
         urls = [row.get("baseUrl") for row in providers["data"] if row.get("id") == "openai"]
         if providers.get("defaultProviderId") != "openai" or urls != [url]:
             raise Unavailable("route_mismatch")
+        checkpoint("auth")
         auth = self.call("getAuthStatus", {"includeToken":False, "refreshToken":False}, deadline)
         if auth.get("authMethod") != "chatgpt":
             raise Unavailable("login_required")

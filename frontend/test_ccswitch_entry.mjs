@@ -424,6 +424,98 @@ test("the default official Codex provider has specific recovery guidance, with n
   }
 });
 
+test("official recovery distinguishes CLI, configuration, launch, protocol and catalogue problems",async t=>{
+  for(const [state,action] of [
+    ["cli_missing",/未找到 Codex CLI/],["cli_invalid",/可执行文件/],["cli_denied",/执行权限/],
+    ["config_missing",/未找到.*config\.toml/],["config_invalid",/config\.toml.*格式/],
+    ["config_denied",/config\.toml.*读取权限/],["launch_failed",/启动失败/],
+    ["startup_timeout",/启动超时/],["catalog_timeout",/目录.*超时/],
+    ["busy",/正在检测/],["protocol_error",/协议/],["cli_exited",/提前退出/],
+  ]){
+    const v=await panel(t,status(officialGateway(state)));
+    assert.match(v.card().textContent,action,state);
+    assert.ok(v.find("data-provider-refresh-live","true"));
+    assert.ok(!v.find("data-ccswitch-use","true"));
+    assert.doesNotMatch(v.card().textContent,/推理成功|需要密钥|配置渠道和模型/);
+  }
+});
+
+test("official setup uses fixed help links and host instructions, never an automatic installation or login",async t=>{
+  const focus=activateWindow(t);
+  for(const [state,doc] of [["cli_missing","cli"],["login_required","auth"]]){
+    const gateway=officialGateway(state);
+    Object.assign(gateway.localProxyChannels[0].official,{url:"file:///private",command:"untrusted",stage:"cli"});
+    const v=await panel(t,status(gateway));
+    const link=v.find("data-codex-help",doc);
+    assert.equal(link?.tagName,"A");
+    assert.equal(link.attrs.href,"https://developers.openai.com/codex/"+doc+"/");
+    assert.equal(link.attrs.target,"_blank");
+    assert.match(link.attrs.rel,/noopener noreferrer/);
+    assert.match(v.card().textContent,state==="cli_missing" ? /SCIAUTO_CODEX_EXE.*绝对路径/ : /codex login.*ChatGPT/);
+    assert.doesNotMatch(v.card().textContent,/private|untrusted/);
+    focus();await tick();
+    assert.deepEqual(v.events.map(e=>e[1]),["status"]);
+  }
+});
+
+test("official help can be copied when the system browser or clipboard is unavailable",async t=>{
+  const writes=[],saved=Object.getOwnPropertyDescriptor(navigator,"clipboard");
+  Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async url=>writes.push(url)}});
+  t.after(()=>{if(saved)Object.defineProperty(navigator,"clipboard",saved);else delete navigator.clipboard;});
+  const v=await panel(t,status(officialGateway("cli_missing")));
+  assert.deepEqual(writes,[]);
+  await click(v.find("data-copy-codex-help","cli"));
+  assert.deepEqual(writes,["https://developers.openai.com/codex/cli/"]);
+  assert.match(v.card().textContent,/已复制/);
+  assert.ok(v.card().all().some(el=>el.attrs.role==="status" && el.textContent==="已复制链接"));
+  navigator.clipboard.writeText=()=>{throw Error("private");};
+  const login=await panel(t,status(officialGateway("login_required")));
+  await click(login.find("data-copy-codex-help","auth"));
+  assert.ok(login.card().textContent.includes("https://developers.openai.com/codex/auth/"));
+  assert.doesNotMatch(login.card().textContent,/已复制|private/);
+  assert.deepEqual(login.events.map(e=>e[1]),["status"]);
+});
+
+test("official diagnostics show only known metadata and clear stale failures on a deliberate recheck",async t=>{
+  const gateway=officialGateway("startup_timeout"),job=Promise.withResolvers();
+  Object.assign(gateway.localProxyChannels[0].official,{
+    stage:"initialize",source:"npm",elapsedMs:20001,version:"0.178.0",message:"token=private",path:"C:/private",
+  });
+  const v=await panel(t,null,{catalogItems:[officialRow],reply:p=>p.op==="status"?status(gateway):job.promise});
+  const detail=v.find("data-codex-diagnostics","true");
+  assert.equal(detail?.tagName,"DETAILS");
+  assert.equal(detail.attrs.open,undefined);
+  assert.match(detail.textContent,/初始化.*npm.*0\.178\.0.*20001 ms/);
+  assert.doesNotMatch(v.card().textContent,/private/);
+  const refresh=v.find("data-provider-refresh-live","true");
+  await click(refresh);
+  assert.ok(refresh.disabled);
+  await click(refresh);
+  assert.deepEqual(v.events.map(e=>e[1]),["status","status_live"]);
+  const recovered=officialGateway("ready",[officialRow]);
+  Object.assign(recovered.localProxyChannels[0].official,{stage:"catalog",source:"C:/private",version:"0.9.0 token=private",elapsedMs:-123});
+  job.resolve(status(recovered));await tick();await tick();
+  assert.doesNotMatch(v.card().textContent,/超时|private|推理成功|-123/);
+  assert.match(v.card().textContent,/1 个模型/);
+  assert.ok(v.find("data-ccswitch-use","true"));
+});
+
+test("Codex proxy errors remain visible with zero official models, even alongside a working channel",async t=>{
+  for(const [state,hint] of [["auth_required",/代理授权/],["unreachable",/无法连接/],["invalid_catalog",/目录格式/]]){
+    for(const partial of [false,true]){
+      const gateway=officialGateway("proxy_unavailable",partial?[items[0]]:[]);
+      gateway.localProxyChannels[0].status=state;
+      if(!partial)gateway.localProxyStatus=state;
+      const v=await panel(t,status(gateway));
+      assert.match(v.card().textContent,/Codex · /);
+      assert.match(v.card().textContent,hint);
+      assert.match(v.card().textContent,/ChatGPT Official.*代理/);
+      assert.doesNotMatch(v.card().textContent,/Codex CLI|codex login/);
+      assert.equal(Boolean(v.find("data-ccswitch-use","true")),partial);
+    }
+  }
+});
+
 test("an official login issue does not block another channel, and refreshing restores a separate official group",async t=>{
   const ui=mount(t),events=[];
   const getData=live=>status(live ? officialGateway("ready",[officialRow,items[0]]) : officialGateway("login_required",[items[0]]));

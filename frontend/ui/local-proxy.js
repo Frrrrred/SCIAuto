@@ -126,16 +126,36 @@ export function emptyCatalogReason(snap) {
 export const OFFICIAL_LABEL="Codex 默认 · ChatGPT Official";
 export const OFFICIAL_NOTE="沿用本机 Codex 的全局指令。图片需模型支持，论文附件按提取的正文发送。工具、Skills 和 MCP 遵循 SCIAuto 权限设置。";
 const officialActions=new Map([
-  ["login_required","请在运行 CC Switch 的电脑上登录 Codex，选择 ChatGPT 账号。"],
+  ["cli_missing","未找到 Codex CLI。请在运行 CC Switch 的电脑上安装后重启 SCIAuto。"],
+  ["cli_invalid","Codex CLI 可执行文件无效。请核对安装位置和版本。"],
+  ["cli_denied","无法访问 Codex CLI。请检查当前用户的读取和执行权限。"],
+  ["config_missing","未找到 Codex 的 config.toml。请初始化 Codex 并重新应用 CC Switch 的聚合设置。"],
+  ["config_invalid","Codex 的 config.toml 格式或配置项异常。请检查最近的改动。"],
+  ["config_denied","请检查当前用户对 Codex 的 config.toml 是否有读取权限。"],
+  ["launch_failed","Codex CLI 启动失败。请在运行 CC Switch 的电脑上检查 codex --version。"],
+  ["startup_timeout","Codex CLI 启动超时。请稍后重新检测，首次启动可能较慢。"],
+  ["catalog_timeout","读取模型目录超时。请检查代理连接，稍后重新检测。"],
+  ["cli_exited","Codex CLI 提前退出。请检查 Codex 版本和本机配置。"],
+  ["protocol_error","Codex 协议响应异常。请检查 CLI 版本后重新检测。"],
+  ["busy","正在检测 Codex，请稍后重试。"],
+  ["proxy_unavailable","Codex 代理目录不可用。请先检查 CC Switch 的聚合渠道。"],
+  ["login_required","请在运行 CC Switch 的电脑上执行 codex login，选择用 ChatGPT 登录。"],
   ["route_mismatch","请在 CC Switch 检查 Codex 聚合模式的默认路由和代理端口。"],
   ["unavailable","请检查运行 CC Switch 的电脑能否启动 Codex CLI。"],
   ["unsupported","请检查 Codex CLI 版本是否支持模型目录。"],
   ["no_models","当前账户没有返回可用模型，请检查模型权限。"],
 ]);
 
+function hasOfficialResult(status,official) {
+  if (["ready","empty"].includes(status)) return true;
+  // Surface live proxy failures without reviving a disabled or stale official channel.
+  return official?.status==="proxy_unavailable" && ["unreachable","auth_required","invalid_catalog","unsupported"].includes(status);
+}
+
 export function codexOfficial(snap) {
-  if (snap?.catalogOnly || !["ready","empty"].includes(snap?.localProxyStatus) || !Array.isArray(snap.localProxyChannels)) return null;
-  return snap.localProxyChannels.find(row=>row?.profile==="codex")?.official;
+  if (snap?.catalogOnly || !Array.isArray(snap?.localProxyChannels)) return null;
+  const official=snap.localProxyChannels.find(row=>row?.profile==="codex")?.official;
+  return hasOfficialResult(snap.localProxyStatus,official) ? official : null;
 }
 
 export function isOfficialModel(row) {
@@ -150,12 +170,61 @@ export function officialOptionLabel(row) {
   return isOfficialModel(row) ? officialName(row)+" · ChatGPT Official" : "";
 }
 
-export function OfficialStatus({official}) {
+const officialStages=new Map([
+  ["proxy","代理目录"],["cli","查找 CLI"],["config","读取配置"],["launch","启动 CLI"],
+  ["initialize","初始化"],["provider","校验路由"],["auth","校验登录"],["catalog","读取模型目录"],
+]);
+const officialSources=new Map([
+  ["standalone","独立安装"],["desktop","桌面应用"],["npm","npm"],["path","PATH"],["custom","手动指定"],
+]);
+
+function officialMetadata({stage,source,version,elapsedMs}) {
+  // Only render known labels and bounded measurements. Never echo a host path or stderr.
+  const fields=[officialStages.get(stage),officialSources.get(source)];
+  if (typeof version==="string" && /^\d{1,5}(?:\.\d{1,5}){2,3}$/.test(version)) fields.push("v"+version);
+  if (Number.isSafeInteger(elapsedMs) && elapsedMs>=0 && elapsedMs<=3600000) fields.push(elapsedMs+" ms");
+  return fields.filter(Boolean).join(" · ");
+}
+
+function OfficialHelp({login}) {
+  const [feedback,setFeedback]=React.useState("");
+  const doc=login?"auth":"cli";
+  const href=login?"https://developers.openai.com/codex/auth/":"https://developers.openai.com/codex/cli/";
+  async function copy() {
+    try { await navigator.clipboard.writeText(href); setFeedback("已复制链接"); }
+    catch { setFeedback("请手动复制 "+href); }
+  }
+  return h("div",{className:"flex flex-wrap items-center gap-2"},
+    h("a",{"data-codex-help":doc,className:"underline",target:"_blank",rel:"noopener noreferrer",href},
+      login?"OpenAI 官方登录指南 ↗":"OpenAI 官方 CLI 安装指南 ↗"),
+    h("button",{type:"button","data-copy-codex-help":doc,className:"sciauto-provider-ghost-btn",onClick:copy},"复制链接"),
+    feedback && h("span",{role:"status",className:"sciauto-provider-subline",style:{userSelect:"text"}},feedback));
+}
+
+function officialGuide(status) {
+  if (["cli_missing","cli_invalid","cli_denied","launch_failed","cli_exited","unsupported","protocol_error","unavailable"].includes(status)) return "cli";
+  if (status==="login_required") return "auth";
+  if (["config_missing","config_invalid","config_denied"].includes(status)) return "config";
+}
+
+function OfficialDiagnostics({official}) {
+  const meta=officialMetadata(official),guide=officialGuide(official.status);
+  if (!meta && !guide) return null;
+  return h("details",{className:"sciauto-provider-usage","data-codex-diagnostics":"true"},
+    h("summary",null,guide==="cli"?"诊断与安装指引":guide==="auth"?"诊断与登录指引":"诊断详情"),
+    meta && h("div",{className:"sciauto-provider-subline"},meta),
+    guide==="cli" && h("div",null,"Windows 自定义安装时，将 SCIAUTO_CODEX_EXE 设为可信 codex.exe 的绝对路径，重启 SCIAuto。"),
+    guide==="config" && h("div",null,"请用同一系统账户运行 Codex 和 CC Switch。若设置了 CODEX_HOME，请核对该目录中的配置。"),
+    ["cli","auth"].includes(guide) && h(OfficialHelp,{key:guide,login:guide==="auth"}));
+}
+
+export function OfficialStatus({official,diagnostics=false}) {
   if (!official) return null;
   const ready=official.status==="ready" && Number.isSafeInteger(official.count) && official.count>0;
   const detail=ready ? official.count+" 个模型 · "+OFFICIAL_NOTE : officialActions.get(official.status) || "请重新检测模型目录。";
-  return h("div",{role:"status",className:"sciauto-provider-banner"},
-    h("span",null,h("strong",null,OFFICIAL_LABEL)," · ",detail));
+  return h("div",{className:"sciauto-provider-banner",style:{overflowWrap:"anywhere"}},
+    h("span",{role:"status"},h("strong",null,OFFICIAL_LABEL)," · ",detail),
+    diagnostics && h(OfficialDiagnostics,{official}));
 }
 
 export function missingAggregate(snap,items) {
@@ -381,12 +450,25 @@ function channelText(row) {
   return label+" · "+text;
 }
 
+function channelLabel(row,profiles) {
+  return profiles.get(row.profile) || displayText(row.label) || "聚合渠道";
+}
+
+function listedChannels(snap,profiles,official) {
+  if (!Array.isArray(snap.localProxyChannels)) return [];
+  const inactive=aggregationRequired(snap);
+  return snap.localProxyChannels.filter(row=>{
+    if (!row?.profile) return false;
+    if (inactive) return row.status==="aggregation_required";
+    // Deduplicate the official model count, never an independent proxy error.
+    if (row.profile!=="codex" || !official) return true;
+    return row.count!==official.count || !["ready","empty"].includes(row.status);
+  }).map(row=>({...row,label:channelLabel(row,profiles)}));
+}
+
 function ChannelSummary({snap,profiles}) {
   const official=codexOfficial(snap);
-  const channels=Array.isArray(snap.localProxyChannels) ? snap.localProxyChannels
-    .filter(row=>row?.profile && (!aggregationRequired(snap) || row.status==="aggregation_required") &&
-      (!official || row.profile!=="codex" || row.count!==official.count))
-    .map(row=>({...row,label:profiles.get(row.profile) || displayText(row.label) || "聚合渠道"})) : [];
+  const channels=listedChannels(snap,profiles,official);
   const manual=snap.customBaseUrl || snap.customKeyMasked;
   const details=new Set(channels.map(channelText));
   const reason=emptyCatalogReason(snap);
@@ -395,7 +477,7 @@ function ChannelSummary({snap,profiles}) {
     channels.length>0 && h("div",{className:"flex flex-wrap items-center gap-2"},
       channels.map(row=>h("span",{key:row.profile,className:"sciauto-provider-chip"+(channelReady(row)?" is-ok":"")},
         channelText(row)))),
-    h(OfficialStatus,{official}),
+    h(OfficialStatus,{official,diagnostics:true}),
     reason ? h("div",{role:"alert",className:"sciauto-provider-banner is-error"},reason)
       : issues.length>0 && h("div",{className:"sciauto-provider-subline"},issues.join("，")),
     isManual(snap) && h("div",{className:"sciauto-provider-subline"},manual
@@ -403,15 +485,20 @@ function ChannelSummary({snap,profiles}) {
       : "正在使用环境变量指定的代理，请核对地址和密钥。"));
 }
 
-function ProxyHint({data,canEdit,editing,hint,...setup}) {
-  const official=canEdit && codexOfficial(setup.snap);
-  if (canEdit && !official && setup.status==="ready")
-    return h("div",{className:"sciauto-provider-subline"},setup.snap.localProxyIssues?.length
+function proxyHintText({status,snap},hint,official) {
+  if (!official && status==="ready")
+    return snap.localProxyIssues?.length
       ? "请检查聚合模式中提示异常的渠道，再点「检测并同步」。"
-      : "只显示 CC Switch 聚合模式发布的模型。缺少模型时请启用对应渠道，再点「检测并同步」。");
-  if (canEdit && (emptyCatalogReason(setup.snap) || (official && official.status!=="ready")))
-    hint="处理后点「检测并同步」重新读取目录。";
-  if (canEdit && !data.hostPairActive && !data.hostGateway && !editing &&
+      : "只显示 CC Switch 聚合模式发布的模型。缺少模型时请启用对应渠道，再点「检测并同步」。";
+  if (emptyCatalogReason(snap) || (official && official.status!=="ready" && ["empty","ready"].includes(status)))
+    return "处理后点「检测并同步」重新读取目录。";
+  return hint;
+}
+
+function ProxyHint({data,canEdit,editing,hint,...setup}) {
+  const official=codexOfficial(setup.snap);
+  if (canEdit) hint=proxyHintText(setup,hint,official);
+  if (canEdit && !official && !data.hostPairActive && !data.hostGateway && !editing &&
       ["not_found","unreachable","not_checked","empty","aggregation_required","inactive"].includes(setup.status))
     return h(ProxySetup,{...setup,hint});
   return hint && h("div",{className:"sciauto-provider-subline"},hint);

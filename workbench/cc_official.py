@@ -4,14 +4,13 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import threading
 import time
 import tomllib
 
 from sciauto.catalog import PublishedModel
-from . import cc_switch_client as cc, codex_stdio, official_context, official_inputs, official_tools, official_session
+from . import cc_switch_client as cc, codex_locator, codex_stdio, official_context, official_inputs, official_tools, official_session
 from .codex_stdio import Unavailable
 from .model_effort import declared_levels, wire_effort
 
@@ -23,21 +22,18 @@ _CACHE = {}
 _LOCK = threading.Lock()
 
 
-def _command(cfg):
-    binary = shutil.which("codex")
-    if os.name == "nt":
-        local = Path(os.getenv("LOCALAPPDATA","")) / "Programs/OpenAI/Codex/bin/codex.exe"
-        binary = str(local) if local.is_absolute() and local.is_file() else shutil.which("codex.exe")
-    if not binary or not Path(binary).is_absolute():
-        raise Unavailable("unavailable")
+def _command(cfg, binary):
     flags = ["check_for_update_on_startup=false", "project_doc_max_bytes=0", "include_environment_context=false",
              'web_search="disabled"', "notify=[]", 'history.persistence="none"', "analytics.enabled=false",
              "feedback.enabled=false", "features.skip_host_skill_discovery=true"]
     flags.extend(f"features.{feature}=false" for feature in _OFF)
     # Codex merges tables recursively. An empty mcp_servers table would not clear user entries.
-    for name in cfg.get("mcp_servers", {}):
+    servers = cfg.get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise Unavailable("config_invalid")
+    for name in servers:
         if not re.fullmatch(r"[a-zA-Z_0-9-]+", name):
-            raise Unavailable()
+            raise Unavailable("config_invalid")
         flags.append(f"mcp_servers.{name}.enabled=false")
     return [binary, "app-server", "--stdio", *(arg for flag in flags for arg in ("-c", flag))]
 
@@ -47,22 +43,42 @@ def _codex_home():
 
 
 def _check_provider(cfg, conn):
-    provider = cfg.get("model_providers", {}).get("openai", {})
+    providers = cfg.get("model_providers", {})
+    if not isinstance(providers, dict) or not isinstance(providers.get("openai", {}), dict):
+        raise Unavailable("config_invalid")
+    provider = providers.get("openai", {})
     if (cfg.get("model_provider","openai") != "openai" or cfg.get("profile") or
             cfg.get("openai_base_url") != conn.base_url+"/v1" or
             provider.get("model_catalog_url") or provider.get("base_url") or os.getenv("OPENAI_BASE_URL")):
         raise Unavailable("route_mismatch")
 
 
+def _configuration():
+    try:
+        path = _codex_home()/"config.toml"
+        stamp = path.stat().st_mtime_ns
+        return path, stamp, tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        raise Unavailable("config_missing") from None
+    except PermissionError:
+        raise Unavailable("config_denied") from None
+    except (OSError, ValueError, RuntimeError, RecursionError):
+        raise Unavailable("config_invalid") from None
+
+
 def runtime(conn):
     if conn.official_home != (Path.home()/".cc-switch").resolve() or conn.host != "127.0.0.1":
         raise Unavailable("route_mismatch")
-    path = _codex_home()/"config.toml"
-    stamp = path.stat().st_mtime_ns
-    cfg = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    codex_stdio.checkpoint("cli")
+    binary, source = codex_locator.locate()
+    codex_stdio.checkpoint("config", source=source)
+    path, stamp, cfg = _configuration()
     _check_provider(cfg,conn)
     env = {k:v for k,v in os.environ.items() if k.upper() in _ENV}
-    command = _command(cfg) + ["-c", 'model_provider="openai"', "-c",
+    # app-server starts in a private temporary directory. A relative override
+    # must still resolve to the exact home whose route we verified.
+    env["CODEX_HOME"] = str(path.parent)
+    command = _command(cfg, binary) + ["-c", 'model_provider="openai"', "-c",
                                "openai_base_url="+json.dumps(conn.base_url+"/v1")]
     key = None if cfg.get("model_catalog_json") else (conn.binding, path, stamp, command[0])
     return command, env, key
@@ -84,6 +100,8 @@ def _rows(client, deadline, *, images=False):
     params = {"limit":100, "includeHidden":False, "modelProvider":"openai"}
     for _ in range(10):
         page = client.call("model/list", params, deadline)
+        if not isinstance(page.get("data"), list) or not all(isinstance(row,dict) for row in page["data"]):
+            raise Unavailable("protocol_error")
         for row in page["data"]:
             model = _visible(row)
             if model and (not images or "image" in row.get("inputModalities", [])):
@@ -104,19 +122,29 @@ def _select(client, deadline, slug, images):
 
 
 def _directory(conn, refresh):
-    deadline = time.monotonic() + 9
+    # Keep the contention budget short even on a cold Windows launch. Five
+    # directory probes (3s each) plus 17s fit the 35s host catalogue budget.
+    start = time.monotonic()
+    deadline = start + 9
     command, env, key = runtime(conn)
     remaining = deadline - time.monotonic()
-    if remaining <= 0 or not _LOCK.acquire(timeout=remaining):
-        raise Unavailable("unavailable")
+    if remaining <= 0:
+        raise Unavailable("startup_timeout")
+    if not _LOCK.acquire(timeout=remaining):
+        raise Unavailable("busy")
     try:
         if time.monotonic() >= deadline:
-            raise Unavailable("unavailable")
+            raise Unavailable("startup_timeout")
         cache = _CACHE.get(key)
         if cache and not refresh and time.monotonic() < cache[0]:
+            codex_stdio.checkpoint("catalog")
             return cache[1]
         _CACHE.clear()
+        if refresh or os.name == "nt":
+            deadline = start + 17
+        codex_stdio.checkpoint("launch")
         with codex_stdio.session(command, env, conn.base_url+"/v1", deadline) as client:
+            codex_stdio.checkpoint("catalog")
             choices = _models(client, deadline)
         if key and choices:
             _CACHE[key] = (time.monotonic()+30, choices)
@@ -125,14 +153,26 @@ def _directory(conn, refresh):
         _LOCK.release()
 
 
-def discover(conn, *, refresh=False):
-    try:
-        choices = _directory(conn, refresh)
-        return ("ready" if choices else "no_models"), choices
-    except Unavailable as exc:
-        return exc.status, ()
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
-        return "unavailable", ()
+def discover(conn, *, refresh=False, details=None):
+    progress = details if details is not None else {}
+    with codex_stdio.probe(progress):
+        codex_stdio.checkpoint("config")
+        try:
+            choices = _directory(conn, refresh)
+            return ("ready" if choices else "no_models"), choices
+        except Unavailable as exc:
+            # Keep the original two-tuple contract for background catalogue readers.
+            if details is None and not refresh and exc.status in ("busy", "startup_timeout"):
+                return "unavailable", ()
+            return exc.status, ()
+        except TimeoutError:
+            return ("catalog_timeout" if progress["stage"] == "catalog" else "startup_timeout"), ()
+        except PermissionError:
+            return "cli_denied", ()
+        except OSError:
+            return ("launch_failed" if progress["stage"] == "launch" else "cli_exited"), ()
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            return "protocol_error", ()
 
 
 def _text(content):

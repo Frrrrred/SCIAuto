@@ -162,11 +162,12 @@ def _selected_profile(model_id):
 
 def _collect(result, conn, timeout, refresh, selected):
     warnings = set()
+    started = time.monotonic()
     status, routes = _channel(conn, timeout, warnings, selected)
     label = _LABELS.get(conn.profile, conn.profile)
     channel = dict(profile=conn.profile, label=label)
     if conn.official_home and conn.stack_enabled and conn.profile == "codex" and not conn.explicit_key:
-        status, routes = _with_official(conn, status, routes, channel, refresh)
+        status, routes = _with_official(conn, status, routes, channel, refresh, started=started)
     result.channels.append(dict(channel, status=status, count=len(routes)))
     if status in _PROBLEMS and not (conn.unknown_profiles and status == "unreachable"):
         result.issues.append(f"{label} · {_PROBLEMS[status]}")
@@ -174,12 +175,17 @@ def _collect(result, conn, timeout, refresh, selected):
     _merge(result, routes)
 
 
-def _with_official(conn, status, routes, channel, refresh):
+def _with_official(conn, status, routes, channel, refresh, *, started=None):
     from . import cc_official
-    state, choices = "unavailable", ()
+    state, choices = "proxy_unavailable", ()
+    if started is None:
+        started = time.monotonic()
+    details = {"stage": "proxy"}
     if status in ("ready", "empty"):
-        state, choices = cc_official.discover(conn, refresh=refresh)
+        state, choices = cc_official.discover(conn, refresh=refresh, details=details)
     channel["official"] = {"status":state, "count":len(choices)}
+    if refresh or state != "ready":
+        channel["official"].update(details, elapsedMs=round((time.monotonic()-started)*1000))
     # Plain default models require Codex login. An explicit live member binding
     # also admits new short-name formats without broadening detached discovery.
     admitted = [r for r in routes if cc_profiles.published_stack("codex", [r])
@@ -295,7 +301,8 @@ def stream_compatible(route, body, handler):
                 "invalid_tool":"官方模型返回的工具请求未通过检查，未执行该工具。",
                 "route_mismatch":"Codex 路由或隔离设置已变化，请重新检测 ChatGPT Official。",
                 "login_required":"请先在宿主机 Codex 中登录 ChatGPT。",
-            }.get(getattr(exc, "status", None), message)
+            }.get(getattr(exc, "status", None),
+                  "Codex 官方渠道未完成回复。请在「设置 → 模型服务 · 套餐」检查本机环境并点「检测并同步」。")
         error = {"type":"error","error":{"type":"api_error","message":message}}
         if started:
             send(provider_hub._sse_bytes("error", error))

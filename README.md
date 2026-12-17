@@ -164,6 +164,10 @@ Antigravity 的 [GenAI 和 OpenAI 目录来源不同](https://github.com/farion1
 
 **Codex 默认使用 ChatGPT Official 时**，可以不添加其他供应商。在运行 CC Switch 的电脑上用 ChatGPT 登录 Codex，确认 Codex 聚合已生效，使用自动检测。即使普通代理目录为空，SCIAuto 也会向本机 Codex 请求可见模型。打开「Codex 默认 · ChatGPT Official」即可选择。Docker 通过配对宿主完成此操作。目录来自 Codex，实际可用性取决于账号权限和服务状态。
 
+**Windows 首次连接**　SCIAuto 离线包包含 Python，官方渠道还需要本机 Codex。展开「模型服务 · 套餐 → CC Switch」里的诊断指引查看当前阶段。找不到 CLI 时，请从 [OpenAI 官方指南](https://developers.openai.com/codex/cli/) 安装。请用运行 CC Switch 的同一 Windows 账户登录 ChatGPT，可在终端执行 `codex login`。若 CLI 没有加入 PATH，请在 Codex 内登录或用已确认的程序完整路径执行登录。确认聚合生效后，重启 SCIAuto，再点「检测并同步」。
+
+Windows 会查找官方独立安装、当前用户注册的桌面应用、PATH 和 npm 包内的原生程序。仅有 `codex.cmd` 或 `codex.ps1` 无法启动官方渠道。多版本并存时，可在启动 SCIAuto 的宿主环境将 `SCIAUTO_CODEX_EXE` 指向你信任的本地 `codex.exe` 绝对路径。该路径无效时会停止检测，清除此变量并重启即可恢复自动查找。若提示缺少配置，请先初始化 Codex 并重新应用 CC Switch 聚合，确认双方使用同一 `CODEX_HOME`。不要传递凭据、登录文件或完整配置。检测目录不会发起模型推理，看到模型也不能保证该账户的实际调用成功。
+
 官方渠道使用 Codex 临时会话，沿用全局指令，发送前核对登录、模型与聚合路由。SCIAuto 不导入已有 Codex 对话。普通回复支持流式显示，结构化计划只采用最终输出。
 
 **官方渠道的输入开销**。SCIAuto 优先为兼容的模型使用精简工具上下文。先用正常的 Codex 目录核实当前账号有权使用所选型号，再从同一路由取得模型定义，临时关闭重复的 Codex 编程工具、内置技能目录和二次组队。SCIAuto 继续提供本次获准的工具、Skills、MCP 和附件。只读权限、全局指令与原推理设置保留。此过程会增加一次短暂的本机进程预检，模型目录信息最多复用 30 秒，每个角色仍有独立会话。
