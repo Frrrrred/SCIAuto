@@ -13,6 +13,21 @@ const hypothesis={id:"mem_X",title:"对照试验",body:"待核对的合成假设
 const host={alias:"lab",version:"v1",user:"test",hostName:"fixture.invalid",port:22};
 const remoteId="b".repeat(32), created=[], decisions=[], commands=[];
 let commandStatus;
+const terminals=new Map();
+
+function terminalReply(scope,op,args) {
+  const id=terminals.get(scope);
+  if (op==="workspace") return {sessions:id?[{id,number:1}]:[]};
+  if (op==="create") {
+    terminals.set(scope,"fixture-"+scope);
+    return {session:terminals.get(scope)};
+  }
+  if (op==="attach" && id && args.session===id) return {connection:"lease-"+id,sequence:0};
+  if (op==="read" && id && args.session==="lease-"+id)
+    return {text:args.cursor?"":"离线测试终端 · "+scope,cursor:1,closed:false};
+  if (op==="detach" || op==="resize") return {detached:op==="detach"};
+  throw Error("Unexpected terminal operation "+op);
+}
 function remote(op,target) {
   if (op==="migrate") return {remoteId,source:"p",files:{"run.py":"c".repeat(64)}};
   if (op==="run-command") {
@@ -37,7 +52,12 @@ async function request(op,p={}) {
   if (op==="ssh-hosts") return {items:[host]};
   if (op==="ssh-identity") return {...host,host:"compute"};
   if (op==="ssh-project") return remote(p.op,p.target);
-  if (op==="terminal-workspace") return {sessions:[]};
+  if (op.startsWith("terminal-")) return terminalReply("local",op.slice(9),p);
+  if (op==="ssh-terminal") {
+    if (p.version!==host.version || p.alias!==host.alias || !p.args.direct || p.project!==project.id)
+      throw Error("Wrong terminal destination");
+    return terminalReply(p.alias,p.op,p.args);
+  }
   if (op==="mission-control") return {ok:true,inbox:[],summary:{},missions:[]};
   if (op==="automations") {
     if (p.op==="create") created.push(p.args.params.onlineVerify);
@@ -103,13 +123,16 @@ async function compute() {
   pick('[data-workspace-nav="/hosts"]').click();
   await click("认证测试");
   await click("测试连通");
-  await click("关闭");
+  await click("进入终端");
+  await until(()=>field("终端输出回显区")?.textContent.includes("离线测试终端 · lab"));
   await click("同步工程");
   await until(()=>field("预期输出"));
   type("预期输出","结果 1.json");
   await new Promise(resolve=>requestAnimationFrame(resolve));
   await click("提交计算");
   const report=await until(()=>field("输出核验"));
+  if (!field("终端输出回显区")?.textContent.includes("离线测试终端 · lab"))
+    throw Error("Terminal switched during remote execution");
   if (commands.length!==1 || commands[0].expectedOutputs?.[0]?.check!=="json" ||
       !report.textContent.includes("缺失") || document.body.innerText.includes("计算完成"))
     throw Error("Invalid completion message "+report.textContent);
@@ -125,7 +148,8 @@ async function check() {
   await new Promise(resolve=>requestAnimationFrame(resolve));
   const rect=el.getBoundingClientRect();
   const rail=field("科研工程与工作空间导航");
-  if (/终端列表无效|模型列表读取失败/.test(document.body.innerText)) throw Error("Incomplete workspace fixture");
+  if (/终端列表无效|模型列表读取失败|终端创建失败|终端连接失败/.test(document.body.innerText))
+    throw Error("Incomplete workspace fixture");
   if (getComputedStyle(rail).backgroundColor!=="rgb(33, 33, 33)" || rail.offsetWidth!==252 ||
       rect.width<100 || rect.left<0 || rect.right>innerWidth+1 || rect.top>=innerHeight || rect.bottom<=0 ||
       el.scrollWidth>el.clientWidth+1) throw Error(scenario+" layout "+JSON.stringify(rect));
