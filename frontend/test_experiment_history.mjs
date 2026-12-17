@@ -301,6 +301,7 @@ test("environment drift and invalid metrics remain readable without a false inde
   assert.match(v.box.textContent,/相同配置候选.*不代表独立复现/);
   await v.click("compare");
   assert.match(v.find("data-experiment-comparison","true").textContent,/相同配置候选.*不代表独立复现/);
+  assert.match(v.find("data-experiment-comparison","true").textContent,/旧配方指纹.*不含参数引用关系/);
   await v.click("verify");
   const panel=v.find("data-experiment-check","changed");
   assert.match(panel.textContent,/运行环境已变更/);
@@ -435,4 +436,274 @@ test("selecting across pages preserves the baseline, and closed reads cannot ove
   await v.click("previous");
   assert.ok(!v.find("data-experiment-comparison","true"));
   assert.equal(v.calls.at(-1).offset,0);
+});
+
+const shared="图/结果.csv",imagePath="图/中文 空格/长标题"+"sample_".repeat(16)+".svg";
+const verifiedNodes=[
+  {...node,runtime:{...node.runtime,language:"python",timeoutSec:30,packageRevision:rev,
+    launcherStamp:leftId,launcherPathSha256:rightId,environmentSha256:hash("d"),private:"NEVER SHOW"}},
+  {...node,id:"figure",operationId:"op-8",inputs:{[shared]:rightId},outputs:{[imagePath]:leftId},runtime:{}},
+  {...node,id:"review",operationId:"op-9",inputs:{},outputs:{},runtime:{}},
+];
+const steps=[
+  {node:"n",state:"unchanged",parents:[]},
+  {node:"figure",state:"unchanged",parents:[{node:"n",after:true,files:[shared]}]},
+  {node:"review",state:"unchanged",parents:[{node:"figure",after:true,files:[]}]},
+];
+const figureId="a".repeat(32),figureVersion="b".repeat(32),savedVersion="c".repeat(32);
+const links={
+  partial:true,
+  figures:[{id:figureId,version:figureVersion,node:"figure",role:"output",path:imagePath,affected:true}],
+  manuscripts:[{kind:"typ",rev:5,attachments:[{id:figureId,version:savedVersion,ambiguous:true}]},
+    {kind:"tex",rev:4,attachments:[{id:figureId,version:figureVersion,ambiguous:false}]}],
+  claims:[{figureId,kind:"tex",rev:4,line:13,column:6,source:"PRIVATE.tex",text:"PRIVATE BODY"},
+    {figureId,kind:"tex",rev:4,line:13,column:6,sourceIndex:1}],
+};
+const recorded={...a,nodeCount:3,outputCount:2};
+const metric={...report.metrics[0],node:"n",sourceSha256:rightId,
+  bindings:{sample:hash("1"),split:hash("2"),datasetSha256:rev,independentUnit:hash("3"),
+    baseline:hash("4"),baselineVersion:hash("5"),uncertaintyRule:hash("6"),secret:"NEVER SHOW"}};
+const lineage={format:"sciauto.experiment-lineage.v1",versionId:leftId,status:"verified",steps,links:null};
+const checked={...report,item:recorded,nodes:verifiedNodes,metrics:[metric],lineage};
+const drifted={...checked,current:{...changed,changedNodes:["n","figure","review"],changes:[changed.changes[0]]},
+  lineage:{...lineage,status:"changed",steps:steps.map((s,i)=>({...s,state:i?"downstream":"direct"}))}};
+
+async function checkedScreen(t,respond,options) {
+  const v=await screen(t,(kind,args)=>{
+    if(kind==="list")return list([recorded,b]);
+    if(kind==="check")return respond(args);
+    if(kind==="reuse")return {...reference,outputs:[...reference.outputs,{path:imagePath,sha256:leftId}]};
+  },options);
+  await v.click("open");
+  await v.click("verify");
+  return v;
+}
+
+test("evidence is collapsed, keeps exact bindings and runtime digests and performs no implicit lookups",async t=>{
+  const v=await checkedScreen(t,()=>checked);
+  const panel=v.find("data-experiment-lineage","verified");
+  assert.equal(panel?.tagName,"DETAILS");
+  assert.ok(!("open" in panel.attrs));
+  assert.equal(panel.firstChild.tagName,"SUMMARY");
+  assert.match(panel.firstChild.textContent,/证据与影响.*只读/);
+  assert.doesNotMatch(panel.firstChild.textContent,/[a-f0-9]{64}/);
+  assert.match(panel.textContent,/未发现变化/);
+  assert.match(panel.textContent,/步骤依赖.*文件传递.*图\/结果.csv/);
+  assert.match(panel.textContent,/历史指标.*数据泄漏.*独立复现/);
+  assert.doesNotMatch(panel.textContent,/NEVER SHOW/);
+  assert.equal(v.find("data-lineage-runtime","n").tagName,"DETAILS");
+  assert.equal(v.find("data-lineage-metric","n").tagName,"DETAILS");
+  for(const [key,value] of Object.entries({...metric.bindings,...verifiedNodes[0].runtime,sourceSha256:rightId}))
+    if(/^[a-f0-9]{64}$/.test(value))assert.equal(v.find("data-lineage-hash",key).textContent,value);
+  assert.deepEqual(v.calls.map(c=>c.kind),["list","check"]);
+  assert.ok(!("includeLinks" in v.calls[1]));
+  assert.ok(v.action("links") && !v.action("links").disabled);
+  assert.ok(v.action("reuse"));
+});
+
+test("node focus follows both dependency types through the graph, and a changed input blocks reuse",async t=>{
+  const byFile={...drifted,lineage:{...drifted.lineage,steps:drifted.lineage.steps.map(s=>
+    s.node==="figure"?{...s,parents:[{...s.parents[0],after:false}]}:s)}};
+  const v=await checkedScreen(t,()=>byFile);
+  const panel=v.find("data-experiment-lineage","changed");
+  assert.ok(panel);
+  assert.match(v.find("data-lineage-node","n").textContent,/直接变化.*输入 1.csv/);
+  assert.match(v.find("data-lineage-node","figure").textContent,/受上游影响.*文件传递/);
+  assert.match(v.find("data-lineage-node","review").textContent,/受上游影响.*步骤依赖/);
+  const focus=async id=>{
+    v.find("data-lineage-focus",id).fire("click");await settle();
+    return v.find("data-lineage-selection",id);
+  };
+  const root=await focus("n");
+  assert.match(root.textContent,/上游.*无.*下游.*figure.*review.*受影响输出/);
+  assert.ok(root.textContent.includes(shared) && root.textContent.includes(imagePath));
+  const last=await focus("review");
+  assert.match(last.textContent,/上游.*n.*figure.*下游.*无/);
+  assert.ok(!await focus("review"));
+  assert.deepEqual(v.calls.map(c=>c.kind),["list","check"]);
+  assert.ok(!v.action("reuse") && !v.action("create"));
+});
+
+test("links require an explicit fresh check, distinguish historical attachments and report ambiguity and scope",async t=>{
+  const v=await checkedScreen(t,args=>args.includeLinks?{...drifted,lineage:{...drifted.lineage,links}}:checked,
+    {props:{project:{id:"p",role:"reader"},writable:false}});
+  assert.ok(!v.find("data-lineage-links","partial"));
+  await v.click("reuse");
+  assert.ok(v.find("data-experiment-reference","true"));
+  await v.click("links");
+  assert.deepEqual(v.calls.at(-1),{kind:"check",project:"p",chat:"c",action:"workflow-experiment-check",
+    versionId:leftId,includeLinks:true});
+  assert.ok(!v.find("data-experiment-reference","true"));
+  assert.ok(!v.action("reuse") && !v.action("create"));
+  const panel=v.find("data-lineage-links","partial");
+  assert.match(panel.textContent,/图件 1.*文稿 2.*论断 2/);
+  assert.match(panel.textContent,/同会话.*候选.*人工复核/);
+  assert.match(panel.textContent,/部分.*核/);
+  assert.ok([figureId,figureVersion,savedVersion].every(value=>panel.textContent.includes(value)));
+  assert.match(panel.textContent,/图件.*受影响.*Typst.*5.*歧义.*LaTeX/);
+  assert.match(panel.textContent,/已绑定.*13.*6/);
+  assert.match(panel.textContent,/子文件/);
+  assert.match(panel.textContent,/序号仅用于区分本次核对的来源文件/);
+  assert.match(panel.textContent,/来源文件 #1 · 第 13 行第 6 列/);
+  assert.doesNotMatch(panel.textContent,/PRIVATE/);
+  assert.ok(panel.textContent.includes(imagePath));
+  await v.click("verify");
+  assert.ok(!v.find("data-lineage-links","partial"));
+});
+
+test("expired evidence makes no dependency claims, and missing legacy lineage still works",async t=>{
+  const missing={...checked,current:{...current,status:"unverified",reusable:false},
+    lineage:{...lineage,status:"unverified",steps:steps.map(s=>({...s,state:"unknown",parents:[]}))}};
+  const v=await checkedScreen(t,()=>missing);
+  const panel=v.find("data-experiment-lineage","unverified");
+  assert.match(panel.textContent,/未核实.*无法判断/);
+  assert.doesNotMatch(panel.textContent,/未发现变化|受上游影响/);
+  assert.ok(!v.action("links") && !v.action("reuse"));
+  assert.ok(!v.find("data-lineage-focus","n"));
+  const legacy=await screen(t);
+  await legacy.click("open");await legacy.click("verify");
+  assert.ok(legacy.action("reuse") && !legacy.action("links"));
+});
+
+test("invalid lineage cannot leave reusable evidence or publish cross-version and cyclic relationships",async t=>{
+  const replace=(i,extra)=>({...lineage,steps:steps.map((s,n)=>n===i?{...s,...extra}:s)});
+  const invalid=[null,{...lineage,format:"other"},{...lineage,versionId:rightId},{...lineage,status:"changed"},
+    {...lineage,status:"unverified",steps:steps.map(s=>({...s,state:"unknown",parents:[]}))},
+    {...lineage,steps:steps.slice(1)},replace(0,{node:"review"}),replace(0,{state:"direct"}),
+    replace(0,{parents:[{node:"review",after:true,files:[]}]}),replace(1,{parents:[{node:"n",after:false,files:[]}]}),
+    replace(1,{parents:[{node:"n",after:true,files:["other"]}]}),{...lineage,links}];
+  const v=await checkedScreen(t,()=>({...checked,lineage:invalid.shift()}));
+  for(;;){
+    assert.ok(v.find("role","alert"));
+    assert.ok(!v.action("reuse") && !v.action("links"));
+    if(!invalid.length)break;
+    await v.click("verify");
+  }
+});
+
+test("empty links are scoped, invalid links are rejected and late results cannot cross a session",async t=>{
+  const pending=Promise.withResolvers();
+  const empty={partial:false,figures:[],manuscripts:[],claims:[]};
+  let answer=empty;
+  const v=await checkedScreen(t,async args=>args.includeLinks?{...checked,lineage:{...lineage,links:await answer}}:checked);
+  await v.click("links");
+  assert.match(v.find("data-lineage-links","complete").textContent,/图件 0.*文稿 0.*论断 0/);
+  for(answer of [null,{...links,figures:[{...links.figures[0],path:"not-declared"}]},
+    {...links,manuscripts:[{...links.manuscripts[0],kind:"other"}]},
+    {...links,manuscripts:[links.manuscripts[0]]},
+    {...links,figures:[{...links.figures[0],version:"wrong"}]},
+    {...links,claims:[{...links.claims[0],line:0}]},
+    {...links,claims:[{...links.claims[0],rev:3}]},
+    {...links,claims:[{...links.claims[0],sourceIndex:0}]},
+    {...links,claims:[{...links.claims[0],line:-1}]}]){
+    await v.click("links");
+    assert.ok(v.find("role","alert"));
+    assert.ok(!v.action("reuse") && !v.find("data-lineage-links","partial"));
+    await v.click("verify");
+  }
+  answer=pending.promise;
+  await v.click("links");
+  assert.ok(v.action("links").disabled && v.action("reuse").disabled);
+  await v.draw({session:{id:"other"}});
+  pending.resolve(links);await settle();
+  assert.ok(!v.find("data-lineage-links","partial") && !v.action("links"));
+});
+
+test("file transfers preserve the declared input spelling while requiring the producer digest",async t=>{
+  const spelling="图/结果.CSV";
+  const edge={node:"n",after:false,files:[spelling]};
+  const graph={...lineage,steps:steps.map(s=>s.node==="figure"?{...s,parents:[edge]}:s)};
+  let value=rightId;
+  const v=await checkedScreen(t,()=>({...checked,lineage:graph,
+    nodes:verifiedNodes.map(n=>n.id==="figure"?{...n,inputs:{[spelling]:value}}:n)}));
+  assert.ok(v.find("data-lineage-parent","n")?.textContent.includes(spelling));
+  value=leftId;
+  await v.click("verify");
+  assert.ok(v.find("role","alert") && !v.action("reuse"));
+});
+
+test("dynamic argument references can bind a step without a file or after clause, and expose only the digest",async t=>{
+  let referenceSha256=hash("9");
+  const v=await checkedScreen(t,()=>{
+    const steps=drifted.lineage.steps.map(s=>({...s,parents:s.parents.map(p=>({
+      ...p,after:s.node!=="review",referenceSha256,expression:"PRIVATE CONTENT",
+    }))}));
+    return {...drifted,lineage:{...drifted.lineage,steps}};
+  });
+  const review=v.find("data-lineage-node","review");
+  assert.match(review?.textContent,/受上游影响.*参数引用/);
+  assert.doesNotMatch(review.textContent,/步骤依赖|文件传递|PRIVATE/);
+  assert.match(v.find("data-lineage-node","figure").textContent,/步骤依赖.*文件传递.*参数引用/);
+  assert.equal(v.find("data-lineage-hash","referenceSha256").textContent,referenceSha256);
+  v.find("data-lineage-focus","n").fire("click");await settle();
+  assert.match(v.find("data-lineage-selection","n").textContent,/下游.*review/);
+  referenceSha256="9".repeat(63);
+  await v.click("verify");
+  assert.ok(v.find("role","alert") && !v.action("links"));
+});
+
+test("an inconsistent impact set or unbound historical measurement is not accepted",async t=>{
+  const failures=[{...drifted,current:{...drifted.current,changedNodes:["n"]}},
+    {...checked,metrics:[{...metric,sourceSha256:rev}]},
+    {...checked,metrics:[{...metric,bindings:{...metric.bindings,datasetSha256:leftId}}]},
+    {...checked,metrics:[{...metric,bindings:{...metric.bindings,sample:"missing"}}]}];
+  const v=await checkedScreen(t,()=>failures.shift());
+  for(;;){
+    assert.ok(v.find("role","alert") && !v.action("links") && !v.action("reuse"));
+    if(!failures.length)break;
+    await v.click("verify");
+  }
+});
+
+test("version impact stays separate from truncated changes and distinguishes unavailable dependencies",async t=>{
+  let impact={status:"compared",before:[{node:"n",state:"direct"},{node:"review",state:"downstream"}],
+    after:[{node:"new",state:"direct"}]};
+  const v=await screen(t,kind=>kind==="compare"?{...compare,impact}:undefined);
+  await v.click("open");await v.click("compare");
+  const panel=v.find("data-experiment-impact","compared");
+  assert.equal(panel?.tagName,"DETAILS");
+  assert.ok(!("open" in panel.attrs));
+  assert.match(panel.textContent,/版本变更影响.*潜在.*因果/);
+  assert.match(v.find("data-impact-side","before").textContent,/基准.*n.*review/);
+  assert.match(v.find("data-impact-side","after").textContent,/对照.*new/);
+  impact={status:"unverified",before:[],after:[]};
+  await v.click("compare");
+  assert.match(v.find("data-experiment-impact","unverified").textContent,/依赖.*无法判断/);
+  impact={status:"unverified",before:[{node:"n",state:"direct"}],after:[]};
+  await v.click("compare");
+  assert.ok(v.find("role","alert") && !v.find("data-experiment-comparison","true"));
+});
+
+test("a compared impact needs two currently checked graphs while legacy and unavailable comparisons remain readable",async t=>{
+  const unavailable={...current,status:"unverified",reusable:false};
+  let answer={...compare,left:unavailable};
+  const v=await screen(t,kind=>kind==="compare"?answer:undefined);
+  await v.click("open");await v.click("compare");
+  assert.ok(v.find("data-experiment-comparison","true"));
+  answer={...answer,impact:{status:"unverified",before:[],after:[]}};
+  await v.click("compare");
+  assert.ok(v.find("data-experiment-impact","unverified"));
+  for(const side of ["left","right"]){
+    answer={...compare,[side]:unavailable,impact:{status:"compared",before:[],after:[]}};
+    await v.click("compare");
+    assert.ok(v.find("role","alert") && !v.find("data-experiment-comparison","true"));
+  }
+});
+
+test("a claim cannot bind when the same manuscript revision gives one figure mixed versions or ambiguous matches",async t=>{
+  const doc=links.manuscripts[1],attachment=doc.attachments[0];
+  let manuscripts=[{...doc,attachments:[attachment,{...attachment}]}];
+  const v=await checkedScreen(t,args=>args.includeLinks?
+    {...checked,lineage:{...lineage,links:{...links,manuscripts}}}:checked);
+  await v.click("links");
+  assert.ok(v.find("data-lineage-links","partial"),"two occurrences of the same known version are valid");
+  for(manuscripts of [
+    [{...doc,attachments:[attachment,{...attachment,version:savedVersion}]}],
+    [{...doc,attachments:[attachment,{...attachment,ambiguous:true}]}],
+    [doc,{...doc,attachments:[{...attachment,version:savedVersion}]}],
+  ]){
+    await v.click("links");
+    assert.ok(v.find("role","alert") && !v.find("data-lineage-links","partial"));
+    await v.click("verify");
+  }
 });

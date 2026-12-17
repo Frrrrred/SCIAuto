@@ -80,6 +80,8 @@ class OpenShellBuildAndServerTests(unittest.TestCase):
                     "assets/sciauto-open-app.js",
                     "assets/sciauto-open-shell.css",
                     "assets/sciauto-dag-workflow.js",
+                    "assets/sciauto-experiment-history.js",
+                    "assets/sciauto-experiment-lineage.js",
                     "assets/sciauto-workflow-recompute.js",
                     "assets/sciauto-workflow-versions.js",
                     "assets/sciauto-workflow-publication.js",

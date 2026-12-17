@@ -2,10 +2,11 @@
 import {n as react} from "./sciauto-jsx-runtime.js";
 import {t as Button} from "./sciauto-button-primitive.js";
 import * as studio from "./studio-primitives.js";
+import {Lineage,VersionImpact,validImpact,validLineage} from "./experiment-lineage.js";
 
 const React=react(),h=React.createElement,Select=studio.StudioSelect || studio.t;
 const statuses={verified:"核对通过",changed:"已变更",unverified:"未核实",failed:"失败",incomplete:"未完成"};
-const duplicateNote="相同配置候选，不代表独立复现。";
+const duplicateNote="相同配置候选，不代表独立复现。旧配方指纹不含参数引用关系。";
 const parts={input:"输入",output:"输出",environment:"运行环境"};
 const rowClass="flex min-w-0 flex-wrap items-center gap-1.5";
 const muted="text-[11px] text-muted-foreground";
@@ -70,9 +71,9 @@ function completeNodes({nodes,item}) {
   return !item.reusable || (item.status==="verified" && outputs.length>0);
 }
 
-function validCheck(result,selected) {
+function validCheck(result,selected,includeLinks) {
   return matching(result.item,selected) && validCurrent(result.current) && completeNodes(result)
-    && rows(result.metrics,validMetric);
+    && rows(result.metrics,validMetric) && validLineage(result,includeLinks);
 }
 
 function comparisonRows(result) {
@@ -82,7 +83,7 @@ function comparisonRows(result) {
 
 function validCompare(result,left,right) {
   return result.leftId===left.id && result.rightId===right.id
-    && validCurrent(result.left) && validCurrent(result.right) && comparisonRows(result);
+    && validCurrent(result.left) && validCurrent(result.right) && comparisonRows(result) && validImpact(result);
 }
 
 function reusable(check) {
@@ -193,7 +194,8 @@ function Comparison({result}) {
     !result.metrics.length && h("p",{className:muted},"暂无已记录的指标。"),
     result.metrics.map((m,i)=>h("p",{key:i,"data-experiment-metric":"true"},m.node && m.node+" · ",m.metric," ",m.unit,
       " · ",scalar(m.before)," → ",scalar(m.after),m.delta==null?" · "+(m.reason || "不可比较"):" · 差值 "+scalar(m.delta))),
-    h(Changes,{differences:result.differences}));
+    h(Changes,{differences:result.differences}),
+    result.impact && h(VersionImpact,{impact:result.impact}));
 }
 
 function files(kind,paths) {
@@ -216,11 +218,12 @@ function metricLabel(m) {
   return m.metric+" · "+m.value+" "+m.unit;
 }
 
-function Verification({check}) {
+function Verification({check,links,disabled}) {
   return h("div",{"data-experiment-check":check.current.status,className:"space-y-1 text-[11px]"},
     h(Current,{name:"基准",value:check.current}),
     h("p",{className:muted},"核对范围为已记录的依赖和输出，科研结论仍需人工复核。"),
     check.metrics.map((m,i)=>h("p",{key:i},m.node && m.node+" · ",metricLabel(m))),
+    check.lineage && h(Lineage,{check,links,disabled}),
     check.nodes.map(nodeInfo));
 }
 
@@ -274,6 +277,7 @@ function VersionPicker({data,disabled,select,load}) {
 }
 
 const progress={list:"正在读取实验版本…",record:"正在记录版本…",check:"正在核对当前文件…",
+  links:"正在重新核对文件与关联成果…",
   compare:"正在比较版本…",reuse:"正在重新核对输出…",fork:"正在新建待审工作流…",copy:"正在复制…"};
 
 function createNotice(receipt) {
@@ -415,10 +419,12 @@ async function createDraft(view,current) {
   return {notice:createNotice(result)};
 }
 
-async function verifyVersion(view) {
+async function verifyVersion(view,includeLinks=false) {
   const {left}=view.data;
-  const check=await call(view,"check",{versionId:left.id});
-  if (!validCheck(check,left)) throw invalid();
+  const args={versionId:left.id};
+  if (includeLinks) args.includeLinks=true;
+  const check=await call(view,"check",args);
+  if (!validCheck(check,left,includeLinks)) throw invalid();
   return {check};
 }
 
@@ -457,6 +463,7 @@ function commands(view) {
   return {
     record:()=>writable && ready && !blocked && run(view,"record",current=>recordVersion(view,current),selection),
     verify:()=>run(view,"check",()=>verifyVersion(view),selection),
+    links:()=>!view.disabled && run(view,"links",()=>verifyVersion(view,true),{...selection,check}),
     compare:()=>run(view,"compare",()=>compareVersions(view),selection),
     reuse:()=>reusableNow && run(view,"reuse",()=>reuseReference(view),{...selection,check}),
     create:()=>writable && reusableNow && run(view,"fork",current=>createDraft(view,current),selection),
@@ -484,7 +491,7 @@ function HistoryView(props) {
   if (!data) return h("div",{className:rowClass},
     action("open","实验版本",()=>load(memory.offset),false,{"aria-expanded":false}),
     newDraft(memory.created,workflow) && h("span",{role:"status",className:muted},createNotice(memory.created)));
-  const {verify,compare,reuse,create,record,copy}=commands(view);
+  const {verify,compare,reuse,create,record,copy,links}=commands(view);
   const select=(side,row)=>selectVersion(view,side,row);
   return h("section",{"aria-label":"实验版本","data-experiment-history":"true","aria-busy":!!data.busy,
     className:"min-w-0 space-y-2 border-t pt-2",style:{overflowWrap:"anywhere"}},
@@ -492,6 +499,6 @@ function HistoryView(props) {
     h(VersionPicker,{data,disabled,select,load}),
     h(HistoryActions,{data,enabled:reusable(data.check),writable,disabled,verify,compare,reuse,create}),
     data.comparison && h(Comparison,{result:data.comparison}),
-    data.check && h(Verification,{check:data.check}),
+    data.check && h(Verification,{check:data.check,links,disabled}),
     data.reference && h(Reference,{result:data.reference,copy,disabled}));
 }

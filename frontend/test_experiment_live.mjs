@@ -96,9 +96,32 @@ test("real local RPC: two retained DAGs compare, yield a bound reference and cre
     const expected=comparison.differences.flatMap(d=>[d.before,d.after]).filter(v=>/^[a-f0-9]{64}$/.test(v));
     assert.ok(expected.length>0);
     assert.deepEqual(digests.map(n=>n.textContent),expected);
+    assert.ok(find("data-experiment-impact","compared"));
+    assert.deepEqual(comparison.impact.after,[{node:"calculate",state:"direct"}]);
     await click("verify");
     const checked=find("data-experiment-check","verified");
     assert.match(checked.textContent,/accuracy/);
+    const lineage=find("data-experiment-lineage","verified");
+    assert.ok(lineage);
+    const first=replies("workflow-experiment-check").at(-1);
+    assert.equal(first.lineage.links,null);
+    assert.equal(first.lineage.versionId,left.id);
+    for(const field of ["split","sample","datasetSha256"]) {
+      assert.ok(lineage.textContent.includes(first.metrics[0].bindings[field]),field);
+    }
+    await click("links");
+    assert.equal(calls.at(-1).args.includeLinks,true);
+    const links=find("data-lineage-links","complete");
+    assert.ok(links);
+    const evidence=replies("workflow-experiment-check").at(-1).lineage.links;
+    assert.equal(evidence.figures.length,1);
+    assert.equal(evidence.manuscripts.length,1);
+    const [attachment]=evidence.manuscripts[0].attachments;
+    assert.equal(attachment.id,evidence.figures[0].id);
+    assert.equal(attachment.version,evidence.figures[0].version);
+    assert.equal(attachment.ambiguous,false);
+    for(const token of [attachment.id,attachment.version,"data.csv","Typst"])assert.ok(links.textContent.includes(token));
+    assert.equal(evidence.claims.length,0);
     await click("reuse");
     const reference=find("data-experiment-reference","true").value;
     const output=replies("workflow-experiment-reuse").at(-1).outputs[0];

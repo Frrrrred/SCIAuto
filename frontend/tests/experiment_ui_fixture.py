@@ -1,4 +1,5 @@
 """Disposable local DAG records for test_experiment_live.mjs. No script execution or HTTP server."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -23,16 +24,36 @@ def send(result):
     print(json.dumps(result, ensure_ascii=False, allow_nan=False), flush=True)
 
 
+def attach_plot(library, pid, chat):
+    item = next(r for r in library.members(pid, "")["items"] if r["name"] == "data.csv")
+    meta = library.data_fields(pid, chat, item)
+    plot = library.data_figure(pid, chat, item, meta["sha256"], "e"*32,
+                               dict(x="x", y="y", xUnit="", yUnit="", method="ols"))
+    image = library.vector_image(pid, plot["id"])
+    files = {"plot.svg": base64.b64encode(image["svg"].encode()).decode()}
+    content = dict(source='#image("plot.svg")', package=dict(folder="", entry="main.typ", files=files))
+    library.save_draft(pid, chat, "typ", 0, content)
+
+
 def serve(root):
     library = Library(root / "projects", [])
     created = library.create("实验版本联调")
     pid = created["id"]
     chat = library.new_chat(pid)["id"]
     with library.lane_reader(pid) as (project, lease, _):
+        (project.path/"data.csv").write_bytes(b"x,y\n1,78\n2,80.6\n3,82\n")
         for workflow, seed in [("first", 7), ("second", 17)]:
+            code = (f"import csv, json\nseed = {seed}\n"
+                    "data = list(csv.DictReader(open('data.csv')))\n"
+                    "accuracy = round(sum(float(r['y']) for r in data) / len(data), 1)\n"
+                    "metric = dict(metric='accuracy', unit='%', value=accuracy, split='test', "
+                    "datasetPath='data.csv', sample='fixed', independentUnit='subject', "
+                    "uncertaintyRule='fixed cohort', baseline='reference')\n"
+                    f"json.dump(metric, open('{workflow}.json', 'w'))")
             state = seed_workflow(project, lease, workflow=workflow, chat=chat, seed=seed,
-                                  output=workflow + ".json")
+                                  source="data.csv", code=code, output=workflow + ".json")
             dag.save_workflow_state(project.path, state)
+    attach_plot(library, pid, chat)
     send(dict(project=pid, chat=chat))
     for line in sys.stdin:
         payload = json.loads(line)
