@@ -191,6 +191,8 @@ def project_request(row,password,request):
         program=portable_module("remote_blocks")+program
     if request["op"] in ("run","run-command"):
         program=portable_module("workstation_policy")+program
+    if request["op"] == "run-command":
+        program=portable_module("remote_verification")+program
     if request.get("batchScript") or request["op"]=="batch-progress":
         import remote_batch
         program=remote_batch.portable()+program

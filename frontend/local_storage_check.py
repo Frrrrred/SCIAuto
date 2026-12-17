@@ -14,6 +14,7 @@ from workbench.project import _object_key_matches
 # (notably ssh_hosts.hostKey) can be left intact by the explicit-column writers.
 _TABLES = {
     "ssh_hosts": ("SSH 主机", "alias", "user hostName port note version"),
+    "ssh_execution_versions": ("SSH 执行身份", "version", "generation"),
     "ssh_host_trust": ("SSH 主机信任记录", "host port", "key_type public_key"),
     "mcp_connectors": ("MCP 连接", "name", "config version"),
     "subagent_profiles": ("子智能体", "filename", "name_key version fields"),

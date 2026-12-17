@@ -14,6 +14,66 @@ SCHEMA="""CREATE TABLE IF NOT EXISTS ssh_hosts(alias TEXT PRIMARY KEY COLLATE NO
     hostName TEXT NOT NULL, port INTEGER NOT NULL, note TEXT NOT NULL, version TEXT NOT NULL)"""
 # Older personal databases also carry hostKey. Leave extra columns private and intact.
 PROFILE_COLUMNS = "alias,user,hostName,port,note,version"
+# Only description edits need an entry. Pre-existing profiles use their CAS
+# version as the first execution generation, including for interrupted copies.
+EXECUTIONS = """CREATE TABLE IF NOT EXISTS ssh_execution_versions(
+    version TEXT PRIMARY KEY, generation TEXT NOT NULL)"""
+
+
+def connection(row):
+    return (row["user"], row["hostName"].lower(), row["port"],
+            row.get("proxyJump"), row.get("identityName"))
+
+
+def execution_version(row):
+    return row.get("_executionVersion", row["version"])
+
+
+def _generation(db, version):
+    if turns.exists(db, "ssh_execution_versions"):
+        row = db.execute("SELECT generation FROM ssh_execution_versions WHERE version=?", (version,)).fetchone()
+        if row:
+            return row[0]
+    return version
+
+
+def execution_generations(db):
+    """Only return generations still owned by a live profile."""
+    query = "SELECT version FROM ssh_hosts"
+    if turns.exists(db, "ssh_execution_versions"):
+        query = """SELECT coalesce(e.generation,h.version) FROM ssh_hosts h
+                   LEFT JOIN ssh_execution_versions e ON h.version=e.version"""
+    for (generation,) in db.execute(query):
+        yield generation
+
+
+def execution_profile(db, alias, version):
+    return selected(db, alias, version) | {"_executionVersion": _generation(db, version)}
+
+
+def check_execution(db, row):
+    current = db.execute("SELECT version FROM ssh_hosts WHERE alias=?", (row["alias"],)).fetchone()
+    if not current:
+        raise Busy("服务器已移除，请刷新")
+    active = execution_profile(db, row["alias"], current[0])
+    if execution_version(active) != execution_version(row) or connection(active) != connection(row):
+        raise Busy("主机配置已变化，请重新确认")
+    if active.get("_trustedKey") != row.get("_trustedKey"):
+        raise Busy("主机指纹已变化，请重新确认")
+    return active
+
+
+def _change_execution(db, previous, replacement=None):
+    generation = _generation(db, previous["version"])
+    if turns.exists(db, "ssh_execution_versions"):
+        db.execute("DELETE FROM ssh_execution_versions WHERE version=?", (previous["version"],))
+    if replacement and connection(previous) == connection(replacement):
+        db.execute(EXECUTIONS)
+        db.execute("INSERT INTO ssh_execution_versions(version,generation) VALUES(?,?)",
+                   (replacement["version"], generation))
+    elif turns.exists(db, "remote_transfer"):
+        from local_remote_blocks import invalidate_uploads
+        invalidate_uploads(db, generation)
 
 
 def valid(fields):
@@ -66,6 +126,7 @@ def save(project,lease,version,fields):
             db.execute("UPDATE ssh_hosts SET connectionOptions=? WHERE alias=? AND version=?",
                        (json.dumps(options),fields["alias"],fields["version"]))
         if version is not None:
+            _change_execution(db, previous, fields)
             trust.forget_unused(db, previous, routes=_columns(db)!=PROFILE_COLUMNS)
         return fields
 
@@ -134,5 +195,6 @@ def remove(project,lease,alias,version):
         project.authorize(db,lease,"manage")
         row = selected(db,alias,version)
         db.execute("DELETE FROM ssh_hosts WHERE alias=? AND version=?",(alias,version))
+        _change_execution(db, row)
         trust.forget_unused(db, row, routes=_columns(db)!=PROFILE_COLUMNS)
     return {"removed":True}

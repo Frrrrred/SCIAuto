@@ -264,8 +264,11 @@ def run_command_task(path: Path, req: dict) -> dict:
     # The peer may have booted as `python` on a host without a python3 alias.
     # Keep the requested command in the receipt for the caller's exact-match check.
     launch_argv = argv
-    if argv[0] == "python3" and not shutil.which("python3") and sys.executable:
-        launch_argv = [sys.executable, *argv[1:]]
+    if argv[0] == "python3" and sys.executable:
+        binary = shutil.which("python3")
+        # WindowsApps may supply a Store alias without an installed interpreter.
+        if not binary or (os.name == "nt" and Path(binary).parent.name.casefold() == "windowsapps"):
+            launch_argv = [sys.executable, *argv[1:]]
     proc = subprocess.run(
         launch_argv,
         cwd=str(workdir),
@@ -351,9 +354,62 @@ def command_receipt(db, path, req, generation):
         result = download_artifact(path, name)
         if row[0] == "run-command:" + result["sha256"]:
             data = json.loads(base64.b64decode(result["data"]))
-            return {k:data[k] for k in ("commandAttempt", "command", "timeoutSec", "exitCode")}
+            return {k:data[k] for k in ("commandAttempt", "command", "timeoutSec", "exitCode", "verification",
+                                        "host") if k in data}
     except (ValueError, KeyError, OSError, TypeError):
         return None
+
+
+def _rejection(db, attempt, generation):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='task_claims'").fetchone():
+        return None
+    row = db.execute("SELECT operation FROM task_claims WHERE id=? AND generation=? AND state='not_started'",
+                     (attempt, generation)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _execute_command(path, req, db, claim):
+    if not ("commandAttempt" in req or "batchAttempt" in req):
+        return run_command_task(path, req)
+    import remote_verification
+    try:
+        before, names = remote_verification.capture(path, req)
+    except (OSError, ValueError):
+        # Only a failed pre-launch read can release the client's submission
+        # fence. Transport errors or exceptions after launch stay unknown.
+        rejection = remote_verification.contract(req)
+        with db:
+            db.execute("UPDATE task_claims SET state='not_started',operation=? WHERE id=? AND state='started'",
+                       (encoded(rejection).decode("ascii"), claim))
+        return {"notStarted": rejection}
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        current = access(db)
+        if current[2] != req["expected"] or not hmac.compare_digest(current[0], digest(req["credential"].encode("ascii"))):
+            raise GrantDenied(current[2])
+        db.execute("UPDATE task_claims SET operation=? WHERE id=? AND state='started'",
+                   ("preflight:" + encoded(before).decode("ascii"), claim))
+    candidate = run_command_task(path, req)
+    evidence = remote_verification.finish(path, before, names, candidate["exitCode"])
+    candidate.update(verification=evidence, timeoutSec=req.get("timeoutSec", 120))
+    if "commandAttempt" in req:
+        candidate.update(commandAttempt=claim)
+    else:
+        candidate["checkpoint"]["verification"] = evidence
+    return candidate
+
+
+def _batch_evidence(db, status, generation):
+    if not status.get("attempt") or status.get("running"):
+        return
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='task_claims'").fetchone():
+        return
+    row = db.execute("SELECT operation FROM task_claims WHERE id=? AND state='published' AND generation=?",
+                     (status["attempt"], generation)).fetchone()
+    if row and row[0].startswith("batch:"):
+        proof = json.loads(row[0][6:])
+        if proof.get("exitCode") == status.get("exitCode"):
+            status["verification"] = proof
 
 
 def workstation_task(path, req, key):
@@ -361,6 +417,10 @@ def workstation_task(path, req, key):
     import uuid
     command = req["op"] == "run-command"
     claim = uuid.uuid4().hex
+    if "batchAttempt" in req:
+        claim = req["batchAttempt"]
+        require(command and req.get("batchScript") and isinstance(claim, str)
+                and re.fullmatch("[a-f0-9]{32}", claim), "invalid batch attempt")
     if "commandAttempt" in req:
         claim = req["commandAttempt"]
         require(command and "batchScript" not in req and isinstance(claim, str)
@@ -385,9 +445,9 @@ def workstation_task(path, req, key):
             db.execute("INSERT INTO task_claims VALUES(?,?,?,'started')", (claim, req["op"], generation))
         try:
             if command:
-                candidate = run_command_task(path, req)
-                if "commandAttempt" in req:
-                    candidate.update(commandAttempt=claim, timeoutSec=req["timeoutSec"])
+                candidate = _execute_command(path, req, db, claim)
+                if "notStarted" in candidate:
+                    return candidate
                 raw = encoded(candidate) + b"\n"
             else:
                 raw = artifact.read_bytes() if artifact.exists() else encoded(calculate(path)) + b"\n"
@@ -400,6 +460,9 @@ def workstation_task(path, req, key):
                         raw = artifact.read_bytes()
                     if "commandAttempt" in req:
                         db.execute("UPDATE task_claims SET operation=? WHERE id=?", ("run-command:"+digest(raw), claim))
+                    elif "batchAttempt" in req:
+                        db.execute("UPDATE task_claims SET operation=? WHERE id=?",
+                                   ("batch:" + encoded(candidate["verification"]).decode("ascii"), claim))
                     db.execute("INSERT INTO task_publications VALUES(?,?,?,?)", (claim,artifact.name,generation,raw))
                 db.execute("UPDATE task_claims SET state=? WHERE id=?", ("ready" if authorized else "withheld", claim))
             if authorized:
@@ -438,12 +501,16 @@ def operate(path, req, key):
             if "checkAttempt" in req:
                 owner_only(subject)
                 listing["commandReceipt"] = command_receipt(db, path, req, current[2])
+                rejection = _rejection(db, req["checkAttempt"], current[2])
+                if rejection:
+                    listing["notStarted"] = rejection
             return listing
         owner_only(subject)
         if req["op"]=="batch-progress":
             import remote_batch
             require(req["expected"]==current[2],"stale generation")
             status = remote_batch.progress(path,req["batchScript"])
+            _batch_evidence(db, status, current[2])
             if archive_details(path):
                 status.update(available=False, mode="archive", reason=_ARCHIVE_REASON)
             return status

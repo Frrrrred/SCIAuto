@@ -24,6 +24,10 @@ class _Restart(Exception):
     """A verified response or local receipt proves this partial file is stale."""
 
 
+class _Superseded(_Restart):
+    """The peer confirmed the newer version selected by the user."""
+
+
 def checked_reply(transfer,state,reply):
     args=projects.request_for("block-get",transfer.record)
     tag=sha(args["credential"].encode())[:16]
@@ -126,6 +130,8 @@ def publish(transfer,state,name,result):
             local_skill_store.write_bytes(fd,raw)
         if digest.hexdigest()!=state["sha256"] or os.fstat(fd).st_size!=state["size"]:
             raise _Restart("结果文件摘要校验失败")
+        if state.get("expectedSha256") and digest.hexdigest() != state["expectedSha256"]:
+            raise _Restart("取回的结果与本轮核验摘要不一致")
         os.fsync(fd)
         existing={n.casefold() for n,_ in local_members.entries(parent)}
         for i in range(len(existing)+1):
@@ -150,13 +156,33 @@ def receive(transfer,prior):
             expanded=transfer.receipts(prior)
             transfer.commit(prior, None)
             _discard(transfer, expanded)
+        if isinstance(exc, _Superseded):
+            raise Busy("旧版下载进度已失效，请重新取回当前版本。") from exc
         raise Busy(f"{exc}，本次下载已停止。请再次点击取回，从头下载。") from exc
+
+
+def _confirm_replacement(transfer, expected):
+    # A caller-supplied digest alone cannot invalidate somebody's download.
+    # Offset zero returns a fresh full-file digest under the peer's pinned read.
+    reply = transfer.exchange("block-get", artifact=transfer.item, offset=0, identity=None)
+    try:
+        checked_reply(transfer, {"offset": 0}, reply)
+    except _Restart as exc:
+        raise Busy("远端文件正在变化，未能核验新版本。已保留原下载进度。") from exc
+    if reply.get("sha256") != expected:
+        raise Busy("续传的文件与本轮核验摘要不一致，请先核对原下载。")
+    raise _Superseded()
 
 
 def _receive(transfer, prior, name):
     state=prior or dict(offset=0,identity=None,parts=[])
+    expected = getattr(transfer, "expected_sha256", None) or state.get("expectedSha256")
+    if expected and prior and expected != state["sha256"]:
+        _confirm_replacement(transfer, expected)
     reply=transfer.exchange("block-get",artifact=transfer.item,offset=state["offset"],identity=state["identity"])
     raw=checked_reply(transfer,state,reply)
+    if expected and not prior and reply["sha256"] != expected:
+        raise Busy("远程文件与本轮核验的结果版本不一致，未取回。")
     offset=state["offset"]+len(raw)
     result=dict(doneBytes=offset,totalBytes=reply["size"],pending=offset<reply["size"],path=transfer.item)
     temp=NamedTemporaryFile(dir=transfer.profile.control,prefix=_prefix(transfer),suffix=".part",delete=False)
@@ -175,6 +201,8 @@ def _receive(transfer, prior, name):
         proofs = {**state.get("proofs", {}), **current["proofs"]}
         updated=dict(parts=state["parts"]+[leaf],proofs=proofs,offset=offset,size=reply["size"],
                      identity=reply["identity"],sha256=state.get("sha256") or reply["sha256"])
+        if expected:
+            updated["expectedSha256"] = expected
         if result["pending"]:
             transfer.commit(prior,updated)
             return result

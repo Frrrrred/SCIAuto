@@ -11,9 +11,11 @@ from types import SimpleNamespace
 import local_members
 import local_project_migration as migration
 import local_remote_project as projects
+import local_ssh
 import local_ssh_transport as ssh
 from remote_blocks import BLOCK, sha
 from workbench.project import Busy
+from workbench.turns import exists
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS remote_transfer(
     intent TEXT NOT NULL, item TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(intent,item))"""
@@ -24,6 +26,7 @@ PAGE_PARTS=32
 PAGES="""CREATE TABLE IF NOT EXISTS remote_download_pages(
     intent TEXT NOT NULL, item TEXT NOT NULL, page INTEGER NOT NULL, receipt TEXT NOT NULL,
     PRIMARY KEY(intent,item,page))"""
+INVALIDATED = "主机配置或凭据已变化，旧同步已终止，请新建同步"
 
 
 def scan_file(fd):
@@ -101,14 +104,68 @@ def load(db,intent,item):
     return json.loads(row[0]) if row else None
 
 
+def upload_status(db, intent):
+    if not exists(db, "remote_transfer"):
+        return {"pending": False}
+    row = db.execute("""SELECT json_extract(state,'$.terminal') FROM remote_transfer
+                        WHERE intent=? AND item=''""", (intent,)).fetchone()
+    if row and row[0] == "invalidated":
+        return {"pending": False, "invalidated": True}
+    return {"pending": row is not None}
+
+
+def require_live_upload(db, intent, *, resume=False):
+    status = upload_status(db, intent)
+    if status.get("invalidated"):
+        raise Busy(INVALIDATED)
+    if status["pending"] and not resume:
+        raise Busy("所选副本尚未完成同步，请先继续上传")
+
+
+def _invalidate(db, intent, state):
+    # Keep the intent reserved so a stale client cannot silently start over.
+    if load(db, intent, "") != state:
+        raise Busy("同步进度已更新，请刷新")
+    db.execute("UPDATE remote_transfer SET state=? WHERE intent=? AND item=''",
+               (json.dumps({"terminal": "invalidated", "reason": "hostChanged"}), intent))
+    if exists(db, "remote_upload_plan"):
+        db.execute("DELETE FROM remote_upload_plan WHERE intent=?", (intent,))
+
+
+def invalidate_uploads(db, generation):
+    # A command receipt uses item='' too. Never touch it or other aliases.
+    rows = db.execute("""SELECT intent,state FROM remote_transfer
+                         WHERE item='' AND length(intent)=32
+                         AND json_extract(state,'$.hostEpoch')=?""", (stamp(generation),)).fetchall()
+    for intent, raw in rows:
+        _invalidate(db, intent, json.loads(raw))
+
+
 class Transfer:
-    def __init__(self,profile,lease,row,source,user,record,password,item):
+    def __init__(self,profile,lease,row,source,user,record,password,item,*,expected_sha256=None):
         self.profile,self.lease,self.row=profile,lease,row
         self.source,self.user,self.record=source,user,record
         self.password,self.item=password,item
+        self.expected_sha256 = expected_sha256
         self.intent=record["intent"]
-        self.scope=stamp([lease.sid,lease.generation,user.sid,user.generation,
-                          row["version"],record["generation"]])
+        generation = local_ssh.execution_version(row)
+        self.epoch = stamp(generation)
+        self.identity = stamp([local_ssh.connection(row),row.get("_trustedKey")])
+        self.scope = self._scope(generation)
+
+    def _scope(self, generation):
+        return stamp([self.lease.sid, self.lease.generation, self.user.sid,
+                      self.user.generation, generation, self.record["generation"]])
+
+    def _bound(self, state):
+        return json.dumps(dict(state, scope=self.scope, hostEpoch=self.epoch,
+                               hostIdentity=self.identity), separators=(",", ":"))
+
+    def reserve(self, db):
+        """Record the owner before hashing or a first network request can fail."""
+        if not self.item and load(db, self.intent, "") is None:
+            db.execute("INSERT INTO remote_transfer VALUES(?,'',?)",
+                       (self.intent, self._bound({"planning": True})))
 
     @contextmanager
     def checked(self):
@@ -117,8 +174,10 @@ class Transfer:
             yield db,src
 
     def exchange(self,op,**extra):
+        with self.checked():
+            pass
         args=projects.request_for(op,self.record)
-        args["_streamScope"]=self.scope
+        args["_streamScope"]=stamp([self.scope, self.identity])
         args.update(extra)
         return ssh.project_request(self.row,self.password,args)
 
@@ -169,35 +228,62 @@ class Transfer:
                 db.execute("DELETE FROM remote_transfer WHERE intent=? AND item=?",(self.intent,self.item))
             else:
                 db.execute("INSERT OR REPLACE INTO remote_transfer VALUES(?,?,?)",
-                           (self.intent,self.item,json.dumps(dict(state,scope=self.scope),separators=(",",":"))))
+                           (self.intent,self.item,self._bound(state)))
+
+    def _matches(self, state):
+        return (state.get("scope") == self.scope and
+                state.get("hostEpoch", self.epoch) == self.epoch and
+                state.get("hostIdentity", self.identity) == self.identity)
+
+    def _has_live_owner(self, db, state):
+        epoch = state.get("hostEpoch")
+        if epoch == self.epoch:
+            return state.get("hostIdentity") == self.identity
+        generations = local_ssh.execution_generations(db)
+        if epoch:
+            return any(stamp(version) == epoch for version in generations)
+        # Legacy uploads have only a one-way scope digest. A failed resume
+        # via a second alias must not cancel the first alias's valid upload.
+        return any(self._scope(version) == state.get("scope") for version in generations)
+
+    def _load_progress(self):
+        with self.checked() as (db, _):
+            state = load(db, self.intent, self.item)
+            if state is None:
+                if self.item:
+                    return None
+                raise Busy("同步进度已更新，请刷新历史核对远端文件")
+            # A concurrent retirement wins even if its receipt kept the old cursor.
+            if state.get("terminal") == "invalidated":
+                raise Busy(INVALIDATED)
+            if self._matches(state):
+                return state
+            if self._has_live_owner(db, state):
+                raise Busy("主机配置或工程授权与原传输不符，请切换至原主机后继续")
+            if not self.item:
+                _invalidate(db, self.intent, state)
+        if not self.item:
+            # Raising inside the transaction would undo the terminal receipt.
+            raise Busy(INVALIDATED)
+        from local_remote_result import _discard
+        expanded = self.receipts(state)
+        self.commit(state, None)
+        _discard(self, expanded)
+        raise Busy("主机配置或工程授权已改变，请重新取回文件")
 
     def step(self):
-        with self.checked() as (db,src):
-            state=load(db,self.intent,self.item)
-        if state and state.get("scope")!=self.scope:
-            if self.item:
-                from local_remote_result import _discard
-                expanded=self.receipts(state)
-                self.commit(state,None)
-                _discard(self,expanded)
-                raise Busy("主机配置或工程授权已改变，请重新取回文件")
-            raise Busy("主机配置或工程授权已改变，请新建同步")
-        if not self.item and (not state or not state["missing"]):
+        state = self._load_progress()
+        if self.item:
+            from local_remote_result import receive
+            result=receive(self,state)
+        elif state.get("missing"):
+            result=self.send(state)
+        else:
             # Hashing may take minutes. Do not block writes to the user's profile.
             with self.source.transaction() as src:
                 self.source.authorize(src,self.user,"manage")
                 current=inventory(self.source,src)
-            with self.checked():
-                pass
-        if self.item:
-            from local_remote_result import receive
-            result=receive(self,state)
-        elif not state:
-            result=self.plan(current)
-        elif state["missing"]:
-            result=self.send(state)
-        else:
-            result=self.finish(state,current)
+            result=self.plan(current,state) if state.get("planning") else self.finish(state,current)
         return dict(result,remoteId=self.intent)
 
     def plan(self,current,previous=None):
@@ -210,7 +296,7 @@ class Transfer:
         total=sum(item["size"] for item in files.values())
         reused=total-sum(positions[k][2] for k in missing)
         state=dict(signature=stamp(current),cursor=0,missing=len(missing),total=total,reused=reused,sent=0)
-        if previous:
+        if previous and not previous.get("planning"):
             if not missing or previous.get("repair"):
                 raise Busy("远端缓存反复丢失，请检查服务器可用空间后新建同步")
             state.update(repair=True,priorSent=previous["sent"])

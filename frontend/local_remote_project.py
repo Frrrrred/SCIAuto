@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+import re
 import secrets
 import tempfile
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 import local_project_migration as migration
 import local_ssh
 import local_ssh_transport
+import remote_verification
 from local_subagents import token
 from workbench.project import Busy
 from workbench.turns import exists
@@ -71,14 +73,17 @@ def endpoint_key(row):
 
 def copy_history(db,project,row):
     # Keep interrupted transfers discoverable. Opening an entry always checks the peer.
+    from local_remote_blocks import upload_status
     db.execute(SCHEMA)
     has_transfers=exists(db,"remote_transfer")
-    rows=db.execute("""SELECT source,intent FROM remote_copies WHERE profile=? AND source LIKE ?
-                       ORDER BY rowid DESC""",(endpoint_key(row),project+":%"))
+    endpoint = endpoint_key(row)
+    legacy = endpoint if row.get("proxyJump") else local_ssh.execution_version(row)
+    rows=db.execute("""SELECT source,intent FROM remote_copies WHERE profile IN (?,?) AND source LIKE ?
+                       ORDER BY rowid DESC""",(endpoint,legacy,project+":%"))
     items=[]
     for source,intent in rows:
         pending=[r[0] for r in db.execute("SELECT item FROM remote_transfer WHERE intent=?",(intent,))] if has_transfers else []
-        item=dict(snapshot=source.split(":",1)[1],remoteId=intent,pending="" in pending)
+        item=dict(snapshot=source.split(":",1)[1],remoteId=intent,**upload_status(db, intent))
         downloads=list(filter(None,pending))
         if downloads:
             item["downloads"]=downloads
@@ -86,16 +91,26 @@ def copy_history(db,project,row):
     return {"items":items}
 
 
-def binding(db, project, row, operation):
+def binding(db, project, row, operation, *, expected_id=None, protect_existing=False):
     db.execute(SCHEMA)
     endpoint=endpoint_key(row)
     if not row.get("proxyJump"):
-        db.execute("UPDATE remote_copies SET profile=? WHERE source=? AND profile=?", (endpoint,project,row["version"]))
+        db.execute("UPDATE remote_copies SET profile=? WHERE source=? AND profile=?",
+                   (endpoint,project,local_ssh.execution_version(row)))
     args=(project,endpoint)
     row=db.execute("SELECT * FROM remote_copies WHERE source=? AND profile=?",args).fetchone()
+    if expected_id and (not row or row["intent"] != expected_id):
+        raise Busy("同步副本与已确认的远端身份不符，请刷新记录")
+    if row and protect_existing:
+        from local_remote_blocks import upload_status
+        status = upload_status(db, row["intent"])
+        if not status["pending"] and not status.get("invalidated"):
+            raise Busy("该副本已登记，请刷新历史核对远端文件")
     if row is None:
         if operation!="migrate":
             raise FileNotFoundError("请先迁移所选工程")
+        if ":" in project and db.execute("SELECT 1 FROM remote_copies WHERE source=?", (project,)).fetchone():
+            raise Busy("该次同步已绑定其他主机，请新建同步")
         db.execute("INSERT INTO remote_copies VALUES(?,?,?,?,?,0,0)",(*args,secrets.token_hex(16),secrets.token_hex(32),secrets.token_hex(32)))
         row=db.execute("SELECT * FROM remote_copies WHERE source=? AND profile=?",args).fetchone()
     return dict(row)
@@ -138,11 +153,13 @@ def check_download(op,args,reply):
     raw=base64.b64decode(reply["data"],validate=True)
     if reply["bytes"]!=len(raw) or reply["sha256"]!=hashlib.sha256(raw).hexdigest():
         raise ValueError("远端下载内容摘要不一致")
+    if args.get("expectedSha256") and reply["sha256"] != args["expectedSha256"]:
+        raise Busy("远程文件与本轮核验的结果版本不一致，未取回。")
 
 
 def check_scope(profile, lease, config, row, source, source_lease, db, record, op):
     profile.authorize(config,lease,"manage")
-    local_ssh.selected(config,row["alias"],row["version"])
+    local_ssh.check_execution(config, row)
     source.authorize(db,source_lease,"manage")
     current=binding(config,record["source"],row,op)
     if current!=record:
@@ -165,21 +182,34 @@ def _write_command(config, args, state):
 
 def _reserve_command(config, args):
     from local_remote_blocks import load
+    if load(config, "batch:" + args["intent"], ""):
+        raise Busy("上次批次计算状态未知，请先刷新断点核对回执。")
     prior = load(config, _command_key(args), "")
     if prior and prior["state"] != "finished":
         raise Busy("上次普通脚本的状态未知，请先刷新文件核对回执。")
+    if "batchAttempt" in args:
+        config.execute("INSERT INTO remote_transfer(intent,item,state) VALUES(?,'',?)",
+                       ("batch:" + args["intent"], json.dumps(remote_verification.contract(args))))
+        return
     if "commandAttempt" not in args:
         return
     previous = prior and prior["attempt"]
     attempt = args["commandAttempt"]
     if args.get("priorCommand") != previous or attempt == previous:
         raise Busy("上次操作编号已变化，请刷新文件后重新确认。")
-    _write_command(config, args, dict(state="unknown", attempt=attempt, digest=_command_digest(args)))
+    _write_command(config, args, dict(state="unknown", attempt=attempt, digest=_command_digest(args),
+                                      previous=prior, contract=remote_verification.contract(args)))
 
 
 def _matches(state, receipt):
-    return (isinstance(receipt, dict) and receipt.get("commandAttempt") == state["attempt"]
-            and type(receipt.get("exitCode")) is int and _command_digest(receipt) == state["digest"])
+    if not (isinstance(receipt, dict) and receipt.get("commandAttempt") == state["attempt"]
+            and type(receipt.get("exitCode")) is int and _command_digest(receipt) == state["digest"]):
+        return False
+    if "contract" not in state:
+        return True  # Historical attempts predate output declarations.
+    proof = receipt.get("verification")
+    return (remote_verification.valid(proof, state["contract"], receipt["exitCode"])
+            and proof["host"] == receipt.get("host"))
 
 
 def _prepare_command(config, args):
@@ -190,6 +220,24 @@ def _prepare_command(config, args):
         saved = load(config, _command_key(args), "")
         if saved and saved["state"] == "unknown":
             args["checkAttempt"] = saved["attempt"]
+        elif batch := load(config, "batch:" + args["intent"], ""):
+            args["checkAttempt"] = batch["attempt"]
+
+
+def _release_rejection(config, args, rejection):
+    from local_remote_blocks import load
+    key = "batch:" + args["intent"]
+    pending = load(config, key, "")
+    command = load(config, _command_key(args), "")
+    if pending and pending == rejection:
+        config.execute("DELETE FROM remote_transfer WHERE intent=? AND item=''", (key,))
+    elif command and command["state"] == "unknown" and command.get("contract") == rejection:
+        if command.get("previous"):
+            _write_command(config, args, command["previous"])
+        else:
+            config.execute("DELETE FROM remote_transfer WHERE intent=? AND item=''", (_command_key(args),))
+    else:
+        raise Busy("预检回执与本次操作不符，请刷新核对。")
 
 
 def _settle_command(config, args, receipt):
@@ -197,19 +245,86 @@ def _settle_command(config, args, receipt):
     state = load(config, _command_key(args), "")
     matches = state and _matches(state, receipt)
     if matches and state["state"] == "unknown":
+        state.pop("previous", None)
         state.update(state="finished", exitCode=receipt["exitCode"])
+        if state.get("contract", {}).get("outputs"):
+            state["verification"] = receipt["verification"]
         _write_command(config, args, state)
     if "commandAttempt" in args and (not matches or state.get("exitCode") != receipt["exitCode"]):
         raise Busy("计算回执与本次操作不一致，请刷新文件核对。")
     return state
 
 
+def _batch_finished(status):
+    if status.get("running") is not False or type(status.get("exitCode")) is not int:
+        return False
+    if status["exitCode"]:
+        return status.get("finished") is False
+    return _all_batches_complete(status)
+
+
+def _all_batches_complete(status):
+    total = status.get("total")
+    return (status.get("finished") is True and type(total) is int and total > 0
+            and type(status.get("completed")) is int and status["completed"] == total)
+
+
+def _same_batch_reply(args, reply, status, proof):
+    return (isinstance(proof, dict) and proof == reply.get("verification")
+            and reply.get("command") == args["command"] and reply.get("exitCode") == status.get("exitCode")
+            and reply.get("host") == proof.get("host") and status.get("mode") == "workstation")
+
+
+def _terminal_checkpoint(reply, direct):
+    status = reply.get("checkpoint", {}) if direct else reply
+    if not isinstance(status, dict):
+        raise Busy("批次回执无效，请刷新断点。")
+    if not direct and not status.get("verification"):
+        return None
+    if not _batch_finished(status):
+        raise Busy("断点与本轮脚本结束状态不一致，请刷新核对。")
+    return status
+
+
+def _batch_acknowledged(args, reply, pending):
+    direct = "batchAttempt" in args
+    status = _terminal_checkpoint(reply, direct)
+    if status is None:
+        return False
+    proof = status.get("verification")
+    matches = pending and (pending["attempt"], pending["script"]) == (status.get("attempt"), args["batchScript"])
+    if direct and (not matches or not _same_batch_reply(args, reply, status, proof)):
+        raise Busy("批次回执与本次操作不一致，请刷新断点。")
+    if not matches:
+        # Archived progress may predate this client. Its contract is recovered
+        # from the peer's published claim, never from the current UI fields.
+        pending = remote_verification.recovered_contract(args, status)
+    if not remote_verification.valid(proof, pending, status.get("exitCode")):
+        raise Busy("批次核验记录不一致，请核对副本和断点。")
+    return bool(matches)
+
+
+def _reconcile_batch(config, args, reply):
+    from local_remote_blocks import load
+    key = "batch:" + args["intent"]
+    pending = load(config, key, "")
+    if args["op"] == "list-artifacts":
+        reply.pop("batchStatus", None)
+        if pending:
+            reply["batchStatus"] = dict(state="unknown", attempt=pending["attempt"], script=pending["script"])
+        return
+    if _batch_acknowledged(args, reply, pending):
+        config.execute("DELETE FROM remote_transfer WHERE intent=? AND item=''", (key,))
+
+
 def _reconcile_command(config, args, reply):
+    if args["op"] in ("list-artifacts", "batch-progress") or "batchAttempt" in args:
+        _reconcile_batch(config, args, reply)
     if args["op"] == "list-artifacts":
         reply.pop("commandStatus", None)
         state = _settle_command(config, args, reply.pop("commandReceipt", None))
         if state:
-            reply["commandStatus"] = {k:v for k,v in state.items() if k != "digest"}
+            reply["commandStatus"] = {k:v for k,v in state.items() if k not in ("digest", "contract", "previous")}
     elif "commandAttempt" in args:
         _settle_command(config, args, reply)
 
@@ -233,23 +348,30 @@ def scoped_request(profile,lease,row,source,source_lease,record,op,password,targ
         if not split:
             reply = local_ssh_transport.project_request(row,password,args)
         check_reply(op,args,reply)
-        _reconcile_command(config, args, reply)
+        rejection = reply.pop("notStarted", None)
+        if rejection and op in ("run-command", "list-artifacts"):
+            _release_rejection(config, args, rejection)
+            reply["rejectedAttempt"] = rejection["attempt"]
+        if not rejection or op != "run-command":
+            _reconcile_command(config, args, reply)
         if op in ("grant","revoke"):
             config.execute("UPDATE remote_copies SET generation=?,active=? WHERE intent=?",
                            (reply["generation"],int(reply["reader"]),record["intent"]))
-        return dict(reply,remoteId=record["intent"])
+    if rejection and op == "run-command":
+        raise ValueError("预检未通过，脚本未启动。请检查同步输入、输出路径和主机身份。")
+    return dict(reply,remoteId=record["intent"])
 
 
 _BATCH_FIELDS = {"batchScript", "batchAttempt", "priorAttempt"}
 _SCRIPT_FIELDS = {"commandAttempt", "priorCommand"}
 _TARGET_FIELDS = {
     **dict.fromkeys(DOWNLOADS | {"copy-history", "run", "grant", "revoke"}, frozenset()),
-    "migrate": {"snapshot", "chunked"},
+    "migrate": {"snapshot", "chunked", "expectedRemoteId"},
     "list-artifacts": {"snapshot"},
-    "run-command": {"snapshot", "command", "timeoutSec"} | _BATCH_FIELDS | _SCRIPT_FIELDS,
-    "download-artifact": {"snapshot", "artifact", "path"},
-    "reader-download-artifact": {"artifact", "path"},
-    "fetch-result": {"snapshot", "artifact"},
+    "run-command": {"snapshot", "command", "timeoutSec", "expectedOutputs"} | _BATCH_FIELDS | _SCRIPT_FIELDS,
+    "download-artifact": {"snapshot", "artifact", "path", "expectedSha256"},
+    "reader-download-artifact": {"artifact", "path", "expectedSha256"},
+    "fetch-result": {"snapshot", "artifact", "expectedSha256"},
     "storage-info": {"snapshot"},
     "clear-cache": {"snapshot", "confirmation"},
     "batch-progress": {"snapshot", "batchScript"},
@@ -262,6 +384,10 @@ def _check_batch(options, is_copy):
     token(options["batchAttempt"])
     if options.get("priorAttempt") is not None:
         token(options["priorAttempt"])
+    options.setdefault("timeoutSec", 120)
+    _check_script(options, batch=True)
+    if options["command"][1] != "./" + options["batchScript"]:
+        raise ValueError("批次脚本与命令不匹配")
 
 
 def _check_command(options, is_copy):
@@ -279,14 +405,17 @@ def _check_command(options, is_copy):
     _check_script(options)
 
 
-def _check_script(options):
+def _check_script(options, *, batch=False):
     command = options.get("command")
     if not isinstance(command, list) or len(command) != 2 or not isinstance(command[1], str):
         raise ValueError("请选择工程副本中的脚本")
     from remote_batch import _language
     script = command[1].removeprefix("./")
     runtime = "python3" if _language(script) == "python" else "Rscript"
-    if command != [runtime, "./"+script] or type(options.get("timeoutSec")) is not int or options["timeoutSec"] != 120:
+    timeout = options.get("timeoutSec")
+    if command != [runtime, "./"+script] or type(timeout) is not int or timeout not in ((120, 3600) if batch else (120,)):
+        if batch:
+            raise ValueError("请核对批次脚本的解释器和时限")
         raise ValueError("请核对普通脚本的解释器和两分钟时限")
 
 
@@ -299,6 +428,10 @@ def _checked_target(project, op, target):
     if not isinstance(target, dict) or not target.keys() <= _TARGET_FIELDS[op]:
         raise ValueError("远端工程操作参数无效")
     options = dict(target)
+    if "expectedSha256" in options:
+        digest = options["expectedSha256"]
+        if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ValueError("无效的预期结果摘要")
     source_key = project
     if "snapshot" in options:
         snapshot = options.pop("snapshot")
@@ -308,6 +441,10 @@ def _checked_target(project, op, target):
         raise ValueError("请选择工程副本")
     if op == "run-command":
         _check_command(options, source_key != project)
+        if "expectedOutputs" in options:
+            if source_key == project:
+                raise ValueError("请从已同步的副本声明预期输出")
+            remote_verification.declarations(options["expectedOutputs"], options["command"][1][2:])
     if "path" in options:
         if "artifact" in options and options["path"] != options["artifact"]:
             raise ValueError("远端文件路径不一致")
@@ -328,6 +465,9 @@ def _transfer_item(op, options):
 
 def remote_action(library,alias,version,project,op,password,target=None):
     source_key,target = _checked_target(project,op,target)
+    expected_id = target.pop("expectedRemoteId", None)
+    if expected_id is not None:
+        token(expected_id)
     item = _transfer_item(op,target)
     if item is not None and source_key == project:
         raise ValueError("请选择工程副本")
@@ -336,13 +476,20 @@ def remote_action(library,alias,version,project,op,password,target=None):
             source.authorize(db,source_lease,"manage")
         with profile.transaction(write=True) as db:
             profile.authorize(db,lease,"manage")
-            row=local_ssh.selected(db,alias,version)
+            row=local_ssh.execution_profile(db,alias,version)
             if op=="copy-history":
                 return copy_history(db,source.id,row)
-            record=binding(db,source_key,row,op)
+            record=binding(db,source_key,row,op,expected_id=expected_id,
+                           protect_existing=op=="migrate" and source_key!=project)
+            from local_remote_blocks import require_live_upload
+            require_live_upload(db, record["intent"], resume=op=="migrate" and item=="")
+            if item is not None:
+                from local_remote_blocks import Transfer
+                transfer = Transfer(profile,lease,row,source,source_lease,record,password,item,
+                                    expected_sha256=target.get("expectedSha256"))
+                transfer.reserve(db)
             if op=="clear-cache" and any(r["pending"] for r in copy_history(db,project,row)["items"]):
                 raise Busy("还有未完成的同步，请先继续同步后再清理")
         if item is not None:
-            from local_remote_blocks import Transfer
-            return Transfer(profile,lease,row,source,source_lease,record,password,item).step()
+            return transfer.step()
         return scoped_request(profile,lease,row,source,source_lease,record,op,password,target)

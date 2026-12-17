@@ -86,7 +86,7 @@ class BlockSync(TestCase):
         (self.src/"a").write_bytes(b"123")
         self.call()
         self.version=self.lib.put_ssh(self.version,dict(alias="lab",hostName="fixture.invalid",
-                                    user="research",port=22,note="changed"))["version"]
+                                    user="research",port=22,note="",identityName="new-key"))["version"]
         with self.assertRaisesRegex(Busy,"主机配置"):
             self.call()
         self.assertNotIn("block-put",self.sent)

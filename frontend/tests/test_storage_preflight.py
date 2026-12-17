@@ -42,10 +42,18 @@ class StoragePreflight(TestCase):
             self.check("unwritable")
 
     def test_current_profiles_created_by_the_production_writers_are_compatible(self):
-        self.lib.put_ssh(None, dict(alias="lab", hostName="node.invalid", user="user", port=22, note=""))
+        fields = dict(alias="lab", hostName="node.invalid", user="user", port=22, note="")
+        row = self.lib.put_ssh(None, fields)
+        self.check("compatible", True)
+        self.lib.put_ssh(row["version"], dict(fields, note="lab note"))
         self.lib.set_appearance("dark", None)
         self.lib.put_connector(None, None, dict(name="fixture", config=dict(type="stdio", command="fixture", args=[])))
         self.check("compatible", True)
+
+    def test_optional_execution_identity_needs_a_generation_and_a_unique_version(self):
+        self.existing("CREATE TABLE ssh_execution_versions(version TEXT PRIMARY KEY, note TEXT)")
+        self.check("incompatible")
+        self.assertIn("SSH", preflight(self.lib)["detail"])
 
     def test_upgrade_checks_metadata_only_and_accepts_migratable_preferences(self):
         self.existing("""

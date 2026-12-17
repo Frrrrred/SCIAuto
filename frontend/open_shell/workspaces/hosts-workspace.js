@@ -159,14 +159,14 @@ function SshPasswordAuthModal(props) {
 function hostSnapshot(prev,quota,ssh) {
   const hosts=ssh.value?.items;
   const sshHosts=Array.isArray(hosts) && hosts.every(validHost) ? hosts : null;
-  return {quota:quota.value,quotaFailed:quota.status==="rejected",
+  return {selectedAlias:prev.selectedAlias,quota:quota.value,quotaFailed:quota.status==="rejected",
     sshHosts:sshHosts || [],hostError:sshHosts ? "" : (ssh.reason?.message || "主机目录回执不完整"),
     client:ssh.value?.client,auth:retainVerified(prev.auth,sshHosts || [])};
 }
 
 function useHostTelemetry(pid,request,cid,writable) {
   const [data,publish]=React.useState({sshHosts:[],auth:{},loading:true});
-  React.useLayoutEffect(()=>{publish(old=>({...old,auth:{}}));},[cid,writable]);
+  React.useLayoutEffect(()=>{publish(old=>({...old,auth:{},selectedAlias:null}));},[cid,writable]);
   const generation=React.useRef(0);
   const loadHostTelemetry=React.useCallback(async (hostsOnly=false)=>{
     if (!request) return;
@@ -185,9 +185,16 @@ function useHostTelemetry(pid,request,cid,writable) {
     return ()=>{++generation.current;};
   },[loadHostTelemetry]);
   function verified(profile,password,result) {
-    publish(old=>({...old,auth:{...old.auth,[profile.version]:{password,summary:result.host}}}));
+    publish(old=>({...old,selectedAlias:old.selectedAlias || profile.alias,
+      auth:{...old.auth,[profile.version]:{password,summary:result.host}}}));
   }
-  return {...data,loadHostTelemetry,verified};
+  const available=data.sshHosts.filter(row=>data.auth[row.version]);
+  const selected=available.find(row=>row.alias===data.selectedAlias);
+  function selectHost(version) {
+    const match=available.find(row=>row.version===version);
+    if (match) publish(old=>({...old,selectedAlias:match.alias}));
+  }
+  return {...data,available,selected,selectHost,loadHostTelemetry,verified};
 }
 
 function retainVerified(auth,hosts) {
@@ -876,9 +883,11 @@ function HostSession({ project, session, writable = true, request, onNavigateSur
     h(HostProfiles,{key:profileScope,scope:profileScope,view,request,writable,busy,hostState,reveal:managing}),
 
     writable && pid && !project.personal && !project.title?.startsWith(".personal-") &&
-      h(RemoteWorkflow,{key:profileScope,hosts:sshHosts,auth:view.auth,project,request,queue}),
+      h(RemoteWorkflow,{key:profileScope,hosts:view.available,host:view.selected,alias:view.selectedAlias,
+        choose:view.selectHost,auth:view.auth,project,request,queue}),
     // Reading the terminal inventory may start a local shell. SSH management alone doesn't need it.
-    managing && !terminal ? h(Button,{size:"sm",variant:"outline",onClick:()=>view.openTerminal(sshHosts.find(sh=>view.auth[sh.version]))},"打开终端") : h(
+    managing && !terminal ? h(Button,{size:"sm",variant:"outline",disabled:!!view.selectedAlias&&!view.selected,
+      onClick:()=>view.openTerminal(view.selected)},"打开终端") : h(
       "section",
       { ref:terminalPanel,className: "sciauto-rail-card space-y-2" },
       h("strong", { className: "block text-foreground" }, "终端"),
