@@ -26,6 +26,9 @@ class _InstallerTempDir(TemporaryDirectory):
     """WebView2 can briefly keep its private profile open after the test executable exits."""
 
     def transient_target(self, locked):
+        # A finished WebView2 probe can briefly retain its own mapped image.
+        if locked.parent == Path(self.name) and locked.name in {"DraftExit.exe", "HealthBridge.exe", "WorkbenchProbe.exe"}:
+            return True
         if locked == Path(self.name) / "win-out" / "SCIAuto-1.0.0-windows-x64.exe":
             return True  # Windows may still hold the exact setup image after --extract-msi.
         state = Path(self.name) / "state-py"
@@ -691,6 +694,25 @@ class LocalSetupInstallerTest(unittest.TestCase):
                         with self.assertRaises(PermissionError):
                             tmp.cleanup()
                         self.assertEqual(wait.called, folder != "projects")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows probe image locks")
+    def test_probe_cleanup_retries_only_its_own_executable_and_never_ignores_a_lock(self):
+        for name, transient in (("DraftExit.exe", True), ("HealthBridge.exe", True),
+                                ("WorkbenchProbe.exe", True), ("other.exe", False),
+                                ("other/DraftExit.exe", False)):
+            with self.subTest(name=name):
+                tmp = _InstallerTempDir()
+                self.addCleanup(tmp.cleanup)
+                path = Path(tmp.name) / name
+                path.parent.mkdir(exist_ok=True)
+                with path.open("w"), mock.patch("time.sleep") as wait:
+                    with self.assertRaises(PermissionError):
+                        tmp.cleanup()
+                    self.assertEqual(wait.called, transient)
+                if transient:
+                    with path.open("w") as handle, mock.patch("time.sleep", side_effect=lambda _: handle.close()):
+                        tmp.cleanup()
+                    self.assertFalse(Path(tmp.name).exists())
 
     @unittest.skipUnless(sys.platform == "win32", "Windows Forms layout test")
     def test_windows_native_layouts(self):
