@@ -2,7 +2,7 @@
 import { DownloadPanel, downloadArtifact } from "../components/project-downloads.js";
 import { n as react, ErrorBoundary } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
-import { AcademicClosuresCard } from "./sciauto-context-rail-ext.js";
+import { AcademicClosuresCard, statisticsDetails, statisticsStatus } from "./sciauto-context-rail-ext.js";
 import {
   BookSvg,
   CitationSealSvg,
@@ -192,6 +192,7 @@ function reviewFingerprint(gate) {
 // Percentages describe reported coverage only. A failed check can have full coverage.
 export function releaseMetrics(report) {
   const {prose, integ, gate} = report || {};
+  const statistics = statisticsStatus(integ);
   const inputs = Object.values(integ?.inputCoverage || {});
   const cov = gate?.coverage;
   const traced = ["Claims","Figures"].map(key => [cov?.["checked"+key], cov?.["required"+key]]);
@@ -210,7 +211,7 @@ export function releaseMetrics(report) {
   }
   return [
     metric("学术表达", prose, status(prose, prose?.totalViolations, "处")),
-    metric("统计规范", integ, status(integ, integ?.findingCount, "项"),
+    metric("统计规范", integ && statistics, statistics.label,
       inputs.filter(v => v === true).length, inputs.every(v => typeof v === "boolean") ? inputs.length : 0),
     metric("引用核对", gate, status(gate, gate?.violations?.length, "项"),
       valid ? traced[0][0]+traced[1][0] : 0, valid ? traced[0][1]+traced[1][1] : 0),
@@ -580,7 +581,7 @@ function useReleaseGate({project,session,writable,onManuscriptGatePass,active}, 
     const gate = await gateRequest("release-gate",{},signal);
     if (signal.aborted) return;
     setReleaseReport({prose:gate.prose, integ:gate.integrity, gate, selection});
-    onManuscriptGatePass?.([gate,gate.prose,gate.integrity].every(item=>item?.passed===true));
+    onManuscriptGatePass?.(gate.passed === true && gate.prose?.passed === true && statisticsStatus(gate.integrity).passed);
   }
   function runReleaseGate() {
     if (project?.id) run(signal=>{revoke();return check(signal);});
@@ -677,6 +678,18 @@ function GatePanel({project,request,tourSpotlight,writable,gate}) {
     releaseReport && h(GateDetails,{gate,writable,releaseReport}));
 }
 
+function IntegrityDetails({report}) {
+  if (!report) return null;
+  const {inputs,rules} = statisticsDetails(report);
+  return h("section",{className:"mt-2 space-y-1 text-xs", "aria-label":"统计核验明细"},
+    h("p",{className:"font-medium"}, "统计规范 · ", statisticsStatus(report).label),
+    h("p",{className:"text-muted-foreground"},"覆盖率仅表示可用输入占比。静态规则不验证实际运行结果。"),
+    inputs.map(row=>h("p",{key:row},row)),
+    rules.map(row=>h("p",{key:row,className:"text-muted-foreground"},row)),
+    Array.isArray(report.findings) && report.findings.map((item,index)=>
+      h("p",{key:index,className:"break-words"}, [item?.detail,item?.remediation].filter(Boolean).join(" "))));
+}
+
 function GateDetails({gate,writable,releaseReport}) {
   const {reason,setReason,verdict,setVerdict,review,busy}=gate;
   const scope=releaseReport.gate.bodyReview;
@@ -688,6 +701,7 @@ function GateDetails({gate,writable,releaseReport}) {
       null,
       `核验明细${releaseReport.gate?.coverage ? ` · 清单 ${releaseReport.gate.coverage.checkedClaims}/${releaseReport.gate.coverage.requiredClaims} · 图件 ${releaseReport.gate.coverage.checkedFigures}/${releaseReport.gate.coverage.requiredFigures}` : ""}`,
     ),
+    h(IntegrityDetails,{report:releaseReport.integ}),
     scope &&
       h(
         "section",
@@ -911,7 +925,7 @@ function ManuscriptScope(props) {
     ),
     active && downloads && h(DownloadPanel,{queue:downloads}),
     h(KeepVisited,{downloads,active:msTab==="shelf",panel:LiteratureShelfAndReadingPanel,project,session,request,writable,onInsertPrompt}),
-    h(KeepVisited,{downloads,active:msTab==="compile",panel:BibtexAndDraftCompilerPanel,project,session,request,writable,
+    h(KeepVisited,{downloads,active:msTab==="compile",panel:BibtexAndDraftCompilerPanel,manuscriptDrafts:props.manuscriptDrafts,project,session,request,writable,
       onManageEnvironment:props.onManageEnvironment,environmentView:props.environmentView}),
     msTab === "figures" && h(FigureArchiveGallery,{downloads,project,session,figures,request,writable,onInsertPrompt,onRefreshFigures:refreshFigures}),
     msTab === "gate" && h("div",{className:"space-y-3 text-xs"},

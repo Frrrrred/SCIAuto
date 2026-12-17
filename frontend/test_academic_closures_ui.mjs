@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
+import { checkedIntegrity } from "./tests/integrity_fixture.mjs";
 
 const [{AcademicClosuresCard:Card}] = await loadShell("../ui/context-rail-ext.js");
 async function panel(t, reply=()=>({}), writable=true) {
@@ -73,6 +74,21 @@ test("an unexamined statistical check never appears as a passed audit",async t=>
   await ui.click("7类缺陷门禁");await ui.set("学术闭环主输入 integrity-gate","x = 1");await ui.run();
   assert.match(ui.box.textContent,/未检查|未核验/);
   assert.doesNotMatch(ui.box.textContent,/全部通过/);
+});
+
+test("the academic panel and manuscript workspace require the same parsing evidence",async t=>{
+  let result = {assessment:"checked",passed:true,findings:[]};
+  const ui = await panel(t,()=>({ok:true,...result}));
+  await ui.click("7类缺陷门禁");await ui.set("学术闭环主输入 integrity-gate","def broken(");await ui.run();
+  assert.doesNotMatch(ui.box.textContent,/检查通过/);
+  assert.match(ui.box.textContent,/旧报告/);
+  result = {...checkedIntegrity, inputStatus:{...checkedIntegrity.inputStatus,
+    analysisCode:{state:"syntax_error",parser:"failed",line:4}}};
+  await ui.run();
+  assert.match(ui.box.textContent,/语法错误.*第 4 行/);
+  result = checkedIntegrity;
+  await ui.run();
+  assert.match(ui.box.textContent,/静态检查通过/);
 });
 
 test("source claims require user evidence instead of invented citation keys and page numbers",async t=>{

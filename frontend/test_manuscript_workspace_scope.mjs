@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
+import { checkedIntegrity } from "./tests/integrity_fixture.mjs";
 
 const [{ManuscriptAndLiteratureWorkspace: Workspace}] = await loadShell("workspaces/manuscript-workspace.js");
-const gate = {passed:true, prose:{passed:true}, integrity:{passed:true}};
+const gate = {passed:true, prose:{passed:true}, integrity:checkedIntegrity};
 
 async function panel(t, request) {
   const {box,root,find}=mount(t);

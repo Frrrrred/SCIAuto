@@ -309,13 +309,16 @@ def _audit_claims(ws, claims, text, review, resolver, read, violations):
     return registered
 
 
+_EXPERIMENTAL_CONTRIBUTIONS = ("new_method", "empirical_finding", "new_benchmark")
+
+
 def _check_contribution(item, registered):
     if not isinstance(item, dict):
         return dict(code="invalid_contribution", detail="贡献条目无效")
     bound = item.get("claimIds")
     if not isinstance(bound, list) or not bound or any(not isinstance(k, str) or k not in registered for k in bound):
         return dict(code="contribution_claim_missing", detail="贡献缺少可追溯的主张标识")
-    if _contribution_type(item) in ("new_method", "empirical_finding", "new_benchmark"):
+    if _contribution_type(item) in _EXPERIMENTAL_CONTRIBUTIONS:
         if any(registered[k].get("tier") != "verified_experiment" for k in bound):
             return dict(code="contribution_claim_missing", detail="实证贡献须关联稿件中已有实测回执的主张")
 
@@ -335,20 +338,21 @@ def _audit_contributions(text, contributions, registered, violations):
 
 
 def _audit_integrity(ws, text, inputs, contributions, violations):
-    meta = strict_loads(inputs["runMetaPath"]) if "runMetaPath" in inputs else None
-    if meta is not None and not isinstance(meta, dict):
-        raise ValueError("运行元数据须为对象")
     integrity = integrity_gates.audit_seven_failure_modes(
-        manuscript_text=text, code_text=inputs.get("codePath", b"").decode("utf-8-sig"), run_meta=meta, workspace=ws)
+        manuscript_text=text, code_text=inputs.get("codePath", ""), code_path=inputs.get("codeName", ""),
+        code_language=inputs.get("codeLanguage", ""), run_meta=inputs.get("runMetaPath"), workspace=ws)
+    integrity["sourceDigests"] = inputs.get("sourceDigests", {})
     reuse = _test_reuse_report(integrity["trialLog"], 1)
     violation = reuse.pop("violation")
     if violation:
         violations.append(violation)
     if integrity["findings"]:
         violations.append(dict(code="integrity_findings", detail="统计或方法学检查发现待处理项"))
-    elif integrity["assessment"] == "unchecked" and any(
-            _contribution_type(c) in ("empirical_finding", "new_benchmark") for c in contributions):
-        violations.append(dict(code="integrity_inputs_missing", detail="实证贡献缺少统计检查所需的代码或运行资料"))
+    required = any(_contribution_type(c) in _EXPERIMENTAL_CONTRIBUTIONS for c in contributions)
+    invalid = any(row["state"] not in ("valid", "missing", "no_signal")
+                  for row in integrity["inputStatus"].values())
+    if invalid or (required and not all(integrity["inputCoverage"].values())):
+        violations.append(dict(code="integrity_inputs_missing", detail="统计核验输入缺失、无效或无法适用，请检查代码和运行资料"))
     return integrity, reuse
 
 

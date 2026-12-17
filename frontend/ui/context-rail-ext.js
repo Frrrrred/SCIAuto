@@ -1225,11 +1225,80 @@ function confirmResponse(out,args) {
   return args.apply;
 }
 
+const integrityInputs = {
+  analysisCode:"分析代码", manuscript:"稿件", baselineBudget:"调参预算", benchmarkCoverage:"基准报告",
+};
+const integrityRules = {
+  silent_nan_or_inf_drop:"缺失值剔除记录", train_test_split_leakage:"训练与测试集泄漏",
+  uncontrolled_multiple_testing:"多重比较校正", seed_cherry_picking_or_missing_seed:"随机种子",
+  metric_threshold_posthoc_tuning:"测试集阈值选择", baseline_hyperparam_asymmetry:"调参预算对称性",
+  selective_subset_reporting:"选择性报告",
+};
+const inputLabels = {
+  valid:"有效", missing:"待补输入", empty:"内容为空", unsupported:"语言不支持", invalid_encoding:"编码异常",
+  syntax_error:"语法错误", invalid:"输入无效", no_signal:"无适用规则", conflict:"来源不一致",
+};
+const ruleLabels = {checked:"已核查", failed:"发现问题", unchecked:"未核查", not_applicable:"未见适用条件"};
+
+function firstUnverifiedInput({inputStatus, inputCoverage}) {
+  if (!inputStatus) return "旧报告待复核";
+  for (const key of Object.keys(integrityInputs)) {
+    const state = inputStatus[key]?.state;
+    if (state !== "valid") return Object.hasOwn(inputLabels,state) ? inputLabels[state] : "待复核";
+    if (inputCoverage?.[key] !== true) return "待复核";
+  }
+  return null;
+}
+
+function rulesVerified(checks) {
+  if (!checks || !Object.keys(integrityRules).every(key=>Object.hasOwn(checks,key))) return false;
+  if (!Object.values(checks).every(state=>state==="checked" || state==="not_applicable")) return false;
+  const codeRules = ["silent_nan_or_inf_drop","train_test_split_leakage",
+    "seed_cherry_picking_or_missing_seed","metric_threshold_posthoc_tuning"];
+  return checks.baseline_hyperparam_asymmetry === "checked" && checks.selective_subset_reporting === "checked" &&
+    codeRules.some(key=>checks[key]==="checked");
+}
+
+function receiptVerified(report) {
+  return report.passed === true && report.assessment === "checked" &&
+    report.inputStatus.analysisCode.parser === "parsed" && report.findingCount === 0 &&
+    Array.isArray(report.findings) && Object.values(report.inputCoverage).every(value=>value === true) &&
+    rulesVerified(report.checks);
+}
+
+export function statisticsStatus(report) {
+  if (!report) return {label:"未核查", passed:false};
+  const {findings, findingCount} = report;
+  const count = Math.max(Array.isArray(findings) ? findings.length : 0,
+    Number.isSafeInteger(findingCount) ? findingCount : 0);
+  if (count) return {label:`${count} 项问题`, passed:false};
+  const issue = firstUnverifiedInput(report);
+  if (issue) return {label:issue, passed:false};
+  const passed = receiptVerified(report);
+  return {label:passed ? "静态检查通过" : "待复核", passed};
+}
+
+function inputDetail(key, label, item) {
+  const parser = {parsed:"解析成功", failed:"解析失败", skipped:"未解析"};
+  const state = Object.hasOwn(inputLabels,item?.state) ? inputLabels[item.state] : "未知";
+  return [label, state, item?.field, key==="analysisCode" && parser[item?.parser],
+    item?.line && `第 ${item.line} 行`].filter(Boolean).join(" · ");
+}
+
+export function statisticsDetails({inputStatus, checks}) {
+  const inputs = inputStatus ? Object.entries(integrityInputs).map(([key,label])=>
+    inputDetail(key,label,inputStatus[key])) : ["旧报告缺少解析证据，请重新检查。"];
+  const rules = checks ? Object.entries(integrityRules).map(([key,label])=>
+    label+" · "+(ruleLabels[checks[key]] || "未核查")) : [];
+  return {inputs,rules};
+}
+
 function auditSummary(out) {
-  if (out.findings.length) return out.findings.map(f=>"["+f.severity+"] "+f.mode+" · "+f.detail+"\n"+f.remediation).join("\n\n");
-  if (out.assessment==="checked" && out.passed===true) return "已完成的统计与实验方法学检查通过。";
-  const missing=Object.entries(out.checks || {}).filter(([,v])=>v==="unchecked").map(([k])=>k);
-  return "证据不足，部分项目未检查。"+missing.join("、");
+  const status = statisticsStatus(out);
+  const {inputs,rules} = statisticsDetails(out);
+  const findings = out.findings.map(f=>[integrityRules[f?.mode] || f?.mode,f?.detail,f?.remediation].filter(Boolean).join(" · "));
+  const heading = status.passed || findings.length ? status.label : "尚未核验完整 · "+status.label;
+  return [heading,...inputs,...rules,...findings].join("\n");
 }
 
 function literatureSummary(out) {

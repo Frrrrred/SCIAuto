@@ -76,77 +76,108 @@ def _call_func_name(call: ast.Call) -> tuple[str, str]:
     return "", ""
 
 
-def _stmt_mentions_row_count(stmts: list[ast.stmt], df_vars: set[str]) -> bool:
+def _is_row_count(node: ast.AST) -> bool:
+    counters = {"dropped", "excluded", "removed", "n_before", "n_after", "raw_n", "剔除", "缺失"}
+    return (isinstance(node, ast.Call) and _call_func_name(node)[1] == "len"
+            or isinstance(node, ast.Attribute) and node.attr == "shape"
+            or isinstance(node, ast.Name) and node.id.lower() in counters)
+
+
+def _stmt_mentions_row_count(stmts: list[ast.stmt]) -> bool:
     for st in stmts:
-        src_seg = ast.unparse(st) if hasattr(ast, "unparse") else ""
-        low = src_seg.lower()
-        if any(k in low for k in ("dropped", "excluded", "removed", "n_before", "n_after", "raw_n", "剔除", "缺失")):
-            return True
-        if ("print(" in low or "logger." in low or "logging." in low) and (
-            "len(" in low or ".shape" in low or any(v.lower() in low for v in df_vars if v)
-        ):
-            return True
+        for node in ast.walk(st):
+            if not isinstance(node, ast.Call):
+                continue
+            receiver, func = _call_func_name(node)
+            if func != "print" and receiver not in ("logger", "logging"):
+                continue
+            if any(_is_row_count(sub) for sub in ast.walk(node)):
+                return True
     return False
 
 
-def _analyze_stmt_sequence(exec_stmts: list[ast.stmt]) -> tuple[bool, bool, bool, set[str]]:
-    has_split_seen = False
+def _analysis_steps(stmts):
+    # A call consumes its arguments first. In particular split(transform(X))
+    # fits on the entire input, even when both calls share one statement.
+    pending = [(node, False) for node in reversed(stmts)]
+    while pending:
+        node, visited = pending.pop()
+        if visited:
+            yield node
+        elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(node, (ast.Call, ast.Assign)):
+                pending.append((node, True))
+            pending.extend((child, False) for child in reversed(list(ast.iter_child_nodes(node))))
+
+
+def _partition_assignment(node, preprocessors):
+    names = [n.id for target in node.targets for n in ast.walk(target) if isinstance(n, ast.Name)]
+    if isinstance(node.value, ast.Call) and _call_func_name(node.value)[1] in _PREPROC_CLASSES:
+        preprocessors.update(names)
+    # Keep custom split functions and manual indexing as warning signals.
+    # Placeholder names alone cannot suppress a later leakage finding.
+    return (any("train" in name.lower() for name in names)
+            and any("test" in name.lower() for name in names)
+            and any(isinstance(part, (ast.Subscript, ast.Call)) for part in ast.walk(node.value)))
+
+
+def _fits_preprocessor(call, receiver, method, preprocessors):
+    if method not in _FIT_METHODS:
+        return False
+    if method == "fit_transform" or receiver in preprocessors:
+        return True
+    owner = getattr(call.func, "value", None)
+    return isinstance(owner, ast.Call) and _call_func_name(owner)[1] in _PREPROC_CLASSES
+
+
+def _analyze_stmt_sequence(exec_stmts: list[ast.stmt]) -> tuple[bool, bool, bool, bool]:
+    has_split_seen = fitted_before_split = dropna_seen = split_call = False
     preproc_vars: set[str] = set()
-    fitted_before_split = False
-    dropna_seen = False
-    df_vars: set[str] = set()
-
-    for stmt in exec_stmts:
-        for sub in ast.walk(stmt):
-            if isinstance(sub, ast.Assign):
-                lhs_names = [n.id for t in sub.targets for n in ast.walk(t) if isinstance(n, ast.Name)]
-                if any("train" in nm.lower() for nm in lhs_names) and any("test" in nm.lower() for nm in lhs_names):
-                    has_split_seen = True
-                if isinstance(sub.value, ast.Call):
-                    _, cname = _call_func_name(sub.value)
-                    if cname in _PREPROC_CLASSES:
-                        preproc_vars.update(lhs_names)
-            if isinstance(sub, ast.Call):
-                recv, fname = _call_func_name(sub)
-                if fname in _SPLIT_FUNCS:
-                    has_split_seen = True
-                if fname == "dropna" or (fname == "replace" and "inf" in (ast.unparse(sub) if hasattr(ast, "unparse") else "")):
-                    dropna_seen = True
-                    if recv:
-                        df_vars.add(recv)
-                if fname in _FIT_METHODS and not has_split_seen:
-                    is_inline_preproc = isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Call) and _call_func_name(sub.func.value)[1] in _PREPROC_CLASSES
-                    if is_inline_preproc or recv in preproc_vars or fname == "fit_transform":
-                        fitted_before_split = True
-    return has_split_seen, fitted_before_split, dropna_seen, df_vars
+    for sub in _analysis_steps(exec_stmts):
+        if isinstance(sub, ast.Assign):
+            if _partition_assignment(sub, preproc_vars):
+                has_split_seen = True
+            continue
+        recv, fname = _call_func_name(sub)
+        if fname in _SPLIT_FUNCS:
+            has_split_seen = split_call = True
+        if fname == "dropna" or (fname == "replace" and "inf" in ast.unparse(sub)):
+            dropna_seen = True
+        if not has_split_seen and _fits_preprocessor(sub, recv, fname, preproc_vars):
+            fitted_before_split = True
+    return has_split_seen, fitted_before_split, dropna_seen, split_call
 
 
-def _analyze_python_ast(src: str) -> list[dict]:
-    findings: list[dict] = []
-    try:
-        tree = ast.parse(src)
-    except SyntaxError:
-        return findings
-
-    blocks: list[list[ast.stmt]] = []
-    top_stmts: list[ast.stmt] = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "main":
-            top_stmts.extend(node.body)
+def _analysis_blocks(tree: ast.Module):
+    """Only a top-level synchronous main shares the module's analysis sequence."""
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    top_stmts = [s for s in tree.body if not isinstance(s, (*functions, ast.ClassDef))]
+    mains = [s for s in tree.body if isinstance(s, ast.FunctionDef) and s.name == "main"]
+    for node in mains:
+        top_stmts.extend(node.body)
     if top_stmts:
-        blocks.append(top_stmts)
-    # Also inspect every helper function and class method body so leakage inside functions is never missed!
+        yield top_stmts
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name != "main" and node.body:
-            blocks.append(list(node.body))
+        if isinstance(node, functions) and node not in mains:
+            yield node.body
 
+
+def _analyze_python_ast(tree: ast.Module) -> tuple[list[dict], set[str]]:
+    findings: list[dict] = []
+    applicable = set()
     saw_dropna_unlogged = False
     saw_leakage = False
-    for stmts in blocks:
-        has_split, fitted_pre, dropna, df_vars = _analyze_stmt_sequence(stmts)
-        if dropna and not _stmt_mentions_row_count(stmts, df_vars):
-            saw_dropna_unlogged = True
-        if fitted_pre and has_split:
+    for stmts in _analysis_blocks(tree):
+        has_split, fitted_pre, dropna, split_call = _analyze_stmt_sequence(stmts)
+        leakage = has_split and fitted_pre
+        if dropna:
+            applicable.add("silent_nan_or_inf_drop")
+            if not _stmt_mentions_row_count(stmts):
+                saw_dropna_unlogged = True
+        # A variable-name heuristic may flag leakage but cannot by itself establish coverage.
+        if split_call or leakage:
+            applicable.add("train_test_split_leakage")
+        if leakage:
             saw_leakage = True
 
     if saw_dropna_unlogged:
@@ -169,7 +200,7 @@ def _analyze_python_ast(src: str) -> list[dict]:
             }
         )
 
-    return findings
+    return findings, applicable
 
 
 _TEST_SPLIT_RE = re.compile(r"(?<![a-z])test(?![a-z])|holdout|测试集|留出集", re.I)
@@ -235,34 +266,140 @@ def summarize_trials(workspace: Path | None) -> dict:
     return result
 
 
+def _supports_python(path, language):
+    if str(language).strip().lower() not in ("", "py", "python", "python3"):
+        return False
+    return not path or (isinstance(path, str) and Path(path).suffix.lower() in (".py", ".pyw"))
+
+
+def _analysis_source(code, path, language):
+    if not _supports_python(path, language):
+        return "", "unsupported"
+    if isinstance(code, bytes):
+        try:
+            code = code.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return "", "invalid_encoding"
+    if not isinstance(code, str):
+        return "", "invalid"
+    if not code.strip():
+        return "", "empty" if path or code else "missing"
+    return code, None
+
+
+def _is_correction_method(node):
+    if not isinstance(node, ast.keyword) or node.arg not in ("method", "correction"):
+        return False
+    return (isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+            and node.value.value.lower() in ("bonferroni", "holm", "fdr", "fdr_bh", "fdr_by"))
+
+
+def _text_rule_source(tree):
+    """After AST checks, strip comments and strings that could masquerade as seed calls."""
+    methods = set()
+    for node in ast.walk(tree):
+        if _is_correction_method(node):
+            methods.add(node.value)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)) and node not in methods:
+            node.value = ""
+    return ast.unparse(tree)
+
+
+def _analysis_input(code, path, language):
+    """Parse as Python without executing. A filename, when supplied, determines eligibility."""
+    code, problem = _analysis_source(code, path, language)
+    if problem:
+        return "", dict(state=problem, parser="skipped"), [], set()
+    try:
+        tree = ast.parse(code)
+        # ast.parse alone accepts invalid scopes such as a module-level return.
+        compile(tree, "<analysis>", "exec", dont_inherit=True)
+        if not tree.body:
+            return "", dict(state="empty", parser="parsed"), [], set()
+        findings, applicable = _analyze_python_ast(tree)
+        code = _text_rule_source(tree)
+    except SyntaxError as exc:
+        return "", dict(state="syntax_error", parser="failed", line=exc.lineno), [], set()
+    except (ValueError, RecursionError, OverflowError):
+        return "", dict(state="invalid", parser="failed"), [], set()
+    return code, dict(state="valid", parser="parsed"), findings, applicable
+
+
+def _count_problem(meta, first, second):
+    """Invalid supplied values take priority over missing ones. Zero reported is meaningful."""
+    for key in (first, second):
+        minimum = 0 if key == "reportedBenchmarks" else 1
+        if key in meta and (type(meta[key]) is not int or meta[key] < minimum):
+            return dict(state="invalid", field=key)
+    if first not in meta or second not in meta:
+        return dict(state="missing", field=first if first not in meta else second)
+    return None
+
+
+def _count_status(meta, ledger, first, second):
+    """Validate both counts before comparing them to each other or to the ledger."""
+    problem = _count_problem(meta, first, second)
+    if problem:
+        return problem
+    if second == "reportedBenchmarks" and meta[second] > meta[first]:
+        return dict(state="invalid", field=second)
+    for key in (first, second):
+        if key in ledger and meta[key] != ledger[key]:
+            return dict(state="conflict", field=key)
+    return dict(state="valid")
+
+
+def _trial_inputs(ledger, run_meta):
+    if run_meta is None:
+        run_meta = {}
+    elif isinstance(run_meta, bytes):
+        try:
+            run_meta = strict_loads(run_meta)
+        except ValueError:
+            run_meta = None
+    if not isinstance(run_meta, dict):
+        return ledger, dict(state="invalid", field="runMeta"), dict(state="invalid", field="runMeta")
+    meta = {**ledger, **run_meta}
+    return (meta, _count_status(meta, ledger, "proposedTrials", "baselineTrials"),
+            _count_status(meta, ledger, "totalBenchmarks", "reportedBenchmarks"))
+
+
+def _flagged_counts(meta, ledger, status, predicate):
+    """Neither an invalid override nor a conflicting valid one can clear a ledger finding."""
+    if status["state"] in ("valid", "conflict") and predicate(meta):
+        return meta
+    return ledger if predicate(ledger) else None
+
+
 def audit_seven_failure_modes(
     *,
-    code_text: str = "",
+    code_text: str | bytes = "",
+    code_path: str = "",
+    code_language: str = "",
     manuscript_text: str = "",
-    run_meta: dict | None = None,
+    run_meta: dict | bytes | None = None,
     workspace: Path | None = None,
 ) -> dict:
     """Inspect analysis code (via AST data-flow), manuscript claims, and trial ledgers across 7 analytical failure modes."""
-    src = str(code_text or "")
-    ms = str(manuscript_text or "")
+    src, code, findings, applicable = _analysis_input(code_text, code_path, code_language)
+    ms = manuscript_text if isinstance(manuscript_text, str) else ""
     ledger = summarize_trials(workspace)
-    meta = {**ledger.pop("runMeta"), **(run_meta if isinstance(run_meta, dict) else {})}
-    findings: list[dict] = []
+    counts = ledger.pop("runMeta")
+    meta, budget, benchmarks = _trial_inputs(counts, run_meta)
     if ledger["invalidLines"] or ledger.get("inconsistentState"):
         findings.append(dict(mode="trial_log_invalid", severity="critical", detail="部分实验记录无法核验",
                              lines=ledger["invalidLines"], remediation="请根据原始实验回执核查对应日志行"))
 
-    if src.strip():
-        findings.extend(_analyze_python_ast(src))
-
     # 3. Uncontrolled multiple hypothesis testing
-    multi_claim = re.search(r"\b(\d+)\s+(?:hypotheses|comparisons|endpoints|subgroups|tests)\b", ms, re.I)
+    multi_claim = re.search(r"\b0*(?:[3-9]|[1-9]\d+)\s+(?:hypotheses|comparisons|endpoints|subgroups|tests)\b", ms, re.I)
     has_correction = re.search(
-        r"\b(?:bonferroni|holm|benjamini|hochberg|fdr|q\s*[<≤=]|adjusted\s+p|多重比较校正)\b",
+        r"\b(?:bonferroni|holm|benjamini|hochberg|fdr(?:_b[hy])?|q\s*[<≤=]|adjusted\s+p|多重比较校正)\b",
         src + " " + ms,
         re.I,
     )
-    if (multi_claim and int(multi_claim.group(1)) >= 3 and not has_correction) or (
+    if multi_claim:
+        applicable.add("uncontrolled_multiple_testing")
+    if (multi_claim and not has_correction) or (
         "uncorrected" in ms.lower() and re.search(r"\bp\s*[<≤=]\s*0\.05\b", ms, re.I)
     ):
         findings.append(
@@ -276,16 +413,19 @@ def audit_seven_failure_modes(
 
     # 4. Missing RNG seed in stochastic pipelines (expanded seed coverage)
     uses_stochastic = re.search(
-        r"\b(?:np\.random|random\.|torch\.rand|DataLoader\([^)]*shuffle\s*=\s*True|RandomForest|XGB)",
+        r"\b(?:np\.random(?!\.seed\b)|random\.(?!seed\b)|torch\.rand|DataLoader\([^)]*shuffle\s*=\s*True|RandomForest|XGB)",
         src,
     )
     has_seed = (
         re.search(
-            r"\b(?:seed|manual_seed|manual_seed_all|seed_everything|set_seed|random_state|default_rng)\s*[=(]",
+            r"\b(?:seed|manual_seed|manual_seed_all|seed_everything|set_seed|random_state|default_rng)"
+            r"\s*[=(]\s*(?!\s|None\b|False\b|True\b|['\"])\w",
             src,
         )
-        or meta.get("seed") is not None
+        or (type(meta.get("seed")) is int and meta["seed"] >= 0)
     )
+    if uses_stochastic:
+        applicable.add("seed_cherry_picking_or_missing_seed")
     if uses_stochastic and not has_seed:
         findings.append(
             {
@@ -297,7 +437,10 @@ def audit_seven_failure_modes(
         )
 
     # 5. Post-hoc threshold tuning on evaluation split
-    if re.search(r"for\s+\w+\s+in\s+.*threshold.*y_test|roc_curve\(\s*y_test", src) and re.search(r"argmax|best_thresh", src):
+    threshold = re.search(r"for\s+\w+\s+in\s+.*threshold.*y_test|roc_curve\(\s*y_test", src)
+    if threshold:
+        applicable.add("metric_threshold_posthoc_tuning")
+    if threshold and re.search(r"argmax|best_thresh", src):
         findings.append(
             {
                 "mode": "metric_threshold_posthoc_tuning",
@@ -308,43 +451,58 @@ def audit_seven_failure_modes(
         )
 
     # 6. Baseline hyperparameter budget asymmetry
-    if meta.get("proposedTrials") and meta.get("baselineTrials") and int(meta["proposedTrials"]) > 3 * max(1, int(meta["baselineTrials"])):
+    trials = _flagged_counts(meta, counts, budget,
+                             lambda row: "baselineTrials" in row and row["proposedTrials"] > 3 * row["baselineTrials"])
+    if trials:
         findings.append(
             {
                 "mode": "baseline_hyperparam_asymmetry",
                 "severity": "high",
-                "detail": f"Tuning budget asymmetry: proposed={meta['proposedTrials']} trials vs baseline={meta['baselineTrials']} trials.",
+                "detail": f"Tuning budget asymmetry: proposed={trials['proposedTrials']} trials vs baseline={trials['baselineTrials']} trials.",
                 "remediation": "Match search budget, early-stopping patience, and data augmentation across proposed and baseline models.",
             }
         )
 
     # 7. Selective subset reporting
-    if meta.get("totalBenchmarks") and meta.get("reportedBenchmarks") is not None and int(meta["reportedBenchmarks"]) < int(meta["totalBenchmarks"]):
+    splits = _flagged_counts(meta, counts, benchmarks,
+                             lambda row: "totalBenchmarks" in row and row["reportedBenchmarks"] < row["totalBenchmarks"])
+    if splits:
         findings.append(
             {
                 "mode": "selective_subset_reporting",
                 "severity": "high",
-                "detail": f"Only {meta['reportedBenchmarks']}/{meta['totalBenchmarks']} evaluated splits/benchmarks are reported.",
+                "detail": f"Only {splits['reportedBenchmarks']}/{splits['totalBenchmarks']} evaluated splits/benchmarks are reported.",
                 "remediation": "Report full benchmark results including null or negative splits.",
             }
         )
 
-    coverage = {"analysisCode": bool(src.strip()), "manuscript": bool(ms.strip()),
-                "baselineBudget": all(meta.get(k) is not None for k in ("proposedTrials","baselineTrials")),
-                "benchmarkCoverage": all(meta.get(k) is not None for k in ("totalBenchmarks","reportedBenchmarks"))}
     inputs = {"silent_nan_or_inf_drop":"analysisCode", "train_test_split_leakage":"analysisCode",
               "uncontrolled_multiple_testing":"manuscript", "seed_cherry_picking_or_missing_seed":"analysisCode",
               "metric_threshold_posthoc_tuning":"analysisCode", "baseline_hyperparam_asymmetry":"baselineBudget",
               "selective_subset_reporting":"benchmarkCoverage"}
+    if code["state"] == "valid" and not any(inputs[m] == "analysisCode" for m in applicable):
+        code["state"] = "no_signal"
+    status = dict(analysisCode=code, manuscript=dict(state="valid" if ms.strip() else "missing"),
+                  baselineBudget=budget, benchmarkCoverage=benchmarks)
+    coverage = {field: row["state"] == "valid" for field, row in status.items()}
     failed = {row["mode"] for row in findings}
-    checks = {mode:("failed" if mode in failed else "checked" if coverage[field] else "unchecked")
-              for mode,field in inputs.items()}
+    checks = {}
+    for mode, field in inputs.items():
+        if mode in failed:
+            checks[mode] = "failed"
+        elif status[field]["state"] not in ("valid", "no_signal"):
+            checks[mode] = "unchecked"
+        elif field in ("analysisCode", "manuscript") and mode not in applicable:
+            checks[mode] = "not_applicable"
+        else:
+            checks[mode] = "checked"
     return {
         "ok": True,
         "checks":checks,
         "trialLog": ledger,
         "assessment": "failed" if findings else ("checked" if all(coverage.values()) else "unchecked"),
         "inputCoverage": coverage,
+        "inputStatus": status,
         "passed": len(findings) == 0 and all(coverage.values()),
         "findingCount": len(findings),
         "findings": findings,

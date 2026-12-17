@@ -185,11 +185,14 @@ def _handle_integrity_audit(lib, key, args: dict) -> dict:
         project.check(lease, "write" if mode == "blind-commit" else "read")
         if mode == "failure-modes":
             from workbench import manuscript_io
-            text=manuscript_io.preview(ws,args["path"],"integrity-audit")[2].decode("utf-8-sig") if args.get("path") else str(args.get("manuscriptText") or "")
+            text = (manuscript_io.preview(ws, args["path"], "integrity-audit")[2].decode("utf-8-sig")
+                    if args.get("path") else args.get("manuscriptText", ""))
             return integrity_gates.audit_seven_failure_modes(
-                code_text=str(args.get("codeText") or ""),
+                code_text=args.get("codeText", ""),
+                code_path=args.get("codePath", ""),
+                code_language=args.get("codeLanguage", ""),
                 manuscript_text=text,
-                run_meta=args.get("runMeta") if isinstance(args.get("runMeta"), dict) else None,
+                run_meta=args.get("runMeta"),
                 workspace=ws,
             )
         if mode == "claim-entailment":
@@ -276,7 +279,9 @@ def _handle_release_gate(lib, key, args: dict) -> dict:
         if args.get("path") and path!=args["path"]:
             raise ValueError("所选稿件与发布清单不符")
         manuscript = (manuscript_io.preview(project.path,path,"release-gate")[2].decode("utf-8-sig")
-                      if path else str(args.get("manuscriptText") or ""))
+                      if path else args.get("manuscriptText", ""))
+        if not isinstance(manuscript, str):
+            manuscript = ""
         ctx=agent_tools.ToolContext(project_path=project.path, job_id="", project_id=project.id, chat_id=str(args.get("chat") or ""), lease=lease,
                                     guard=lambda: project.check(lease,"read"))
         ctx.host_project = project

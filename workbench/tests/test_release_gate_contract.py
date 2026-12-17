@@ -53,6 +53,17 @@ class SubmissionEvidence(unittest.TestCase):
                 claim = dict(self.claim, evidence=dict(self.ref, locator=locator))
                 self.blocked(self.gate(claim_inventory=[claim]), "claim_source_missing")
 
+    def test_experimental_method_cannot_pass_without_applicable_statistics(self):
+        text = "Our ablation outperforms the baseline."
+        args = dict(manuscript_text=text, contributions=[dict(type="new_method", claimIds=["c"])],
+                    claim_inventory=[dict(self.claim, text=text, tier="verified_experiment", evidence={"run":"a"})],
+                    evidence_resolver=lambda _: {"status":"metric_match","resultMatch":True})
+        meta = dict(proposedTrials=1, baselineTrials=1, totalBenchmarks=1, reportedBenchmarks=1)
+        for inputs in ({}, dict(codePath=b"pass", runMetaPath=json.dumps(meta).encode())):
+            self.blocked(self.gate(**args, integrity_inputs=inputs), "integrity_inputs_missing")
+        ok = self.gate(**args, integrity_inputs=dict(codePath=b"train_test_split(data)", runMetaPath=json.dumps(meta).encode()))
+        self.assertTrue(ok["passed"], ok["violations"])
+
     def test_proof_in_manuscript_cannot_be_verified_against_a_different_draft(self):
         old = self.save("paper.md", (self.text + "\n## Appendix\nLemma 1.").encode())
         staged = (self.text + "\n## Revised").encode()

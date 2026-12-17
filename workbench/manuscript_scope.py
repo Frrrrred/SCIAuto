@@ -136,7 +136,15 @@ def supplemental_inputs(root, manifest, signature, read=None):
         if path:
             fields[field] = read(path) if read else manuscript_io.preview(root,path,"integrity-input")[2]
     if fields:
-        signature = identity([signature,{k:digest(v) for k,v in fields.items()}])
+        digests = {k:digest(v) for k,v in fields.items()}
+        # File manifests already bind paths. Direct RPC arguments have no manifest hash.
+        if not signature:
+            signature = {k:manifest[k] for k in (*fields, "codeLanguage") if k in manifest}
+        signature = identity([signature, digests])
+        fields["sourceDigests"] = digests
+        if "codePath" in fields:
+            fields["codeName"] = manifest["codePath"]
+            fields["codeLanguage"] = manifest.get("codeLanguage", "")
     return fields, signature
 
 
