@@ -12,6 +12,7 @@ class WorkbenchProbe {
 
     [STAThread]
     static int Main(string[] args) {
+        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         int result = 1;
         using (var form = new Form { ShowInTaskbar=false, FormBorderStyle=FormBorderStyle.None,
                 StartPosition=FormStartPosition.Manual, Left=-15000, Top=-15000 })
@@ -56,7 +57,8 @@ class WorkbenchProbe {
         var deadline = DateTime.UtcNow.AddSeconds(12);
         while (true) {
             await Task.Delay(50);
-            var status = await core.ExecuteScriptAsync("location.href==="+Json.Serialize(url)+
+            // A workspace switch uses history.pushState. Check the original document, not the active tab.
+            var status = await core.ExecuteScriptAsync("performance.getEntriesByType('navigation')[0]?.name==="+Json.Serialize(url)+
                 " && (window.failure || window.result || false)");
             if (status.StartsWith("[")) {
                 Console.WriteLine(status);
