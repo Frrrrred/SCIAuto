@@ -33,7 +33,7 @@ function maybePortal(vnode, anchorEl) {
   return vnode;
 }
 
-const WINDOWS_TAG = "v1.0.0-r10";
+const WINDOWS_TAG = "v1.0.0-r11";
 const WINDOWS_DOWNLOADS = [
   {"name": "SCIAuto-1.0.0-windows-x64-offline.exe", "zh": "离线安装包（含 Python）", "en": "Offline installer with Python"},
   {"name": "SCIAuto-1.0.0-windows-x64.exe", "zh": "轻量安装包", "en": "Lightweight installer"},
@@ -69,23 +69,27 @@ const OFFLINE_FALLBACK_PAYLOAD = {
       date: "2026-12-17",
       channel: "stable",
       zh: {
-        title: "SCIAuto v1.0.0-r10 — 单独安装 SCIAutoMemory",
-        tagline: "按需下载记忆镜像，四个核心科研镜像继续在本机构建。已有本机记忆服务可以继续使用。",
+        title: "SCIAuto v1.0.0-r11 — 追溯实验来源，在副本中重跑",
+        tagline: "在工作流中核对历史实验、查看输入变化影响的结果，再决定引用记录还是另跑一次。",
         highlights: [
-          "在下载助手或环境管理中选择 SCIAutoMemory，也可单独运行 SCIAuto.exe --download-memory。导入前核对文件大小与 SHA-256，导入后核对镜像 ID。",
-          "Docker 环境中的工作台、文献、科研计算和排版镜像仍由本机生成。记忆镜像的下载和本地构建使用不同标签。",
-          "记忆默认关闭。导入镜像不会启动服务、复制记忆或写入现有数据库。请先单独启动服务，再由工程所有者确认启用。",
-          "工作台、记忆图谱和长期知识面板统一使用 SCIAutoMemory 名称。旧工程可沿用原来的 Bank 和连接配置。",
+          "在当前窗口切换文稿可找回未保存草稿。总控同步任务状态，支持搜索、分页和只读健康检查。远程回执按主机和运行批次核对。",
+          "从历史实验追溯输入、步骤、图件和文稿引用。相似记录只供比较，引用已有结果前会重新核对证据。",
+          "对支持的本机 Python 实验，可保留原参数或修改明确的数值与布尔常量。先预览脚本和文件，再单次批准副本重跑，原成果不被替换。",
+          "符合条件的数值 CSV/TSV 按块复制并核对 SHA-256。对比结果附本次 Python、Conda 元数据和 CUDA 配置摘要。",
+          "SCIAutoMemory 1.1.0-r1 默认关闭。Docker 的 Linux amd64 镜像可用 SCIAuto.exe --download-memory 单独导入。导入不会启动服务或迁移记忆。",
+          "本机 Python 没有系统级沙箱，只运行可信脚本。快照仅记录本次可核实的配置，无法证明原实验环境一致、GPU 可用或结论已独立复现。",
         ],
       },
       en: {
-        title: "SCIAuto v1.0.0-r10 — Install SCIAutoMemory separately",
-        tagline: "Download the optional memory image and build the four core research images locally. Existing local memory services can stay in use.",
+        title: "SCIAuto v1.0.0-r11 — Trace experiments and rerun a copy",
+        tagline: "Review earlier experiments and see which results a changed input affects before citing a record or running a copy.",
         highlights: [
-          "Choose SCIAutoMemory in Setup or Environment management, or run SCIAuto.exe --download-memory on its own. Setup checks the archive size and SHA-256 before import and verifies the image ID afterward.",
-          "Docker still builds the workbench, literature tools, science runner and typesetter locally. The downloaded memory image and the local build use separate tags.",
-          "Memory is off by default. Importing the image does not start a service, copy memories or write to your database. Start the service separately before enabling it as the project owner.",
-          "The workbench, memory graph and long-term knowledge panel now use the name SCIAutoMemory. Existing projects can keep their banks and connection settings.",
+          "Switch manuscripts in the same window without losing unsaved drafts. Search and page through tasks, check local health and match remote receipts to the host and run.",
+          "Trace inputs, steps, figures and manuscript references from experiment history. Similar records are candidates for comparison. Citing an earlier result requires a fresh evidence check.",
+          "For eligible local Python experiments, keep the parameters or edit unambiguous numeric and boolean constants. Review the script and files before approving a single run on a copy. Original results stay in place.",
+          "SCIAuto streams eligible numeric CSV/TSV inputs and checks SHA-256. Comparisons include a snapshot of the selected Python, Conda metadata and CUDA settings for this run.",
+          "SCIAutoMemory 1.1.0-r1 is off by default. Use SCIAuto.exe --download-memory to import the separate Linux amd64 Docker image. Importing it leaves services and stored memories untouched.",
+          "Local Python runs without an OS sandbox. Run only trusted scripts. A snapshot records observable settings for this run. It cannot establish the original environment, GPU availability or independent reproduction.",
         ],
       },
     },
@@ -128,7 +132,7 @@ const UI_COPY = {
     secTitle: "安全加固、数据保护与溯源保证",
     limTitle: "适用边界与已知限制",
     verifyTitle: "Windows x64 下载与校验",
-    verifyDesc: "升级前备份工程和配置，从托盘停止服务并退出。用实际下载的文件名替换示例，核对同一版本的 SHA256SUMS。重装时只沿用可信的 desktop.env。",
+    verifyDesc: "先保存草稿，等待任务结束，从托盘停止服务并正常退出，再备份工程和配置。单独保护记忆数据卷。核对同一版本的 SHA256SUMS，重装时只沿用可信的 desktop.env。",
     cmdSelfCheck: "启动并检查已配置的本地服务",
     cmdPowershell: "Windows 安装包 SHA-256 校验 (PowerShell)",
     cmdPosix: "Linux / macOS 校验清单核对 (POSIX)",
@@ -176,7 +180,7 @@ const UI_COPY = {
     secTitle: "Security, Data Protection & Provenance",
     limTitle: "Scope & Known Limitations",
     verifyTitle: "Windows x64 downloads and verification",
-    verifyDesc: "Back up projects and settings, then stop the service and exit from the tray. Use the actual filename in the example and compare with SHA256SUMS from the same release. Reuse desktop.env only if trusted.",
+    verifyDesc: "Save drafts and wait for jobs to finish. Stop the service from the tray and exit normally before backing up projects and settings. Protect memory volumes separately. Check SHA256SUMS for this release. Reuse desktop.env only if trusted.",
     cmdSelfCheck: "Start and check the configured local service",
     cmdPowershell: "Windows Installer SHA-256 Check (PowerShell)",
     cmdPosix: "Linux / macOS Checksum Manifest Verify (POSIX)",
@@ -668,7 +672,11 @@ export function ReleaseCenterPanel({
             WINDOWS_DOWNLOADS.map(({name, zh, en}) => h("a", {
               key:name, href:`https://github.com/Frrrrred/SCIAuto/releases/download/${WINDOWS_TAG}/${name}`,
               target:"_blank", rel:"noopener noreferrer", className:"underline",
-            }, lang === "en" ? en : zh))),
+            }, lang === "en" ? en : zh)),
+            h("a", {
+              href:"https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1",
+              target:"_blank", rel:"noopener noreferrer", className:"underline",
+            }, "SCIAutoMemory 1.1.0-r1 · Linux amd64")),
           h("p", { className: "sciauto-release-subheading" }, copy.verifyDesc),
         ),
       ),

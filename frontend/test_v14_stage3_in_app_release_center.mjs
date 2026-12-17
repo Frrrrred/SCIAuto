@@ -309,7 +309,10 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
     doc.body.appendChild(fallback);
     rtMod.createRoot(fallback).render(h(relMod.ReleaseCenterPanel, {}));
     await tick();
-    assert.match(fallback.textContent, /v1\.0\.0-r10/);
+    assert.match(fallback.textContent, /v1\.0\.0-r11/);
+    assert.match(fallback.textContent, /实验/);
+    assert.match(fallback.textContent, /正常退出/);
+    assert.match(fallback.textContent, /Linux amd64/);
     assert.match(fallback.textContent, /2026-12-17/);
     assert.match(fallback.textContent, /SCIAutoMemory/);
     assert.match(fallback.textContent, /--download-memory/);
@@ -349,9 +352,11 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
     // Runtime integrity badges & Chinese content
     const links = box.findAll(n => n.tagName === "A").map(n => n.getAttribute("href"));
     for (const suffix of [".exe", "-offline.exe", "-quick.zip", "-offline-quick.zip"]) {
-      assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64" + suffix));
+      assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SCIAuto-1.0.0-windows-x64" + suffix));
     }
-    assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SHA256SUMS"));
+    assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SHA256SUMS"));
+    assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1"));
+    assert.ok(!links.some(href => href?.includes("/download/v1.0.0-r10/")));
     assert.match(box.textContent, /desktop\.env/);
     assert.match(box.textContent, /1\.0\.0/);
     assert.match(box.textContent, /2c84924c15ce/);

@@ -6,6 +6,53 @@
 
 ---
 
+## [v1.0.0-r11] - 2026-12-17
+
+[离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SHA256SUMS) · [单独下载 SCIAutoMemory](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1)
+
+### SCIAuto v1.0.0-r11 — 追溯实验来源，在副本中重跑
+*SCIAuto v1.0.0-r11 — Trace experiments and rerun a copy*
+
+> 在工作流中核对历史实验、查看输入变化影响的结果，再决定引用记录还是另跑一次。
+
+#### 核心亮点 (Highlights)
+
+- 在当前窗口切换文稿可找回未保存草稿。总控同步任务状态，支持搜索、分页和只读健康检查。远程回执按主机和运行批次核对。
+- 从历史实验追溯输入、步骤、图件和文稿引用。相似记录只供比较，引用已有结果前会重新核对证据。
+- 对支持的本机 Python 实验，可保留原参数或修改明确的数值与布尔常量。先预览脚本和文件，再单次批准副本重跑，原成果不被替换。
+- 符合条件的数值 CSV/TSV 按块复制并核对 SHA-256。对比结果附本次 Python、Conda 元数据和 CUDA 配置摘要。
+- SCIAutoMemory 1.1.0-r1 默认关闭。Docker 的 Linux amd64 镜像可用 SCIAuto.exe --download-memory 单独导入。导入不会启动服务或迁移记忆。
+
+#### 关键能力演进（痛点 → 机制 → 可核对收益）
+
+1. **定位需要处理的任务**
+   - **科研痛点**：近期会话不一定包含仍待处理的任务。
+   - **核心机制**：总控按工程分页展示任务，并提供只读健康检查。
+   - **可核对结果**：核对运行状态后再决定是否干预。
+2. **核对升级环境**
+   - **科研痛点**：安装包同名时，文件名不能区分构建。
+   - **核心机制**：版本中心注明构建标识的来源，升级预检检查活动任务和运行环境。
+   - **可核对结果**：遇到未完成的任务或无法核实的环境时，先修复再升级。
+
+#### 实测基线 (Measured Baseline)
+
+| 实测场景 | 优化前 / 传统方案 | 当前实测表现 | 关键变化 |
+| :--- | :--- | :--- | :--- |
+| Windows 下载清单 | r10 有 4 个文件和 SHA256SUMS | r11 仍有 4 个文件和 SHA256SUMS | **记忆镜像单独发布** |
+| 受审数值表输入预算 | 32 MiB | 合格副本输入合计上限 8 GiB | **普通预览和输出仍限 32 MiB。上限不代表实测吞吐量。** |
+
+#### 安全加固、数据保护与溯源保证 (Security, Data Protection & Provenance)
+
+- 先保存草稿，等待活动任务结束，从托盘停止服务并正常退出。备份工程、设置和 desktop.env，另行保护记忆数据卷。回退时另存新增工作，用 r10 和升级前备份恢复。
+- 已有本地记忆服务可以继续使用。切换前核对连接地址、数据卷和工程 Bank。默认 API 地址为 127.0.0.1:8888。
+
+#### 适用边界与已知限制 (Scope & Limitations)
+
+- 文稿草稿只保存在当前窗口内存中。退出前请保存。冷备恢复到独立工程，原工程留存。
+- 本机 Python 没有系统级沙箱，只运行可信脚本。快照仅记录本次可核实的配置，无法证明原实验环境一致、GPU 可用或结论已独立复现。
+
+---
+
 ## [v1.0.0-r10] - 2026-12-17
 
 [离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SHA256SUMS) · [单独下载 SCIAutoMemory](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1)

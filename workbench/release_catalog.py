@@ -14,7 +14,7 @@ from typing import Any
 
 
 PRODUCT_VERSION = "1.0.0"
-WINDOWS_TAG = f"v{PRODUCT_VERSION}-r10"
+WINDOWS_TAG = f"v{PRODUCT_VERSION}-r11"
 _WINDOWS_BASE = "https://github.com/Frrrrred/SCIAuto/releases/download/"
 _WINDOWS_ASSETS = (
     (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline.exe", "离线安装包（含 Python）", "Offline installer with Python"),
@@ -91,7 +91,78 @@ _WINDOWS_UPDATE = {
     "date": "2026-12-17",
     "channel": "stable",
     "zh": {
-        "title": f"SCIAuto {WINDOWS_TAG} — 单独安装 SCIAutoMemory",
+        "title": f"SCIAuto {WINDOWS_TAG} — 追溯实验来源，在副本中重跑",
+        "tagline": "在工作流中核对历史实验、查看输入变化影响的结果，再决定引用记录还是另跑一次。",
+        "highlights": [
+            "在当前窗口切换文稿可找回未保存草稿。总控同步任务状态，支持搜索、分页和只读健康检查。远程回执按主机和运行批次核对。",
+            "从历史实验追溯输入、步骤、图件和文稿引用。相似记录只供比较，引用已有结果前会重新核对证据。",
+            "对支持的本机 Python 实验，可保留原参数或修改明确的数值与布尔常量。先预览脚本和文件，再单次批准副本重跑，原成果不被替换。",
+            "符合条件的数值 CSV/TSV 按块复制并核对 SHA-256。对比结果附本次 Python、Conda 元数据和 CUDA 配置摘要。",
+            "SCIAutoMemory 1.1.0-r1 默认关闭。Docker 的 Linux amd64 镜像可用 SCIAuto.exe --download-memory 单独导入。导入不会启动服务或迁移记忆。",
+        ],
+        "breakthroughs": [
+            dict(title="定位需要处理的任务", pain="近期会话不一定包含仍待处理的任务。",
+                 mechanism="总控按工程分页展示任务，并提供只读健康检查。", result="核对运行状态后再决定是否干预。",
+                 route="automations", routeLabel="打开总控与自动化"),
+            dict(title="核对升级环境", pain="安装包同名时，文件名不能区分构建。",
+                 mechanism="版本中心注明构建标识的来源，升级预检检查活动任务和运行环境。",
+                 result="遇到未完成的任务或无法核实的环境时，先修复再升级。", route="settings", routeLabel="打开设置"),
+        ],
+        "benchmarks": [
+            dict(scenario="Windows 下载清单", before="r10 有 4 个文件和 SHA256SUMS", after="r11 仍有 4 个文件和 SHA256SUMS", change="记忆镜像单独发布"),
+            dict(scenario="受审数值表输入预算", before="32 MiB", after="合格副本输入合计上限 8 GiB", change="普通预览和输出仍限 32 MiB。上限不代表实测吞吐量。"),
+        ],
+        "securityAndDataSafety": [
+            "先保存草稿，等待活动任务结束，从托盘停止服务并正常退出。备份工程、设置和 desktop.env，另行保护记忆数据卷。回退时另存新增工作，用 r10 和升级前备份恢复。",
+            "已有本地记忆服务可以继续使用。切换前核对连接地址、数据卷和工程 Bank。默认 API 地址为 127.0.0.1:8888。",
+        ],
+        "limitations": [
+            "文稿草稿只保存在当前窗口内存中。退出前请保存。冷备恢复到独立工程，原工程留存。",
+            "本机 Python 没有系统级沙箱，只运行可信脚本。快照仅记录本次可核实的配置，无法证明原实验环境一致、GPU 可用或结论已独立复现。",
+        ],
+    },
+    "en": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Trace experiments and rerun a copy",
+        "tagline": "Review earlier experiments and see which results a changed input affects before citing a record or running a copy.",
+        "highlights": [
+            "Switch manuscripts in the same window without losing unsaved drafts. Search and page through tasks, check local health and match remote receipts to the host and run.",
+            "Trace inputs, steps, figures and manuscript references from experiment history. Similar records are candidates for comparison. Citing an earlier result requires a fresh evidence check.",
+            "For eligible local Python experiments, keep the parameters or edit unambiguous numeric and boolean constants. Review the script and files before approving a single run on a copy. Original results stay in place.",
+            "SCIAuto streams eligible numeric CSV/TSV inputs and checks SHA-256. Comparisons include a snapshot of the selected Python, Conda metadata and CUDA settings for this run.",
+            "SCIAutoMemory 1.1.0-r1 is off by default. Use SCIAuto.exe --download-memory to import the separate Linux amd64 Docker image. Importing it leaves services and stored memories untouched.",
+        ],
+        "breakthroughs": [
+            dict(title="Find tasks that need attention", pain="Recent conversations can omit outstanding work.",
+                 mechanism="Browse paginated project tasks and run read-only health checks.",
+                 result="Check the current state before intervening.", route="automations", routeLabel="Open automations"),
+            dict(title="Check the upgrade environment", pain="Several releases share the same installer names.",
+                 mechanism="The release center identifies the source of build information. Preflight checks active tasks and the runtime.",
+                 result="Resolve unfinished work or an unverified runtime before upgrading.", route="settings", routeLabel="Open settings"),
+        ],
+        "benchmarks": [
+            dict(scenario="Windows downloads", before="4 files and SHA256SUMS in r10", after="4 files and SHA256SUMS in r11", change="Memory image distributed separately"),
+            dict(scenario="Reviewed numeric table inputs", before="32 MiB", after="Up to 8 GiB total for eligible copy runs", change="Ordinary previews and outputs retain the 32 MiB limit. Throughput depends on the workload."),
+        ],
+        "securityAndDataSafety": [
+            "Save drafts, wait for active jobs to finish, stop the service from the tray and exit normally. Back up projects, settings and desktop.env. Protect memory volumes separately. To roll back, save new work separately and restore r10 with the pre-upgrade backup.",
+            "Keep an existing local memory service or verify its endpoint, volume and project bank before switching. The default API address is 127.0.0.1:8888.",
+        ],
+        "limitations": [
+            "Manuscript drafts live in window memory. Save before closing. Cold backups restore to a separate project and leave the original in place.",
+            "Local Python runs without an OS sandbox. Run only trusted scripts. A snapshot records observable settings for this run. It cannot establish the original environment, GPU availability or independent reproduction.",
+        ],
+    },
+}
+
+
+_WINDOWS_R10 = {
+    "version": PRODUCT_VERSION,
+    "tag": "v1.0.0-r10",
+    "memoryTag": "sciautomemory-v1.1.0-r1",
+    "date": "2026-12-17",
+    "channel": "stable",
+    "zh": {
+        "title": "SCIAuto v1.0.0-r10 — 单独安装 SCIAutoMemory",
         "tagline": "按需下载记忆镜像，四个核心科研镜像继续在本机构建。已有本机记忆服务可以继续使用。",
         "highlights": [
             "在下载助手或环境管理中选择 SCIAutoMemory，也可单独运行 SCIAuto.exe --download-memory。导入前核对文件大小与 SHA-256，导入后核对镜像 ID。",
@@ -121,7 +192,7 @@ _WINDOWS_UPDATE = {
         ],
     },
     "en": {
-        "title": f"SCIAuto {WINDOWS_TAG} — Install SCIAutoMemory separately",
+        "title": "SCIAuto v1.0.0-r10 — Install SCIAutoMemory separately",
         "tagline": "Download the optional memory image and build the four core research images locally. Existing local memory services can stay in use.",
         "highlights": [
             "Choose SCIAutoMemory in Setup or Environment management, or run SCIAuto.exe --download-memory on its own. Setup checks the archive size and SHA-256 before import and verifies the image ID afterward.",
@@ -562,7 +633,7 @@ def _windows_links(lang: str, entry: dict[str, Any]) -> str:
     return " · ".join(links)
 
 
-_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R9, _WINDOWS_R8, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
+_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R10, _WINDOWS_R9, _WINDOWS_R8, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
 _WINDOWS_TAGS = {entry["tag"] for entry in _WINDOWS_EDITIONS}
 
 _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (
@@ -1197,11 +1268,11 @@ def _render_single_lang_release(
         lines.extend([_windows_links(lang, entry), ""])
     if is_zh:
         lines.append(
-            "先备份工程和配置，从托盘停止服务并退出。将下方示例中的文件名换成实际下载的安装包，核对同一版本 SHA256SUMS 中对应的摘要。免安装包请解压到新目录。"
+            "保存工作，等待任务结束，从托盘停止服务并正常退出，再备份工程和配置。将下方示例中的文件名换成实际下载的安装包，核对同一版本 SHA256SUMS 中对应的摘要。免安装包请解压到新目录。"
         )
     else:
         lines.append(
-            "Back up projects and settings, then stop the service and exit from the tray. Use the downloaded filename in the example and compare its digest with the matching SHA256SUMS entry. Extract portable ZIPs into a new directory."
+            "Save your work and wait for jobs to finish. Stop the service from the tray and exit normally before backing up projects and settings. Use the downloaded filename in the example and compare its digest with the matching SHA256SUMS entry. Extract portable ZIPs into a new directory."
         )
     lines.append("")
     lines.append("```powershell")
