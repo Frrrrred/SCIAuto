@@ -50,7 +50,7 @@ def _record(raw, sep, other, width, entries, pattern):
     return record
 
 
-def _records(stream, suffix, entries, pattern, digest, can_retain):
+def _records(stream, suffix, entries, pattern, digest, can_retain, size):
     sep, other = ("\t", ",") if suffix == ".tsv" else (",", "\t")
     first = stream.readline(_MAX_LINE + 3)
     digest.update(first)
@@ -58,13 +58,19 @@ def _records(stream, suffix, entries, pattern, digest, can_retain):
     width = _fields(header, sep, entries)
     total = len(first)
     decimal = True
+    next_check = experiment_io.CHECK_BYTES
     while raw := stream.readline(_MAX_LINE + 3):
+        total += len(raw)
+        if total > size:
+            raise ValueError
+        if total >= next_check:
+            experiment_io.poll()
+            next_check += experiment_io.CHECK_BYTES
         record = _record(raw, sep, other, width, entries, pattern)
-        if decimal and not _DECIMAL_CHARS.fullmatch(record):
+        if not _DECIMAL_CHARS.fullmatch(record):
             if not can_retain:
                 raise ValueError
             decimal = False
-        total += len(raw)
         digest.update(raw)
     if total == len(first):
         raise ValueError
@@ -73,7 +79,7 @@ def _records(stream, suffix, entries, pattern, digest, can_retain):
 
 def _review(stream, size, expected, suffix, entries, pattern, text_budget):
     digest = hashlib.sha256()
-    total, header = _records(stream, suffix, entries, pattern, digest, size <= text_budget)
+    total, header = _records(stream, suffix, entries, pattern, digest, size <= text_budget, size)
     if total != size or digest.hexdigest() != expected:
         raise ValueError
     if header is not None:

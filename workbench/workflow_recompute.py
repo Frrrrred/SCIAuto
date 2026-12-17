@@ -1,12 +1,13 @@
 """Plan and execute a reviewed, file-based branch without advancing the original DAG."""
 import hashlib
+import os
 from os.path import normcase
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from sciauto.contracts import DomainError
-from . import (agent_tools, dag_executor as dag, dag_receipts, execution_policy, file_evidence,
+from . import (agent_tools, dag_executor as dag, dag_receipts, execution_policy, experiment_io, file_evidence,
                goal_plan, member_io, process_monitor, program_review, runtime_paths, tool_capabilities, workflow_evidence)
 from .delimited_records import MAX_BYTES
 from .tools_pkg.execution_receipt import launcher_path_digest, package_proofs, python_packages
@@ -159,47 +160,57 @@ def prepare_branch(project, state, revision, check, trace, affected):
     live = {rel: sha for _, sha, rel in check.files.values()}
     if inputs - live.keys():
         raise conflict("缺少重算需要的原始输入，请恢复后再试。")
-    tracked = inputs | produced
-    lengths = {rel:path.stat().st_size for path, (_, _, rel) in check.files.items() if rel in tracked}
-    sizes = sum(lengths.values())
-    if sizes > MAX_BYTES:
-        raise conflict("本地对比需要的输入和原件超过 32 MiB，请缩小计算范围。")
+    lengths = check.sizes()
+    isolation = experiment_io.describe(lengths, inputs, produced & live.keys())
+    sizes = isolation["inputBytes"] + isolation["originalBytes"]
     check.finish()
     plan = dict(workflowId=state["id"], workflowRevision=revision, nodes=nodes,
                 kept=[k for k in state["done"] if k not in affected], protectedFiles=sorted(produced & live.keys()),
                 changes=trace["changes"], bytes=sizes, largeReferences=_large_references(nodes, lengths),
                 modifiedOutputs=sorted(p for p in produced & live.keys() if live[p] != outputs[p]))
     return dict(plan=plan, steps=steps, outputs=outputs, live=live, check=check, trace=trace,
+                lengths=lengths, isolation=isolation,
                 inputs={rel:live[rel] for rel in sorted(inputs)})
 
 
 def _read(root, key, rel, expected, budget):
     with member_io.open_file(root, rel, key) as stream:
-        data = stream.read(budget + 1)
-    if len(data) > budget:
-        raise conflict("文件超过本地重算容量，未保存部分结果。")
+        size = os.fstat(stream.fileno()).st_size
+        if size > budget:
+            raise conflict("文件超过本地重算容量，未保存部分结果。")
+        data = stream.read(size + 1)
+    if len(data) != size:
+        raise conflict("文件长度已变化，请重新预览。")
     if hashlib.sha256(data).hexdigest() != expected:
         raise conflict("核对期间文件发生变化，请重新预览。")
     return data
 
 
-def _copy_inputs(project, prepared):
-    live, inputs = prepared["live"], prepared["inputs"]
-    raw, before, remaining = {}, {}, MAX_BYTES
-    for name in sorted(set(inputs) | set(prepared["plan"]["protectedFiles"])):
-        data = _read(project.path, project.key, name, live[name], remaining)
+def _originals(project, prepared):
+    before, remaining = {}, MAX_BYTES
+    for name in prepared["plan"]["protectedFiles"]:
+        data = _read(project.path, project.key, name, prepared["live"][name], remaining)
         remaining -= len(data)
-        (raw if name in inputs else before)[name] = data
-    return raw, before
+        before[name] = data
+    return before
+
+
+def _size(value):
+    return len(value) if isinstance(value, bytes) else value.size
 
 
 def _stage(root, node, available):
+    experiment_io.require_space(root, sum(_size(available[name]) for name in node["inputs"]))
     for name in node["inputs"] + node["outputs"]:
         path, _ = agent_tools.resolve_workspace_path(root, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         if name in node["inputs"]:
-            with path.open("xb") as stream:
-                stream.write(available[name])
+            value = available[name]
+            if isinstance(value, bytes):
+                with path.open("xb") as stream:
+                    stream.write(value)
+            else:
+                value.copy(path)
 
 
 def _authorize(project, ctx, step, reviewed):
@@ -294,18 +305,29 @@ def _check_environment(project, guard, nodes, original):
                            f"下游步骤　{affected}。未运行科研脚本，原件未变。请核对原环境后重新预览。")
 
 
+def _watch_outputs(root, names, guard):
+    def watch():
+        guard()
+        experiment_io.check_outputs(root, names)
+    return watch
+
+
 def _execute(project, lease, state, step, node, root, guard, hashes, reviewed, preflight):
     ctx = agent_tools.ToolContext(project_path=project.path, chat_id=state["chatId"], job_id=uuid4().hex,
                                   lease=lease, guard=guard, call_id=uuid4().hex)
     if node["tool"] == "sciauto_run_python":
         program_review.DesktopReview.authorize(ctx, step, (hashes, dict(node, retries=0)))
     _authorize(project, ctx, step, reviewed)
-    if preflight:
-        preflight()
+    preflight()
     ctx.project_path = root
     ctx.recompute_origin = project.path
+    ctx.recompute_outputs = tuple(node["outputs"])
+    ctx.guard = _watch_outputs(root, ctx.recompute_outputs, guard)
     result, status = dag._execute_claim(ctx, step, state["tasks"], None, False)
+    ctx.guard()
     if status != "done":
+        if result.get("exitCode") == 77 and "SCIAUTO_COPY_ACCESS_DENIED" in str(result.get("stderr")):
+            raise conflict("副本尝试访问未授权的文件或操作，已停止。请核对输入、输出和脚本调用。")
         raise conflict("步骤 " + node["id"] + " 重算未成功，未发布任何新成果。请检查脚本与输入声明。")
     if node["tool"] == "sciauto_read_file":
         source = hashes.get(result.get("path"))
@@ -320,6 +342,24 @@ def check_stop(prepared):
         raise PermissionError("已停止工作台，此次重算确认已失效。")
 
 
+def snapshot(nodes):
+    from . import experiment_environment
+    try:
+        facts = experiment_environment.capture(runtime_paths.execution_python())
+    except (OSError, ValueError) as error:
+        raise conflict("无法核对本机 Python 环境，请检查解释器和依赖后重试。") from error
+    if any(n["launcherStamp"] != facts["launcherStamp"] for n in nodes if "launcherStamp" in n):
+        raise conflict("本机解释器已变化，请重新核对环境。")
+    if facts["condaStatus"] == "unverified":
+        raise conflict("Conda 环境元数据不完整或无法核验，已暂停本次副本重跑。")
+    return facts
+
+
+def check_environment(plan):
+    if "environment" in plan and snapshot(plan["nodes"]) != plan["environment"]:
+        raise conflict("本机 Python、Conda 或 CUDA 配置已变化，请重新预览，未发布结果。")
+
+
 def _guard(project, lease, prepared):
     control = execution_policy.directory(project.path)
     def check():
@@ -330,56 +370,80 @@ def _guard(project, lease, prepared):
     return execution_policy.live_guard(control, execution_policy.generation(control), check)
 
 
+def _io_guard(project, guard):
+    from . import experiment_snapshot
+    def check():
+        guard()
+        experiment_snapshot.require_access(project)
+    return check
+
+
+def _reviewed_files(prepared, node):
+    # Bind old outputs only to their producer receipts, never to a manual edit.
+    source = prepared["inputs"] | prepared["plan"]["verifiedOutputs"]
+    return {path:source[path] for path in node["inputs"]+node["outputs"]
+            if path in source and source[path] == prepared["live"].get(path)}
+
+
+def _preflight(project, guard, prepared, original, node, check):
+    def confirm():
+        if node["tool"] == "sciauto_run_python" and not prepared["executions"]:
+            _check_environment(project, guard, prepared["plan"]["nodes"], original)
+        # Permission checks and the package probe can be slow. Check again at dispatch.
+        check_environment(prepared["plan"])
+        check()
+    return confirm
+
+
+def _execution_facts(node, result, prior):
+    if result.get("transport") != "host" or result.get("exitCode") != 0:
+        raise conflict("实际重算环境或退出状态与确认不一致，未发布结果。")
+    facts = result["runtime"]
+    for field, label in (("packageRevision", "依赖包版本变化或无法核验"), ("packageProofs", "依赖包明细与原回执不符")):
+        if prior.get(field) and prior[field] != facts.get(field):
+            raise conflict(f"步骤 {node['id']} 的 Python {label}，未发布对比结果。")
+    # Older receipts may predate the startup version signal.
+    fields = ("language", "version", "launcherPathSha256", "launcherStamp", "timeoutSec")
+    if any(prior.get(k) and prior[k] != facts.get(k) for k in fields):
+        raise conflict("Python 解释器、版本或超时与原执行回执不同，未发布对比结果。")
+    keys = fields + ("packageRevision", "packageProofs", "inputSha256", "elapsedMs")
+    return dict(node=node["id"], transport="host", **{k:facts[k] for k in keys if k in facts})
+
+
 def execute(project, lease, state, prepared):
     """Each step sees only copied declared inputs, including fresh outputs of earlier steps."""
     guard = _guard(project, lease, prepared)
-    guard()
-    available, before = _copy_inputs(project, prepared)
+    check = _io_guard(project, guard)
+    check()
+    available = experiment_io.sources(project, prepared, check)
+    before = _originals(project, prepared)
     after, remaining = {}, MAX_BYTES
     prepared["executions"] = []
     original = {row["id"]:row.get("runtime", {}) for row in prepared["trace"]["rows"]}
     # Root identities come from the review, descendants from their producer.
     # Never grant approval based on reading back an untrusted staging file.
     verified = dict(prepared["inputs"])
-    def preflight():
-        _check_environment(project, guard, prepared["plan"]["nodes"], original)
 
     for step, node in zip(prepared["steps"], prepared["plan"]["nodes"], strict=True):
-        guard()
-        with TemporaryDirectory(prefix="sciauto-recompute-") as name:
-            root = Path(name).resolve()
+        check()
+        with experiment_io.private_step(project.path) as root:
             _stage(root, node, available)
             hashes = {path:verified[path] for path in node["inputs"]}
-            # Original workspace and staged workspace can have different members.
-            # Bind old outputs only to their producer receipts, never to a manual edit.
-            source = prepared["inputs"] | prepared["plan"]["verifiedOutputs"]
-            reviewed = {path:source[path] for path in node["inputs"]+node["outputs"]
-                        if path in source and source[path]==prepared["live"].get(path)}
+            reviewed = _reviewed_files(prepared, node)
             grant = dict(node,stopGeneration=prepared["stopGeneration"])
-            probe = preflight if node["tool"] == "sciauto_run_python" and not prepared["executions"] else None
-            result = _execute(project, lease, state, step, grant, root, guard, hashes, reviewed, probe)
+            probe = _preflight(project, guard, prepared, original, node, check)
+            check()
+            with experiment_io.checked_reads(check):
+                result = _execute(project, lease, state, step, grant, root, guard, hashes, reviewed, probe)
+            experiment_io.verify_staged(root, hashes, check)
             if node["tool"] == "sciauto_run_python":
-                if result.get("transport") != "host" or result.get("exitCode") != 0:
-                    raise conflict("实际重算环境或退出状态与确认不一致，未发布结果。")
-                facts = result["runtime"]
-                # Only compare facts recorded by the original runtime. Older
-                # receipts may predate the startup version signal.
-                prior = original[node["id"]]
-                if prior.get("packageRevision") and prior["packageRevision"] != facts.get("packageRevision"):
-                    raise conflict(f"步骤 {node['id']} 的 Python 依赖包版本变化或无法核验，未发布对比结果。")
-                if prior.get("packageProofs") and prior["packageProofs"] != facts.get("packageProofs"):
-                    raise conflict(f"步骤 {node['id']} 的依赖包明细与原回执不符，未发布对比结果。")
-                if any(prior.get(k) and prior[k] != facts.get(k)
-                       for k in ("language", "version", "launcherPathSha256", "launcherStamp", "timeoutSec")):
-                    raise conflict("Python 解释器、版本或超时与原执行回执不同，未发布对比结果。")
-                prepared["executions"].append(dict(node=node["id"], transport="host", **{
-                    k:facts[k] for k in ("language", "version", "launcherPathSha256", "launcherStamp", "timeoutSec",
-                                         "packageRevision", "packageProofs", "inputSha256", "elapsedMs")
-                    if k in facts}))
+                prepared["executions"].append(_execution_facts(node, result, original[node["id"]]))
             for path in node["outputs"]:
                 data = _read(root, None, path, result["outputDigests"][path], remaining)
                 remaining -= len(data)
                 verified[path] = result["outputDigests"][path]
                 after[path] = available[path] = data
-    guard()
+    check()
+    experiment_io.recheck(project, prepared, check)
+    check_environment(prepared["plan"])
     return before, after

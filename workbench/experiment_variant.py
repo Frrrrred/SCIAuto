@@ -64,6 +64,8 @@ def prepare(project, source, trace, changes):
     prepared = runs.prepare_branch(project, source, revision, trace["fileCheck"], trace, selected)
     prepared["stopGeneration"] = generation
     plan = prepared["plan"]
+    plan["isolation"] = prepared["isolation"]
+    plan["environment"] = runs.snapshot(plan["nodes"])
     plan["verifiedOutputs"] = prepared["outputs"]
     fields, plan["changes"] = _derive(prepared, changes)
     # Retain other editable owners on a partial preview, so a second edit can expand the branch.
@@ -100,7 +102,8 @@ def _checked_nodes(project, prepared, after):
             original = rows[step["id"]]
             current = live_inputs(original["inputs"], after)
             receipt = next(executions, {})
-            expected = experiment_snapshot._script_digest(step["args"], current, origin=project.path)
+            expected = experiment_snapshot._script_digest(step["args"], current, origin=project.path,
+                                                           outputs=step["outputs"])
             if receipt.get("node") != step["id"] or receipt.get("inputSha256") != expected:
                 raise runs.conflict("副本实际执行的脚本或输入与审批不一致，未发布结果。")
             yield original, current
@@ -132,6 +135,7 @@ def _archive(identity, result, prepared, before, after):
                     sourceWorkflowId=plan["workflowId"], sourceWorkflowRevision=plan["workflowRevision"],
                     steps=[_step(n) for n in plan["nodes"]], changes=plan["changes"], kept=plan["kept"],
                     executions=prepared["executions"], inputs=prepared["inputs"],
+                    environment=result["environment"], isolation=result["isolation"],
                     files={name:_sha(data) for name, data in files.items()}, comparisonSha256=dag_receipts.digest(result))
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -162,6 +166,7 @@ def complete(project, identity, prepared, before, after):
     outputs = [dict(path=p, beforeSha256=_sha(before[p]), afterSha256=_sha(after[p])) for p in sorted(after)]
     result = dict(id=uuid4().hex, createdAt=datetime.now(timezone.utc).isoformat(),
                   changes=prepared["plan"]["changes"], outputs=outputs, metrics=metrics,
+                  environment=prepared["plan"]["environment"], isolation=prepared["plan"]["isolation"],
                   cost=dict(originalMs=_elapsed(previous),variantMs=_elapsed(prepared["executions"])))
     bundle = _archive(identity, result, prepared, before, after)
     return dict(result,archiveSha256=_sha(bundle)), bundle

@@ -61,6 +61,7 @@ def _review(ctx, identity, record, changes):
 def _current(ctx, db, identity, record, source, prepared):
     _policy(ctx, db)
     runs.check_stop(prepared)
+    runs.check_environment(prepared["plan"])
     history._rebind(ctx, db, identity, record, source, prepared["trace"])
 
 

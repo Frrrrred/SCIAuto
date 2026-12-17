@@ -10,12 +10,13 @@ MAX_RECORD_CHARS = 256 << 10
 class HashedReader(io.RawIOBase):
     """Single-pass byte count and digest. The caller owns the open file handle."""
 
-    def __init__(self, stream, size, *, limit=MAX_BYTES):
+    def __init__(self, stream, size, *, limit=MAX_BYTES, progress=None):
         super().__init__()
         if not 0 <= size <= limit:
             raise ValueError(f"CSV 或 TSV 超过 {limit >> 20} MiB 流式核验上限")
         self.stream = stream
         self.remaining = size
+        self.progress = progress
         self.digest = hashlib.sha256()
         self.prefix = b""
 
@@ -34,6 +35,8 @@ class HashedReader(io.RawIOBase):
         if b"\0" in block or self.prefix == b"%PDF-":
             raise ValueError("文件包含二进制内容，无法作为表格核验")
         self.digest.update(block)
+        if self.progress:
+            self.progress(len(block))
         buffer[:len(block)] = block
         return len(block)
 

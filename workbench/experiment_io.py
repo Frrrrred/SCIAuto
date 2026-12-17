@@ -1,9 +1,12 @@
 """Size budgets for individually approved, streamed inputs and bounded output archives."""
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Callable
 
 from sciauto.contracts import DomainError
@@ -13,6 +16,70 @@ from .delimited_records import MAX_BYTES as MAX_OUTPUT_BYTES
 
 MAX_INPUT_BYTES = 8 << 30
 CHUNK_BYTES = 1 << 20
+CHECK_BYTES = 32 << 20
+_check_read = ContextVar("experiment_read_guard",default=None)
+
+
+@contextmanager
+def checked_reads(check):
+    """Carry the caller's revocation guard through synchronous permission and table readers."""
+    token = _check_read.set(check)
+    try:
+        yield
+    finally:
+        _check_read.reset(token)
+
+
+def table_limit():
+    # Ordinary previews retain the original cap. Only a guarded step can use the larger budget.
+    return MAX_INPUT_BYTES if _check_read.get() is not None else MAX_OUTPUT_BYTES
+
+
+def poll():
+    check = _check_read.get()
+    if check is not None:
+        check()
+
+
+def _temporary_parent(project, stack):
+    from . import experiment_environment as environment
+    path = Path(tempfile.gettempdir())
+    try:
+        # Reject network paths before resolving anything there. On Windows pin every
+        # existing ancestor through the entire lifetime of the step directory.
+        if not path.is_absolute() or path.anchor.startswith(("//", "\\\\")) or ".." in path.parts:
+            raise ValueError
+        if os.name == "nt":
+            environment._check_windows(path)
+        environment._directory(stack, path)
+        if path.resolve(strict=True).is_relative_to(project.resolve(strict=True)):
+            raise ValueError
+    except (OSError, ValueError) as exc:
+        raise DomainError("copy_location","请使用工程外的本机临时目录，未复制实验数据。",http_status=409) from exc
+    return path
+
+
+@contextmanager
+def private_step(project):
+    from . import experiment_environment as environment
+    with ExitStack() as pins:
+        parent = _temporary_parent(project, pins)
+        with tempfile.TemporaryDirectory(prefix="sciauto-recompute-",dir=parent) as name:
+            root = Path(name)
+            with ExitStack() as active:
+                environment._directory(active,root)
+                yield root.resolve(strict=True)
+
+
+def check_outputs(root, names):
+    used = 0
+    for name in names:
+        try:
+            used += (root/name).lstat().st_size
+        except FileNotFoundError:
+            continue
+    if used > MAX_OUTPUT_BYTES or shutil.disk_usage(root).free < MAX_OUTPUT_BYTES:
+        raise PermissionError("副本输出超过归档预算或临时盘空间不足，已停止。")
 
 
 def _changed():
@@ -43,7 +110,7 @@ def transfer(source, destination, size, expected, guard):
     digest = hashlib.sha256()
     remaining = size
     guard()
-    until_check = 32 << 20
+    until_check = CHECK_BYTES
     while remaining:
         block = source.read(min(CHUNK_BYTES, remaining))
         if not block:
@@ -55,7 +122,7 @@ def transfer(source, destination, size, expected, guard):
         until_check -= len(block)
         if until_check <= 0:
             guard()
-            until_check = 32 << 20
+            until_check = CHECK_BYTES
     if source.read(1) or digest.hexdigest() != expected:
         raise _changed()
     guard()

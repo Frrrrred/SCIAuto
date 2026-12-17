@@ -177,7 +177,9 @@ class Environment(TestCase):
             self.assertEqual(result["executableSha256"], sha256(self.python.read_bytes()).hexdigest())
         with patch.object(os, "read", return_value=b""), self.assertRaises(ValueError):
             environment.capture(self.python)
-        with patch.object(os, "read", side_effect=[self.python.read_bytes(), b"!"]), self.assertRaises(ValueError):
+        from io import BytesIO
+        growing = BytesIO(self.python.read_bytes() + b"!")
+        with patch.object(os, "read", side_effect=lambda fd, n: growing.read(n)), self.assertRaises(ValueError):
             environment.capture(self.python)
 
     def test_hardlinked_metadata_is_not_a_verified_inventory(self):
