@@ -161,11 +161,24 @@ test("real local RPC: compare DAGs, cite, keep the draft pending and export a se
     assert.equal(replies("workflow-experiment-fork").length,1);
     assert.deepEqual(opened.outputProtection,{blocked:true,paths:["second.json"]});
     assert.ok(find("data-output-protection","blocked"));
+    // Both the evidence digest and the ZIP digest settle after the HTTP response.
+    const verified=async ready=>{
+      const deadline=Date.now()+5000;
+      while (!ready()) {
+        if (Date.now()>deadline) throw Error(box.textContent.slice(-860));
+        await new Promise(resolve=>setTimeout(resolve,10));
+      }
+    };
     const variant=async name=>{
       const control=find("data-variant-action",name);
       assert.ok(control && !control.disabled,name+" "+box.textContent.slice(-600));
       control.fire("click");
       await settled();
+      if (name==="open" || name==="preview") {
+        await verified(()=>find("data-variant-action","run") && !find("data-variant-action","run").disabled);
+        assert.ok(find("data-variant-integrity","preview"));
+        assert.ok(find("data-variant-environment","true"));
+      }
     };
     await variant("open");
     const seed=find("data-variant-param","calculate.seed");
@@ -180,21 +193,13 @@ test("real local RPC: compare DAGs, cite, keep the draft pending and export a se
     assert.equal(derived.result.outputs[0].beforeSha256,output.sha256);
     assert.equal(Number(derived.result.metrics[0].delta),0);
     assert.ok(find("data-variant-result",derived.result.id));
+    assert.ok(find("data-variant-integrity","result"));
     await variant("close");
     await variant("open");
     assert.ok(find("data-variant-recent","true"));
     assert.equal(exports.length,0);
     await variant("download");
-    // ZIP verification completes asynchronously in WebCrypto after the RPC has settled.
-    await new Promise((resolve,reject)=>{
-      const deadline=Date.now()+5000;
-      const check=()=>{
-        if (exports.length) return resolve();
-        if (Date.now()>deadline) return reject(Error(box.textContent.slice(-600)));
-        setTimeout(check,10);
-      };
-      check();
-    });
+    await verified(()=>exports.length);
     assert.equal(exports.length,1);
     const [[name,blob,mime]]=exports;
     assert.equal(name,"variant-"+derived.result.id+".zip");

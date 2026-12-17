@@ -2,6 +2,7 @@
 import {n as react} from "./sciauto-jsx-runtime.js";
 import {t as Button} from "./sciauto-button-primitive.js";
 import {checkedZip} from "./workflow-recompute.js";
+import {digest} from "./figure-package.js";
 
 const React=react(),h=React.createElement;
 const python="sciauto_run_python",read="sciauto_read_file";
@@ -108,6 +109,64 @@ function validPython({tool,outputs,code,execution}) {
     (execution.transport===undefined || execution.transport==="host");
 }
 
+const platforms={win32:"Windows",linux:"Linux",darwin:"macOS",other:"其他平台"};
+const visibility={unset:"未设置",disabled:"已禁用",configured:"已配置"};
+const digestLabels={environmentSha256:"环境快照",launcherStamp:"启动器标识",launcherPathSha256:"启动器路径",
+  executableSha256:"解释器文件",condaSha256:"Conda 元数据",cudaConfigSha256:"CUDA 配置"};
+
+function validConda({condaStatus,condaCount,condaSha256}) {
+  if (condaStatus==="present") return natural(condaCount) && condaCount>0 && hash(condaSha256);
+  if (condaSha256!==null) return false;
+  if (condaStatus==="absent") return condaCount===0;
+  return condaStatus==="unverified" && condaCount===null;
+}
+
+function checkEnvironment(env) {
+  check(env.schemaVersion===1 && validConda(env));
+  check(text(env.platform) && Object.hasOwn(platforms,env.platform));
+  check(text(env.cudaVisibility) && Object.hasOwn(visibility,env.cudaVisibility));
+  check(env.pythonVersion===null || (text(env.pythonVersion) && /^\d+\.\d+\.\d+$/.test(env.pythonVersion)));
+  for (const key of Object.keys(digestLabels)) if (key!=="condaSha256") check(hash(env[key]));
+}
+
+// dag_receipts.digest uses sorted keys, compact UTF-8 JSON and no ASCII escaping.
+// This v1 snapshot contains only scalar fields with ASCII keys.
+async function verifySnapshot({environment}) {
+  const {environmentSha256,...fields}=environment;
+  const canonical=JSON.stringify(fields,Object.keys(fields).sort());
+  check(await digest(new TextEncoder().encode(canonical))===environmentSha256);
+}
+
+function checkIsolation({schemaVersion,inputBytes,originalBytes,chunkBytes,digest,policy}) {
+  check(schemaVersion===1 && policy==="declared-local-v1" && digest==="sha256" && chunkBytes===1048576);
+  check(natural(inputBytes) && natural(originalBytes) && natural(inputBytes+originalBytes));
+}
+
+function checkReview({environment,isolation,bytes,nodes}) {
+  checkEnvironment(environment);
+  check(environment.condaStatus!=="unverified");
+  checkIsolation(isolation);
+  check(bytes===isolation.inputBytes+isolation.originalBytes);
+  for (const node of nodes) {
+    if (node.tool!==python) continue;
+    check([node.launcherStamp,node.execution.identity].every(stamp=>stamp===environment.launcherStamp));
+  }
+}
+
+// Only historical entries from before copy evidence was recorded may omit both objects.
+const legacy=row=>!Object.hasOwn(row,"environment") && !Object.hasOwn(row,"isolation");
+function checkReceipt(result,plan) {
+  if (!plan && legacy(result)) return;
+  checkEnvironment(result.environment);
+  checkIsolation(result.isolation);
+  if (!plan) return;
+  for (const field of ["environment","isolation"]) {
+    const reviewed=plan[field],observed=result[field];
+    check(sameSet(Object.keys(reviewed),Object.keys(observed)));
+    check(Object.keys(reviewed).every(k=>reviewed[k]===observed[k]));
+  }
+}
+
 function validatePlan(plan,{context,evidence,source}) {
   const tools=new Map(context.graph.nodes.map(n=>[n.id,n.tool]));
   check(plan.workflowId===source && plan.workflowRevision===evidence.sourceWorkflowRevision);
@@ -116,6 +175,7 @@ function validatePlan(plan,{context,evidence,source}) {
   check(array(plan.nodes,n=>validStep(n,tools)) && paths(plan.kept));
   check(sameSet([...plan.nodes.map(n=>n.id),...plan.kept],[...tools.keys()]));
   verifyFiles(plan,evidence);
+  checkReview(plan);
 }
 
 function verifyFiles(plan,evidence) {
@@ -135,7 +195,8 @@ function validMetric(m,evidence) {
     entry.unit===m.unit && entry.sourceSha256===output.sha256) && exactDelta(m.before,m.after,m.delta);
 }
 
-function validResult(result,evidence) {
+function validResult(result,evidence,plan) {
+  checkReceipt(result,plan);
   const ms=v=>v===null || natural(v);
   check(identifier(result.id) && hash(result.archiveSha256) && text(result.createdAt) && Number.isFinite(Date.parse(result.createdAt)));
   check(ms(result.cost.originalMs) && ms(result.cost.variantMs));
@@ -158,7 +219,7 @@ function checkOriginals(outputs,evidence) {
 }
 
 function validatedRun(result,plan,evidence) {
-  validResult(result,evidence);
+  validResult(result,evidence,plan);
   const fields=items=>items.map(c=>[c.node,c.name,c.before,c.after]);
   check(JSON.stringify(fields(result.changes))===JSON.stringify(fields(plan.changes)));
   check(sameSet(result.outputs.map(o=>o.path),plan.protectedFiles));
@@ -183,6 +244,8 @@ async function preview(props,changes,prior) {
     validResult(result,props.evidence);
     changeValues(result.changes,plan.parameters);
   }
+  // The run receipt must later match every field of this verified preview.
+  await Promise.all([plan,...recent.filter(item=>!legacy(item))].map(verifySnapshot));
   return {phase:"preview",plan,recent,edits,changes};
 }
 
@@ -309,6 +372,7 @@ function Approval({view}) {
   return h("div",{className:"space-y-1.5"},
     h(Changes,{items:plan.changes}),
     h("p",null,"本次涉及 ",plan.bytes," 字节 · 待运行 ",plan.nodes.length," 个步骤"),
+    h(CopyEvidence,{key:plan.reviewId,receipt:plan,preview:true}),
     h("p",{"data-variant-kept":"true"},"保留原结果的步骤 · ",plan.kept.join("、") || "无"),
     plan.protectedFiles.map(path=>h("p",{key:path,"data-variant-protected":path},"保护原件 · ",path)),
     plan.largeReferences.length>0 && h("p",null,"大文件引用 · ",plan.largeReferences.join("、")),
@@ -319,6 +383,31 @@ function Approval({view}) {
 
 const duration=ms=>ms===null?"未记录":ms+" 毫秒";
 const fingerprint=(key,sha)=>h("span",{"data-variant-hash":key,className:"font-mono",style:{userSelect:"all"}},sha);
+
+function Snapshot({env}) {
+  const conda=env.condaStatus==="present"?env.condaCount+" 项":env.condaStatus==="absent"?"未检出":"未核实";
+  return h("details",{"data-variant-environment":"true","data-platform":env.platform,
+    "data-python-version":env.pythonVersion ?? "","data-conda-status":env.condaStatus,
+    "data-conda-count":env.condaCount ?? "","data-cuda-visibility":env.cudaVisibility},
+    h("summary",{className:"cursor-pointer"},"环境快照 · ",platforms[env.platform]," · Python ",env.pythonVersion ?? "未核实",
+      " · Conda ",conda," · CUDA ",visibility[env.cudaVisibility]),
+    h("p",null,"仅核对本次副本使用的本机配置。原实验完整环境、GPU 可用性和独立复现均未验证。"),
+    Object.entries(digestLabels).map(([key,label])=>env[key] && h("p",{key},label," · ",fingerprint(key,env[key]))));
+}
+
+function CopyEvidence({receipt,preview=false}) {
+  if (legacy(receipt)) return h("p",{"data-variant-integrity":"legacy",className:muted},
+    "旧版结果中的输入和原件大小、隔离策略及环境快照均未记录。");
+  const {inputBytes,originalBytes,chunkBytes}=receipt.isolation;
+  return h("div",{"data-variant-integrity":preview?"preview":"result","data-chunk-bytes":chunkBytes,
+    className:muted+" min-w-0",style:{overflowWrap:"anywhere"}},
+    h("p",null,"输入 ",h("span",{"data-variant-bytes":"input"},inputBytes)," 字节 · 原件 ",
+      h("span",{"data-variant-bytes":"original"},originalBytes)," 字节"),
+    h("p",{"data-variant-checks":"true"},preview?"将按流式 SHA-256 核对":"已完成流式 SHA-256 核对",
+      " · 输入只读 · 仅允许声明输出"),
+    h(Snapshot,{env:receipt.environment}));
+}
+
 function Comparison({view,result}) {
   return h("div",{className:"space-y-1"},
     h(Changes,{items:result.changes}),
@@ -328,6 +417,7 @@ function Comparison({view,result}) {
       h("p",{role:"status"},"指标或样本范围无法比较，请核对原始输出。"),
     h("p",{"data-variant-cost":"true"},"本次相关 Python 步骤回执合计 · 原实验 ",duration(result.cost.originalMs),
       " · 副本 ",duration(result.cost.variantMs)," · 墙钟耗时未知"),
+    h(CopyEvidence,{key:result.id,receipt:result}),
     result.outputs.map(o=>h("div",{key:o.path,"data-variant-output":o.path},
       h("p",null,o.path),h("p",null,"原件 · ",fingerprint("beforeSha256",o.beforeSha256)),
       h("p",null,"副本 · ",fingerprint("afterSha256",o.afterSha256)))),

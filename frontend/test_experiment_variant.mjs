@@ -21,10 +21,20 @@ const graph={...identity,status:"ready",hasExperimentHistory:true,reuseSupported
     {id:"verify",tool:read,status:"pending",after:["evaluate"]}]};
 const parameters=["threshold","scale","flag"].map((name,i)=>({node:"evaluate",name,
   kind:["int","float","bool"][i],value:["3","1.0","false"][i]}));
+function seal(fields) {
+  const {environmentSha256,...body}=fields;
+  const canonical=JSON.stringify(body,Object.keys(body).sort());
+  return {...body,environmentSha256:createHash("sha256").update(canonical).digest("hex")};
+}
+const environment=seal({schemaVersion:1,launcherStamp:digest("1"),launcherPathSha256:digest("2"),executableSha256:digest("3"),
+  pythonVersion:"3.12.14",platform:"win32",condaStatus:"present",condaCount:3,condaSha256:digest("4"),
+  cudaVisibility:"configured",cudaConfigSha256:digest("5")});
+const isolation={schemaVersion:1,inputBytes:61,originalBytes:39,chunkBytes:1048576,digest:"sha256",policy:"declared-local-v1"};
 const program={id:"evaluate",tool:python,inputs:["中文 数据/cases.json"],outputs:[path],
-  code:"threshold = 3\nprint(threshold)\n",execution:{timeoutSec:30}};
+  code:"threshold = 3\nprint(threshold)\n",launcherStamp:environment.launcherStamp,
+  execution:{timeoutSec:30,transport:"host",identity:environment.launcherStamp}};
 const reader={id:"verify",tool:read,inputs:[path],outputs:[]};
-const original={reviewId:"6".repeat(32),parameters,changes:[],nodes:[program,reader],kept:["load"],
+const original={reviewId:"6".repeat(32),parameters,changes:[],nodes:[program,reader],kept:["load"],environment,isolation,
   workflowId:source.workflowId,workflowRevision:assessment.sourceWorkflowRevision,verifiedOutputs:{[path]:output.sha256},
   protectedFiles:[path],bytes:100,largeReferences:["中文 数据/cases.json"]};
 const changed={...original,reviewId:"7".repeat(32),changes:[{node:"evaluate",name:"threshold",before:"3",after:"2"}],
@@ -32,7 +42,7 @@ const changed={...original,reviewId:"7".repeat(32),changes:[{node:"evaluate",nam
 const preview=plan=>({ok:true,...scope,plan,recent:[]});
 const bytes=Buffer.from([80,75,3,4,12,41,56]);
 const archiveSha256=createHash("sha256").update(bytes).digest("hex");
-const result={id:"8".repeat(32),archiveSha256,changes:changed.changes,createdAt:"2026-12-17T12:00:00Z",
+const result={id:"8".repeat(32),archiveSha256,changes:changed.changes,createdAt:"2026-12-17T12:00:00Z",environment,isolation,
   outputs:[{path,beforeSha256:output.sha256,afterSha256:digest("d")}],
   metrics:[{path,node:"evaluate",metric:"accuracy",unit:"%",before:"75",after:"100",delta:"25"}],
   cost:{originalMs:14,variantMs:17}};
@@ -65,10 +75,17 @@ async function fixture(t,options={}) {
     await settle();
   };
   const button=id=>v.find("data-variant-action",id),reuse=id=>v.find("data-reuse-action",id);
-  const click=async id=>{
+  // A WebCrypto digest may outlive the two render ticks, particularly when several suites run in parallel.
+  const busy=()=>v.box.all().some(el=>el.attrs["data-experiment-variant"] && el.attrs["aria-busy"]==="true");
+  const click=async (id,{deferred=false}={})=>{
     const target=button(id) || reuse(id);
     assert.ok(target && !target.disabled,"expected enabled "+id);
     target.fire("click");await settle();
+    if (["open","preview","download","run"].includes(id) && !deferred) {
+      const deadline=Date.now()+3000;
+      while (busy() && Date.now()<deadline) await tick();
+      assert.ok(!busy(),id+" remained busy");
+    }
   };
   const field=name=>v.find("data-variant-param","evaluate."+name);
   const edit=async (name,value)=>{
@@ -85,7 +102,7 @@ async function fixture(t,options={}) {
 
 async function open(t,options) {
   const v=await fixture(t,options);
-  await v.click("assess");await v.click("open");
+  await v.click("assess");await v.click("open",{deferred:options?.deferredOpen});
   return v;
 }
 
@@ -248,7 +265,7 @@ test("archives require exact name, digest, payload and live project scope",async
   }
   const pending=Promise.withResolvers();
   answer=pending.promise;
-  await v.click("download");await v.draw({session:{id:"elsewhere"}});
+  await v.click("download",{deferred:true});await v.draw({session:{id:"elsewhere"}});
   pending.resolve(file);await settle();
   assert.equal(v.downloads.length,0);
 });
@@ -256,7 +273,7 @@ test("archives require exact name, digest, payload and live project scope",async
 test("switching permissions or closing drops late reads, old approval callbacks and stale results",async t=>{
   const pending=Promise.withResolvers();
   let delay=true;
-  const v=await open(t,{reply:kind=>kind==="preview" && delay?pending.promise:undefined});
+  const v=await open(t,{deferredOpen:true,reply:kind=>kind==="preview" && delay?pending.promise:undefined});
   await v.click("close");pending.resolve(preview(original));await settle();
   assert.ok(!v.button("run"));
   delay=false;await v.click("open");
@@ -279,7 +296,7 @@ test("copy dispatch owns the busy flag until completion or grant change",async t
   const v=await open(t,{graph:{outputProtection:undefined},reply:kind=>kind==="run"?pending.promise:undefined});
   const edit=v.field("threshold")._sciautoProps.onInput;
   const close=v.button("close")._sciautoProps.onClick;
-  await v.click("run");
+  await v.click("run",{deferred:true});
   assert.ok(v.ordinary().every(el=>el.disabled));
   assert.ok(v.button("close").disabled && v.reuse("search").disabled);
   close();edit({target:{value:"1"}});await settle();
@@ -292,7 +309,7 @@ test("copy dispatch owns the busy flag until completion or grant change",async t
 
 test("matrix arithmetic preserves small exact decimal differences and optional environmental fields",async t=>{
   const plan={...original,nodes:[{id:"load",tool:read,inputs:[],outputs:[]},
-    {...program,environment:"local",execution:{transport:"host",timeoutSec:30}},reader],kept:[],largeReferences:[]};
+    {...program,environment:"local"},reader],kept:[],largeReferences:[]};
   const comparison={...result,changes:[],metrics:[{...result.metrics[0],before:"0.10000000000000000001",
     after:"0.10000000000000000003",delta:"2E-20"}]};
   const v=await open(t,{graph:{outputProtection:{blocked:true,paths:null}},
@@ -344,4 +361,135 @@ test("a malformed or duplicated recent bundle does not expose another run or dow
     const v=await open(t,{reply:()=>({...preview(original),recent})});
     assert.ok(v.phase("error") && !v.button("run") && !v.button("download"));
   }
+});
+
+const snapshot=async (t,overrides,answer={})=>open(t,{reply:kind=>kind==="preview"?
+  preview({...original,...overrides}):{...scope,ok:true,result:{...result,changes:[],...answer}}});
+
+function verifyProof(v,phase) {
+  const panel=v.find("data-variant-integrity",phase);
+  assert.ok(panel,"visible copy evidence "+phase);
+  assert.equal(panel.attrs["data-chunk-bytes"],"1048576");
+  assert.equal(v.find("data-variant-bytes","input").textContent,"61");
+  assert.equal(v.find("data-variant-bytes","original").textContent,"39");
+  assert.match(v.find("data-variant-checks","true").textContent,/流式 SHA-256.*输入只读.*仅允许声明输出/);
+  const details=v.find("data-variant-environment","true");
+  assert.equal(details.tagName,"DETAILS");
+  assert.ok(!details.open && !Object.hasOwn(details.attrs,"open"),"snapshot starts collapsed");
+  assert.match(details.textContent,/环境快照.*Windows.*Python 3\.12\.14.*Conda.*3 项.*CUDA 已配置/);
+  assert.equal(details.attrs["data-platform"],"win32");
+  assert.equal(details.attrs["data-python-version"],"3.12.14");
+  assert.equal(details.attrs["data-conda-status"],"present");
+  assert.equal(details.attrs["data-conda-count"],"3");
+  assert.equal(details.attrs["data-cuda-visibility"],"configured");
+  assert.match(details.textContent,/原实验.*GPU.*独立复现.*未验证/);
+  assert.doesNotMatch(panel.textContent,/GPU 可用已确认|已独立复现|沙箱运行/);
+  for (const key of ["launcherStamp","launcherPathSha256","executableSha256","condaSha256","cudaConfigSha256","environmentSha256"])
+    assert.equal(v.find("data-variant-hash",key).textContent,environment[key]);
+}
+
+test("preview and result separately show scoped copy policy, byte split and collapsed execution snapshots",async t=>{
+  const v=await open(t);
+  verifyProof(v,"preview");
+  assert.match(v.find("data-variant-checks","true").textContent,/将.*核对/);
+  await v.click("run");
+  verifyProof(v,"result");
+  assert.match(v.find("data-variant-checks","true").textContent,/已.*核对/);
+  assert.ok(!v.find("data-variant-integrity","preview"));
+  assert.equal(v.writes().length,1);
+});
+
+test("omitted or impossible environment proof and inconsistent reviewed launchers block new approvals",async t=>{
+  for(const patch of [{environment:undefined},{environment:null},{nodes:[{...program,launcherStamp:digest("d")},reader]},
+    {nodes:[{...program,execution:{...program.execution,identity:digest("d")}},reader]},
+    {environment:{...environment,environmentSha256:"bad"}},
+    ...[{schemaVersion:2},{condaCount:0},{condaCount:null},{condaSha256:null},
+      {condaStatus:"unknown",condaCount:null,condaSha256:null},{condaStatus:"absent",condaCount:0},
+      {condaStatus:"absent",condaCount:null,condaSha256:null},{condaStatus:"unverified",condaSha256:null},
+      {pythonVersion:"3.12.14 PRIVATE"},{platform:"PRIVATE"},{cudaVisibility:"ok"},
+      ...["launcherStamp","launcherPathSha256","executableSha256","cudaConfigSha256"].map(k=>({[k]:"bad"}))]
+      .map(fields=>({environment:seal({...environment,...fields})}))]){
+    const v=await snapshot(t,patch);
+    assert.ok(v.phase("error") && !v.button("run"),JSON.stringify(patch));
+    assert.doesNotMatch(v.phase("error").textContent,/PRIVATE/);
+    assert.deepEqual(v.writes(),[]);
+  }
+});
+
+test("new approvals require nonnegative safe byte accounting, stream chunk, digest and declared-output policy",async t=>{
+  for(const patch of [{bytes:99},{isolation:null},{isolation:undefined},
+    ...[{schemaVersion:0},{inputBytes:-1,originalBytes:101},{inputBytes:99.5,originalBytes:0.5},{digest:"md5"},
+      {inputBytes:101,originalBytes:-1},{policy:"unchecked"},{chunkBytes:512},{originalBytes:"39"}]
+      .map(fields=>({isolation:{...isolation,...fields}}))]){
+    const v=await snapshot(t,patch);
+    assert.ok(v.phase("error") && !v.button("run"),JSON.stringify(patch));
+  }
+});
+
+test("a live result cannot use the legacy exception or drift from the approved environment or byte split",async t=>{
+  for(const answer of [{environment:undefined,isolation:undefined},{environment:null},{isolation:null},
+    {isolation:{...isolation,inputBytes:60,originalBytes:40}},{isolation:{...isolation,digest:"other"}},
+    {environment:{...environment,environmentSha256:digest("9")}},
+    ...[{launcherStamp:digest("a")},{condaCount:4},{pythonVersion:null},
+      {cudaVisibility:"disabled"},{platform:"linux"},{executableSha256:digest("a")}].map(fields=>({environment:seal({...environment,...fields})}))]){
+    const v=await snapshot(t,{},answer);
+    await v.click("run");
+    assert.ok(v.phase("error") && !v.button("download") && !v.button("run"),JSON.stringify(answer));
+    assert.equal(v.writes().length,1);
+  }
+});
+
+test("older receipts remain reviewable, partial metadata cannot masquerade as legacy, and recent snapshots are independent",async t=>{
+  const {environment:removed,isolation:omitted,...older}=result;
+  const recent={...result,id:"9".repeat(32),environment:seal({...environment,pythonVersion:null,
+    condaStatus:"unverified",condaCount:null,condaSha256:null,cudaVisibility:"unset"})};
+  const v=await open(t,{reply:()=>({...preview(original),recent:[older,recent]})});
+  const old=v.find("data-variant-result",older.id);
+  assert.ok(old && old.all().some(el=>el.attrs["data-variant-integrity"]==="legacy"));
+  assert.match(old.textContent,/未记录/);
+  assert.ok(!old.all().some(el=>el.attrs["data-variant-environment"]));
+  assert.ok(old.all().some(el=>el.attrs["data-variant-action"]==="download"));
+  const saved=v.find("data-variant-result",recent.id);
+  assert.match(saved.textContent,/Python 未核实.*Conda 未核实.*CUDA 未设置/);
+  assert.ok(saved.textContent.includes(recent.environment.environmentSha256) && !saved.textContent.includes(environment.environmentSha256));
+  for(const bad of [{environment},{isolation},{environment:null,isolation:null},{environment,isolation:{...isolation,chunkBytes:42}},
+    {environment:seal({...recent.environment,condaCount:5}),isolation}]){
+    const damaged=await open(t,{reply:()=>({...preview(original),recent:[{...older,...bad}]})});
+    assert.ok(damaged.phase("error") && !damaged.button("download"));
+  }
+});
+
+test("large inputs, long paths and absent Conda preserve exact counts and distinguish disabled CUDA",async t=>{
+  const env=seal({...environment,platform:"linux",condaStatus:"absent",condaCount:0,condaSha256:null,cudaVisibility:"disabled"});
+  const inputBytes=5*2**30+1;
+  const input=("中文 路径/".repeat(46))+"data.csv";
+  const v=await snapshot(t,{environment:env,isolation:{...isolation,inputBytes},bytes:inputBytes+39,
+    nodes:[{...program,inputs:[input]},reader],largeReferences:[input]});
+  assert.ok(v.phase("preview") && v.phase("preview").textContent.includes(input));
+  assert.match(v.phase("preview").textContent,/Linux.*Conda 未检出.*CUDA 已禁用/);
+  assert.ok(!v.find("data-variant-hash","condaSha256"));
+  assert.equal(v.find("data-variant-bytes","input").textContent,String(inputBytes));
+});
+
+test("a well-shaped snapshot from preview or a saved result must match its own SHA-256",async t=>{
+  const altered={...environment,cudaVisibility:"disabled"};
+  const initial=await snapshot(t,{environment:altered});
+  assert.ok(initial.phase("error") && !initial.button("run"),"mismatched preview digest");
+  const stored=await open(t,{reply:()=>({...preview(original),recent:[{...result,environment:altered}]})});
+  assert.ok(stored.phase("error") && !stored.button("download"),"mismatched recent digest");
+});
+
+test("reordered fields do not change the hash or block the approved result",async t=>{
+  const reverse=object=>Object.fromEntries(Object.entries(object).reverse());
+  const v=await snapshot(t,{}, {environment:reverse(environment),isolation:reverse(isolation)});
+  await v.click("run");
+  assert.ok(v.phase("result"));
+  verifyProof(v,"result");
+});
+
+test("unverified Conda blocks fresh approvals even with a matching snapshot digest",async t=>{
+  const env=seal({...environment,condaStatus:"unverified",condaCount:null,condaSha256:null});
+  const v=await snapshot(t,{environment:env});
+  assert.ok(v.phase("error") && !v.button("run"));
+  assert.deepEqual(v.writes(),[]);
 });
