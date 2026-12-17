@@ -6,6 +6,53 @@
 
 ---
 
+## [v1.0.0-r13] - 2026-12-17
+
+[离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r13/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r13/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r13/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r13/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r13/SHA256SUMS) · [单独下载 SCIAutoMemory](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1)
+
+### SCIAuto v1.0.0-r13 — 连接 Codex，在会话中检索论文
+*SCIAuto v1.0.0-r13 — Connect Codex and search papers in chat*
+
+> 检查官方模型的连接条件，在对话里指定检索来源，逐项核对结果。
+
+#### 核心亮点 (Highlights)
+
+- Windows 可从独立安装、桌面应用、PATH 和 npm 包定位原生 Codex。使用 ChatGPT Official 前，在模型设置中检查程序、登录和聚合配置。
+- 选用支持工具调用的模型和单智能体逐步确认模式。试试“联网检索 machine learning，只查 Crossref 和 arXiv，每个来源一条，列出标题和标识符”。
+- 原生文献检索默认并行查询 Crossref、OpenAlex、Europe PMC 和 arXiv。展开步骤查看每个来源的命中、空结果、限流或超时。
+- 技能提供检索指引。需要外部工具时，先核对可信连接器，再从「本轮 MCP」选择并按提示批准。发送后清除选择。
+- SCIAutoMemory 1.1.0-r1 默认关闭。Docker 的 Linux amd64 镜像可用 SCIAuto.exe --download-memory 单独导入。
+
+#### 关键能力演进（痛点 → 机制 → 可核对收益）
+
+1. **排查官方模型连接**
+   - **科研痛点**：安装了桌面应用，终端仍可能找不到原生程序。
+   - **核心机制**：按当前用户查找 codex.exe，支持用 SCIAUTO_CODEX_EXE 指定可信的绝对路径。
+   - **可核对结果**：在设置中核对失败阶段。看到模型目录后仍需实际发送消息验证。
+2. **核对检索覆盖范围**
+   - **科研痛点**：某个来源不可用时，其他来源仍可能返回论文。
+   - **核心机制**：步骤按来源展示结果数量和异常，支持显式限定来源。
+   - **可核对结果**：据此判断是否需要稍后补查或另行核实全文。
+
+#### 实测基线 (Measured Baseline)
+
+| 实测场景 | 优化前 / 传统方案 | 当前实测表现 | 关键变化 |
+| :--- | :--- | :--- | :--- |
+| 原生文献检索 | 依次请求 4 个来源 | 默认并行请求 4 个来源 | **可指定子集，耗时取决于网络和上游服务** |
+| Windows 下载清单 | r11 有 4 个文件和 SHA256SUMS | r13 仍有 4 个文件和 SHA256SUMS | **请按版本核对同名文件** |
+
+#### 安全加固、数据保护与溯源保证 (Security, Data Protection & Provenance)
+
+- 检索词会发送至所选服务。仅输入公开信息，勿提交凭据、私有路径或未发表数据。技能不能授予额外权限。
+- 保存草稿并等待任务结束，从托盘停止服务并正常退出。备份工程、设置和 desktop.env，单独保护记忆卷。回退时另存新增工作，用 r11 和升级前备份恢复。
+
+#### 适用边界与已知限制 (Scope & Limitations)
+
+- 离线安装包包含 Python，官方渠道另需本机 Codex、有效登录和已启用的聚合。Docker 容器网络与宿主独立。快速响应、单轮直答和容器沙箱权限下不可使用上述科研联网工具。
+- 网页搜索默认使用 Wiby 的独立静态网站索引，可指定 Wikipedia。覆盖有限，遇到登录或验证页时停止读取。
+
+---
+
 ## [v1.0.0-r11] - 2026-12-17
 
 [离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SHA256SUMS) · [单独下载 SCIAutoMemory](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1)

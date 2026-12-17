@@ -104,7 +104,7 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
     def test_windows_and_linux_downloads_track_their_own_revisions(self) -> None:
         version = release_catalog.PRODUCT_VERSION
         releases = "https://github.com/Frrrrred/SCIAuto/releases"
-        windows = f"v{version}-r11"
+        windows = f"v{version}-r13"
         prefix = f"{windows}/SCIAuto-{version}-windows-x64"
         downloads = {
             prefix + "-offline.exe", prefix + ".exe", prefix + "-offline-quick.zip", prefix + "-quick.zip",
@@ -116,10 +116,11 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
                 targets = re.findall(r"\]\(" + re.escape(releases) + r"/download/([^)]+)\)", doc)
                 self.assertEqual(set(targets), downloads)
                 self.assertIn(f'{releases}/tag/{windows}"', doc)
-                self.assertIn(f"]({releases}/tag/v{version}-r10)", doc)
-                self.assertIn("Windows r11 · 2026-12-17", doc)
+                self.assertIn(f"]({releases}/tag/v{version}-r11)", doc)
+                self.assertIn("Windows r13 · 2026-12-17", doc)
                 self.assertIn("正常退出" if label == "README.md" else "exit normally", doc)
-                for item in ("Conda", "CUDA", "Linux amd64", "CSV", "TSV"):
+                for item in ("Conda", "CUDA", "Linux amd64", "CSV", "TSV", "SCIAUTO_CODEX_EXE",
+                             "Crossref", "arXiv", "Wiby", "SCIAUTO_USE_SYSTEM_PROXY"):
                     self.assertIn(item, doc)
                 self.assertIn("Responses", doc)
                 self.assertNotRegex(doc, r"本地预览|本地开发版|(?i:local preview|local development build)")

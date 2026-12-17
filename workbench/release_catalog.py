@@ -14,7 +14,7 @@ from typing import Any
 
 
 PRODUCT_VERSION = "1.0.0"
-WINDOWS_TAG = f"v{PRODUCT_VERSION}-r11"
+WINDOWS_TAG = f"v{PRODUCT_VERSION}-r13"
 _WINDOWS_BASE = "https://github.com/Frrrrred/SCIAuto/releases/download/"
 _WINDOWS_ASSETS = (
     (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline.exe", "离线安装包（含 Python）", "Offline installer with Python"),
@@ -91,7 +91,78 @@ _WINDOWS_UPDATE = {
     "date": "2026-12-17",
     "channel": "stable",
     "zh": {
-        "title": f"SCIAuto {WINDOWS_TAG} — 追溯实验来源，在副本中重跑",
+        "title": f"SCIAuto {WINDOWS_TAG} — 连接 Codex，在会话中检索论文",
+        "tagline": "检查官方模型的连接条件，在对话里指定检索来源，逐项核对结果。",
+        "highlights": [
+            "Windows 可从独立安装、桌面应用、PATH 和 npm 包定位原生 Codex。使用 ChatGPT Official 前，在模型设置中检查程序、登录和聚合配置。",
+            "选用支持工具调用的模型和单智能体逐步确认模式。试试“联网检索 machine learning，只查 Crossref 和 arXiv，每个来源一条，列出标题和标识符”。",
+            "原生文献检索默认并行查询 Crossref、OpenAlex、Europe PMC 和 arXiv。展开步骤查看每个来源的命中、空结果、限流或超时。",
+            "技能提供检索指引。需要外部工具时，先核对可信连接器，再从「本轮 MCP」选择并按提示批准。发送后清除选择。",
+            "SCIAutoMemory 1.1.0-r1 默认关闭。Docker 的 Linux amd64 镜像可用 SCIAuto.exe --download-memory 单独导入。",
+        ],
+        "breakthroughs": [
+            dict(title="排查官方模型连接", pain="安装了桌面应用，终端仍可能找不到原生程序。",
+                 mechanism="按当前用户查找 codex.exe，支持用 SCIAUTO_CODEX_EXE 指定可信的绝对路径。",
+                 result="在设置中核对失败阶段。看到模型目录后仍需实际发送消息验证。", route="settings", routeLabel="打开设置"),
+            dict(title="核对检索覆盖范围", pain="某个来源不可用时，其他来源仍可能返回论文。",
+                 mechanism="步骤按来源展示结果数量和异常，支持显式限定来源。",
+                 result="据此判断是否需要稍后补查或另行核实全文。", route="chat", routeLabel="返回项目会话"),
+        ],
+        "benchmarks": [
+            dict(scenario="原生文献检索", before="依次请求 4 个来源", after="默认并行请求 4 个来源", change="可指定子集，耗时取决于网络和上游服务"),
+            dict(scenario="Windows 下载清单", before="r11 有 4 个文件和 SHA256SUMS", after="r13 仍有 4 个文件和 SHA256SUMS", change="请按版本核对同名文件"),
+        ],
+        "securityAndDataSafety": [
+            "检索词会发送至所选服务。仅输入公开信息，勿提交凭据、私有路径或未发表数据。技能不能授予额外权限。",
+            "保存草稿并等待任务结束，从托盘停止服务并正常退出。备份工程、设置和 desktop.env，单独保护记忆卷。回退时另存新增工作，用 r11 和升级前备份恢复。",
+        ],
+        "limitations": [
+            "离线安装包包含 Python，官方渠道另需本机 Codex、有效登录和已启用的聚合。Docker 容器网络与宿主独立。快速响应、单轮直答和容器沙箱权限下不可使用上述科研联网工具。",
+            "网页搜索默认使用 Wiby 的独立静态网站索引，可指定 Wikipedia。覆盖有限，遇到登录或验证页时停止读取。",
+        ],
+    },
+    "en": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Connect Codex and search papers in chat",
+        "tagline": "Check the official model connection, choose literature sources and review results by source.",
+        "highlights": [
+            "Windows locates native Codex in standalone installations, the desktop app, PATH and npm packages. Check the executable, sign-in and aggregation settings before using ChatGPT Official.",
+            "Choose a tool-capable model and single-agent mode with step-by-step approval. Try “Search Crossref and arXiv for machine learning. Give one title and identifier per source.”",
+            "Native literature search queries Crossref, OpenAlex, Europe PMC and arXiv concurrently by default. Expand a step to see matches, empty results, rate limits or timeouts for each source.",
+            "Skills guide searches. To use an external tool, verify the trusted connector, select it for this turn in MCP and approve when prompted. Sending clears the selection.",
+            "SCIAutoMemory 1.1.0-r1 is off by default. Use SCIAuto.exe --download-memory to import the separate Linux amd64 Docker image.",
+        ],
+        "breakthroughs": [
+            dict(title="Diagnose the official connection", pain="The shell may miss the native executable even with the desktop app installed.",
+                 mechanism="SCIAuto checks for codex.exe under the current account and accepts a trusted absolute path in SCIAUTO_CODEX_EXE.",
+                 result="Identify the failed step in Settings. Send a message to verify actual access after checking the model list.", route="settings", routeLabel="Open settings"),
+            dict(title="Check search coverage", pain="Some indexes can return papers while others are unavailable.",
+                 mechanism="Limit the query to specific sources and inspect counts and errors for each.",
+                 result="Decide which indexes to retry and which full texts to verify separately.", route="chat", routeLabel="Return to chat"),
+        ],
+        "benchmarks": [
+            dict(scenario="Native literature search", before="4 sequential sources", after="4 concurrent sources by default", change="Select a subset as needed. Timing depends on the network and providers."),
+            dict(scenario="Windows downloads", before="4 files and SHA256SUMS in r11", after="4 files and SHA256SUMS in r13", change="Verify each file against the chosen revision."),
+        ],
+        "securityAndDataSafety": [
+            "Selected services receive your query. Use public terms only and exclude credentials, private paths and unpublished data. Skills cannot grant permissions.",
+            "Save drafts and wait for active jobs to finish. Stop the service from the tray and exit normally. Back up projects, settings and desktop.env. Protect memory volumes separately. To roll back, save new work separately and restore r11 with the pre-upgrade backup.",
+        ],
+        "limitations": [
+            "The offline installer includes Python. The official route requires local Codex, sign-in and active aggregation. Docker networking is separate. Quick responses, single-turn direct answers and container sandbox permissions exclude these online research tools.",
+            "Web search uses Wiby for independent static sites or Wikipedia on request. Coverage is limited. Reading stops at sign-in and verification pages.",
+        ],
+    },
+}
+
+
+_WINDOWS_R11 = {
+    "version": PRODUCT_VERSION,
+    "tag": "v1.0.0-r11",
+    "memoryTag": "sciautomemory-v1.1.0-r1",
+    "date": "2026-12-17",
+    "channel": "stable",
+    "zh": {
+        "title": "SCIAuto v1.0.0-r11 — 追溯实验来源，在副本中重跑",
         "tagline": "在工作流中核对历史实验、查看输入变化影响的结果，再决定引用记录还是另跑一次。",
         "highlights": [
             "在当前窗口切换文稿可找回未保存草稿。总控同步任务状态，支持搜索、分页和只读健康检查。远程回执按主机和运行批次核对。",
@@ -122,7 +193,7 @@ _WINDOWS_UPDATE = {
         ],
     },
     "en": {
-        "title": f"SCIAuto {WINDOWS_TAG} — Trace experiments and rerun a copy",
+        "title": "SCIAuto v1.0.0-r11 — Trace experiments and rerun a copy",
         "tagline": "Review earlier experiments and see which results a changed input affects before citing a record or running a copy.",
         "highlights": [
             "Switch manuscripts in the same window without losing unsaved drafts. Search and page through tasks, check local health and match remote receipts to the host and run.",
@@ -633,7 +704,7 @@ def _windows_links(lang: str, entry: dict[str, Any]) -> str:
     return " · ".join(links)
 
 
-_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R10, _WINDOWS_R9, _WINDOWS_R8, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
+_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R11, _WINDOWS_R10, _WINDOWS_R9, _WINDOWS_R8, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
 _WINDOWS_TAGS = {entry["tag"] for entry in _WINDOWS_EDITIONS}
 
 _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (
