@@ -232,6 +232,7 @@ test("environment drift and invalid metrics remain readable without a false inde
 
 test("a verified label alone cannot make an incomplete receipt reusable",async t=>{
   const broken=[{...report,nodes:[]},{...report,current:{...current,changedNodes:["n"]}},
+    {...report,metrics:[null]},
     {...report,nodes:[{...node,outputs:{"图/结果.csv":"broken"}}]},
     {...report,item:{...a,status:"failed",reusable:false}},
     {...report,item:b},{...report,item:{...a,workflowRevision:rightId}}];
@@ -240,6 +241,8 @@ test("a verified label alone cannot make an incomplete receipt reusable",async t
   while(broken.length){
     await v.click("verify");
     assert.ok(v.find("role","alert"),"不完整的确认必须明确报错");
+    assert.match(v.find("role","alert").textContent,/回执/);
+    assert.doesNotMatch(v.box.textContent,/TypeError|Cannot read properties/);
     assert.ok(!v.action("reuse") && !v.action("create"));
   }
 });
@@ -256,10 +259,22 @@ test("unavailable metrics do not invalidate verified file provenance, and copyin
   const ref=v.find("data-experiment-reference","true");
   let selected=false;
   ref.select=()=>{selected=true;};
+  const previous=Object.getOwnPropertyDescriptor(globalThis,"navigator");
+  const clipboard={writeText:async()=>{throw Error("denied");}};
+  Object.defineProperty(globalThis,"navigator",{value:{clipboard},configurable:true});
+  t.after(()=>{
+    if (previous) Object.defineProperty(globalThis,"navigator",previous);
+    else delete globalThis.navigator;
+  });
   await v.click("copy");
   assert.ok(selected);
   assert.match(v.box.textContent,/Ctrl\+C/);
   assert.equal(ref.value,reference.reference);
+  let copied;
+  clipboard.writeText=async value=>{copied=value;};
+  await v.click("copy");
+  assert.equal(copied,reference.reference);
+  assert.match(v.box.textContent,/已复制实验引用/);
 });
 
 test("a nonmatching comparison or changed output cannot carry a previous reference forward",async t=>{
