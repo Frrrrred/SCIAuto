@@ -247,11 +247,25 @@ def reuse_snapshot(folder):
                 revisions=revisions, historicalMs=elapsed, recordsSha256=hashlib.sha256(rows).hexdigest())
 
 
+def guarded_script_digest(folder):
+    """Rebuild the exact payload without running or preparing a checkpoint."""
+    from workbench import program_checkpoint, program_runtime
+    args = program("variant_run",2)["args"]
+    name,code = args["checkpoint_id"],args["code"]
+    path = ".sciauto-progress/"+hashlib.sha256(name.encode()).hexdigest()+".bin"
+    payload = json.dumps([1,name,"python",code,{"cases.json":digest(folder/"cases.json")}], sort_keys=True)
+    instrumented = program_runtime.instrument("python",code,path,hashlib.sha256(payload.encode()).hexdigest(),
+                                              program_checkpoint.MAX_STATE)
+    return hashlib.sha256(program_runtime.guarded_copy(instrumented,folder).encode()).hexdigest()
+
+
 def exercise(lib, host, dest, folder, values):
     stage = values["stage"]
-    before = reuse_snapshot(folder) if values.pop("inspectReuse",False) and stage in ("blocked","restored") else None
+    before = reuse_snapshot(folder) if values.pop("inspectReuse",False) and stage in ("blocked","restored","variant") else None
     if before:
         values["reviewDraft"] = before["draft"]
+    if stage=="variant":
+        values["variantCode"] = program("variant_run",2)["args"]["code"]
     with serve(lib, dest) as url:
         ui = window(host, dest, url, values)
     if ui["stage"] != stage or ui["rail"] != 252:
@@ -274,8 +288,10 @@ def main(stage, host, options="{}"):
     values = dict(json.loads(options), stage=stage, chat=chat,
                   scripts={key:program(key, value)["args"]["code"] for key, (value, _) in FLOWS.items()})
     ui, proof = exercise(lib, host, dest, folder, values)
-    inspect = values.get("inspectDigests") and stage != "blocked"
+    inspect = values.get("inspectDigests") and stage not in ("blocked","variant")
     result = verify(lib, pid, chat, folder, stage, ui["digests"] if inspect else None)
+    if stage=="variant":
+        result["guardedScriptSha256"] = guarded_script_digest(folder)
     for key in ("local_backend", "local_server", "local_experiments", "workbench.experiment_snapshot"):
         if not Path(sys.modules[key].__file__).resolve().is_relative_to(APP):
             raise RuntimeError("Module outside the candidate wheel")

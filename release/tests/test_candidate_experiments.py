@@ -13,6 +13,90 @@ from zipfile import ZipFile
 
 
 class CandidateExperiments(unittest.TestCase):
+    def test_variant_requires_protection_explicit_approval_and_reopening(self):
+        from release.tests.candidate_variant import validate_variant
+        proof = dict(draft="pending",historicalMs=12,recordsSha256="f"*64)
+        clicks = ["variant-open","variant-preview","variant-run","variant-close","variant-reopen","variant-recent"]
+        result = dict(id="9"*32,versionId="v",beforeSha256="a"*64,afterSha256="b"*64,archiveSha256="c"*64,
+                      costText="原实验 12 毫秒 · 副本 140 毫秒")
+        row = dict(stage="variant",draft="pending",ids=["v","old"],reuseProof=dict(before=proof,after=proof),
+                   outputs={"variant_run":"a"*64}, status="verified", variantProof=result,
+                   captures={p+".png":"hash" for p in ("protection","preview","result","recent")},
+                   ui=dict(variant=result,steps=clicks))
+        validate_variant(row)
+        for changes in ({"variantProof":dict(result,id="8"*32)},{"captures":{}},{"status":"changed"},
+                        {"reuseProof":dict(before=proof,after=dict(proof,recordsSha256="0"*64))},
+                        {"ui":dict(row["ui"],steps=clicks[1:])},{"ui":dict(row["ui"],steps=clicks+["variant-run"])},
+                        {"ui":dict(row["ui"],steps=clicks+["approve-draft"])}):
+            with self.subTest(changes=changes),self.assertRaises(AssertionError):
+                validate_variant(dict(row,**changes))
+
+    def test_variant_bundle_requires_actual_paired_output_and_execution(self):
+        from hashlib import sha256
+        from release.tests.candidate_variant import check_bundle
+        from release.tests.candidate_session import INPUT,program
+        from copy import deepcopy
+        def checksum(raw):
+            return sha256(raw).hexdigest()
+        before = json.dumps({"metric":"accuracy","unit":"%","value":75.0}).encode()
+        after = before.replace(b"75.0",b"100.0")
+        files = {"before/variant_run.json":before,"after/variant_run.json":after}
+        changes = [dict(node="evaluate",name="threshold",before="3",after="2")]
+        identity = dict(workflowId="draft",workflowRevision="b"*64,versionId="c"*64,
+                        sourceWorkflowId="variant_run",sourceWorkflowRevision="d"*64)
+        result = dict(id="a"*32, changes=changes, createdAt="2026-12-17T00:00:00Z",cost=dict(originalMs=12,variantMs=140),
+                      outputs=[dict(path="variant_run.json",beforeSha256=checksum(before),afterSha256=checksum(after))],
+                      metrics=[dict(node="evaluate",path="variant_run.json",metric="accuracy",unit="%",before="75.0",after="100",delta="25.0")])
+        files["comparison.json"] = json.dumps(result).encode()
+        code = program("variant_run",2)["args"]["code"]
+        manifest = dict(format="sciauto.experiment-variant.v1", changes=changes, id=result["id"], **identity,
+                        inputs={"cases.json":checksum(INPUT)},
+                        files={key:checksum(data) for key,data in files.items()},
+                        comparisonSha256=checksum(json.dumps(result,sort_keys=True,separators=(",",":")).encode()),
+                        steps=[dict(id="evaluate",tool="sciauto_run_python",inputs=["cases.json"],
+                                    outputs=["variant_run.json"],codeSha256=checksum(code.encode()),checkpointId="variant_run"),
+                               dict(id="verify",tool="sciauto_read_file",inputs=["variant_run.json"],outputs=[])],
+                        executions=[dict(node="evaluate",transport="host",inputSha256="e"*64,elapsedMs=140)])
+        def check(data,summary,payload):
+            raw = BytesIO()
+            with ZipFile(raw,"w") as z:
+                z.writestr("manifest.json",json.dumps(data))
+                for key,value in payload.items():
+                    z.writestr(key,value)
+            summary = dict(summary,archiveSha256=checksum(raw.getvalue()))
+            return check_bundle(raw.getvalue(),summary,identity,"e"*64,before,after)
+        self.assertEqual(check(manifest,result,files)["afterSha256"],checksum(after))
+        self.assertEqual(check(manifest,result,files)["costText"],"原实验 12 毫秒 · 副本 140 毫秒")
+        bad_time = deepcopy(manifest)
+        bad_time["executions"][0]["elapsedMs"] = 999
+        with self.assertRaises(AssertionError):
+            check(bad_time,result,files)
+        for field,value in [("changes",[]),("executions",[]),("inputs",{}),("versionId","0"*64),("steps",[]),
+                            ("comparisonSha256","0"*64),("files",{})]:
+            with self.subTest(field=field),self.assertRaises(AssertionError):
+                check(dict(manifest,**{field:value}),result,files)
+        for field in ("codeSha256","checkpointId","inputSha256"):
+            data = deepcopy(manifest)
+            data["executions" if field=="inputSha256" else "steps"][0][field]="wrong"
+            with self.subTest(field=field),self.assertRaises(AssertionError):
+                check(data,result,files)
+        swapped = files|{"before/variant_run.json":after,"after/variant_run.json":before}
+        with self.assertRaises(AssertionError):
+            check(dict(manifest,files={p:checksum(b) for p,b in swapped.items()}),result,swapped)
+
+    def test_variant_adds_a_separate_session_after_read_only_citation(self):
+        from release.tests import candidate_experiments as runner
+        from unittest.mock import patch
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.object(runner,"extract",return_value={}), patch.object(runner,"_phase",return_value={}) as phase, \
+                patch.object(runner,"validate") as validate, patch.object(runner,"read_variant",return_value={}):
+            runner.run(folder, folder/"app", "fixture", Path(__file__), inspect_variant=True)
+        self.assertEqual([call.args[1] for call in phase.call_args_list],
+                         ["record","reopen","blocked","restored","variant"])
+        self.assertTrue(all(phase.call_args.args[-1][k] for k in ["inspectDigests","inspectLineage","inspectReuse"]))
+        self.assertEqual(validate.call_args.kwargs,dict(inspect_digests=True,inspect_lineage=True,
+                                                      inspect_reuse=True,inspect_variant=True))
+
     def test_programmatic_reuse_includes_all_earlier_evidence_checks(self):
         from release.tests import candidate_experiments as runner
         from unittest.mock import patch
@@ -21,7 +105,8 @@ class CandidateExperiments(unittest.TestCase):
                 patch.object(runner,"validate") as validate:
             runner.run(folder, folder/"app", "fixture", Path(__file__), inspect_reuse=True)
         self.assertEqual(phase.call_args.args[-1],dict(viewport=None,inspectDigests=True,inspectLineage=True,inspectReuse=True))
-        self.assertEqual(validate.call_args.kwargs, dict(inspect_digests=True,inspect_lineage=True,inspect_reuse=True))
+        self.assertEqual(validate.call_args.kwargs, dict(inspect_digests=True,inspect_lineage=True,inspect_reuse=True,
+                                                        inspect_variant=False))
 
     def test_changed_candidate_cannot_be_cited_or_dispatched(self):
         from release.tests.candidate_experiments import _validate_reuse
@@ -158,7 +243,7 @@ class CandidateExperiments(unittest.TestCase):
     def test_legacy_package_cannot_request_lineage(self):
         from release.tests import candidate_displays as displays
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for option in ("lineage","reuse"):
+        for option in ("lineage","reuse","variant"):
             with self.subTest(option=option), self.assertRaisesRegex(ValueError, "legacy"):
                 displays.run(root/"out", root/"bad.zip", "0"*64, legacy=True, **{option:True})
         self.assertFalse((root/"out").exists())
@@ -267,7 +352,7 @@ class CandidateExperiments(unittest.TestCase):
         with patch.object(displays.os,"name","nt"):
             with self.assertRaises(ValueError):
                 displays.run(root/"missing", marker, "0"*64)
-            for options in ({}, {"lineage":True}, {"legacy":True}, {"reuse":True}):
+            for options in ({}, {"lineage":True}, {"legacy":True}, {"reuse":True}, {"variant":True}):
                 with self.subTest(options=options), self.assertRaises(FileExistsError):
                     displays.run(root, marker, runner.checksum(marker), **options)
         self.assertFalse((root/"missing").exists())

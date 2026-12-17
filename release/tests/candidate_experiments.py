@@ -10,6 +10,7 @@ import sys
 from zipfile import ZipFile
 
 from .candidate_session import INPUT
+from .candidate_variant import read_variant, validate_variant
 
 
 HERE = Path(__file__).resolve().parent
@@ -173,26 +174,38 @@ def _validate_stage(phase, inspect_digests, inspect_lineage, inspect_reuse):
         raise AssertionError("Unexpected number or target of script approvals")
 
 
-def validate(phases, *, inspect_digests=False, inspect_lineage=False, inspect_reuse=False):
-    if [r["stage"] for r in phases] != list(STAGES):
+def _stages(inspect_variant):
+    return [*STAGES,"variant"] if inspect_variant else list(STAGES)
+
+
+def validate(phases, *, inspect_digests=False, inspect_lineage=False, inspect_reuse=False, inspect_variant=False):
+    if [r["stage"] for r in phases] != _stages(inspect_variant):
         raise AssertionError("Missing or reordered release stages")
     for phase in phases:
         if any(phase[key] != phases[0][key] for key in ("ids", "draft", "outputs")):
             raise AssertionError("Experiment identity or output changed on restart")
-        _validate_stage(phase, inspect_digests, inspect_lineage, inspect_reuse and phase["stage"] in ("blocked","restored"))
+        if phase["stage"]=="variant":
+            validate_variant(phase)
+        else:
+            _validate_stage(phase, inspect_digests, inspect_lineage, inspect_reuse and phase["stage"] in ("blocked","restored"))
 
 
-def run(root, archive, expected, host, *, viewport=None, inspect_digests=False, inspect_lineage=False, inspect_reuse=False):
+def run(root, archive, expected, host, *, viewport=None, inspect_digests=False, inspect_lineage=False,
+        inspect_reuse=False, inspect_variant=False):
     root = root.resolve(strict=True)
     if any(root.iterdir()):
         raise ValueError("A new, empty working directory is required")
     digests = extract(archive, expected, root/"payload")
+    inspect_reuse = inspect_reuse or inspect_variant
     inspect_lineage = inspect_lineage or inspect_reuse
     inspect_digests = inspect_digests or inspect_reuse
     options = dict(viewport=viewport, inspectDigests=inspect_digests, inspectLineage=inspect_lineage,
                    inspectReuse=inspect_reuse)
-    phases = [_phase(root, stage, host.resolve(strict=True), options) for stage in STAGES]
-    validate(phases, inspect_digests=inspect_digests, inspect_lineage=inspect_lineage, inspect_reuse=inspect_reuse)
+    phases = [_phase(root, stage, host.resolve(strict=True), options) for stage in _stages(inspect_variant)]
+    if inspect_variant:
+        phases[-1]["variantProof"] = read_variant(root, phases[-1])
+    validate(phases, inspect_digests=inspect_digests, inspect_lineage=inspect_lineage, inspect_reuse=inspect_reuse,
+             inspect_variant=inspect_variant)
     receipt = dict(digests=digests, stages=phases, runtime=sys.version.split()[0],
                    verified=datetime.now(timezone.utc).isoformat(), provider="none", scheduled=False)
     (root/"receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf8")

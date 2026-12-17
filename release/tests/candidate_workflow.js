@@ -1,8 +1,8 @@
 // Runs against the unmodified packaged workbench. Drive real controls, never replace requests.
 (() => {
   "use strict";
-  const {stage,chat,scripts,viewport,inspectDigests,inspectLineage,reviewDraft}=/*INPUT*/null;
-  let sha=null,lineage,reuse;
+  const {stage,chat,scripts,viewport,inspectDigests,inspectLineage,reviewDraft,variantCode}=/*INPUT*/null;
+  let sha=null,lineage,reuse,variant;
   const q=selector=>document.querySelector(selector);
   const action=name=>q('[data-experiment-action="'+name+'"]');
   const field=name=>q('[aria-label="'+name+'"]');
@@ -230,7 +230,7 @@
     const panel=await until("auto candidates",()=>q('[data-experiment-reuse="candidates"]'));
     const button=panel.querySelector('[data-reuse-action="assess"][data-match="candidate"][data-version-id="'+versionId+'"]');
     check(button && !q("[data-reuse-reference]") && !q("[data-reuse-assessment]"),"wrong candidate");
-    if (stage!=="blocked") await snap("candidates",panel);
+    if (stage==="restored") await snap("candidates",panel);
     await click("reuse-assess",()=>button);
   }
   async function deniedDraft() {
@@ -276,8 +276,83 @@
     check(citationVersion===assessment.versionId && citationSha256===sha,"wrong citation");
     await snap("citation",panel);
     check(!field("本批次脚本确认") && runButton(),"unexpected execution");
-    await reachable(runButton(),"independent run"); // Check the separate action without dispatching.
+    if (q('[data-output-protection="blocked"]')) checkProtection();
+    else await reachable(runButton(),"independent run"); // Packages predating output protection.
     return {...assessment,citationVersion,citationSha256,draft:select().dataset.value};
+  }
+  const variantAction=name=>q('[data-variant-action="'+name+'"]');
+  const variantPanel=name=>q('[data-experiment-variant="'+name+'"]');
+  function checkProtection() {
+    const warning=q('[data-output-protection="blocked"]');
+    const batch=Array.from(q("[data-inline-dag-panel]").querySelectorAll("button"))
+      .find(el=>el.textContent.includes("仅运行一批"));
+    check(warning?.innerText.includes("variant_run.json") && warning.getClientRects().length,"missing output warning");
+    for (const el of [runButton(),batch]) {
+      check(el?.disabled && el.getClientRects().length,"ordinary run not protected");
+    }
+    check(select().dataset.value===reviewDraft && !field("本批次脚本确认"),"unexpected draft dispatch");
+    return warning;
+  }
+  async function editThreshold() {
+    const start=await until("original preview",()=>variantPanel("preview"));
+    const input=start.querySelector('[data-variant-param="evaluate.threshold"]');
+    check(input?.value==="3" && start.querySelector('[data-variant-code="evaluate"]')?.textContent===scripts.variant_run,
+      "wrong original code");
+    await reachable(input,"threshold");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,"2");
+    input.dispatchEvent(new Event("input",{bubbles:true}));
+    await until("edited",()=>variantPanel("edited"));
+    check(!variantAction("run"),"stale approval");
+    await click("variant-preview",()=>variantAction("preview"));
+    const preview=await until("changed preview",()=>variantPanel("preview"));
+    const node=preview.querySelector('[data-variant-node="evaluate"]');
+    const code=preview.querySelector('[data-variant-code="evaluate"]');
+    check(code?.textContent===variantCode && code.getClientRects().length>0,"wrong approval code");
+    check(/本机.*30.*秒/.test(node?.textContent) && node.textContent.includes("cases.json") &&
+      node.textContent.includes("variant_run.json") && preview.querySelector('[data-variant-node="verify"]'),"approval scope");
+    check(/3.*2/.test(preview.querySelector('[data-variant-change="evaluate.threshold"]')?.innerText) &&
+      preview.querySelector('[data-variant-protected="variant_run.json"]'),"wrong approval change");
+    checkProtection();
+    await snap("preview",preview);
+  }
+  function visibleResult(el,versionId) {
+    check(/^[a-f0-9]{32}$/.test(el.dataset.variantResult),"result identity");
+    const metric=el.querySelector('[data-variant-metric="evaluate.accuracy"][data-variant-path="variant_run.json"]');
+    check(/75.*100.*25/.test(metric?.innerText),"wrong measured difference");
+    const duration=el.querySelector("[data-variant-cost]")?.innerText;
+    const costText=duration?.match(/原实验 (?:\d+ 毫秒|未记录) · 副本 (?:\d+ 毫秒|未记录)/)?.[0];
+    check(costText && duration.includes("步骤回执合计") && duration.includes("墙钟耗时未知"),"wrong duration scope");
+    check(el.querySelector('[data-variant-output="variant_run.json"]'),"missing comparison");
+    const result={id:el.dataset.variantResult,versionId,costText};
+    for (const key of ["beforeSha256","afterSha256","archiveSha256"]) {
+      const span=el.querySelector('[data-variant-hash="'+key+'"]');
+      check(span && span.getClientRects().length && /^[a-f0-9]{64}$/.test(span.innerText),"missing result digest");
+      result[key]=span.innerText;
+    }
+    return result;
+  }
+  async function trial(versionId) {
+    const assessment=await until("eligible for copy",()=>q('[data-reuse-assessment="eligible"]'));
+    check(assessment.dataset.versionId===versionId,"wrong variant source");
+    await snap("protection",checkProtection());
+    await click("variant-open",()=>variantAction("open"));
+    await editThreshold();
+    await click("variant-run",()=>variantAction("run"));
+    const result=await until("isolated result",()=>variantPanel("result"));
+    const saved=visibleResult(result.querySelector("[data-variant-result]"),versionId);
+    checkProtection();
+    await snap("result",result);
+    await click("variant-close",()=>variantAction("close"));
+    await until("closed",()=>!variantPanel("result"));
+    await click("variant-reopen",()=>variantAction("open"));
+    const entry=await until("recent",()=>q('[data-variant-recent] details[data-variant-result="'+saved.id+'"]'));
+    await click("variant-recent",()=>entry.querySelector("summary"));
+    await until("recent detail",()=>entry.open);
+    check(JSON.stringify(visibleResult(entry,versionId))===JSON.stringify(saved),"reopened comparison changed");
+    checkProtection();
+    await snap("recent",entry);
+    sha=saved.beforeSha256;
+    variant=saved;
   }
   async function reviewOriginal() {
     const versionId=field("实验基准版本").dataset.value;
@@ -285,6 +360,7 @@
     await chooseWorkflow(reviewDraft,"pick-draft");
     await selectCandidate(versionId);
     if (stage==="blocked") return deniedDraft();
+    if (stage==="variant") return trial(versionId);
     return citeDraft(await assessDraft(versionId));
   }
   async function run() {
@@ -296,7 +372,7 @@
     await until("both versions",()=>field("实验基准版本")?.textContent.includes("阈值三") &&
       field("实验对照版本")?.textContent.includes("阈值二"));
     if (stage==="blocked") await changed();
-    else {
+    else if (stage!=="variant") {
       await compare();
       await reference();
     }
@@ -308,7 +384,7 @@
     }
     if (reviewDraft) reuse=await reviewOriginal();
     const rail=field("科研工程与工作空间导航").offsetWidth;
-    window.__c41={done:true,result:{stage,rail,steps,sha,hitChecks,digests,lineage,reuse,viewport:dimensions()}};
+    window.__c41={done:true,result:{stage,rail,steps,sha,hitChecks,digests,lineage,reuse,variant,viewport:dimensions()}};
   }
   window.__c41={};
   run().catch(err=>{
