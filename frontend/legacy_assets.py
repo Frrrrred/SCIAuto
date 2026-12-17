@@ -226,6 +226,7 @@ def product_files(home):
     generated["sciauto-context-rail-ext.js"] = (HERE / "ui/context-rail-ext.js").read_text(encoding="utf8")
     generated["sciauto-side-chat.js"] = (HERE / "ui/side-chat.js").read_text(encoding="utf8")
     generated["sciauto-dag-workflow.js"] = (HERE / "ui/dag-workflow.js").read_text(encoding="utf8")
+    generated["experiment-history.js"] = (HERE / "ui/experiment-history.js").read_text(encoding="utf8")
     generated["program-progress.js"] = (HERE / "ui/program-progress.js").read_text(encoding="utf8")
     generated["program-review.js"] = (HERE / "ui/program-review.js").read_text(encoding="utf8")
     generated["workflow-recompute.js"] = (HERE / "ui/workflow-recompute.js").read_text(encoding="utf8")

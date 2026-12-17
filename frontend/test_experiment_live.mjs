@@ -1,0 +1,109 @@
+// Render the shipped workflow panel against raw Library.lab_resources replies from a temporary local project.
+import assert from "node:assert/strict";
+import {spawn} from "node:child_process";
+import {createInterface} from "node:readline";
+import test from "node:test";
+import {fileURLToPath} from "node:url";
+import {h,loadShell,mount,tick} from "./tests/shell_dom.mjs";
+
+const [{InlineWorkflowsPanel}]=await loadShell("../ui/dag-workflow.js");
+const root=fileURLToPath(new URL("../",import.meta.url));
+
+async function localProject(t) {
+  const child=spawn(process.env.SCIAUTO_PYTHON || "python",
+    ["-B","-X","utf8","frontend/tests/experiment_ui_fixture.py"],{cwd:root,windowsHide:true});
+  let errors="";
+  child.stderr.on("data",chunk=>{errors+=chunk.toString();});
+  const stopped=new Promise(resolve=>child.once("close",resolve));
+  try {
+    await new Promise((resolve,reject)=>child.once("spawn",resolve).once("error",reject));
+  } catch (error) {
+    if (error.code!=="ENOENT")throw error;
+    t.skip("Python interpreter unavailable");
+    return;
+  }
+  const lines=createInterface({input:child.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
+  t.after(async()=>{
+    child.stdin.end();
+    assert.equal(await stopped,0,errors);
+  });
+  async function read() {
+    const reply=await lines.next();
+    if(reply.done)throw Error(errors || "Desktop fixture closed without a reply");
+    return JSON.parse(reply.value);
+  }
+  const target=await read(),calls=[];
+  let pending=Promise.resolve();
+  function request(name,payload) {
+    assert.equal(name,"lab-resources");
+    pending=pending.then(async()=>{
+      child.stdin.write(JSON.stringify(payload)+"\n");
+      const result=await read();
+      calls.push({args:payload.args,result});
+      return result;
+    });
+    return pending;
+  }
+  // A receipt can immediately enqueue a second read, such as refreshing the workflow list.
+  async function settled() {
+    for(let i=0;i<12;i++) {
+      await tick();
+      const last=pending;
+      await last;
+      await tick();
+      if(last===pending)return;
+    }
+    assert.fail("Desktop reads did not reach an idle state");
+  }
+  return {target,calls,request,settled};
+}
+
+test("real local RPC: two retained DAGs compare, yield a bound reference and create only a pending draft",
+  {timeout:60000},async t=>{
+    if(process.permission && !process.permission.has("child"))return t.skip("Local Python fixture needs subprocess access");
+    const client=await localProject(t);
+    if(!client)return;
+    const {target,calls,request,settled}=client;
+    const {root,box,find}=mount(t);
+    const replies=action=>calls.filter(c=>c.args.action===action).map(c=>c.result);
+    async function click(id) {
+      const el=find("data-experiment-action",id);
+      assert.ok(el && !el.disabled,id+" unavailable: "+box.textContent.slice(0,320));
+      el.fire("click");
+      await settled();
+      assert.ok(!find("data-experiment-history","true")?.all().some(n=>n.attrs.role==="alert"),
+        box.textContent.slice(0,320));
+    }
+    for(const id of ["first","second"]) {
+      root.render(h(InlineWorkflowsPanel,{project:{id:target.project},session:{id:target.chat},
+        request,writable:true,showBuilder:true,initialWorkflowId:id}));
+      await settled();
+      await click("open");
+      await click("record");
+      assert.equal(replies("workflow-experiment-record").at(-1).item.workflowId,id);
+    }
+    const list=replies("workflow-experiment-list").at(-1);
+    assert.equal(list.total,2);
+    const [left,right]=list.items;
+    await click("compare");
+    const comparison=replies("workflow-experiment-compare").at(-1);
+    assert.deepEqual([comparison.leftId,comparison.rightId],[left.id,right.id]);
+    assert.match(find("data-experiment-comparison","true").textContent,/seed.*17.*7/);
+    await click("verify");
+    const checked=find("data-experiment-check","verified");
+    assert.match(checked.textContent,/accuracy/);
+    await click("reuse");
+    const reference=find("data-experiment-reference","true").value;
+    const output=replies("workflow-experiment-reuse").at(-1).outputs[0];
+    assert.equal(output.path,"second.json");
+    for(const token of [left.id,left.workflowRevision,output.path,output.sha256])assert.ok(reference.includes(token));
+    await click("create");
+    const [draft]=replies("workflow-experiment-fork");
+    assert.equal(draft.versionId,left.id);
+    assert.equal(draft.status,"ready");
+    const opened=replies("workflow-topology").at(-1);
+    assert.equal(opened.workflowId,draft.workflowId);
+    assert.equal(opened.workflowRevision,draft.workflowRevision);
+    assert.match(box.textContent,/待审.*未执行/);
+    assert.ok(!calls.some(c=>c.args.action==="workflow-node"));
+  });

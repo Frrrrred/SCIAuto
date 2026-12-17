@@ -2,6 +2,7 @@ import { n as react } from "./sciauto-jsx-runtime.js";
 import { activeProgram, nodeBatch, ProgramProgress, useProgramRefresh } from "./program-progress.js";
 import { ProgramReview, scriptReview } from "./program-review.js";
 import { useRecompute, ClaimComparison } from "./workflow-recompute.js";
+import { ExperimentHistory } from "./experiment-history.js";
 export { ClaimComparison, readTopology, currentEvidence, reviewNodes };
 import { t as Button } from "./sciauto-button-primitive.js";
 import * as _studioPrim from "./studio-primitives.js";
@@ -566,10 +567,11 @@ function ProjectWorkflows({ downloads, project, session, request, writable = fal
   const [pickedId, setPickedId] = React.useState("");
   const [problem, setProblem] = React.useState("");
   const [drafts,setDrafts]=React.useState(()=>graphDraft?.drafts || new Map());
+  const history=React.useRef({});
   React.useLayoutEffect(()=>{if(graphDraft)graphDraft.drafts=drafts;},[graphDraft,drafts]);
   const revision=React.useRef(0);
 
-  const loadList = React.useCallback(async preferred => {
+  const loadList = React.useCallback(async (preferred,accept) => {
     if (!project?.id || !request) return;
     const stamp=++revision.current;
     try {
@@ -581,6 +583,7 @@ function ProjectWorkflows({ downloads, project, session, request, writable = fal
       if (stamp!==revision.current) return;
       const wfs = res?.workflows;
       if (!Array.isArray(wfs)) throw Error("未读取到流程清单");
+      if (accept && !accept(wfs.find(w=>w.id===preferred))) return;
       if (preferred && !wfs.some(w=>w.id===preferred)) {
         setWorkflows([]);
         setPickedId("");
@@ -589,7 +592,8 @@ function ProjectWorkflows({ downloads, project, session, request, writable = fal
       }
       setProblem("");
       setWorkflows(wfs);
-      setPickedId(prev=>{
+      if (accept) select(preferred);
+      else setPickedId(prev=>{
         const id=preferred || prev || graphDraft?.picked;
         return wfs.some(w=>w.id===id) ? id : wfs[0]?.id || "";
       });
@@ -620,7 +624,7 @@ function ProjectWorkflows({ downloads, project, session, request, writable = fal
     if(graphDraft) {graphDraft.requested="";graphDraft.picked=id;}
     setPickedId(id);
   }
-  return h(WorkflowBody,{key:pickedId,downloads,project,session,request,writable,workflows,pickedId,setPickedId:select,
+  return h(WorkflowBody,{key:pickedId,downloads,project,session,request,writable,workflows,pickedId,setPickedId:select,history:graphDraft || history.current,
     loadList,problem,retry:()=>loadList(requestedId()),nodeEditor:drafts.get(pickedId),setNodeEditor});
 }
 
@@ -770,7 +774,7 @@ function evidenceMessage(data,changedNodes) {
     data?.status==="changed" ? "已核验采用版本，文件与原始执行记录的差异已确认。" :
     data?.status==="deferred" ? "含大文件，尚未核对内容。" :
     data?.status==="verified" ? (data.fileCount ? "已核对 "+data.fileCount+" 个文件及对应执行回执" : "已核对执行回执，流程未声明文件") :
-    "仅有历史完成记录，尚未核实当前文件与执行回执。";
+    "当前流程图仅有历史完成记录，尚未核实当前文件与执行回执。";
 }
 
 function EvidenceStatus({data,changedNodes,busy,onCheck,canExport,canInspect}) {
@@ -790,7 +794,7 @@ function EvidenceStatus({data,changedNodes,busy,onCheck,canExport,canInspect}) {
       onClick:()=>onCheck(true)},"导出运行清单"));
 }
 
-function WorkflowBody({downloads,project,session,request,writable,workflows,pickedId,setPickedId,loadList,problem,retry,nodeEditor,setNodeEditor}) {
+function WorkflowBody({downloads,project,session,request,writable,workflows,pickedId,setPickedId,loadList,problem,retry,nodeEditor,setNodeEditor,history}) {
   const [topology,setTopology]=React.useState(null);
   const [inspected,setInspected]=React.useState(null);
   const [failure,setError]=React.useState("");
@@ -1049,6 +1053,8 @@ function WorkflowBody({downloads,project,session,request,writable,workflows,pick
             executing.current || live ? "执行中…" : "▶ 运行就绪步骤"),
       ),
     ),
+    h(ExperimentHistory,{store:history,project,session,request,writable,workflow:curWf,graph:topology,loadList,
+      blocked:Boolean(busy || review || recompute.reviewing || problem)}),
     !recompute.reviewing && curWf?.status==="complete" && curWf.id===pickedId && curWf.workflowRevision && topology?.status==="complete" &&
       h(EvidenceStatus,{data:evidence,changedNodes,busy,onCheck:checkEvidence,
         canInspect:!!session?.id && (!curWf.chatId || curWf.chatId===session.id),
