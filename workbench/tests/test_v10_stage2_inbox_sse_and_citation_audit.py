@@ -88,7 +88,7 @@ class V10Stage2InboxSseAndCitationAuditTests(unittest.TestCase):
                     "template": "manuscript_citation_check",
                     "scheduleKind": "interval",
                     "intervalMinutes": 60,
-                    "params": {"manuscriptPath": "main.tex"},
+                    "params": {"manuscriptPath": "main.tex", "onlineVerify": True},
                 },
             )["automation"]
 

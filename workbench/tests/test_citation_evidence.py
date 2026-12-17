@@ -159,6 +159,8 @@ class CitationEvidence(unittest.TestCase):
             root = Path(tmp)
             for i in range(13):
                 (root / f"{i:02}.tex").write_text("example", encoding="utf8")
+            # A second batch is now scanned. A real unreadable input must still prevent success.
+            (root / "12.tex").write_bytes(b"\xff")
             with patch.object(automations, "_resolve_project_workspace", return_value=("demo", root)):
                 status, summary, metrics, name = automations._execute_template(
                     None, {"template": "manuscript_citation_check", "params": {"onlineVerify": False}}, "test")
@@ -166,6 +168,9 @@ class CitationEvidence(unittest.TestCase):
             self.assertEqual(metrics["manuscriptCount"], 12)
             self.assertEqual(metrics["citationAuditVersion"], citation_audit.AUDIT_VERSION)
             self.assertEqual(metrics["candidateManuscriptCount"], 13)
+            self.assertEqual(metrics["coverage"]["batchCount"], 2)
+            self.assertFalse(metrics["coverage"]["complete"])
+            self.assertEqual(metrics["coverage"]["unchecked"][0]["path"], "12.tex")
             self.assertIn("12/13", summary)
             self.assertIn("12/13", (root / name).read_text(encoding="utf8"))
 

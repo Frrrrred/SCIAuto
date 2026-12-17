@@ -133,6 +133,8 @@ def snapshot_all_pools(library) -> dict:
     for key in names:
         try: inspect(key)
         except Exception as exc: problem((key,),exc)
+    from . import automation_runs
+    pools["turnsAndDags"].extend(automation_runs.pool_items(library, projects))
     devices=getattr(library,"document_devices",None)
     if devices is not None:
         with devices.lock:
@@ -153,7 +155,10 @@ def stop_pool_item(library,pool,item_id,*,project="",chat="",job_id=""):
             and (not r.get("jobId") or job_id==r["jobId"])),None)
     if not row:raise ValueError("目标已结束、不可停止或归属不匹配")
     if pool=="turnsAndDags":
-        if row["kind"]=="turn": library.stop_turn(project,chat,item_id)
+        if row["kind"]=="automation":
+            from .automations import stop_run
+            stop_run(library,project,item_id)
+        elif row["kind"]=="turn": library.stop_turn(project,chat,item_id)
         else:
             library.stop_goal(project,chat,item_id)
     elif pool=="subagentSwimlanes":

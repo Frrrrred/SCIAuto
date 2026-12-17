@@ -40,6 +40,9 @@ const INBOX_KIND_LABELS = {
 
 const STATUS_LABELS = {
   running: "运行中",
+  stopping: "正在停止",
+  cancelled: "已取消",
+  interrupted: "已中断",
   queued: "排队中",
   stalled: "进展停滞",
   awaiting_human: "待确认",
@@ -93,10 +96,155 @@ function MissionShortcuts({ section, onSelect, rows }) {
 }
 
 const INITIAL_REPORTS=6;
+const CITATION = "manuscript_citation_check";
+const runningPatrol = run => run.status === "running" || run.status === "stopping";
+const sameRule = (run, rule) => run.automationId === rule.id && run.projectId === rule.projectId;
+
+function CitationConsent({checked, disabled, onChange}) {
+  return h("label", {className:"sciauto-mc-sub flex items-center gap-2"},
+    h("input", {type:"checkbox", checked, disabled, "aria-label":"允许在线核验引文",
+      onInput:e=>onChange(e.target.checked)}),
+    "允许每次巡检向 OpenAlex 提交 DOI 或题名。未勾选时仅在本地核对。");
+}
+
+function patrolParams(tpl, input, onlineVerify, forbidPattern, mustContain) {
+  const path=input.trim();
+  if (tpl===CITATION) return {onlineVerify, ...(path && {manuscriptPath:path})};
+  if (tpl==="literature_watch") return {query:path};
+  if (tpl==="custom_research_patrol") return {targetGlob:path || "*.tex",
+    forbidPattern:forbidPattern.trim(), mustContain:mustContain.trim()};
+  return {};
+}
+
+function coverageText(c) {
+  if (!c) return "";
+  const {candidateCount:total, checkedCount:done, uncheckedCount:left}=c;
+  if (![total,done,left].every(n=>Number.isSafeInteger(n) && n>=0) || done+left!==total)
+    return "检查范围待核对";
+  if (c.complete!==true || left>0) return "部分检查 · "+done+"/"+total+" · 未检查 "+left;
+  return total ? "已检查 "+done+"/"+total : "无匹配文件";
+}
+
+function Coverage({data,label,expanded}) {
+  if (!data) return null;
+  const dirs=data.excludedDirectoryCount;
+  const rows=[...(data.unchecked || []),...(data.excludedDirectories || [])];
+  return h("div",{className:"sciauto-mc-sub"},
+    label+coverageText(data)+(dirs ? " · 未遍历目录 "+dirs : ""),
+    expanded && rows.map(({path,reason},index)=>
+      h("div",{key:index,className:"break-all"},path+" · "+reason)));
+}
+
+function lookupDetails(m) {
+  const retry=Number.isFinite(m.retryAt) ? "计划重试 "+new Date(m.retryAt*1000).toLocaleString() : "";
+  const lookup={failed:"查询失败",no_result:"未命中",found:"已找到文献"}[m.lookupStatus];
+  const failed=m.lookupFailureCount ?? m.lookupFailures?.length;
+  const missed=m.noResultCount ?? m.noResults?.length;
+  return [lookup,failed && "查询失败 "+failed,missed && "未命中 "+missed,retry].filter(Boolean).join(" · ");
+}
+
+function PatrolDetails({run, expanded=false}) {
+  const m=run.metrics || {};
+  const details=lookupDetails(m);
+  return h(React.Fragment,null,
+    h(Coverage,{data:m.coverage,label:"",expanded}),
+    h(Coverage,{data:m.bibCoverage,label:"文献库 · ",expanded}),
+    details && h("span",{className:"sciauto-mc-sub"},details));
+}
+
+function ReceiptPages({page,load,busy}) {
+  if (!page) return null;
+  const {offset,limit,total,nextOffset}=page;
+  return h("div",{className:"sciauto-mc-inbox-actions"},
+    h(Button,{size:"sm",variant:"outline",disabled:busy || !offset,"data-receipt-page":"previous",
+      onClick:()=>load(Math.max(0,offset-limit))},"上一页"),
+    h("span",{className:"sciauto-mc-sub"},"异常明细 "+(offset/limit+1)+" / "+Math.ceil(total/limit)),
+    h(Button,{size:"sm",variant:"outline",disabled:busy || nextOffset==null,"data-receipt-page":"next",
+      onClick:()=>load(nextOffset)},"下一页"));
+}
+
+function tierCount(metrics,tier) {
+  return metrics.citationTierCounts?.[tier] ?? metrics.citationTiers[tier]?.length ?? 0;
+}
+
+async function requestPatrolStop(request,run) {
+  const res=await request("automations",{project:run.projectId,op:"stop-run",args:{runId:run.id}});
+  const next=res?.run;
+  if (!res?.ok || next?.id!==run.id || next.projectId!==run.projectId ||
+      next.automationId!==run.automationId || !["stopping","cancelled"].includes(next.status))
+    throw Error("未收到本次巡检的停止确认，请刷新核对");
+  return {tone:"idle",text:STATUS_LABELS[next.status]};
+}
+
+function canStopPatrol(run) {
+  return run.canStop===true && run.id && run.projectId && run.status==="running";
+}
+
+function receiptContent({artifactStatus,markdown}) {
+  if (artifactStatus==="changed") return "报告已改变，已隐藏与本次回执不符的正文。";
+  if (artifactStatus==="none") return "";
+  const body=String(markdown || "");
+  if (artifactStatus==="verified") return "报告摘要一致\n\n"+body;
+  if (artifactStatus==="unverified" || artifactStatus===undefined)
+    return body && "历史报告未校验，仅供参考。\n\n"+body;
+  return "报告不可用，请检查原文件和读取权限。";
+}
+
+function StopPatrol({run, request, onResult}) {
+  const lock=React.useRef(false);
+  const [pending,setPending]=React.useState(false);
+  async function stop() {
+    if (lock.current) return;
+    lock.current=true;
+    setPending(true);
+    try {
+      onResult(await requestPatrolStop(request,run));
+    } catch (err) {
+      onResult({tone:"error",text:err?.message || "停止巡检失败"});
+    } finally {
+      lock.current=false;
+      setPending(false);
+    }
+  }
+  if (!canStopPatrol(run)) return null;
+  return h(Button,{size:"sm",variant:"outline","data-automation-stop":run.id,disabled:pending,onClick:stop},
+    pending ? "请求停止中…" : "停止本次");
+}
+
+function checkRuleReceipt(rule, project, params) {
+  if (!rule?.id || rule.projectId!==project) return false;
+  if (params?.onlineVerify===undefined) return true;
+  return rule.params?.onlineVerify===params.onlineVerify;
+}
+
+function expectedVersion(rule) {
+  return Number.isFinite(rule.updatedAt) ? {expectedUpdatedAt:rule.updatedAt} : {};
+}
+
+function executionScope(rule) {
+  if (rule.template==="literature_watch") return "OpenAlex 检索 · "+(rule.params?.query || "缺少检索主题");
+  if (rule.template!==CITATION) return "";
+  return (rule.params?.onlineVerify===true ? "已允许在线核验" : "仅本地核对")+
+    " · "+(rule.params?.manuscriptPath || "工程内文稿");
+}
+
+function manualRun(rule) {
+  const online=rule.template==="literature_watch" || (rule.template===CITATION && rule.params?.onlineVerify===true);
+  return {...expectedVersion(rule),expectedOnlineVerify:online};
+}
+
+function runBanner(res, item) {
+  if (res.skippedInFlight) return {tone:"idle",text:res.message || "巡检正在运行，已跳过重复触发"};
+  const {run}=res;
+  if (!run?.id || !sameRule(run,item) ||
+      !["ok","attention","error","running","stopping","interrupted","cancelled"].includes(run.status))
+    throw Error("未收到当前规则的运行回执，请刷新后核对");
+  return {tone:run.status==="interrupted"?"error":run.status,text:run.summary || STATUS_LABELS[run.status]};
+}
 
 // The server returns the most recent 25 runs in descending order across projects.
 function LatestRuleReport({rule,runs,busy,open}) {
-  const latest=runs.find(run=>run.id && run.automationId===rule.id && run.projectId===rule.projectId);
+  const latest=runs.find(run=>run.id && sameRule(run,rule) && !runningPatrol(run));
   if (!latest) return null;
   return h(Button,{size:"sm",variant:"outline","data-automation-latest":rule.id,disabled:busy,
     onClick:event=>open(event,latest.id,latest.artifactPath,latest.projectId)},"最近报告");
@@ -174,10 +322,13 @@ export function MissionAndAutomationsHub({
   const reportPanel=React.useRef(null);
   const reportOwner=React.useRef(null);
   const ruleTitle=React.useRef(null);
-  React.useLayoutEffect(()=>{
+  const visibility=JSON.stringify([project?.id,project?.role,project?.generation,
+    projects.filter(p=>p.id!==project?.id).map(p=>[p.id,p.role,p.generation]).sort()]);
+  function hideReport() {
     reportOwner.current=null;
     setReceiptDrawer(null);
-  },[section,activePid,scopePid]);
+  }
+  React.useLayoutEffect(hideReport,[section,activePid,scopePid,visibility]);
   React.useLayoutEffect(()=>{
     if (receiptDrawer) revealPanel(reportPanel.current);
   },[receiptDrawer]);
@@ -185,9 +336,8 @@ export function MissionAndAutomationsHub({
     if (editingRule) revealPanel(ruleTitle.current);
   },[editingRule?.id]);
   function closeReport() {
-    setReceiptDrawer(null);
-    revealPanel(reportOwner.current);
-    reportOwner.current=null;
+    revealPanel(reportOwner.current?.opener);
+    hideReport();
   }
 
   const [templateId, setNewTpl] = React.useState("");
@@ -200,6 +350,9 @@ export function MissionAndAutomationsHub({
   const [newParam, setNewParam] = React.useState("");
   const [newForbidPat, setNewForbidPat] = React.useState("");
   const [newMustContain, setNewMustContain] = React.useState("");
+  const [onlineVerify,setOnlineVerify]=React.useState(false);
+  const [runningRule,setRunningRule]=React.useState("");
+  const listProject=projects.length>1 ? scopePid : activePid;
 
   const reloadAll = React.useCallback(async () => {
     if (typeof request !== "function") return;
@@ -209,7 +362,7 @@ export function MissionAndAutomationsHub({
     try {
       const [mc, rules, catalog] = await Promise.all([
         request("mission-control", { project: activePid, op:"snapshot", args:{projectFilter:scopePid} }),
-        request("automations", { project: activePid, op:"list", args:{} }),
+        request("automations", { project: listProject, op:"list", args:{} }),
         request("automations", { project: activePid, op:"templates", args:{} }),
       ]);
       if (seq !== latest.current) return;
@@ -221,19 +374,28 @@ export function MissionAndAutomationsHub({
       const jobs = new Set(mc.missions.filter(m=>m.status==="running").map(m=>missionJob(m,activePid)));
       setStopRequests(prev=>prev.size ? new Set([...prev].filter(key=>jobs.has(key))) : prev);
       setMcData(mc);
-      setAutoData({items:rules.items.filter(inScope), recentRuns:(rules.recentRuns || []).filter(inScope)});
+      const items=rules.items.filter(inScope), recentRuns=(rules.recentRuns || []).filter(inScope);
+      const owner=reportOwner.current;
+      if (owner && !recentRuns.some(r=>r.projectId===owner.projectId && r.id===owner.runId)) hideReport();
+      setEditingRule(cur=>cur && items.some(it=>it.id===cur.id && it.projectId===cur.projectId) ? cur : null);
+      setAutoData({items,recentRuns});
       setTemplates(catalog.templates);
       setLoadError("");
       if (!scopePid) summaryRef.current?.(mc.summary);
     } catch (err) {
-      if (seq === latest.current) setLoadError(err?.message || "读取总控台失败");
+      if (seq === latest.current) {
+        hideReport();
+        setLoadError(err?.message || "读取总控台失败");
+      }
     } finally {
       if (seq===latest.current) {
         reading.current=false;
         setRefreshing(false);
       }
     }
-  }, [request, activePid, scopePid]);
+  }, [request, activePid, scopePid, listProject, visibility]);
+  const view=React.useRef(reloadAll);
+  view.current=reloadAll;
 
   function refresh() {
     if (reading.current || actionPending.current) return;
@@ -251,6 +413,7 @@ export function MissionAndAutomationsHub({
     setNewParam("");
     setNewForbidPat("");
     setNewMustContain("");
+    setOnlineVerify(false);
     setEditingRule(null);
     setExpandedRuns(false);
     setAskSelections({});
@@ -376,18 +539,7 @@ export function MissionAndAutomationsHub({
       setBanner({tone:"error", text:"请输入要追踪的文献主题。"});
       return;
     }
-    const params =
-      newTpl === "literature_watch"
-        ? { query: newParam.trim() }
-        : newTpl === "manuscript_citation_check" && newParam.trim()
-          ? { manuscriptPath: newParam.trim() }
-          : newTpl === "custom_research_patrol"
-            ? {
-                targetGlob: newParam.trim() || "*.tex",
-                forbidPattern: newForbidPat.trim(),
-                mustContain: newMustContain.trim(),
-              }
-            : {};
+    const params=patrolParams(newTpl,newParam,onlineVerify,newForbidPat,newMustContain);
     setBusyId("create");
     setBanner(null);
     try {
@@ -403,7 +555,10 @@ export function MissionAndAutomationsHub({
           params,
         },
       });
-      if (!result?.ok || !result.automation?.id) throw Error("未收到规则创建确认，请刷新后核对");
+      if (view.current!==reloadAll) return;
+      if (!result?.ok || !checkRuleReceipt(result.automation,activePid,params))
+        throw Error("未收到规则创建确认，请刷新后核对");
+      setOnlineVerify(false);
       setNewTitle("");
       setNewParam("");
       setNewForbidPat("");
@@ -411,7 +566,7 @@ export function MissionAndAutomationsHub({
       setBanner({ tone: "ok", text: "已创建定时科研自动化规则" });
       await reloadAll();
     } catch (err) {
-      setBanner({ tone: "error", text: err?.message || "创建自动化规则失败" });
+      if (view.current===reloadAll) setBanner({ tone: "error", text: err?.message || "创建自动化规则失败" });
     } finally {
       setBusyId("");
     }
@@ -420,33 +575,29 @@ export function MissionAndAutomationsHub({
   async function changeRule(item, op, changes = {}) {
     if (!request || actionPending.current) return;
     setBusyId(item.id);
+    if (op==="run-now") setRunningRule(item.id);
     setBanner(null);
     try {
       const res = await request("automations", {
         project: item.projectId || activePid, op, args:{id:item.id, ...changes},
       });
+      if (view.current!==reloadAll) return;
       if (!res?.ok) throw Error("未收到规则操作确认，请刷新后核对");
       if (op === "run-now") {
-        if (res.skippedInFlight) {
-          setBanner({tone:"idle", text:res.message || "巡检正在运行，已跳过重复触发"});
-        } else {
-          const run = res.run;
-          if (run?.automationId !== item.id || !["ok", "attention", "error"].includes(run?.status)) {
-            throw Error("未收到当前规则的运行回执，请刷新后核对");
-          }
-          setBanner({tone:run.status, text:run.summary || STATUS_LABELS[run.status]});
-        }
+        setBanner(runBanner(res,item));
       } else {
         const confirmed = op === "delete" ? res.deleted && res.id === item.id
-          : res.automation?.id === item.id && (op !== "toggle" || res.automation.enabled === changes.enabled);
+          : checkRuleReceipt(res.automation,item.projectId,changes.params) &&
+            res.automation.id === item.id && (op !== "toggle" || res.automation.enabled === changes.enabled);
         if (!confirmed) throw Error("规则回执不匹配，请刷新后核对");
         if (editingRule?.id === item.id) setEditingRule(null);
         if (op === "update") setBanner({tone:"ok", text:"已保存巡检规则"});
       }
       await reloadAll();
     } catch (err) {
-      setBanner({tone:"error", text:err?.message || "巡检操作失败"});
+      if (view.current===reloadAll) setBanner({tone:"error", text:err?.message || "巡检操作失败"});
     } finally {
+      setRunningRule("");
       setBusyId("");
     }
   }
@@ -457,28 +608,32 @@ export function MissionAndAutomationsHub({
     const schedule = SCHEDULE_OPTIONS.find(([key]) => key === editingRule.schedKey);
     return changeRule(editingRule, "update", {
       title: editingRule.title.trim(),
+      ...expectedVersion(editingRule),
+      ...(editingRule.onlineVerify!==editingRule.initialOnline && {params:{onlineVerify:editingRule.onlineVerify}}),
       ...(schedule && {scheduleKind:schedule[2], intervalMinutes:schedule[3]}),
     });
   }
 
-  async function handleOpenReceiptDrawer(event, runId, artifactPath = "", projId = activePid) {
+  async function handleOpenReceiptDrawer(event, runId, artifactPath = "", projId = activePid, offset) {
     if (!request || actionPending.current) return;
-    const owner=event?.currentTarget || event?.target;
+    const owner={opener:event?.currentTarget || event?.target || reportOwner.current?.opener,runId,projectId:projId};
     reportOwner.current=owner;
-    setReceiptDrawer(null);
+    if (offset===undefined) setReceiptDrawer(null);
     setBanner(null);
     setBusyId(`receipt:${runId || artifactPath}`);
     try {
       const res = await request("automations", {
         project: projId || activePid,
         op: "read-receipt",
-        args: { runId, artifactPath },
+        args: { runId, artifactPath, ...(offset!==undefined && {offset}) },
       });
       if (reportOwner.current!==owner) return;
       if (!res?.ok || !res.run || (runId && runId !== res.run.id) || res.run.projectId !== projId) {
         throw Error("未收到当前项目的巡检报告");
       }
-      setReceiptDrawer({run:res.run, markdown:String(res.markdown || "")});
+      if (offset!==undefined && res.run.metrics?.detailPage?.offset!==offset)
+        throw Error("未收到对应页的巡检明细，请刷新报告");
+      setReceiptDrawer({run:res.run, markdown:receiptContent(res)});
     } catch (err) {
       if (reportOwner.current===owner) setBanner({ tone: "error", text: err?.message || "读取巡检报告失败" });
     } finally {
@@ -513,6 +668,15 @@ export function MissionAndAutomationsHub({
   const shownMissions = runningOnly ? activeMissions : missions;
   const showMissions = ready && (section === "all" || section === "missions" || runningOnly);
   const showAutomations = ready && (section === "all" || section === "automations");
+  const watching=runningRule || autoData.recentRuns.some(runningPatrol);
+  useProgramRefresh(watching && JSON.stringify([activePid,scopePid]), async current=>{
+    if (current() && !reading.current) await reloadAll();
+  });
+  function stopResult(message) {
+    if (view.current!==reloadAll) return;
+    setBanner(message);
+    reloadAll();
+  }
   const live=showMissions && !refreshing && !busyId && shownMissions.some(m=>m.kind==="dag" && activeProgram(m.programProgress));
   const progressError=useProgramRefresh(live && JSON.stringify([activePid,scopePid]),async current=>{
     const seq=latest.current;
@@ -843,7 +1007,7 @@ export function MissionAndAutomationsHub({
               {
                 "aria-label": "选择自动化巡检模板",
                 value: newTpl,
-                disabled: !templates.length || busyId==="create", onChange: (e) => { setNewTpl(e.target.value); setNewParam(""); setNewSched(""); },
+                disabled: !templates.length || busyId==="create", onChange: (e) => { setNewTpl(e.target.value); setNewParam(""); setNewSched(""); setOnlineVerify(false); },
                 className: "sciauto-mc-input",
               },
               templates.map((t) => h("option", { key: t.id, value: t.id }, t.title)),
@@ -906,6 +1070,10 @@ export function MissionAndAutomationsHub({
               "添加定时规则",
             ),
           ),
+          h("div",{className:"sciauto-mc-form-row mt-1"},
+            h("span",{className:"sciauto-mc-sub"},"执行工程 · "+(projects.find(p=>p.id===activePid)?.title || project?.title || activePid)),
+            newTpl===CITATION && h(CitationConsent,{checked:onlineVerify,disabled:busyId==="create",onChange:setOnlineVerify}),
+            newTpl==="literature_watch" && h("span",{className:"sciauto-mc-sub"},"每次巡检将向 OpenAlex 提交检索主题。")),
         ),
         editingRule &&
           h(
@@ -944,6 +1112,10 @@ export function MissionAndAutomationsHub({
                 "取消",
               ),
             ),
+            editingRule.template===CITATION && h("div",{className:"sciauto-mc-form-row mt-1"},
+              h("span",{className:"sciauto-mc-sub break-all"},editingRule.manuscript || "工程内文稿"),
+              h(CitationConsent,{checked:editingRule.onlineVerify,
+                disabled:Boolean(busyId),onChange:checked=>setEditingRule(r=>({...r,onlineVerify:checked}))})),
           ),
         autoData.items.length === 0
           ? h("p", { className: "sciauto-mc-empty" }, "尚未创建定时科研自动化规则，可在上方选择模板一键添加。")
@@ -965,6 +1137,8 @@ export function MissionAndAutomationsHub({
                     ),
                   ),
                   h("strong", { className: "sciauto-mc-title" }, auto.title),
+                  h("span",{className:"sciauto-mc-sub break-all"},
+                    [projects.find(p=>p.id===auto.projectId)?.title || auto.projectId,executionScope(auto)].filter(Boolean).join(" · ")),
                   auto.lastSummary && h("p", { className: "sciauto-mc-focus" }, auto.lastSummary),
                   h(
                     "div",
@@ -978,11 +1152,11 @@ export function MissionAndAutomationsHub({
                           size: "sm",
                           variant: "secondary",
                           "data-automation-run-now": auto.id,
-                          disabled: Boolean(busyId),
-                          onClick: () => changeRule(auto, "run-now"),
+                          disabled: Boolean(busyId) || autoData.recentRuns.some(r=>sameRule(r,auto) && runningPatrol(r)),
+                          onClick: () => changeRule(auto, "run-now", manualRun(auto)),
                         },
                         h(PlaySvg, { className: "size-3.5" }),
-                        busyId === auto.id ? "运行中…" : "立即运行",
+                        runningRule === auto.id ? "运行中…" : "立即运行",
                       ),
                       h(LatestRuleReport,{rule:auto,runs:autoData.recentRuns,busy:Boolean(busyId),open:handleOpenReceiptDrawer}),
                       h(
@@ -991,7 +1165,7 @@ export function MissionAndAutomationsHub({
                           size: "sm",
                           variant: "outline",
                           disabled: Boolean(busyId),
-                          onClick: () => changeRule(auto, "toggle", {enabled:!auto.enabled}),
+                          onClick: () => changeRule(auto, "toggle", {enabled:!auto.enabled,...expectedVersion(auto)}),
                         },
                         auto.enabled ? "暂停" : "启用",
                       ),
@@ -1005,6 +1179,9 @@ export function MissionAndAutomationsHub({
                           onClick: () =>
                             setEditingRule({
                               id: auto.id,
+                              updatedAt:auto.updatedAt,manuscript:auto.params?.manuscriptPath,
+                              template:auto.template,initialOnline:auto.params?.onlineVerify===true,
+                              onlineVerify:auto.params?.onlineVerify===true,
                               projectId: auto.projectId || activePid,
                               title: auto.title || "",
                               schedKey: "", scheduleLabel: auto.scheduleLabel,
@@ -1014,7 +1191,7 @@ export function MissionAndAutomationsHub({
                       ),
                     ),
                     h(RuleDelete, {key:JSON.stringify([auto.projectId,auto.id,auto.title]), rule:auto,
-                      busy:Boolean(busyId), onConfirm:() => changeRule(auto, "delete")}),
+                      busy:Boolean(busyId), onConfirm:() => changeRule(auto, "delete",expectedVersion(auto))}),
                   ),
                 ),
               ),
@@ -1039,12 +1216,13 @@ export function MissionAndAutomationsHub({
                   h("span", { className: "sciauto-mc-status-pill", "data-tone": r.status }, STATUS_LABELS[r.status] || r.status),
                   h("strong", null, r.title),
                   h("span", { className: "sciauto-mc-sub" }, r.summary),
+                  h(PatrolDetails,{run:r}),
                 ),
                 h(
                   "div",
                   { className: "sciauto-mc-inbox-actions" },
                   r.artifactPath && h("code", { className: "sciauto-mc-code" }, r.artifactPath),
-                  h(
+                  runningPatrol(r) ? h(StopPatrol,{run:r,request,onResult:stopResult}) : h(
                     Button,
                     {
                       size: "sm",
@@ -1054,14 +1232,14 @@ export function MissionAndAutomationsHub({
                     },
                     "查看报告",
                   ),
-                  h("span", { className: "sciauto-mc-code" }, Number.isFinite(r.durationMs) ? `${r.durationMs} ms` : "耗时未知"),
+                  !runningPatrol(r) && h("span", { className: "sciauto-mc-code" }, Number.isFinite(r.durationMs) ? `${r.durationMs} ms` : "耗时未知"),
                 ),
               ),
             ),
           ),
       ),
 
-    receiptDrawer &&
+    ready && receiptDrawer &&
       h(
         "section",
         {
@@ -1079,6 +1257,10 @@ export function MissionAndAutomationsHub({
             "收起报告",
           ),
         ),
+        h(PatrolDetails,{run:receiptDrawer.run,expanded:true}),
+        h(ReceiptPages,{page:receiptDrawer.run.metrics?.detailPage,busy:Boolean(busyId),
+          load:offset=>handleOpenReceiptDrawer(null,receiptDrawer.run.id,receiptDrawer.run.artifactPath,
+            receiptDrawer.run.projectId,offset)}),
         receiptDrawer.run?.metrics?.citationTiers &&
           h(
             "div",
@@ -1087,23 +1269,23 @@ export function MissionAndAutomationsHub({
               "span",
               { className: "sciauto-mc-status-pill", "data-tone": receiptDrawer.run.metrics.citationAuditVersion >= 3 ? "ok" : "attention" },
               receiptDrawer.run.metrics.citationAuditVersion >= 3
-                ? `已核对题名与年份：${(receiptDrawer.run.metrics.citationTiers.external_verified || []).length}`
+                ? `已核对题名与年份：${tierCount(receiptDrawer.run.metrics,"external_verified")}`
                 : "旧版引文回执，建议重新巡检",
             ),
             h(
               "span",
               { className: "sciauto-mc-status-pill", "data-tone": "idle" },
-              `仅本地匹配·未外核：${(receiptDrawer.run.metrics.citationTiers.local_bib_only || []).length}`,
+              `仅本地匹配·未外核：${tierCount(receiptDrawer.run.metrics,"local_bib_only")}`,
             ),
             h(
               "span",
               { className: "sciauto-mc-status-pill", "data-tone": "attention" },
-              `元数据冲突存疑：${(receiptDrawer.run.metrics.citationTiers.metadata_conflict || []).length}`,
+              `元数据冲突存疑：${tierCount(receiptDrawer.run.metrics,"metadata_conflict")}`,
             ),
             h(
               "span",
               { className: "sciauto-mc-status-pill", "data-tone": "error" },
-              `缺失引用键：${(receiptDrawer.run.metrics.citationTiers.missing_key || []).length}`,
+              `缺失引用键：${tierCount(receiptDrawer.run.metrics,"missing_key")}`,
             ),
           ),
         h(
