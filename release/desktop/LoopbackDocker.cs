@@ -12,7 +12,7 @@ using System.Web.Script.Serialization;
 
 // The Docker backend also listens for unrelated apps. Attribute a port only if the
 // current user's running Compose service, profile, loopback mapping and owner agree.
-internal static class LoopbackDocker {
+internal static partial class LoopbackDocker {
     // A listening port can belong to a restarted service. Do not send a token on this probe.
     internal static string ProbeInstance(int port) {
         var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/local/instance");
@@ -52,6 +52,8 @@ internal static class LoopbackDocker {
     }
     sealed class Running {
         public string State {get;set;}
+        public string Status {get;set;}
+        public string ImageID {get;set;}
         public string Id {get;set;}
         public string Image {get;set;}
         public Dictionary<string,string> Labels {get;set;}
@@ -73,12 +75,16 @@ internal static class LoopbackDocker {
         return row.Id;
     }
 
-    static string ReadMapping(string pipeName, string project) {
+    static string ReadMapping(string filters) {
+        try { return QueryLocal("dockerDesktopLinuxEngine", filters); }
+        catch (TimeoutException) { return QueryLocal("docker_engine", filters); }
+    }
+
+    static string QueryLocal(string pipeName, string filters) {
         // One read-only query, no Docker CLI, user-provided command, remote daemon or inspection of container env.
         using (var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
                 PipeOptions.Asynchronous, TokenImpersonationLevel.Identification)) {
             pipe.Connect(250);
-            string filters = "{\"label\":[\"com.docker.compose.project=" + project + "\",\"com.docker.compose.service=sciauto-web\"]}";
             byte[] request = Encoding.ASCII.GetBytes("GET /containers/json?filters=" + Uri.EscapeDataString(filters) +
                 " HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             pipe.Write(request, 0, request.Length);
@@ -117,9 +123,8 @@ internal static class LoopbackDocker {
             var owner = LoopbackProbe.Identity(pid);
             if (owner == null || !String.Equals(Path.GetFileName(owner.Program), "com.docker.backend.exe",
                                                 StringComparison.OrdinalIgnoreCase)) return null;
-            string project = Project(), body;
-            try { body = ReadMapping("dockerDesktopLinuxEngine", project); }
-            catch (TimeoutException) { body = ReadMapping("docker_engine", project); }
+            string project = Project();
+            string body = ReadMapping("{\"label\":[\"com.docker.compose.project=" + project + "\",\"com.docker.compose.service=sciauto-web\"]}");
             string container = body == null ? null : Match(body, project, (string)tag, port);
             if (container == null) return null;
             owner.Kind = "docker";

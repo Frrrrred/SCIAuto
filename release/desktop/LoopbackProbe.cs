@@ -19,6 +19,8 @@ internal sealed class LoopbackEndpoint {
     internal string StateDir;
     internal int RecordedBridgePort;
     internal string ContainerId;
+    internal int MemoryPort;
+    internal bool IsMemory { get { return MemoryPort == 8888 || MemoryPort == 9999; } }
     internal LoopbackEndpoint Launcher;
 }
 
@@ -167,6 +169,7 @@ internal static class LoopbackProbe {
         var found = SelectTargets(stateDir, owners, ccProcesses, Identity);
         var docker = LoopbackDocker.Detect(stateDir, owners);
         if (docker != null) found.Add(docker);
+        found.AddRange(LoopbackDocker.MemoryTargets(stateDir, owners));
         return found;
     }
 
@@ -249,6 +252,9 @@ internal static class LoopbackProbe {
         if (e == null || e.Pid <= 0) return false;
         if (!owners.TryGetValue(e.Port, out pid) || pid != e.Pid) return false;
         if (e.Kind == "docker") {
+            if (e.IsMemory)
+                return LoopbackDocker.MemoryTargets(e.StateDir, owners).Any(t => t.Port == e.Port &&
+                    t.MemoryPort == e.MemoryPort && t.ContainerId == e.ContainerId && SameProcess(e,t));
             var current = LoopbackDocker.Detect(e.StateDir, owners);
             return SameProcess(e, current) && e.Port == current.Port && e.ContainerId == current.ContainerId;
         }

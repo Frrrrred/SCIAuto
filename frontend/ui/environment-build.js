@@ -45,8 +45,8 @@ export function LoopbackDiagnostics({disabled,compact,onOpen}) {
     active.current=false;
   }
   return h("div",{className:compact?"flex flex-wrap items-center gap-2":"sciauto-env-build"},
-    !compact && h("div",null,h("strong",null,"本机回环通信"),
-      h("p",null,"检查工作台与 CC Switch 的连接。防火墙更改须先确认，可验证和回退。")),
+    !compact && h("div",null,h("strong",null,"本机连接与防火墙"),
+      h("p",null,"检查工作台、CC Switch 和 SCIAutoMemory 的 API 与控制台。防火墙更改须逐项确认，验证失败自动回退。已保存的规则可按端口撤销。")),
     h(Button,{type:"button",size:"sm",variant:"outline",disabled:disabled || pending,
       "aria-busy":pending,"data-configure-environment":"loopback",onClick:open},
       pending && h(EnvironmentActivity),pending ? "等待诊断窗口…" : "本机连接诊断…"),

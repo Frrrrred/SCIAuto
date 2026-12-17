@@ -11,6 +11,13 @@ HERE = Path(__file__).resolve().parent
 
 
 class LoopbackRepair(unittest.TestCase):
+    def test_memory_pins_match_installer(self):
+        from release.desktop import local_setup
+        import re
+        source = (windows_package.HERE / "LoopbackMemory.cs").read_text(encoding="utf8")
+        self.assertEqual(set(re.findall(r'"(sha256:[a-f0-9]{64})"', source)),
+                         {local_setup.MEMORY_IMAGE_ID, *local_setup.MEMORY_ALTERNATE_IDS})
+
     def test_shared_policy_and_dialog(self):
         deps = windows_package.loopback_dependencies()
         for entry in (windows_package.desktop_dependencies, windows_package.bootstrap_dependencies):

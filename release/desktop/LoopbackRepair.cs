@@ -21,8 +21,14 @@ internal sealed class LoopbackRequest {
                                       Started = Int64.Parse(started, CultureInfo.InvariantCulture) };
     }
     internal string Label {
-        get { return kind == "cc" ? "CC Switch" : kind == "bridge" ? "SCIAuto 配对" :
-                     kind == "docker" ? "Docker 工作台" : "本地工作台"; }
+        get {
+            if (kind == "docker") {
+                if (original == null) return "Docker 本机端口";
+                if (original.IsMemory) return original.MemoryPort == 8888 ? "记忆 API" : "记忆控制台";
+                return "Docker 工作台";
+            }
+            return kind == "cc" ? "CC Switch" : kind == "bridge" ? "SCIAuto 配对" : "本地工作台";
+        }
     }
     internal string Preview(bool undo) {
         var msg = (undo ? "撤销已保存的入站规则？" : "为这一项添加 Windows 防火墙入站规则？") +
@@ -156,7 +162,7 @@ internal static class LoopbackPolicy {
                 while (!p.WaitForExit(100)) {
                     if (timer.ElapsedMilliseconds > 90000) return 14;
                     if (ready.WaitOne(0) && LoopbackProbe.StillOwns(endpoint) &&
-                        LoopbackProbe.Connect(r.port) && (r.kind != "docker" || LoopbackDocker.Ready(r.port)) &&
+                        LoopbackProbe.Connect(r.port) && (r.kind != "docker" || LoopbackDocker.ServiceReady(endpoint)) &&
                         LoopbackProbe.StillOwns(endpoint))
                         accepted = verified.Set();
                 }

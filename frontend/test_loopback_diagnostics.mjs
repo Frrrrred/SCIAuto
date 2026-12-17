@@ -34,7 +34,9 @@ test("loopback diagnostics · desktop discovers the targets, only a dialog recei
   const before=structuredClone(calls);
   assert.deepEqual(invoked,[]);
   assert.match(open()?.textContent ?? "",/本机连接诊断/);
-  assert.match(box.textContent,/防火墙.*确认.*回退/);
+  assert.match(box.textContent,/CC Switch.*SCIAutoMemory.*API.*控制台/);
+  assert.match(box.textContent,/防火墙.*逐项确认.*验证.*回退/);
+  assert.match(box.textContent,/按端口撤销/);
   const button=open();
   button.fire("click");button.fire("click");await tick();
   assert.ok(open().disabled);

@@ -12,6 +12,7 @@ internal static class LoopbackRepairTests {
     static void Main() {
         LoopbackProbeTests.Run();
         CheckDocker();
+        CheckMemory();
         var cc = new LoopbackEndpoint { Kind = "cc", Port = 39123, Pid = 123, Started = 456,
                                        Program = @"D:\应用\team's (lab)\cc-switch.exe" };
         int prompts = 0, writes = 0;
@@ -80,6 +81,62 @@ internal static class LoopbackRepairTests {
         bridge.name = bridge.Fingerprint();
         LoopbackRuntime.SavePort(dir, bridge);
         Check(!File.Exists(path), "clear only the matching preference");
+    }
+
+    static void CheckMemory() {
+        Check(LoopbackDocker.MemoryRecipeHash("FROM image\r\nRUN true\r")==
+              LoopbackDocker.MemoryRecipeHash("FROM image\nRUN true\n"),"cross-platform recipe digest");
+        Check(LoopbackDocker.MemoryApiPort(null,null)==8888 &&
+              LoopbackDocker.MemoryApiPort("42888","42001")==42888 &&
+              LoopbackDocker.MemoryApiPort(null,"42001")==42001,"memory port precedence");
+        foreach(string bad in new[]{""," 8888","-1","1023","65536","8888\n","８８８８"})
+            Check(LoopbackDocker.MemoryApiPort(bad,"42001")==0,"reject invalid port before fallback");
+        var pin = "sha256:" + new string('f',64);
+        string body = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(new[] {
+            new { Id = new string('a',64), State="running", Status="Up 1 minute (healthy)",
+                ImageID=pin, Image="local/sciautomemory:1.1.0-r1", Labels=new System.Collections.Generic.Dictionary<string,string> {
+                    {"org.opencontainers.image.title","SCIAutoMemory"},
+                    {"org.opencontainers.image.source","https://github.com/Frrrrred/SCIAuto"}
+                }, Ports=new[] {
+                    new { IP="127.0.0.1", Type="tcp", PrivatePort=8888, PublicPort=48888 },
+                    new { IP="127.0.0.1", Type="tcp", PrivatePort=9999, PublicPort=9999 }
+                }}
+        });
+        Func<string,int,LoopbackEndpoint[]> detect = (json,port) => LoopbackDocker.MemoryMappings(json,port,pin);
+        var api = detect(body,48888);
+        Check(api.Length==1 && api[0].MemoryPort==8888 && api[0].Port==48888, "configured API only");
+        Check(detect(body,8888).Length==0, "wrong memory port");
+        string defaults = body.Replace("48888","8888");
+        var pair = detect(defaults,8888);
+        Check(pair.Length==2 && pair[1].MemoryPort==9999, "API and console");
+        Check(LoopbackDocker.MemoryMappings(defaults,8888,null).Length==0,"unverified tag");
+        var release = defaults.Replace(pin,"sha256:c78a03a77e5a0697e840a99c8940948357b4c909a09b5094ef05534cf06cefa6");
+        Check(LoopbackDocker.MemoryMappings(release,8888,null).Length==2,"downloaded release");
+        using (var stream = typeof(LoopbackDocker).Assembly.GetManifestResourceStream("SCIAuto.MemoryRecipe"))
+        using (var reader = new StreamReader(stream)) {
+            var digest = LoopbackDocker.MemoryRecipeHash(reader.ReadToEnd());
+            var built = defaults.Replace("-r1","-source").Replace("\"Labels\":{","\"Labels\":{\"io.sciauto.role-input\":\""+digest+"\",");
+            Check(LoopbackDocker.MemoryMappings(built,8888,null).Length==2,"verified source build");
+            Check(LoopbackDocker.MemoryMappings(built.Replace(digest,"wrong"),8888,null).Length==0,"wrong source recipe");
+        }
+        Check(detect(defaults.Replace("9999","9090"),8888).Length==1,"no console guess");
+        Check(detect(defaults.Replace("(healthy)","(health: starting)"),8888).Length==0,"not yet ready");
+        foreach (string bad in new[]{"127.0.0.1","tcp","(healthy)","running",pin,"SCIAutoMemory","Frrrrred"})
+            Check(detect(defaults.Replace(bad,"0"),8888).Length==0,"refuse mismatched memory "+bad);
+        Check(detect(defaults.Replace("127.0.0.1","0.0.0.0"),8888).Length==0,"refuse non-loopback");
+        Check(detect(defaults.Replace("9999","8888"),8888).Length==0,"ambiguous publish");
+        Check(detect("["+defaults.Trim('[',']')+","+defaults.Trim('[',']')+"]",8888).Length==0,"duplicate memory");
+        foreach (var e in pair) {
+            e.Program=@"D:\Apps\com.docker.backend.exe"; e.Pid=121; e.Started=415;
+            var plan=LoopbackRepair.Plan(e);
+            Check(plan.kind=="docker" && plan.Label.Contains("记忆") && plan.Preview(false).Contains(e.Port.ToString()),"memory scope preview");
+        }
+        Check(LoopbackDocker.MemoryResponse(8888,"application/json","{\"status\":\"healthy\",\"database\":\"connected\"}"),"healthy API");
+        Check(!LoopbackDocker.MemoryResponse(8888,"application/json","{\"status\":\"unhealthy\"}"),"unhealthy API");
+        Check(!LoopbackDocker.MemoryResponse(8888,"application/json","{\"status\":\"healthy\"}"),"missing database");
+        Check(!LoopbackDocker.MemoryResponse(9999,"text/plain","<title>SCIAutoMemory</title>"),"wrong console type");
+        Check(!LoopbackDocker.MemoryResponse(9999,"text/html","<title>SCIAuto</title>"),"unrelated console");
+        Check(LoopbackDocker.MemoryResponse(9999,"text/html","<title>SCIAutoMemory Control Plane</title>"),"console");
     }
 
     static void CheckDocker() {

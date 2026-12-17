@@ -28,7 +28,7 @@ internal sealed class LoopbackDialog : Form {
     internal LoopbackDialog(string stateDir, string selectedPython) {
         state = stateDir;
         selected = selectedPython;
-        Text = "本机连接诊断   ·   SCIAuto";
+        Text = "本机连接诊断与防火墙设置   ·   SCIAuto";
         Font = new Font("Microsoft YaHei UI", 9.5f);
         BackColor = Color.White;
         ForeColor = Ink;
@@ -38,9 +38,9 @@ internal sealed class LoopbackDialog : Form {
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(708, 494);
         FormBorderStyle = FormBorderStyle.FixedDialog;
-        var header = new Label { Text = "本机连接诊断", Font = new Font(Font.FontFamily, 15, FontStyle.Bold) };
+        var header = new Label { Text = "本机连接诊断与防火墙设置", Font = new Font(Font.FontFamily, 15, FontStyle.Bold) };
         Add(header, 24, 18, 400, 36);
-        Add(new Label { Text = "检查本机回环连接和 Docker 工作台映射。不会读取密钥、请求模型或更改代理设置。", ForeColor = Muted },
+        Add(new Label { Text = "检查工作台、CC Switch 和 SCIAutoMemory。检测不会修改设置，修复需逐项确认。", ForeColor = Muted },
             26, 60, 660, 28);
         items.View = View.Details;
         items.MultiSelect = items.HideSelection = false;
@@ -121,8 +121,9 @@ internal sealed class LoopbackDialog : Form {
         var row = items.SelectedItems.Count == 1 ? items.SelectedItems[0] : null;
         var req = row == null ? null : row.Tag as LoopbackRequest;
         bool rule = req != null && !String.IsNullOrEmpty(req.name);
-        path.Text = req == null ? "选择一行查看程序路径，或选择已保存规则进行撤销。" :
-                    req.program + (rule ? Environment.NewLine + req.name : "");
+        path.Text = req == null ? "选择服务查看程序路径。要撤销规则，请在「已保存的规则」中按端口选择。" :
+                    row.Text + "   ·   127.0.0.1   ·   TCP " + req.scope + Environment.NewLine + req.program +
+                    (rule ? Environment.NewLine + req.name : "");
         action.Text = rule ? "撤销所选规则…" : "修复所选连接…";
         action.Enabled = !busy && canUndo && req != null && (rule || (row.Group != null && row.Group.Name == "failed"));
     }
@@ -142,13 +143,28 @@ internal sealed class LoopbackDialog : Form {
         items.Items.Add(row);
     }
 
+    async Task ShowEndpointAsync(LoopbackEndpoint endpoint) {
+        var plan = LoopbackRepair.Plan(endpoint);
+        if (plan == null) return;
+        bool reachable = await Task.Run(() => LoopbackProbe.Connect(endpoint.Port));
+        bool ready = true;
+        if (reachable && endpoint.IsMemory)
+            ready = await Task.Run(() => LoopbackDocker.ServiceReady(endpoint));
+        if (!await Task.Run(() => LoopbackProbe.StillOwns(endpoint))) return;
+        var label = probe != null && endpoint == probe.Endpoint ? "配对自检" : plan.Label;
+        if (!reachable) Row(label, "有监听，连接失败", plan, "failed", Amber);
+        else if (!ready) Row(label, "端口可达，服务未就绪", plan, "waiting", Amber);
+        else Row(label, endpoint.IsMemory ? "服务已就绪" : "连接正常", plan, "ok", Green);
+    }
+
     async Task RefreshAsync(string outcome) {
         Lock("正在核对进程、监听端口和本工具保存的规则…");
         items.Items.Clear();
         items.Groups.Clear();
+        items.Groups.Add("failed", "连接失败   ·   可检查防火墙");
+        items.Groups.Add("waiting", "检查服务状态   ·   无需放行端口");
         items.Groups.Add("ok", "当前连接");
-        items.Groups.Add("failed", "可检查防火墙");
-        items.Groups.Add("rules", "已保存的规则   ·   可单独撤销");
+        items.Groups.Add("rules", "已保存的规则   ·   按端口撤销");
         runtime = null;
         canUndo = false;
         var history = Task.Run(() => {
@@ -164,21 +180,21 @@ internal sealed class LoopbackDialog : Form {
                 try { runtime = await Task.Run(() => LoopbackRuntime.Find(state, selected)); } catch { }
                 Row("SCIAuto", runtime != null ? "未监听，可自检专用 Python" : "未发现可核验的运行服务", null, "ok", Muted);
             }
-            bool failed = false;
-            foreach (var endpoint in endpoints) {
-                var plan = LoopbackRepair.Plan(endpoint);
-                bool reachable = await Task.Run(() => LoopbackProbe.Connect(endpoint.Port));
-                if (plan == null || !await Task.Run(() => LoopbackProbe.StillOwns(endpoint))) continue;
-                bool synthetic = probe != null && endpoint == probe.Endpoint;
-                Row(synthetic ? "配对自检" : plan.Label, reachable ? "连接正常" : "有监听，连接失败",
-                    plan, reachable ? "ok" : "failed", reachable ? Green : Amber);
-                failed |= !reachable;
-            }
-            status.ForeColor = failed ? Amber : Ink;
-            note = failed ? "连接失败也可能由组织策略或其他软件引起。选择失败项后可预览修复范围。" :
+            foreach (var endpoint in endpoints) await ShowEndpointAsync(endpoint);
+            if (!endpoints.Any(e => e.IsMemory))
+                Row("SCIAutoMemory", "未运行或未核实本机映射", null, "ok", Muted);
+            else if (!endpoints.Any(e => e.MemoryPort == 8888))
+                Row("记忆 API", "未核实本机端口映射", null, "ok", Muted);
+            else if (!endpoints.Any(e => e.MemoryPort == 9999))
+                Row("记忆控制台", "未核实本机端口映射", null, "ok", Muted);
+            bool failed = items.Groups["failed"].Items.Count > 0;
+            bool waiting = items.Groups["waiting"].Items.Count > 0;
+            status.ForeColor = failed || waiting ? Amber : Ink;
+            note = failed ? "选择失败项，点击「修复所选连接…」核对程序和端口。只允许本机访问，验证失败自动撤销。" :
+                waiting ? "记忆端口可以连接。请检查 SCIAutoMemory 是否已启动完成，再重新检测。" :
                 !endpoints.Any(e => e.Kind == "cc") ? "请启动 CC Switch 并确认已开启仅限本机的 IPv4 代理，再重新检测。" :
                 runtime != null ? "若配对服务启动失败，可点击「自检专用 Python」临时测试回环连接。" :
-                "TCP 检测只验证本机连接。请在 CC Switch 设置里单独检测并同步模型目录。";
+                "检测不会发送模型请求。请在 CC Switch 设置里单独检测并同步模型目录。";
         } catch {
             note = "未能读取本机服务状态，请重新检测。";
         }
@@ -194,6 +210,11 @@ internal sealed class LoopbackDialog : Form {
         busy = false;
         done.Enabled = check.Enabled = items.Enabled = true;
         test.Enabled = runtime != null && probe == null;
+        if (canUndo && items.Groups["failed"].Items.Count > 0) {
+            var first = items.Groups["failed"].Items[0];
+            first.Selected = true;
+            first.EnsureVisible();
+        }
         Selection();
     }
 
