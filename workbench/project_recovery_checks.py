@@ -4,7 +4,7 @@ import re
 import sqlite3
 from uuid import uuid4
 
-from . import project_recovery_records as records
+from . import experiment_variant_store as variants, project_recovery_records as records
 from .identity import current_sid, directory_key, file_owner
 from .project import Lease
 
@@ -12,7 +12,7 @@ DATABASE = ".sciauto/project.sqlite3"
 PROVENANCE = ".sciauto/provenance.sqlite3"
 MEMORY = ".sciauto/memory_fabric.sqlite3"
 CORE = frozenset({"project", "handoff_project_defaults", "grants", "changes", "chats", "jobs", "messages"})
-OPTIONAL = frozenset({"dag_operations", "dag_attempts", "experiment_versions"})
+OPTIONAL = frozenset({"dag_operations", "dag_attempts", "experiment_versions", "experiment_variants"})
 _LEDGER = frozenset({"path_ownership", "blind_locks", "unblind_audit", "sqlite_sequence"})
 
 
@@ -114,6 +114,7 @@ def inspect(root, files, key, project_id):
         lease = _lease(db,key,project_id)
         _history(db,root,files,lease,tables)
         records.remap(db,lease)
+        variants.remap(db,lease)
         return lease
 
 
@@ -121,6 +122,7 @@ def rebind(root, lease):
     """Called only on verified bytes in a new, private staging directory."""
     replacement = Lease(uuid4().hex,lease.sid,"owner",lease.generation+1)
     with database(root/DATABASE, lock=True) as db:
+        variants.remap(db,lease,replacement)
         versions = records.remap(db,lease,replacement)
         db.execute("UPDATE project SET id=?,object_key=?", (replacement.project,directory_key(root)))
         db.execute("UPDATE grants SET generation=?", (replacement.generation,))

@@ -285,9 +285,8 @@ class OfflineRecovery(TestCase):
         name = self.action("fork", versionId=version, intent="a"*32)["workflowId"]
         return name, self.root/".sciauto/workflows"/(name+".json")
 
-    def test_draft_roundtrip_still_requires_human_approval(self):
+    def _restore_draft(self, path):
         from workbench import project_recovery as api
-        name, path = self._draft()
         original = hashes(self.root)
         self.assertEqual(api.inspect(self.root, offline=True)["projectId"], self.project)
         self.assertEqual(self.cli("inspect", self.root, "--offline")["projectId"], self.project)
@@ -295,11 +294,41 @@ class OfflineRecovery(TestCase):
         result = api.restore(self.snapshot,self.target,self.project,digest,offline=True,rebind=True)
         self.assertEqual((self.target/path.relative_to(self.root)).read_bytes(), path.read_bytes())
         self.assertEqual(hashes(self.root), original)
-        lib = Library(self.base, [])
-        with patch("workbench.agent_tools.execute_tool", side_effect=AssertionError("review bypass")):
-            held = lib.lab_resources(result["projectId"],"r18-front",dict(
+        return Library(self.base, []), result["projectId"]
+
+    def test_conflicting_draft_after_restore_rejected_before_dispatch(self):
+        from sciauto.contracts import DomainError
+        name, path = self._draft()
+        lib, project = self._restore_draft(path)
+        original = hashes(self.root)
+        copy = hashes(self.target)
+        with patch("workbench.agent_tools.execute_tool", side_effect=AssertionError("history overwrite")) as tool:
+            with self.assertRaises(DomainError) as failed:
+                lib.lab_resources(project,"r18-front",dict(
+                    action="workflow-node", chat=self.chat, workflowId=name, nodeOp="resume_workflow"))
+            tool.assert_not_called()
+        self.assertEqual((failed.exception.code, failed.exception.http_status), ("experiment_protected", 409))
+        self.assertEqual(hashes(self.root), original)
+        self.assertEqual(hashes(self.target), copy)
+        with closing(sqlite3.connect(self.target/".sciauto/project.sqlite3")) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM dag_operations WHERE wf=?", (name,)).fetchone())
+
+    def test_draft_roundtrip_still_requires_human_approval(self):
+        self.record("base")
+        read = dict(id="read", tool="sciauto_read_file", title="Read", after=[],
+                    args=dict(path="data.json"), requiresHumanApproval=True)
+        step = dict(id="publish", tool="sciauto_write_file", title="New output", after=["read"],
+                    args=dict(path="fresh.json", content="{}"), requiresHumanApproval=True)
+        reply = self.lib.lab_resources(self.project, "r18-front", dict(
+            action="workflow-create", chat=self.chat, intent="c"*32, nodes=[read,step], executeNow=False))
+        name = reply["workflowId"]
+        lib, project = self._restore_draft(self.root/".sciauto/workflows"/(name+".json"))
+        with patch("workbench.agent_tools.execute_tool", side_effect=AssertionError("review bypass")) as tool:
+            held = lib.lab_resources(project,"r18-front",dict(
                 action="workflow-node", chat=self.chat, workflowId=name, nodeOp="resume_workflow"))
+        tool.assert_not_called()
         self.assertEqual(held["topology"]["status"], "awaiting_human_gate")
+        self.assertFalse((self.target/"fresh.json").exists())
         with closing(sqlite3.connect(self.target/".sciauto/project.sqlite3")) as db:
             self.assertIsNone(db.execute("SELECT 1 FROM dag_operations WHERE wf=?", (name,)).fetchone())
 
