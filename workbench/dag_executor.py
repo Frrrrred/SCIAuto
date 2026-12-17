@@ -23,7 +23,7 @@ from threading import RLock
 import time
 from uuid import uuid4
 
-from . import agent_tools, goal_plan, dag_receipts
+from . import agent_tools, goal_plan, dag_receipts, experiment_protection
 from .identity import sha256_file
 
 WF_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
@@ -68,7 +68,10 @@ def _update_workflow_state_atomic(project_path: Path, workflow_id: str, mutator_
         if not target.is_file():
             raise FileNotFoundError(f"未找到可恢复的 DAG 工作流检查点: {workflow_id}")
         cur = json.loads(target.read_text(encoding="utf-8"))
+        revision = workflow_revision(cur)
         nxt = mutator_fn(cur)
+        experiment_protection.preflight(project_path, nxt, revision=revision,
+                                        checkpoint_only=nxt.get("status") == "paused")
         nxt["updatedAt"] = round(time.time(), 3)
         fs_atomic.atomic_write_json(target, nxt)
         return nxt
@@ -546,8 +549,10 @@ def _build_or_merge_workflow_state(project_path: Path, ctx, args: dict, *, previ
 
     raw_nodes = args.get("nodes")
     wf_id = args.get("workflow_id")
+    prior_revision = None
     if wf_id and _workflow_file(project_path, wf_id).is_file():
         state = _checked_workflow(project_path, ctx, wf_id)
+        prior_revision = workflow_revision(state)
     else:
         wf_id = wf_id.strip() if wf_id else ("preview_wf" if preview else "wf_" + uuid4().hex[:10])
         state = dict(id=wf_id, ledgerVersion=1, actor=getattr(getattr(ctx, "lease", None), "sid", None),
@@ -561,6 +566,8 @@ def _build_or_merge_workflow_state(project_path: Path, ctx, args: dict, *, previ
         if state.setdefault("pilotGates", {}).setdefault(node, gate) != gate:
             raise ValueError("先导输入已改变，请建立新版本的实验")
     _rebuild_topological_pending(state)
+    if prior_revision and state["pending"] and not preview:
+        experiment_protection.preflight(project_path, state, revision=prior_revision, checkpoint_only=True)
     return state
 
 
@@ -818,6 +825,8 @@ def _run_node(root, ctx, state, step, *, recover_only=False):
                                    safe=safe or bool(resume), queryable=callable(reconcile), recover_only=recover_only,
                                    local_read=tool == "sciauto_read_file",
                                    supersedes=None if recover_only else state.get("explicitReplacements", {}).get(sid))
+        if claim["mode"] == "dispatch":
+            experiment_protection.dispatch(db, root, state, step)
         if recover_only and safe and claim["mode"] == "dispatch":
             # The original read intent is already durable. Roll back its new owner
             # together with the result if the dashboard cannot commit the receipt.
@@ -951,24 +960,38 @@ def _finish_waves(project_path, parent_ctx, state, blocked):
     save_workflow_state(project_path, state)
 
 
+def _checked_wave(root, ctx, state, maximum, first_revision):
+    experiment_protection.preflight(root, state, revision=first_revision)
+    if first_revision is not None:
+        _release_reviewed_jobs(root, ctx, state)
+    wave = _approved_wave(root, state, maximum)
+    _check_step_files(root, state, wave)
+    return wave
+
+
 def _run_waves(project_path: Path, parent_ctx, state: dict, max_concurrency: int, *, one_wave=False) -> list[dict]:
     from .event_log import get_workspace_guard_lock
     from .hooks_pkg import parallel_policy
 
     if getattr(parent_ctx, "bound_db", None) is not None and parent_ctx.bound_db.in_transaction:
         raise ValueError("DAG 节点必须在外层提交事务之外执行")
+    # Restoring an externally changed input may requeue only a read. The
+    # previous checkpoint is still evidence even if the new wave writes nothing.
+    prior_revision = workflow_revision(state)
     _restore_checkpoint(project_path, parent_ctx, state)
-    _release_reviewed_jobs(project_path, parent_ctx, state)
+    if state.get("status") == "complete" and not state["pending"]:
+        # A timestamp-only rewrite would revoke references to this checkpoint.
+        return []
     waves = []
     blocked = False
     while not blocked:
         parent_ctx.guard()
-        wave = _approved_wave(project_path, state, max_concurrency)
-        if not wave:
-            break
         try:
-            _check_step_files(project_path, state, wave)
-        except dag_receipts.Unsettled:
+            wave = _checked_wave(project_path, parent_ctx, state, max_concurrency, prior_revision)
+            prior_revision = None
+            if not wave:
+                break
+        except (dag_receipts.Unsettled, experiment_protection.ProtectionError):
             if waves:
                 _finish_waves(project_path, parent_ctx, state, True)
             raise
@@ -1177,7 +1200,8 @@ def _mutate_workflow_graph(
     steering_note: str = "",
 ) -> tuple[dict, str]:
     """Validate and project each graph edit before the single checkpoint write."""
-    state = load_workflow_state(project_path, workflow_id)
+    state = load_workflow_state(project_path, workflow_id, include_relay=False)
+    revision = workflow_revision(state)
     tasks = state["tasks"]
     if op == "add_node":
         _insert_task(state, nid, spec)
@@ -1193,6 +1217,7 @@ def _mutate_workflow_graph(
         raise ValueError(f"不支持的 DAG 图结构操作: {op}")
     if op != "approve_gate":
         _rebuild_topological_pending(state)
+    experiment_protection.preflight(project_path, state, revision=revision, checkpoint_only=op != "approve_gate")
     save_workflow_state(project_path, state)
     return state, nid
 
@@ -1284,7 +1309,9 @@ def check_workflow_scope(project_path,state,lease,chat=None):
 
 
 def _checked_workflow(root, ctx, workflow_id):
-    state = load_workflow_state(root, workflow_id)
+    # Only persisted fields participate in revision checks. Scope validation
+    # below consults current relay membership independently.
+    state = load_workflow_state(root, workflow_id, include_relay=False)
     check_workflow_scope(root, state, ctx.lease, ctx.chat_id)
     return state
 
@@ -1357,7 +1384,7 @@ def _recover_wave(root, ctx, state):
             continue
         try:
             result, child = _run_node(root, ctx, state, step, recover_only=True)
-        except dag_receipts.Unsettled:
+        except (dag_receipts.Unsettled, experiment_protection.ProtectionError):
             raise
         except (FileNotFoundError, ValueError):
             result = None
@@ -1488,6 +1515,7 @@ def _execute_dag_workflow(root, ctx, args, action, maximum):
             if status in ("failed", "stale"):
                 goal_plan.apply_node_action(state, nid, "retry")
     elif action == "rerun_node":
+        experiment_protection.preflight(root, state, revision=workflow_revision(state), checkpoint_only=True)
         affected = _rerun_branch(state, args.get("node_id"), args.get("override_args"))
 
     waves = _run_waves(root, ctx, state, max_concurrency=maximum)
