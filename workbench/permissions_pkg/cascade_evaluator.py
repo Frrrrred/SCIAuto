@@ -502,6 +502,11 @@ def evaluate_permission_cascade(
 
     ledger = provenance.ProvenanceLedger(workspace_path) if workspace_path is not None else None
     active_blind_locks = ledger.list_blind_locks() if ledger is not None else []
+    if active_blind_locks and review and review["reviewed_tables"].checked:
+        # A lock can appear after the last collection. Never apply blind-path
+        # matching to a source where a reviewed numeric body may be omitted.
+        return _res("HARD_DENY", "deny", ["blind_lock", "reviewed_table"],
+                    "核验输入表格期间工程新增了盲法保护锁，已停止执行。")
     norm_blind_locks = [_at._d145_fold(r) for r in active_blind_locks]
     if ledger is not None:
         ws_root_res = Path(hooks._strip_win32_extended_prefix(str(Path(workspace_path).resolve())))

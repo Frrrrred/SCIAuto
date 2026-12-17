@@ -83,7 +83,9 @@ def headers(names):
 
 def streamed(stream, size, ext, limit, digits=None):
     from .delimited_records import HashedReader, records
-    reader = HashedReader(stream, size)
+    from .experiment_io import MAX_INPUT_BYTES
+    # This reader emits bounded cells and a digest. Archived outputs retain their own budget.
+    reader = HashedReader(stream, size, limit=MAX_INPUT_BYTES)
     with io.TextIOWrapper(io.BufferedReader(reader), encoding="utf-8-sig", newline="") as text:
         rows = records(text, "\t" if ext==".tsv" else ",")
         table = _preview(rows, ext, limit, digits)
