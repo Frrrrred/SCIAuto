@@ -340,11 +340,17 @@ def failure_notice(db, lease, chat, intent_key):
     return None
 
 
-def history(db, chat, *, display, after=0, job=None, evidence=False):
+def history(db, chat, *, display, after=0, job=None, evidence=False, excluded=(), included=None):
     join = "LEFT JOIN conversation_turns t ON t.job=j.id" if exists(db,"conversation_turns") else ""
     fields = "t.*" if join else "NULL AS started"
     boundary = "AND m.job=?" if job is not None else ""
     args = (chat, after, job) if job is not None else (chat, after)
+    if included is not None:
+        boundary += " AND m.job IN (SELECT value FROM json_each(?))"
+        args += (json.dumps(list(included)),)
+    if excluded:
+        boundary += " AND m.job NOT IN (SELECT value FROM json_each(?))"
+        args += (json.dumps(list(excluded)),)
     rows = db.execute(f"""SELECT m.n,m.job AS turn_id,m.role,m.text,{fields} FROM messages m JOIN {history_jobs(db)} j ON j.id=m.job
                       {join} WHERE j.chat=? AND m.n>? {boundary} ORDER BY m.n""", args)
     result = []

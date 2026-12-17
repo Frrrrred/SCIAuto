@@ -11,7 +11,7 @@ import time
 from sciauto import route_policy
 from sciauto.contracts import DomainError
 from workbench import hindsight_transport as transport
-from workbench import hooks, memory_policy, process_monitor, provenance
+from workbench import hooks, memory_policy, process_monitor
 from workbench.event_log import get_workspace_guard_lock
 import local_memory
 import local_mental
@@ -128,7 +128,11 @@ def _guard(lib, project, lease):
     _owner(lib, project, lease)
     if process_monitor.is_safe_mode(lib) or hooks._is_workspace_emergency_locked(project.path, under_lock=True):
         raise _blocked("安全模式或应急锁已暂停 SCIAutoMemory")
-    if provenance.ProvenanceLedger(project.path).list_blind_locks():
+    try:
+        locks = memory_policy.blind_locks(project.path)
+    except (ValueError, OSError) as error:
+        raise _blocked("无法核对盲法账本，已暂停 SCIAutoMemory，请检查原账本") from error
+    if locks:
         raise _blocked("盲法保护期间暂停 SCIAutoMemory")
 
 
@@ -357,7 +361,7 @@ class _AgentGrant:
                     return ""
                 with self.project.transaction() as db:
                     self.project.authorize(db, self.lease)
-                    notes = [memory_policy.context(db, self.lease, [s]) for s in self.sources]
+                    notes = memory_policy.blocks(db, self.lease, self.sources)
                 return _relevant(focus, notes)
         except (ValueError, OSError):
             return ""
@@ -389,7 +393,7 @@ def agent_grant(lib, project, lease, turn):
     bank = _bank(project, lease)
     session = lib.hindsight_sessions.get(bank)
     nonce = session.share if session else ""
-    sources = tuple(dict(s) for s in turn.get("memorySources", ()) if s.get("mode") != "explicit")
+    sources = tuple(dict(s) for s in turn.get("memorySources", ()) if s.get("mode") not in ("explicit","replay"))
     if nonce and sources:
         return _AgentGrant(lib, project, lease, bank, session, nonce, sources)
     return None
@@ -399,10 +403,7 @@ def _granted(project, lease):
     with project.transaction() as db:
         project.authorize(db, lease)
         settings = memory_policy.state(db, lease)
-        if not settings["project"]["enabled"]:
-            return []
-        return [local_memory.record(row) for key, auth in settings["notes"].items()
-                if auth["enabled"] and (row := memory_policy.current(db,key)) and row["version"] == auth["version"]]
+        return [local_memory.record(row) for row in memory_policy.granted_rows(db, settings)]
 
 
 def auto_rank(lib, project, lease, draft):

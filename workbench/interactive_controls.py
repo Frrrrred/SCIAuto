@@ -190,10 +190,12 @@ def _collect_skills(root: Path | None) -> list[dict[str, str]]:
 
 
 def _memory_mention(filename, version, fields, *, value=None, prefix=""):
+    from . import memory_policy
     title = str(fields["title"]).strip()
     body = str(fields.get("body") or "")
-    return dict(kind="memory", value=value or filename, filename=filename, version=version,
-                label=f"@memory:{title}", detail=prefix + body[:80], title=title, body=body)
+    ref = memory_policy.reference(dict(fields,filename=filename,version=version),explicit=True)
+    return dict(ref,kind="memory", value=value or filename, label=f"@memory:{title}",
+                detail=prefix + body[:80], title=title, body=body)
 
 
 def _project_mentions(db):
@@ -205,7 +207,7 @@ def _project_mentions(db):
             if str(fields.get("title") or "").strip():
                 yield _memory_mention(name, version, fields)
     for card in knowledge_history.active(db):
-        yield _memory_mention(card["filename"], card["version"], card)
+        yield _memory_mention(card["filename"], card["version"], dict(card,sourceKind="synthesis"))
 
 
 def _fabric_mentions(root):
@@ -217,7 +219,8 @@ def _fabric_mentions(root):
     cache = {}
     for row in fab.list_entries(review_state="approved"):
         if knowledge_history.fabric_current(root, row, cache):
-            yield _memory_mention("fabric:" + row["id"], str(row["revision"]), row,
+            yield _memory_mention("fabric:" + row["id"], str(row["revision"]),
+                                  dict(row,sourceKind="fabric",claimType=row["claim_type"]),
                                   value=row["id"], prefix=f"[{row.get('claim_type','fact')}] ")
 
 
@@ -266,19 +269,33 @@ def _turn_db(root):
     if not proj_db.is_file() or is_reparse_or_link(proj_db.parent) or is_reparse_or_link(proj_db):
         raise ValueError("会话记录不可用")
     with closing(sqlite3.connect(proj_db.as_uri() + "?mode=ro", uri=True, timeout=2.0)) as db:
+        db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
         yield db
 
 
-def _reused_turn_ids(root, chat_id, lease, text):
-    from . import compaction
+def _track_replay(sources, receipts):
+    if sources is not None:
+        for receipt in receipts:
+            source = dict(receipt,mode="replay")
+            if source not in sources:
+                sources.append(source)
+
+
+def _reused_turn_ids(root, chat_id, lease, text, memory_sources):
+    from . import compaction, memory_policy
     ids = set(compaction.EXACT_TURN.findall(text))
     if not ids:
         return set()
     try:
         with _turn_db(root) as db:
             visible = compaction.replayable_turns(db, lease, chat_id, ids)
+            access = memory_policy.replay_access(db,lease,chat_id,job_ids=visible)
+            if any(grant is None for grant in access.values()):
+                raise ValueError("历史轮次含已失效或仅限当轮的记忆，请重新选择记忆")
+            for grant in access.values():
+                _track_replay(memory_sources, grant)
     except (sqlite3.Error, OSError) as exc:
         raise ValueError("无法核对历史轮次，请刷新会话后重试") from exc
     if visible != ids:
@@ -301,14 +318,20 @@ def _recent_turns(db, chat_id, lease):
 
 
 def _collect_turns(root: Path | None, chat_id: str = "",lease=None) -> list[dict[str, str]]:
+    from . import memory_policy
     if root is None or not (chat_id or lease):
         return []
     out: list[dict[str, str]] = []
     try:
         with _turn_db(root) as db:
-            for jid, txt in _recent_turns(db, chat_id, lease):
+            recent = list(_recent_turns(db, chat_id, lease))
+            access = memory_policy.replay_access(db,lease,chat_id,job_ids=[jid for jid,_ in recent])
+            for jid, txt in recent:
+                if jid in access and access[jid] is None:
+                    continue
                 snippet = re.sub(r"\s+", " ", str(txt or "")).strip()[:72]
-                out.append({"kind": "turn", "value": str(jid), "label": f"@turn:{str(jid)[:12]}", "detail": snippet, "body": str(txt or "")})
+                out.append({"kind": "turn", "value": str(jid), "label": f"@turn:{str(jid)[:12]}",
+                            "detail": snippet, "body": str(txt or ""), "memorySources":access.get(jid,())})
     except (sqlite3.Error, OSError, ValueError):
         pass
     return out
@@ -415,7 +438,7 @@ def expand_mention_tokens(
     memories_cache: list[dict[str, str]] | None = None
     turns_cache: list[dict[str, str]] | None = None
     reuse = allow_turn_refs and reuse_turn_history and chat_id and lease
-    reused = _reused_turn_ids(root, chat_id, lease, raw) if reuse else set()
+    reused = _reused_turn_ids(root, chat_id, lease, raw, memory_sources) if reuse else set()
 
     for match in workspace_mentions.MENTION_PATTERN.finditer(raw):
         from urllib.parse import unquote
@@ -444,12 +467,14 @@ def expand_mention_tokens(
                 memories_cache = _collect_memories(root)
             hit = _memory_match(memories_cache, mval)
             if hit and memory_sources is not None:
-                source=dict(filename=hit["filename"],version=hit["version"],title=hit["title"],mode="explicit")
+                source={k:hit[k] for k in ("filename","version","title","claimType","sourceKind","evidence","authorizationScope")}
+                source["mode"]="explicit"
                 if source not in memory_sources:
                     memory_sources.append(source)
                 continue
             if hit:
-                blocks.append(f"【点名工程记忆 {hit['title']}】\n{hit['body']}")
+                from . import memory_policy
+                blocks.append(memory_policy.block(hit,explicit=True,ref=hit).lstrip())
         elif mkind == "turn":
             if not allow_turn_refs or mval in reused:
                 continue
@@ -458,6 +483,7 @@ def expand_mention_tokens(
             hits=[t for t in turns_cache if t["value"]==mval] or [t for t in turns_cache if t["value"].startswith(mval)]
             hit_t=hits[0] if len(hits)==1 else None
             if hit_t:
+                _track_replay(memory_sources,hit_t.get("memorySources",()))
                 blocks.append(f"【引用历史轮次 {hit_t['value'][:12]}】\n{hit_t['body'][:4000]}")
         elif mkind == "skill":
             if mval in seen_skills:
@@ -549,6 +575,7 @@ def run_side_chat(
         turns_list = _collect_turns(root, chat_id=chat_id,lease=lease)
         hit = next((t for t in turns_list if t["value"].startswith(turn_id)), None)
         if hit:
+            _track_replay(memory_sources,hit.get("memorySources",()))
             ctx_parts.append(f"【关联回合输出摘要】\n{hit['body'][:4000]}")
     if root:
         inst = instruction_layers.read_project_instructions(root)

@@ -43,6 +43,8 @@ class Task:
     agent_memory: object = field(default=None, compare=False, repr=False)
     history_paths: frozenset[str] = field(default_factory=frozenset, compare=False, repr=False)
     history_mentions: tuple = field(default_factory=tuple, compare=False, repr=False)
+    history_memory: tuple = field(default_factory=tuple, compare=False, repr=False)
+    memory_filtered: bool = False
     rule_paths: frozenset[str] = field(default_factory=frozenset, compare=False, repr=False)
 
 
@@ -102,7 +104,8 @@ def _official_mode(task):
     # (including decisions, relays and expanded inputs) default to a fresh thread.
     allowed = {"draft", "options", "files", "memorySources", "skillSources",
                "handoffPolicy", "reviewerPolicy", "receiptIntent", "allowPartialMaxTokens"}
-    context = (task.history_paths, getattr(task, "history_mentions", ()), harness_chat.binding.get(),
+    context = (task.history_paths, getattr(task, "history_mentions", ()), getattr(task,"history_memory",()),
+               getattr(task,"memory_filtered",False), harness_chat.binding.get(),
                turn.get("memorySources"), turn.get("skillSources"))
     if turn.keys() - allowed or any(context):
         return ""
@@ -344,8 +347,9 @@ class Jobs:
                               VALUES(?,?,?,?,?,?,'queued',?,?)""",
                            (task.id,chat,lease.sid,lease.generation,model.id,model.display_name,*self.process))
                 memories=(turn or {}).get("memorySources",[])
-                memory_policy.context(db,lease,memories)
-                memory_policy.record(db,key,memories)
+                receipts = []
+                memory_policy.blocks(db,lease,memories,receipts=receipts)
+                memory_policy.record(db,key,receipts)
                 from . import skill_sources
                 skill_sources.record(db,key,(turn or {}).get("skillSources",[]))
                 if turn is not None:
@@ -409,7 +413,9 @@ class Jobs:
         files=(task.turn or {}).get("files",()) if business else ()
         paths={f["stagedPath"] for f in files if isinstance(f,dict) and "stagedPath" in f}
         mentions = (*task.rule_paths, *(task.turn or {}).get("mentionedPaths", ())) if business else ()
-        protected=business and (paths or task.history_paths or mentions or task.history_mentions)
+        memory = (task.turn or {}).get("memorySources", ())
+        protected=business and (paths or task.history_paths or mentions or task.history_mentions
+                                or memory or task.history_memory)
         guard=get_workspace_guard_lock(self.project.path) if protected else nullcontext()
         with guard, self.manager.admit(task.catalogue.endpoint), self.project.transaction(write=True) as db:
             self._check(db,task)
@@ -425,7 +431,7 @@ class Jobs:
                         raise AccessDenied("本轮或历史工程引用已受保护，已停止本次发送") from error
                 if (task.turn or {}).get("teamSkills"):
                     raise AccessDenied("旧任务使用了已移除的团队技能")
-                memory_policy.context(db,task.lease,(task.turn or {}).get("memorySources",[]))
+                memory_policy.check_dispatch(db,task,memory)
                 if task.cancelled.is_set():
                     raise AccessDenied("任务已停止")
                 task.receipt.write_attempted = True
@@ -451,8 +457,12 @@ class Jobs:
             self._check(db,task)
             draft = (task.turn or {}).get("draft", task.prompt)
             sources=set()
-            history = compaction.history(db,task.lease,task.chat,_reference_draft(task),source_turns=sources)
+            access = memory_policy.replay_access(db,task.lease,task.chat)
+            history = compaction.history(db,task.lease,task.chat,_reference_draft(task),
+                                         source_turns=sources,memory_access=access)
             task=replace(task,history_paths=turns.staged_paths(db,sources),
+                         history_memory=memory_policy.replay_sources(access,sources),
+                         memory_filtered=any(grant is None for grant in access.values()),
                          history_mentions=turns.mentioned_paths(db,sources))
             memory=memory_policy.context(db,task.lease,(task.turn or {}).get("memorySources",[]))
         history.append({"role":"user","content":prompt+memory})

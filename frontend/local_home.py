@@ -364,7 +364,8 @@ def selections(files):
     return attachments,selected_skills
 
 
-def task_reference(project, lease, chat, *, max_bytes=None):
+def task_reference(project, lease, chat, *, max_bytes=None, memory_sources=None):
+    from workbench import memory_policy
     eff_limit = max_bytes or local_members.LIMIT
     with project.transaction() as db:
         project.authorize(db,lease)
@@ -384,11 +385,14 @@ def task_reference(project, lease, chat, *, max_bytes=None):
                       || ' · ' || json_extract(pair.value,'$[1].content[0].content'),'')
                     FROM json_each(t.result) pair,json_each(pair.value,'$[0].content') b
                     WHERE json_extract(b.value,'$.type')='tool_use'), '') ELSE '' END"""
-        rows_sql = f"SELECT m.n,m.role,{value} AS content{source} WHERE j.chat=?"
+        rows_sql = f"SELECT m.n,m.job,m.role,{value} AS content{source} WHERE j.chat=?"
         n,size = db.execute(f"SELECT count(*), coalesce(sum(length(CAST(content AS BLOB))),0) FROM ({rows_sql})",(chat,)).fetchone()
         if size + n*10 > eff_limit:
             raise ValueError("引用任务超过本次消息的内容上限")
-        rows = db.execute(rows_sql+" ORDER BY m.n",(chat,))
+        rows = db.execute(rows_sql+" ORDER BY m.n",(chat,)).fetchall()
+        jobs = {row["job"] for row in rows}
+        if not memory_policy.collect_replay(db,lease,jobs,memory_sources):
+            raise PermissionError("引用任务中包含已失效或仅限原轮次的记忆，请另选任务")
         return "【引用任务 "+chat+"】\n"+"\n".join(row["role"]+" · "+row["content"] for row in rows)
 
 
@@ -498,16 +502,16 @@ def prepare_turn(project, lease, secret, text, folder, files, *, library=None, s
             if expanded.get("mentionedPaths"):
                 mention_context["mentionedPaths"] = expanded["mentionedPaths"]
     blocks.extend(local_home_skills.instructions(project, lease, secret, text, skills, resolve=resolve, sources=turn_sources))
-    prompt = finish_context(project, lease, text, blocks, max_prompt_bytes=eff_limit)
+    prompt = finish_context(project, lease, text, blocks, max_prompt_bytes=eff_limit, memory_sources=memory_sources)
     if sources is not None:
         sources.extend(turn_sources)
     return snapshots, prompt
 
 
-def finish_context(project, lease, text, blocks, *, max_prompt_bytes=None):
+def finish_context(project, lease, text, blocks, *, max_prompt_bytes=None, memory_sources=None):
     eff_limit = max_prompt_bytes or (DEFAULT_TURN_PROMPT_BYTES if project is not None else local_members.LIMIT)
     for task in dict.fromkeys(TASK_REF.findall(text)):
-        blocks.append(task_reference(project, lease, task, max_bytes=eff_limit))
+        blocks.append(task_reference(project,lease,task,max_bytes=eff_limit,memory_sources=memory_sources))
     prompt = "\n\n".join(block for block in blocks if block)
     if len(prompt.encode()) > eff_limit:
         raise DraftTooLarge(f"本轮内容与附件合计超过 {eff_limit // 1024} KiB，请缩短内容或减少附件。")

@@ -569,7 +569,7 @@ class _LabRequest:
         return {"anatomy": anat, "compactPreview": compact_pack, "skillTokenProjections": skill_costs}
 
     def supervision(self):
-        from workbench import provenance
+        from workbench import memory_policy
         from workbench.checkpoints import CheckpointManager, ReviewCommentStore
 
         project, lease, jobs = self.selected
@@ -582,14 +582,15 @@ class _LabRequest:
                 open_comments = len(ReviewCommentStore(ws).list_comments(chat_id, status="open"))
             else:
                 open_comments = None
-        cp_mgr, (fab_payload, _), prov = CheckpointManager(ws), _fabric_proposal_listing(ws), provenance.ProvenanceLedger(ws)
+        locks = memory_policy.blind_locks(ws)
+        cp_mgr, (fab_payload, _) = CheckpointManager(ws), _fabric_proposal_listing(ws)
         return {
             "checkpointsCount": len(cp_mgr.list_checkpoints(chat_id)),
             "forksCount": len(cp_mgr.list_forks(chat_id)),
             "openCommentsCount": open_comments, "pendingMemoryProposals": len(fab_payload["proposed"]), "staleMemoriesCount": len(fab_payload["stale"]),
             "hooksActive": True, "customHooksConfigured": (ws / ".sciauto" / "hooks.json").is_file(),
             "builtinGuards": ["raw_data_immutable", "rng_seed_audit", "citation_bib_verify", "env_lock_guard", "blind_holdout_guard"],
-            "blindLockedPaths": prov.list_blind_locks() if hasattr(prov, "list_blind_locks") else [], "quota": quota_payload(lib),
+            "blindLockedPaths": locks, "quota": quota_payload(lib),
         }
 
 

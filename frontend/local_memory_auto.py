@@ -28,12 +28,8 @@ _SKIP_AUTO = re.compile(
 
 
 def candidates(db,settings):
-    for name,consent in settings["notes"].items():
-        if not consent["enabled"]:
-            continue
-        row=policy.current(db,name)
-        if row and row["version"]==consent["version"]:
-            yield local_memory.record(row)
+    for row in policy.granted_rows(db,settings):
+        yield local_memory.record(row)
 
 
 def _title_match(title, plain):
@@ -126,8 +122,9 @@ def _current(project, lease, sources):
     with get_workspace_guard_lock(project.path), project.transaction() as db:
         project.authorize(db, lease)
         settings = policy.state(db, lease)
+        rows = policy.current_many(db, (s["filename"] for s in sources))
         return [s for s in sources if policy.valid(settings, s)
-                and (row := policy.current(db, s["filename"])) and row["version"] == s["version"]]
+                and (row := rows.get(s["filename"])) and row["version"] == s["version"]]
 
 
 def select(project,lease,text,room,*,library=None,exclude=()):
@@ -158,7 +155,7 @@ def for_turn(project,lease,draft,prompt,explicit,*,library=None):
         project.authorize(db,lease)
         text=policy.context(db,lease,explicit)
     room=65536-len(prompt.encode())-len(text.encode())
-    if explicit and room<0:
+    if text and room<0:
         raise ValueError("显式引用的科研记忆超出本轮可用空间")
     selected={s["filename"] for s in explicit}
     return explicit+select(project,lease,draft,room,library=library,exclude=selected)

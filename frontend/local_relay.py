@@ -5,12 +5,24 @@ import logging
 import threading
 
 import local_models
-from workbench import turns
+from workbench import memory_policy, turns
 from workbench.project import Busy
 
 TABLE="""CREATE TABLE IF NOT EXISTS relay_outbox(chat TEXT PRIMARY KEY REFERENCES chats(id),
 actor TEXT,generation INTEGER,source_job TEXT,intent TEXT,send_key TEXT UNIQUE,fingerprint TEXT,
 payload TEXT,state TEXT,job TEXT,reason TEXT)"""
+
+
+def _memory_jobs(db,source,publication):
+    if not turns.exists(db,"turn_memory_sources"):
+        return []
+    if not source and publication:
+        row=db.execute("SELECT chat FROM jobs WHERE id=?",(publication,)).fetchone()
+        source=row[0] if row else None
+    rows=db.execute(f"""SELECT s.job FROM turn_memory_sources s WHERE s.job=? OR s.job IN (
+        SELECT h.id FROM {turns.history_jobs(db)} h JOIN messages m ON m.job=h.id WHERE h.chat=?
+    ) ORDER BY s.job""",(publication,source))
+    return [row[0] for row in rows]
 
 
 def reserve(db,lease,rec,model,options,policy):
@@ -19,6 +31,8 @@ def reserve(db,lease,rec,model,options,policy):
     intent=hashlib.sha256(("relay-v1/"+chat).encode()).hexdigest()[:32]
     payload=dict(chat=chat,model=model,options=options,prompt=rec["bootstrapPrompt"],
                  sha=rec["handoffSha256"],policy={**policy,"relayDepth":rec["relayDepth"]})
+    if jobs := _memory_jobs(db,rec.get("sourceChat"),rec["publicationJob"]):
+        payload["memoryJobs"]=jobs
     key,fp=local_models.submission(chat,intent,model,[payload["prompt"],options["effort"],options["mode"],[]])
     db.execute("INSERT INTO relay_outbox VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)",
                (chat,lease.sid,lease.generation,rec["publicationJob"],intent,key,fp,json.dumps(payload),"pending"))
@@ -92,6 +106,23 @@ def verify_send(db,lease,chat,submission,payload):
     row=reconcile(db,lease,chat)
     if not row or row["state"]!="pending" or (row["send_key"],row["fingerprint"])!=submission or json.loads(row["payload"])!=payload:
         raise Busy("续作已受理、取消或负载已改变")
+    return row
+
+
+def check_memory(db,lease,chat,submission,payload,sources):
+    row=verify_send(db,lease,chat,submission,payload)
+    jobs=payload.get("memoryJobs")
+    if jobs is None:
+        # Legacy handoffs do not pin their contributors. Recheck their source chat.
+        ref=None
+        if turns.exists(db,"clean_handoffs"):
+            ref=db.execute("SELECT source FROM clean_handoffs WHERE chat=?",(chat,)).fetchone()
+        jobs=_memory_jobs(db,ref[0] if ref else None,row["source_job"])
+    if memory_policy.collect_replay(db,lease,jobs,sources,require_receipts=True):
+        return True
+    db.execute("UPDATE relay_outbox SET state='stopped',reason=? WHERE chat=? AND state='pending'",
+               ("交接包含仅限原轮次或已失效的记忆，请重新核对来源",chat))
+    return False
 
 
 def public(row):

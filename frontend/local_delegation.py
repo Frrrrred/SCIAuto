@@ -4,7 +4,7 @@ from uuid import UUID, uuid5
 
 import local_subagents as profiles
 import local_join
-from workbench import turns
+from workbench import memory_policy, turns
 from workbench.project import Busy
 
 TABLE = """CREATE TABLE IF NOT EXISTS research_assignments(
@@ -49,12 +49,13 @@ def overview(db,chat):
     return {"assignment":dict(own) if own else None,"delegates":local_join.children(db,chat)}
 
 
-def with_role(project,lease,jobs,chat,prompt):
+def with_role(project,lease,jobs,chat,prompt,*,memory_sources=None):
     with project.transaction() as db:
         project.authorize(db,lease)
         jobs._chat(db,lease,chat)
         joined=local_join.latest(db,chat,lease)
-        if joined and joined["status"]=="done":
+        if (joined and joined["status"]=="done" and memory_policy.collect_replay(
+                db,lease,[s["job"] for s in joined["sources"]],memory_sources)):
             prompt=prompt+"\n\n【已汇合的子任务终稿】\n"+joined["summary"]
         if turns.exists(db,"research_assignments"):
             role=db.execute("SELECT name,prompt,objective FROM research_assignments WHERE child=?",(chat,)).fetchone()

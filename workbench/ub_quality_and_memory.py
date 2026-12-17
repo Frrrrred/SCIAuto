@@ -561,9 +561,7 @@ def automatic_consent(ctx):
     lease=getattr(ctx,"lease",None)
     if db is None or lease is None:return False
     settings=memory_policy.state(db,lease)
-    return settings["project"]["enabled"] and any(
-        note["enabled"] and (item:=memory_policy.current(db,key)) and item["version"]==note["version"]
-        for key,note in settings["notes"].items())
+    return next(memory_policy.granted_rows(db, settings), None) is not None
 
 
 def _tool_memory_recall(ctx, args):

@@ -216,6 +216,10 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
         mention_context = {}
         if relay is not None:
             # Stored handoff text can quote @file: syntax. It has no authority to expand attachments.
+            with project.transaction(write=True) as db:
+                project.authorize(db,lease,"write")
+                if not local_relay.check_memory(db,lease,chat,submission,relay,explicit):
+                    return {"status":"stopped"}
             attachments,text=[],prompt
         else:
             attachments, text = local_home.prepare_turn(
@@ -223,7 +227,7 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
                 chat=chat, memory_sources=explicit, official_inputs=inputs,
                 mention_context=mention_context,
                 reuse_turn_history=user_draft, allow_turn_refs=user_draft, allow_page_selection=user_draft)
-        text=local_delegation.with_role(project,lease,jobs,chat,text)
+        text=local_delegation.with_role(project,lease,jobs,chat,text,memory_sources=explicit)
         cat = library.manager.catalogue(library.endpoint)
         choice = local_models.published(cat,version,model)
         import local_host_desktop

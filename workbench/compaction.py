@@ -263,24 +263,43 @@ def _without_excerpts(summary, replayed):
     return encoded(payload)
 
 
-def history(db, lease, chat, draft="", *, source_turns=None):
+def _filtered_summary(db, chat, included):
+    # Rebuild only the affected checkpoint in memory. Filtering excerpts alone would
+    # leave derived numbers, hypotheses and tool results in scientificState.
+    retained = turns.history(db, chat, display=True, evidence=True, included=included)
+    if not retained:
+        return ""
+    return encoded({"scientificState":build_scientific_compaction_state(retained)["state"],
+                    "turnExcerpts":notes(retained)})
+
+
+def history(db, lease, chat, draft="", *, source_turns=None, memory_access=None):
     """Build model history and optionally capture its source jobs for the final attachment check."""
+    from . import memory_policy
+    if memory_access is None:
+        memory_access = memory_policy.replay_access(db,lease,chat)
+    excluded = {job for job,grant in memory_access.items() if grant is None}
     row = checkpoint(db, lease, chat)
     info = json.loads(row["info"]) if row else {}
     requested = set(EXACT_TURN.findall(draft))
+    if excluded & requested:
+        raise PermissionError("所选历史轮次包含已失效或仅限当轮的记忆，请重新选择记忆")
     if requested and any(col[1]=="generation" for col in db.execute("PRAGMA table_info(jobs)")):
         requested = replayable_turns(db, lease, chat, requested)
     if info.get("evidenceVersion") != EVIDENCE_VERSION:
-        return _marked_history(db, chat, requested, source_turns=source_turns)
+        return _marked_history(db, chat, requested, source_turns=source_turns,excluded=excluded)
+    summary = row["summary"]
+    if excluded.intersection(info["turns"]):
+        summary = _filtered_summary(db, chat, set(info["turns"]) - excluded)
     if source_turns is not None:
-        source_turns.update(info["turns"])
+        source_turns.update(turn for turn in info["turns"] if turn not in excluded)
     replayed, messages = {}, []
     if requested:
         for turn in info["turns"]:
             if turn in requested:
                 messages.extend(_marked_history(db, chat, requested, replayed=replayed, job=turn))
-    messages.extend(_marked_history(db, chat, requested, source_turns=source_turns, after=row["watermark"]))
-    return prefix(_without_excerpts(row["summary"], replayed)) + messages
+    messages.extend(_marked_history(db, chat, requested, source_turns=source_turns, after=row["watermark"], excluded=excluded))
+    return prefix(_without_excerpts(summary, replayed)) + messages if summary else messages
 
 
 def boundary(db, chat):

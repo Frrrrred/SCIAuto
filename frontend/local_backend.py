@@ -1106,8 +1106,11 @@ class Library(DesktopApi):
             catalog = self.manager.catalogue(self.endpoint)
             choice = lm.published(catalog, version, model)
             try:
-                text = _mod("local_delegation").with_role(project, lease, jobs, chat, prompt)
-                task = jobs.enqueue(lease, chat, catalog, text, submission=submission, expected=choice, user_draft=prompt)
+                inherited = []
+                text = _mod("local_delegation").with_role(project, lease, jobs, chat, prompt, memory_sources=inherited)
+                turn = dict(draft=prompt,files=[],memorySources=inherited) if inherited else None
+                task = jobs.enqueue(lease, chat, catalog, text, submission=submission, expected=choice,
+                                    user_draft=prompt, turn=turn)
             except AlreadySubmitted as previous_exc:
                 return {"status": previous_exc.status}
             return {"status": jobs.run(task)}

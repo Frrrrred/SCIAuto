@@ -5,7 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from workbench import turns
 from workbench.jobs import Jobs
@@ -213,16 +213,23 @@ class SoloContinuity(TestCase):
                     self.assertEqual(history.call_args.args[3],expected)
 
     def test_compacted_sources_recheck_locks_once_without_reopening_old_files(self):
-        from workbench import compaction
+        from workbench import compaction, jobs
         files=[{"name":f"{i}.txt","stagedPath":f"uploads/{i}.txt","text":"synthetic"} for i in range(5)]
         self.assertEqual(self.run_turn("inspect",answer("summary "+"abc "*4000),files=files),"done")
         previous=self.task.id
         with self.project.transaction(write=True) as db:
             compaction.save(db,self.lease,self.chat)
-        with patch("workbench.hooks._list_blind_locks_readonly",return_value=[]) as locks:
+        # Rule discovery also consults the blind locks. Count only staged-file checks.
+        check_staged = jobs._check_staged
+        reads = []
+        def check_files(*args):
+            with patch("workbench.hooks._list_blind_locks_readonly",return_value=[]) as locks:
+                check_staged(*args)
+                reads.extend(locks.call_args_list)
+
+        with patch.object(jobs,"_check_staged",side_effect=check_files):
             self.assertEqual(self.run_turn("continue",answer("safe")),"done")
-            self.assertEqual(locks.call_count,1)
-            locks.assert_called_with(self.project.path,strict=True)
+            self.assertEqual(reads,[call(self.project.path,strict=True)])
         with patch("workbench.hooks._list_blind_locks_readonly",return_value=["UPLOADS/3.txt"]):
             self.assertNotEqual(self.run_turn(f"@turn:{previous}",answer("unsafe")),"done")
             self.assertEqual(len(self.sent),2)
