@@ -14,7 +14,10 @@ from workbench.codex_stdio import Unavailable
 @unittest.skipUnless(os.name == "nt", "Windows executable discovery")
 class WindowsLocator(unittest.TestCase):
     def setUp(self):
-        self.home = Path(self.enterContext(TemporaryDirectory(prefix="新用户 R12 ")))
+        # Hosted Windows can spell TEMP with an 8.3 alias. Build the synthetic
+        # profile and expected paths from the same physical directory as cwd.
+        folder = self.enterContext(TemporaryDirectory(prefix="新用户 R12 "))
+        self.home = Path(folder).resolve(strict=True)
         self.local = self.home / "Local"
         self.prefix = self.home / "Roaming/npm"
         self.standalone = self.local / "Programs/OpenAI/Codex/bin/codex.exe"
