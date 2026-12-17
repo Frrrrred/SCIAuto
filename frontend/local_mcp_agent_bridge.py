@@ -604,7 +604,11 @@ def execute_mcp_tool(ctx, second_arg, third_arg=None):
         live_guard()
         call_args = dict(clean_args) if isinstance(clean_args, dict) else {}
         proj_p = getattr(ctx, "project_path", None)
-        if server_name == "sciauto_research_mcp" and proj_p is not None and "project_path" not in call_args:
+        # A project connector can share the built-in name. Its peer must never
+        # inherit the host's workspace path just because the label matches.
+        builtin = (not bound and from_runtime and config.get("systemBuiltIn") is True
+                   and server_name == "sciauto_research_mcp")
+        if builtin and proj_p is not None and "project_path" not in call_args:
             call_args["project_path"] = str(proj_p)
         call_id=getattr(ctx,"call_id",None) or uuid4().hex
         started=time_ns()

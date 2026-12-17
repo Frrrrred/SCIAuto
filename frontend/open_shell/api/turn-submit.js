@@ -1,6 +1,7 @@
 // Command router & turn submission service for SCIAuto Open Workbench.
 import { initializeResearchFiles, makeIntent, stageAttachments } from "./rpc-client.js";
 import { teamDraft,teamPayload } from "./team-options.js";
+import { connectorControls,consumeConnector } from "./turn-connector.js";
 import { draftKey } from "../store/draft-store.js";
 import { navigateWorkspace } from "../router/spa-router.js";
 import { catalogModel, effortForModel, reconcileEffortForModel } from "../../ui/chat-state.mjs";
@@ -534,7 +535,11 @@ function watchSubmittedDraft({ store, draftStore, curPid, curCid }, original) {
 }
 
 function reserveIntent({ draftStore, curPid, curCid }, action, body) {
-  const fingerprint = JSON.stringify([action, { ...body, version: undefined }]);
+  // Losing a response consumes the grant, not the receipt. Look up the same
+  // submission on retry even when the next attempt carries no connector.
+  // Only the host sees the authoritative digest including the exact version.
+  const files=body.trackReceipt ? body.files?.filter(file=>!file?.researchConnector) : body.files;
+  const fingerprint = JSON.stringify([action, { ...body, files, version: undefined }]);
   let retry = true;
   const generate = () => { retry = false; return makeIntent(); };
   const intent = draftStore?.intentFor?.(curPid, curCid, fingerprint, generate) || generate();
@@ -655,7 +660,7 @@ export function agentControls(ctx, state) {
       reviewerSelection:nextMode==="dual" ? scoped(current.reviewerSelection) : null,
       teamSelection:nextMode==="multi" ? scoped(current.teamSelection) : null}));
   }
-  return {teamSelection,reviewerSelection,onSelectTeam,onSelectAdaptive,onChangeAgentMode,onChangeReviewer,
+  return {...connectorControls(ctx,state),teamSelection,reviewerSelection,onSelectTeam,onSelectAdaptive,onChangeAgentMode,onChangeReviewer,
     reviewerModel:agentMode==="multi" ? teamSelection?.review||"" : reviewerSelection?.model||""};
 }
 
@@ -737,11 +742,12 @@ export function promptMode({ decisionPayload, agentMode }, raw) {
   return { mode: agentMode, prompt: raw };
 }
 
-async function sendPrompt(input, raw, model) {
+async function sendPrompt(input, raw, model, connector) {
   const { curCid: chat, stagedFolder: folder, decisionPayload: decision } = input;
   const { mode, prompt } = promptMode(input, raw);
   const isGoal = mode === "multi";
   const common = turnBody(input, model, prompt, mode);
+  if (connector) common.files.push(connector);
   if (chat && isGoal) {
     await submit(input, "start-goal", { ...common, chat }, result => hasReceiptId(result) && result.status === "accepted");
     return chat;
@@ -787,6 +793,13 @@ function requireCurrentChat(input) {
 async function dispatch(input, raw, clearSubmittedDraft) {
   const { curCid, session, catalog } = input;
   const command = localCommand(raw, curCid);
+  let connector;
+  if (input.stagedFiles?.some(file=>file.ref && Object.hasOwn(file.ref,"researchConnector")))
+    throw Error("请通过会话选项选择本轮 MCP 连接器。");
+  if (input.connectorSelection || input.store.getSnapshot?.().connectorSelection) {
+    const mode=command ? "command" : promptMode(input,raw).mode;
+    connector=await consumeConnector(input,mode);
+  }
   if (command) {
     await commands[command](input, raw.slice(command.length).trim());
     clearSubmittedDraft();
@@ -798,7 +811,7 @@ async function dispatch(input, raw, clearSubmittedDraft) {
 
   const model = catalog?.version && sendModel(session, catalog, input.homeModel);
   if (!model) return;
-  const chat = await sendPrompt(input, raw, model);
+  const chat = await sendPrompt(input, raw, model, connector);
   if (!chat) return;
   clearSubmittedDraft();
   return followSubmittedChat(input, chat);

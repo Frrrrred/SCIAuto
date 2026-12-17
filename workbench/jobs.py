@@ -314,6 +314,29 @@ class Jobs:
         if not isinstance(prompt,str) or not prompt.strip() or len(prompt.encode("utf-8")) > 65536:
             raise ValueError("请输入 1 至 65536 字节的任务内容")
 
+    def _bind_connector(self, db, lease, chat, selection):
+        if not selection:
+            return None
+        from . import tool_permissions
+        from .toolpack_router import ProjectConnector
+        resolve = getattr(self, "selected_mcp", None)
+        if not resolve:
+            raise PermissionError("当前工程无法核验科研连接器")
+        who = tool_permissions.scope(chat, lease)
+
+        def require_access(connection):
+            if tool_permissions.sandbox_required(connection, who):
+                raise tool_permissions.ToolDenied("容器沙箱禁止访问外部科研连接器，请取消本轮选择")
+
+        def current():
+            # Discovery itself may open a network connection or start a local process.
+            with self.project.transaction() as fresh:
+                require_access(fresh)
+            return resolve(selection)
+
+        require_access(db)
+        return ProjectConnector(selection["name"], current, selection["version"])
+
     def enqueue(self,lease,chat,catalogue,prompt, *, submission=None, expected=None, open_chat=None, turn=None, user_draft=None):
         self.validate_prompt(prompt)
         with self._mutex:
@@ -336,10 +359,7 @@ class Jobs:
                 library = getattr(self, "library", None)
                 panel = (lambda **args: library.agent_notebook(self.project, lease, **args)) if library else None
                 grant = getattr(library, "agent_memory_grant", None)
-                from .toolpack_router import ProjectConnector
-                selection = (turn or {}).get("researchConnector")
-                resolve = getattr(self, "selected_mcp", None)
-                bound = ProjectConnector(selection["name"], lambda:resolve(selection),selection.get("version")) if selection and resolve else None
+                bound = self._bind_connector(db, lease, chat, (turn or {}).get("researchConnector"))
                 task = Task(key,lease,chat,catalogue,model,prompt,selected_mcp=bound,user_draft=user_draft,turn=turn,panel_notebook=panel,project_path=self.project.path,host_project=self.project,
                             routing_stage=turns.routing_stage(db, chat, model.id),
                             agent_memory=grant(self.project,lease,turn) if grant and (turn or {}).get("memorySources") else None)

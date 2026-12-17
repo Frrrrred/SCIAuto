@@ -3,6 +3,8 @@ import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { ProcessMonitorTrigger } from "./sciauto-process-monitor.js";
 import { HealthDiagnostics } from "./health-diagnostics.js";
+import { TurnConnector,ConnectorNotice } from "./turn-connector.js";
+import { connectorHint } from "../api/turn-connector.js";
 import { catalogModel, effortForModel } from "../../ui/chat-state.mjs";
 import { checkPendingHome, checkPendingTurn, resolveReviewerModel, REVIEWER_UNAVAILABLE,
   promptMode, adaptiveWarning, ADAPTIVE_LIMITS, MAX_EXTRA_MODELS } from "../api/turn-submit.js";
@@ -1975,6 +1977,10 @@ export function ResearchComposerDock({
   onCompactContext,
   onOpenContext,
   onOpenConnectors,
+  connectorSelection,
+  connectorBlock,
+  toolBlock,
+  onSelectConnector,
   onManageModels,
   onOpenInstructions,
   onStopTurn,
@@ -2070,6 +2076,8 @@ export function ResearchComposerDock({
   const extraCalls = ["multi", "dual"].includes(submitMode);
   const nearLimit = Number.isFinite(utilPct) && utilPct >= (softPct ?? 75);
   const preview = [];
+  const hint=connectorHint(draft,submitMode,{blocked:connectorBlock,selected:connectorSelection,toolBlock});
+  if (hint) preview.push(hint);
   if (draft?.trim() && !sending && !switchingModel && !submitBlocked && writable &&
       (draftTokens >= 1000 || extraCalls || adaptive || staleReviewer || stagedFiles.length || nearLimit ||
        ["auto_edit", "sandbox_auto", "custom"].includes(permPreset) || /@(skill|mcp)\b/i.test(draft))) {
@@ -2129,6 +2137,7 @@ export function ResearchComposerDock({
         (showSetup || Boolean(draft.trim())) && !sending && !stopping && (submitBlocked || writable === false) &&
         h(ComposerGuidance,{catalog,writable,sessionModel,onManageModels,onReloadModels}),
       preview.length > 0 && h("div", {className:"sciauto-compose-guidance flex-wrap", "data-execution-preflight":"true"}, preview.join(" · ")),
+      connectorSelection && h(ConnectorNotice,{selected:connectorSelection,onSelect:onSelectConnector,mode:submitMode}),
       stagedFiles.length > 0 &&
         h(
           "div",
@@ -2351,6 +2360,8 @@ export function ResearchComposerDock({
                     ),
                   ),
                 ),
+                onSelectConnector && h(TurnConnector,{key:projectId,projectId,request,disabled:!writable||sending||switchingModel,
+                  mode:submitMode,blocked:connectorBlock,selected:connectorSelection,onSelect:onSelectConnector}),
                 h("div", { className: "sciauto-composer-menu-section" }, "阅读排版与回复表达风格 (Aa)"),
                 h(
                   "div",

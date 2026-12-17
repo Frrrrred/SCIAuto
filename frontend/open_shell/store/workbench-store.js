@@ -1,5 +1,6 @@
 // Clean-room external domain store, layout persistence & context pressure calculator for SCIAuto Open Workbench.
 
+import { matchesConnector } from "../api/turn-connector.js";
 const LAYOUT_STORAGE_KEY = "sciauto.open.layout.v1";
 const LAYOUT_KEYS = ["leftCollapsed", "rightCollapsed", "rightWidthPx", "termHeight"];
 
@@ -107,6 +108,7 @@ export function createWorkbenchStore(initialSnapshot = null, initialRoute = null
     effortSelection: null,
     agentMode: initialSnapshot?.session?.options?.mode === "plan" ? "plan" : "single",
     reviewerSelection: null,
+    connectorSelection: null,
     teamSelection: null,
     sendingKeys: [],
     stagingBatches: [],
@@ -136,6 +138,10 @@ export function createWorkbenchStore(initialSnapshot = null, initialRoute = null
       if (!input || typeof input !== "object") return;
       let nextPatch = drawerPatch(state,input);
       const route=nextPatch.routeState, team=state.teamSelection;
+      const connector=state.connectorSelection;
+      if (connector && (!matchesConnector({...state,...nextPatch},connector) ||
+          (route && (route.surface!=="/" || route.projectId!==connector.project || (route.chatId||"")!==connector.chat))))
+        nextPatch={...nextPatch,connectorSelection:null};
       if (route && team?.mode==="adaptive" && (route.projectId!==team.project || (route.chatId||"")!==team.chat))
         nextPatch={...nextPatch,teamSelection:null};
       let changed = false;

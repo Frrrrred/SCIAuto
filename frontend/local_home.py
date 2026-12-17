@@ -666,6 +666,10 @@ def enqueue_home(library,project,lease,jobs,revision,model,intent,text,folder,fi
             return receipt(project.id,previous["chat"],previous_status(db,lease,previous["chat"],intent)),None
     chat=uuid.uuid5(uuid.UUID(project.id),lease.sid+":"+intent).hex
     goal = re.fullmatch(r"/goal(?:\s+([\s\S]*))?",text.strip(),re.I)
+    # Keep the complete selection in the receipt fingerprint, never in attachment snapshots.
+    from local_turns import research_selection
+    validate_draft(text, files, max_text_bytes=DEFAULT_TURN_PROMPT_BYTES)
+    refs,connector=research_selection(project,lease,None if goal else core_options,files,library.connector_trust)
     if goal:
         objective=(goal[1] or "").strip()
         if not objective or len(objective)>2000: raise ValueError("请填写 1 至 2000 字的目标与完成条件")
@@ -688,7 +692,7 @@ def enqueue_home(library,project,lease,jobs,revision,model,intent,text,folder,fi
     explicit=[]
     inputs = [] if model.startswith("ccs-via-official--") else None
     mention_context = {}
-    snapshots,prompt=prepare_turn(project,lease,library.member_key,text,folder,files,library=library,
+    snapshots,prompt=prepare_turn(project,lease,library.member_key,text,folder,refs,library=library,
                                   sources=sources,memory_sources=explicit,official_inputs=inputs,
                                   mention_context=mention_context)
     catalog=library.manager.catalogue(library.endpoint)
@@ -715,6 +719,8 @@ def enqueue_home(library,project,lease,jobs,revision,model,intent,text,folder,fi
     turn["memorySources"]=local_memory_auto.for_turn(project,lease,text,prompt,explicit,library=library)
     if core_options is not None:
         turn["options"]=core_options
+    if connector:
+        turn["researchConnector"]=connector
     if response_style:
         turn["responseStyle"]=response_style
     try:

@@ -208,11 +208,11 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
         previous = jobs.submitted(lease,chat,submission)
         if previous:
             return turn_result(project,lease,chat,submission,previous,tracked)
-        refs,connector=research_selection(project,lease,core_options,files,library.connector_trust)
+        user_draft = decision is None and relay is None
+        refs,connector=research_selection(project,lease,core_options if user_draft else None,files,library.connector_trust)
         sources=[]
         explicit=[]
         inputs = [] if model.startswith("ccs-via-official--") else None
-        user_draft = decision is None and relay is None
         mention_context = {}
         if relay is not None:
             # Stored handoff text can quote @file: syntax. It has no authority to expand attachments.
@@ -267,16 +267,22 @@ def send(library,key,chat,version,model,intent,prompt,options,files,reviewer=Non
         return turn_result(project,lease,chat,submission,jobs.run(task),tracked)
 
 
+def _connector_ref(options,files):
+    connectors=[item for item in files if isinstance(item,dict) and "researchConnector" in item]
+    if not connectors:return None
+    if len(connectors)!=1 or (options or {}).get("mode")!="research" or connectors[0].keys()!={"researchConnector"}:
+        raise ValueError("一次科研发送仅能授权一个连接器")
+    return connectors[0]
+
+
 def research_selection(project,lease,options,files,trust_for=None):
     import local_mcp
-    connectors=[item for item in files if isinstance(item,dict) and "researchConnector" in item]
-    if not connectors:return files,None
-    if len(connectors)!=1 or options["mode"]!="research" or connectors[0].keys()!={"researchConnector"}:
-        raise ValueError("一次科研发送仅能授权一个连接器")
-    selection=connectors[0]["researchConnector"]
+    ref=_connector_ref(options,files)
+    if ref is None:return files,None
+    selection=ref["researchConnector"]
     config=local_mcp.selected_config(project,lease,selection)
     local_mcp.approved(config,trust_for(selection["name"]) if trust_for else None)
-    return [item for item in files if item is not connectors[0]],selection
+    return [item for item in files if item is not ref],selection.copy()
 
 
 def active_job(db, lease, chat):
