@@ -4,6 +4,7 @@ import { t as Button } from "./sciauto-button-primitive.js";
 import { BookSvg, ChartSvg, DownloadSvg, PackageZipSvg, SparklesSvg, PlusSvg, EyeSvg, CodeSvg,
   TargetSvg, FlaskMveSvg, AlertTriangleSvg, ShieldCheckSvg, LayersSvg, CloseXSvg, SendPromptSvg } from "./sciauto-icons.js";
 import { encodeBytesBase64, makeIntent } from "../api/rpc-client.js";
+import { draftScope, useWindowDrafts } from "../store/window-drafts.js";
 import { archiveNotice, packageFile } from "../../ui/figure-package.js";
 import { downloadArtifact } from "../components/project-downloads.js";
 import { ModalDialog } from "../components/modal-dialog.js";
@@ -368,22 +369,33 @@ export function draftPayload(state, source) {
   return state.workspace ? {source, workspace:state.workspace} : source;
 }
 
-export async function loadSources(request, scope) {
-  const [typ,tex] = await Promise.all(["typ","tex"].map(kind => request("research-desk", {...scope,kind})));
+function validateSource(state) {
+  if (!Number.isSafeInteger(state?.rev) || state.rev < 0 || typeof state.source !== "string")
+    throw Error("文稿或参考文献版本不完整，请重新加载");
+}
+
+export async function loadSources(request, scope, onFailure) {
+  // A failed network read must not mask a permission denial from the other engine.
+  const reads=await Promise.allSettled(["typ","tex"].map(async kind=>request("research-desk",{...scope,kind})));
+  const [typ,tex]=reads.map(read=>read.value);
   const bib = tex?.bibtex;
-  for (const state of [typ,tex,bib]) {
-    if (!Number.isSafeInteger(state?.rev) || state.rev < 0 || typeof state.source !== "string")
-      throw Error("文稿或参考文献版本不完整，请重新加载");
+  const errors=reads.filter(read=>read.status==="rejected").map(read=>read.reason);
+  try {
+    if(errors.length)throw errors[0];
+    [typ,tex,bib].forEach(validateSource);
+    return {typ,tex,bib:{...bib, keys:await citationKeys(request,scope,bib.source)}};
+  } catch(error) {
+    onFailure?.({typ,tex,bib},errors.length?errors:[error]);
+    throw error;
   }
-  return {typ,tex,bib:{...bib, keys:await citationKeys(request,scope,bib.source)}};
 }
 
 function versionReceipt(state,saved) {
   const rev=saved?.rev;
   if(!Number.isSafeInteger(rev)||(rev!==state.rev&&rev!==state.rev+1))
     throw Error("服务未确认当前版本，请核对后重试");
-  if(state.workspace&&saved.workspace&&
-    (saved.workspace.path!==state.workspace.path||saved.workspace.filekey!==state.workspace.filekey))
+  if(!sameFile(state.workspace,saved.workspace)||
+    ["sha","stamp"].some(field=>state.workspace?.[field]&&!saved.workspace?.[field]))
     throw Error("工作区文件身份已改变，请核对后重试");
   return {...state,rev,workspace:saved.workspace??state.workspace,workspaceDirty:false};
 }
@@ -454,30 +466,109 @@ function compileFailure(result) {
   return line?"编译失败（第 "+line+" 行）"+(parsed.headlines[0]||text):text;
 }
 
-function useManuscript({send,run,notify,ready,running},{project,session,environmentView}) {
-  const [engine,setEngine]=React.useState("typ"), [sources,setSources]=React.useState(null);
+function sameFile(left,right) {
+  return Boolean(left)===Boolean(right)&&left?.path===right?.path&&left?.filekey===right?.filekey;
+}
+
+function modified(item) {
+  return item.packageDirty||item.source!==item.savedSource;
+}
+
+// Never retain the whole research desk (PDF, logs, papers, datasets) with a draft.
+function pendingSource({rev,source,savedSource,workspace,packageDirty,package:bundle}) {
+  return {rev,source,savedSource,workspace,...(packageDirty?{packageDirty,package:bundle}:{})};
+}
+
+function samePackage(left,right) {
+  if(!left?.files||!right?.files)return false;
+  if(left.folder!==right.folder||left.entry!==right.entry)return false;
+  const names=Object.keys(left.files);
+  return names.length===Object.keys(right.files).length&&names.every(name=>left.files[name]===right.files[name]);
+}
+
+// A previous save may have completed while this editor was unmounted.
+function containsPendingChanges(fresh,pending) {
+  return fresh.rev>=pending.rev&&fresh.source===pending.source&&
+    (!pending.packageDirty||samePackage(pending.package,fresh.package));
+}
+
+function unchangedBase(fresh,pending) {
+  return pending.rev===fresh.rev&&pending.savedSource===fresh.source&&
+    pending.workspace?.sha===fresh.workspace?.sha;
+}
+
+function restoreSource(fresh,pending) {
+  const state={...fresh,savedSource:fresh.source};
+  if(!pending)return state;
+  const same=sameFile(pending.workspace,fresh.workspace);
+  if(same&&containsPendingChanges(fresh,pending))return state;
+  const conflict=!same||!unchangedBase(fresh,pending);
+  return {...fresh,...pending,workspace:conflict?pending.workspace:fresh.workspace,conflict};
+}
+
+const sourceNames={typ:"Typst",tex:"LaTeX",bib:"BibTeX"};
+
+function accessDenied(error) {
+  return [401,403,404,410].includes(error?.status)||
+    ["window_session_expired","permission_denied","forbidden","unauthorized"].includes(error?.code);
+}
+
+function recoveryCopies(pending,observed,errors) {
+  if(errors.some(accessDenied))return [];
+  return Object.keys(sourceNames).filter(kind=>pending[kind]&&
+    (!observed[kind]||sameFile(pending[kind].workspace,observed[kind].workspace)))
+    .map(kind=>({name:sourceNames[kind],source:pending[kind].source}));
+}
+
+function useManuscript({send,run,notify,ready,running,live,writable},{project,session,environmentView,manuscriptDrafts,scope}) {
+  const [view,render]=React.useState({engine:"typ",sources:null});
+  const [copies,setCopies]=React.useState([]);
+  // An input and the next click can both arrive before the scheduled render.
+  const current=React.useRef(view);
   const [output,setOutput]=React.useState(null);
+  const display=(sources,engine)=>{
+    current.current={sources,engine};
+    render(current.current);
+    if(!writable)return;
+    const pending={};
+    for(const [name,item] of Object.entries(sources)) {
+      if(modified(item))pending[name]=pendingSource(item);
+    }
+    manuscriptDrafts.set(scope,Object.keys(pending).length?{engine,...pending}:null);
+  };
   const reload=()=>run(async()=>{
     setOutput(null);
-    const data=await loadSources(send,{});
-    const snapshot=state=>({...state,savedSource:state.source});
-    setSources({typ:snapshot(data.typ),tex:snapshot(data.tex),bib:snapshot(data.bib)});
-    if(sources)return "已读取最新文稿与参考文献";
+    // Only an explicit, confirmed reload of an open editor discards pending text.
+    const pending=writable&&!view.sources?manuscriptDrafts.get(scope):null;
+    const data=await loadSources(send,{},(observed,errors)=>{
+      if(live.current&&pending)setCopies(recoveryCopies(pending,observed,errors));
+    });
+    if(!live.current)return;
+    if(copies.length)setCopies([]);
+    const values={};
+    for(const kind of ["typ","tex","bib"])values[kind]=restoreSource(data[kind],pending?.[kind]);
+    display(values,pending?.engine??view.engine);
+    if(view.sources)return "已读取最新文稿与参考文献";
   },true);
-  React.useEffect(()=>{if(ready&&!sources)void reload();},[ready]);
+  React.useEffect(()=>{if(ready&&!view.sources)void reload();},[ready]);
 
-  const bib=sources?.bib, draft=sources?.[engine], dirty=bib?.source!==bib?.savedSource;
-  const unsaved=sources&&Object.values(sources).some(item=>item.packageDirty||item.source!==item.savedSource);
-  const update=(key,value)=>setSources(prev=>({...prev,[key]:value}));
+  const hasPending=()=>writable&&Boolean(manuscriptDrafts.get(scope));
+  function update(key,value) {
+    if(!live.current||!writable)return;
+    const {sources,engine}=current.current;
+    display({...sources,[key]:value},engine);
+  }
   function edit(key,source) {
-    if(running.current)return;
+    const {sources}=current.current;
+    if(!live.current||running.current||(key!=="engine"&&(!writable||sources[key].conflict)))return;
     setOutput(null);
     notify(null);
-    if(key==="engine")setEngine(source);
+    if(key==="engine")display(sources,source);
     else update(key,{...sources[key],source});
   }
   const insertChart=chart=>run(async()=>{
-    if(engine!=="typ"||draft.workspace)return;
+    const {sources,engine}=current.current, draft=sources[engine];
+    if(engine!=="typ"||draft.workspace||draft.conflict)return;
     const bytes=await chartBytes(send,chart,project.id,session.id);
     const next=appendChart(draft,chart,bytes);
     if(next===draft)return "文末已有相同的图件语句，未重复追加";
@@ -487,19 +578,24 @@ function useManuscript({send,run,notify,ready,running},{project,session,environm
   });
   const saveBib=event=>{
     event.preventDefault();
+    const {bib}=current.current.sources;
+    if(bib.conflict)return;
     return run(async()=>{
       setOutput(null);
       const keys=await citationKeys(send,{},bib.source);
       const saved=await send("bib-save",{base:bib.rev,source:draftPayload(bib,bib.source)});
       const next=versionReceipt(bib,saved);
-      if(saved.source!==bib.source)throw Error("服务未确认参考文献内容，请核对后重试");
+      if(saved.source!==bib.source||(saved.rev===bib.rev&&modified(bib)&&!(bib.workspaceDirty&&saved.workspace)))
+        throw Error("服务未确认参考文献内容或版本，请核对后重试");
       update("bib",{...next,keys,savedSource:bib.source});
       return "已保存工程参考文献，共 "+keys.length+" 个引文键";
     });
   };
   const submit=action=>run(async()=>{
+    const {sources,engine}=current.current, draft=sources[engine], bib=sources.bib;
+    if(draft.conflict)return;
     setOutput(null);
-    if(action!=="save"&&dirty)throw Error("请先保存已编辑的参考文献，再继续操作");
+    if(action!=="save"&&modified(bib))throw Error("请先保存已编辑的参考文献，再继续操作");
     const next=await saveManuscript(send,engine,draft,action==="attach"?bib.source:undefined);
     update(engine,next);
     if(action!=="compile")return "已保存草稿 v"+next.rev;
@@ -512,7 +608,8 @@ function useManuscript({send,run,notify,ready,running},{project,session,environm
     setOutput(result);
     return "已编译草稿 v"+next.rev+"，可在下方预览 PDF";
   });
-  return {engine,draft,bib,dirty,unsaved,output,saveBib,submit,edit,reload,insertChart};
+  const {engine,sources}=view, bib=sources?.bib;
+  return {engine,draft:sources?.[engine],bib,dirty:bib&&modified(bib),hasPending,sources,copies,output,saveBib,submit,edit,reload,insertChart};
 }
 
 function Bibliography({editor,disabled}) {
@@ -522,17 +619,17 @@ function Bibliography({editor,disabled}) {
   return h("form",{onSubmit:saveBib,className:"sciauto-rail-card space-y-2.5"},
     h("div",{className:"flex flex-wrap items-center justify-between gap-2"},
       h("strong",{className:"text-foreground"},"工程参考文献 "+(dirty?"（未保存）":"("+bib.keys.length+")")),
-      h(Button,{type:"submit",size:"sm",variant:"secondary",disabled,className:"rounded-full"},"保存 BibTeX")),
+      h(Button,{type:"submit",size:"sm",variant:"secondary",disabled:disabled||!!bib.conflict,className:"rounded-full"},"保存 BibTeX")),
     !dirty&&bib.keys.length>0&&h("div",{className:"flex flex-wrap gap-1"},
       bib.keys.slice(0,16).map(k=>h("code",{key:k,className:"sciauto-chip font-mono text-[10px]"},"@"+k))),
-    h("textarea",{"aria-label":"编辑工程 BibTeX 源码",rows:6,disabled,value:bib.source,
+    h("textarea",{"aria-label":"编辑工程 BibTeX 源码",rows:6,disabled,readOnly:!!bib.conflict,value:bib.source,
       onChange:e=>edit("bib",e.target.value),placeholder:"@article{key, ...}",className:"w-full font-mono text-xs"}),
     !dirty&&!bib.source.trim()&&attached?.trim()&&h("p",{className:"text-muted-foreground"},
       "工程参考库为空，编译仍使用稿件中保存的 references.bib。"),
     changed&&h("div",{className:"flex flex-wrap items-center justify-between gap-2"},
       h("span",{className:"text-muted-foreground"},attached===undefined?
         "工程参考库加入稿件后才会随稿编译。":"编译将使用稿件内原有的 references.bib。"),
-      h(Button,{type:"button",size:"sm",variant:"outline",disabled:disabled||dirty,onClick:()=>submit("attach")},
+      h(Button,{type:"button",size:"sm",variant:"outline",disabled:disabled||dirty||!!draft.conflict,onClick:()=>submit("attach")},
         attached===undefined?"加入稿件并保存":"替换稿件中的 references.bib 并保存")));
 }
 
@@ -550,7 +647,7 @@ function DraftReload({editor,busy}) {
   const close=React.useCallback(()=>show(false),[]);
   return h(React.Fragment,null,
     h(Button,{size:"sm",variant:"ghost",disabled:busy,title:"重新读取两种文稿和参考文献",
-      onClick:()=>editor.unsaved?show(true):editor.reload()},"读取最新"),
+      onClick:()=>editor.hasPending()?show(true):editor.reload()},"读取最新"),
     h(ModalDialog,{open:confirm,title:"放弃未保存的修改？",onClose:close,maxWidth:"26rem"},
       h("p",null,"读取成功后，最新版本将替换本页的 Typst、LaTeX 和 BibTeX 内容。"),
       h("div",{className:"flex justify-end gap-2"},
@@ -578,27 +675,66 @@ function DraftToolbar({editor,busy,disabled,run,retry,downloads}) {
       },true)},h(DownloadSvg,{className:"size-3"}),"下载编译 PDF")));
 }
 
-export function BibtexAndDraftCompilerPanel({active=true,...props}) {
+export function BibtexAndDraftCompilerPanel(props) {
+  const manuscriptDrafts=useWindowDrafts(props.manuscriptDrafts,undefined,props.request);
+  if(props.session?.project&&props.session.project!==props.project?.id)return props.active===false?null:noChat();
+  const scope=draftScope(props.project,props.session,"compiler",props.project?.role);
+  const writable=props.writable!==false&&props.project?.role!=="reader";
+  return h(CompilerEditor,{...props,key:JSON.stringify([manuscriptDrafts.id,scope,writable]),manuscriptDrafts,scope,writable});
+}
+
+function DraftNotice({editor}) {
+  if(!editor.hasPending())return null;
+  const changed=Object.keys(sourceNames).filter(kind=>modified(editor.sources[kind]));
+  const conflicts=changed.filter(kind=>editor.sources[kind].conflict);
+  return h("p",{className:conflicts.length?"sciauto-banner-warn rounded-lg px-3 py-1.5":"text-muted-foreground",
+    role:conflicts.length?"alert":"status"},
+    changed.map(kind=>sourceNames[kind]).join("、")+" 未保存，仅保留在本窗口。",
+    conflicts.length>0&&(" "+conflicts.map(kind=>sourceNames[kind]).join("、")+" 版本或文件冲突，已禁止覆盖。请复制修改后再读取最新版本。"));
+}
+
+function DraftCopies({copies}) {
+  if(!copies.length)return null;
+  return h("section",{className:"mt-2 space-y-2"},
+    h("p",{className:"text-muted-foreground"},"未保存的修改仅保留在本窗口，版本尚未核验。可复制以下内容，重新加载后再编辑。"),
+    copies.map(({name,source})=>h("label",{key:name,className:"block space-y-1"},
+      h("span",null,name+" 只读副本"),
+      h("textarea",{"aria-label":"未保存的 "+name+" 只读副本",rows:5,readOnly:true,value:source,
+        className:"w-full font-mono text-xs leading-relaxed"}))));
+}
+
+function CompilerEditor({active=true,...props}) {
   const actions=usePaperActions(props), editor=useManuscript(actions,props);
   const disabled=actions.busy||!actions.writable;
   const retry=useCompilerRetry(editor.output?.failure,props.environmentView,
     active && actions.ready && !disabled && (()=>editor.submit("compile")));
   if(!active)return null;
   if(!actions.ready)return noChat();
-  const {busy,banner,run}=actions;
-  if(!editor.draft)return h("div",{className:"sciauto-rail-card text-xs"},
+  if(!editor.draft)return h(DraftReadState,{editor,actions});
+  return h(CompilerControls,{editor,actions,retry,disabled,downloads:props.downloads,onManageEnvironment:props.onManageEnvironment});
+}
+
+function DraftReadState({editor,actions:{banner,writable}}) {
+  return h("div",{className:"sciauto-rail-card text-xs"},
     h("p",{role:banner?"alert":"status"},banner?.text||"正在读取文稿与参考文献…"),
-    banner&&h(Button,{size:"sm",variant:"outline",onClick:editor.reload},"重新加载"));
+    banner&&h(Button,{size:"sm",variant:"outline",onClick:editor.reload},"重新加载"),
+    banner&&writable&&h(DraftCopies,{copies:editor.copies}));
+}
+
+function CompilerControls({editor,actions,retry,disabled,downloads,onManageEnvironment}) {
+  const {busy,banner,run}=actions;
   return h("div",{"data-manuscript-compiler-panel":"true",className:"space-y-3 text-xs"},
-    retry || paperBanner(banner,banner?.error && h(DependencyAction,{issue:editor.output?.error,onManageEnvironment:props.onManageEnvironment})),
+    retry || paperBanner(banner,banner?.error && h(DependencyAction,{issue:editor.output?.error,onManageEnvironment})),
     h("section",{className:"sciauto-rail-card space-y-2.5","aria-busy":busy},
-      h(DraftToolbar,{editor,busy,disabled,run,retry,downloads:props.downloads}),
-      actions.writable&&editor.engine==="typ"&&!editor.draft.workspace&&h(DraftCharts,{editor,busy}),
+      h(DraftToolbar,{editor,busy,disabled:disabled||!!editor.draft.conflict,run,retry,downloads}),
+      h(DraftNotice,{editor}),
+      actions.writable&&h(DraftCharts,{editor,busy}),
       h(DraftSource,{editor,disabled,retry})),
     h(Bibliography,{editor,disabled}));
 }
 
-function DraftCharts({editor:{draft,insertChart},busy}) {
+function DraftCharts({editor:{draft,engine,insertChart},busy}) {
+  if(draft.conflict||engine!=="typ"||draft.workspace)return null;
   const rows=Array.isArray(draft.dataFigures)?draft.dataFigures.filter(validChart):[];
   if(!rows.length)return null;
   return h("details",{className:"sciauto-disclosure"},
@@ -614,7 +750,7 @@ function DraftCharts({editor:{draft,insertChart},busy}) {
 function DraftSource({editor:{draft,engine,edit,output},disabled,retry}) {
   return h(React.Fragment,null,
     engine==="tex"&&h(DraftLabels,{draft}),
-    h("textarea",{"aria-label":"学术文稿排版源码",rows:12,disabled,value:draft.source,
+    h("textarea",{"aria-label":"学术文稿排版源码",rows:12,disabled,readOnly:!!draft.conflict,value:draft.source,
       onChange:e=>edit(engine,e.target.value),className:"w-full font-mono text-xs leading-relaxed",
       placeholder:engine==="typ"?"= Introduction\n在此编写 Typst 正文…":"\\section{Introduction}\n在此编写 LaTeX 正文…"}),
     output?.pdf&&h("object",{"data-inline-pdf-viewer":"true",type:"application/pdf",data:"data:application/pdf;base64,"+output.pdf,

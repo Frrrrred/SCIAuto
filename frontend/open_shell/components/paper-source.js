@@ -48,21 +48,62 @@ export function usePaperDirectory(project, request) {
 function checkedDraft(state) {
   if (!Number.isSafeInteger(state?.rev) || state.rev < 0 || typeof state.source !== "string")
     throw Error("读取到的文稿内容或版本无效");
-  return {source:state.source, rev:state.rev, workspace:state.workspace};
+  return {source:state.source, rev:state.rev, workspace:state.workspace,workspaceDirty:state.workspaceDirty};
 }
 
 export async function readPaper(scope, item, scratch, request, signal) {
   if (scratch) return scratch;
   if (item) {
+    if (item.restore) {
+      // Restore the path, never a previously issued file ticket.
+      item = await refreshMemberAfterSave(scope.project,item,(op,args)=>request(op,args,signal));
+      signal.throwIfAborted();
+      if (item.restore) throw Error("未找到原工程文件，请确认路径后重新读取");
+    }
     const loaded = await request("host-edit-source", {project:scope.project,item}, signal);
     if (typeof loaded?.text !== "string" || typeof loaded.sha !== "string" || !loaded.sha ||
         (loaded.path != null && loaded.path !== item.path))
       throw Error("读取工程文件失败，无法确认内容与版本");
-    return {item,sha:loaded.sha,source:loaded.text};
+    return {item,sha:loaded.sha,source:loaded.text,filekey:loaded.origin?.filekey};
   }
   const state = await request("research-desk", scope, signal);
   const bib = scope.kind === "tex" && state?.bibtex ? checkedDraft(state.bibtex) : null;
   return {...checkedDraft(state),bib};
+}
+
+function identity(doc) {
+  return JSON.stringify([Boolean(doc.workspace),doc.workspace?.path,doc.workspace?.filekey,doc.filekey]);
+}
+
+function version(doc) {
+  return JSON.stringify([doc.rev,doc.sha,doc.workspace?.sha]);
+}
+
+function changed(field, doc) {
+  if (!field) return false;
+  if (!doc || field.identity !== identity(doc)) return true;
+  // A save may have reached the host after the original editor closed.
+  return field.text !== doc.source && (field.version !== version(doc) || field.original !== doc.source);
+}
+
+export function recoverPaper(doc, draft) {
+  const {source,library} = draft ?? {};
+  return {doc,text:source?.text ?? doc.source,bib:library?.text ?? doc.bib?.source ?? "",
+    sourceConflict:changed(source,doc),libraryConflict:changed(library,doc.bib)};
+}
+
+function keepField(text, doc, pending=false) {
+  if (!doc || (!pending && text===doc.source)) return;
+  // A local revert can match a stale read while an earlier write is still in flight.
+  const wait = pending && text===doc.source ? doc.tail : null;
+  return {text,original:doc.source,version:version(doc),identity:identity(doc),wait};
+}
+
+export function rememberPaper(state, previous) {
+  const {doc,text,bib,pending}=state;
+  const source = state.sourceConflict ? previous.source : keepField(text,doc,pending>0 && previous?.source);
+  const library = state.libraryConflict ? previous.library : keepField(bib,doc.bib);
+  return source || library ? {source,library} : null;
 }
 
 function bound(state, source) {
@@ -74,9 +115,12 @@ function confirmVersion(state, saved, source, bibliography) {
   if (!Number.isSafeInteger(rev) || rev < state.rev || rev > state.rev+1 ||
       (rev === 0 && !bibliography) || (bibliography && saved.source !== source))
     throw Error("未确认保存版本，请重新读取后核对");
-  if (state.workspace && saved.workspace?.path !== state.workspace.path)
+  if (identity(state)!==identity(saved) ||
+      ["sha","stamp"].some(field=>state.workspace?.[field] && !saved.workspace?.[field]))
     throw Error("保存回执与绑定的工程文件不符");
-  Object.assign(state,{rev,source,workspace:saved.workspace});
+  if (rev===state.rev && source!==state.source && !(state.workspaceDirty && saved.workspace))
+    throw Error("未确认新草稿版本，请重新核对");
+  Object.assign(state,{rev,source,workspace:saved.workspace,workspaceDirty:false});
 }
 
 export async function saveLibrary(bib, source, {project,chat}, send) {
@@ -88,9 +132,11 @@ export async function saveLibrary(bib, source, {project,chat}, send) {
 // confirming its predecessor, even if the corresponding PDF job was cancelled.
 export function saveDraft(doc, source, scope, send, automatic, signal) {
   async function write() {
+    // Cancel queued writes on unmount. Once dispatched the host may commit even
+    // if fetch aborts, so let the receipt settle before a reverted buffer reloads.
     signal.throwIfAborted();
     const saved = await send(automatic ? "save-auto-draft" : "save-draft",
-      {...scope,base:doc.rev,content:bound(doc,source)},signal);
+      {...scope,base:doc.rev,content:bound(doc,source)});
     confirmVersion(doc,saved,source,false);
     return doc.rev;
   }

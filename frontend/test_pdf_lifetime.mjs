@@ -80,7 +80,15 @@ test("a late page rendering fallback cannot retain a PDF after the panel is clos
 
 test("split compilation is exclusive, edits and failed rebuilds retire prior output",async t=>{
   let fail=false;
-  const ui=await preview(t,Studio,{"compile-draft":()=>{if(fail)throw Error("failed");return {ok:true,pdf,rev:2};}});
+  let source="initial";
+  const ui=await preview(t,Studio,{
+    "save-draft":({base,content})=>{
+      const rev=content===source ? base : base+1;
+      source=content;
+      return {rev};
+    },
+    "compile-draft":({rev})=>{if(fail)throw Error("failed");return {ok:true,pdf,rev};}
+  });
   const start=ui.start();start.fire("click");start.fire("click");await tick();
   assert.equal(ui.calls("save-draft").length,1);
   assert.equal(ui.active.size,1);

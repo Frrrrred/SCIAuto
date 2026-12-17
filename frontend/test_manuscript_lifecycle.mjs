@@ -3,6 +3,7 @@ import test from "node:test";
 import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
 
 const [{LiteratureShelfAndReadingPanel:Shelf,BibtexAndDraftCompilerPanel:Editor}]=await loadShell("workspaces/manuscript-suite.js");
+const [{createWindowDrafts}]=await loadShell("store/window-drafts.js");
 const [{createEnvironmentView}]=await loadShell("../ui/environment-checks.js");
 const paper={id:"doi:10.1038/example",title:"Paper"};
 const pdf=btoa("%PDF-1.7\npreview");
@@ -10,6 +11,9 @@ const draft=kind=>({rev:4,source:kind+" manuscript",bibtex:{rev:2,source:"@book{
 
 async function open(t, component, overrides={}, writable=true, onManageEnvironment, environmentView) {
   const {root,box,find}=mount(t), calls=[];
+  const target=new EventTarget(), manuscriptDrafts=createWindowDrafts(target);
+  const warns=()=>!target.dispatchEvent(new Event("beforeunload",{cancelable:true}));
+  t.after(()=>manuscriptDrafts.dispose());
   const routes={
     "paper-state":()=>({works:[paper]}), "reading-history":()=>({items:[],memos:[]}),
     "research-desk":({kind})=>draft(kind),"bib-keys":()=>[{key:"one"}],
@@ -21,14 +25,228 @@ async function open(t, component, overrides={}, writable=true, onManageEnvironme
     if (!routes[op]) throw Error("Unexpected "+op);
     return routes[op](args);
   }
-  const show=(id="p",active=true)=>root.render(h("main",null,h(component,{key:id,project:{id},session:{id:"c"},request,writable,onManageEnvironment,environmentView,active})));
+  const show=(id="p",active=true,options={})=>root.render(h("main",null,h(component,{key:id,project:{id},session:{id:"c"},request,writable,onManageEnvironment,environmentView,active,manuscriptDrafts,...options})));
   const label=name=>find("aria-label",name);
   const button=text=>box.all().find(n=>n.tagName==="BUTTON"&&n.textContent===text);
   const type=async(name,value)=>{const el=label(name);el.value=value;el.fire("input");await tick();};
   const form=()=>box.all().find(el=>el.tagName==="FORM");
   show();await tick();
-  return {box,show,find,label,button,type,form,requests:op=>calls.filter(c=>c.op===op).map(c=>c.args)};
+  return {box,show,find,label,button,type,form,warns,requests:op=>calls.filter(c=>c.op===op).map(c=>c.args)};
 }
+
+test("switching project, chat or mode preserves each unsaved source and its own save version",async t=>{
+  const ui=await open(t,Editor,{
+    "research-desk":({kind})=>({...draft(kind),rev:kind==="typ"?4:8}),
+    "bib-save":({base,source})=>({rev:base+1,source})
+  });
+  const source="学术文稿排版源码", bib="编辑工程 BibTeX 源码";
+  await ui.type(source,"未保存的 Typst");
+  await ui.type(bib,"@book{未保存}");
+  ui.button("LaTeX (.tex)").fire("click");await tick();
+  await ui.type(source,"未保存的 LaTeX");
+  ui.show("other");await tick();
+  assert.equal(ui.label(source).value,"typ manuscript");
+  assert.equal(ui.label(bib).value,"@book{one}");
+  await ui.type(source,"B");
+  ui.show("p",true,{session:{id:"another"}});await tick();
+  assert.equal(ui.label(bib).value,"@book{one}");
+  await ui.type(source,"C");
+  ui.show();await tick();
+  assert.equal(ui.label(source).value,"未保存的 LaTeX");
+  assert.equal(ui.label(bib).value,"@book{未保存}");
+  assert.match(ui.box.textContent,/未保存.*仅.*窗口/);
+  assert.equal(ui.requests("save-draft").length+ui.requests("bib-save").length,0);
+  ui.form().fire("submit");await tick();
+  ui.button("保存草稿").fire("click");await tick();
+  ui.button("Typst (.typ)").fire("click");await tick();
+  assert.equal(ui.label(source).value,"未保存的 Typst");
+  ui.button("保存草稿").fire("click");await tick();
+  assert.deepEqual(ui.requests("save-draft").map(({kind,base})=>[kind,base]),[["tex",8],["typ",4]]);
+  assert.equal(ui.requests("bib-save")[0].base,2);
+  assert.doesNotMatch(ui.box.textContent,/仅.*窗口/);
+  ui.show("other");await tick();
+  assert.equal(ui.label(source).value,"B");
+  ui.show("p",true,{session:{id:"another"}});await tick();
+  assert.equal(ui.label(source).value,"C");
+});
+
+test("rapid edits are captured before rendering, navigating, confirming a reload or saving",async t=>{
+  const ui=await open(t,Editor,{"bib-save":({base,source})=>({rev:base+1,source})});
+  const source="学术文稿排版源码", bib="编辑工程 BibTeX 源码";
+  const input=(name,value)=>{const el=ui.label(name);el.value=value;el.fire("input");};
+  input(source,"latest");
+  input(bib,"@book{latest}");
+  ui.button("LaTeX (.tex)").fire("click");
+  ui.show("other");await tick();ui.show();await tick();
+  assert.equal(ui.label(bib).value,"@book{latest}");
+  assert.equal(ui.label(source).value,"tex manuscript");
+  ui.button("Typst (.typ)").fire("click");await tick();
+  assert.equal(ui.label(source).value,"latest");
+  input(bib,"@book{immediate}");
+  ui.form().fire("submit");await tick();
+  assert.equal(ui.requests("bib-save")[0].source,"@book{immediate}");
+  assert.ok(ui.warns());
+  input(source,"immediate");
+  ui.button("保存草稿").fire("click");await tick();
+  assert.equal(ui.requests("save-draft")[0].content,"immediate");
+  assert.equal(ui.warns(),false);
+  input(source,"preserve me");
+  ui.button("读取最新").fire("click");await tick();
+  assert.ok(ui.button("放弃修改并读取"));
+  assert.equal(ui.label(source).value,"preserve me");
+});
+
+test("save and unload protection survive revocation, a late write, and returning to the same ids",async t=>{
+  const wait=Promise.withResolvers(), source="学术文稿排版源码";
+  const ui=await open(t,Editor,{"save-draft":()=>wait.promise});
+  const show=async options=>{ui.show("p",true,options);await tick();};
+  const owner={session:{id:"c",actor:"alice",generation:1}};
+  await show(owner);
+  assert.equal(ui.warns(),false);
+  await ui.type(source,"private");
+  assert.equal(ui.warns(),true);
+  ui.button("编译 PDF").fire("click");await tick();
+  await show({...owner,writable:false});
+  assert.equal(ui.label(source).value,"typ manuscript");
+  assert.ok(ui.label(source).disabled);
+  await ui.type(source,"untrusted");
+  ui.button("保存草稿").fire("click");await tick();
+  assert.equal(ui.requests("save-draft").length,1);
+  for(const session of [{id:"c",actor:"bob",generation:1},{id:"c",actor:"alice",generation:2}]) {
+    await show({session});
+    assert.equal(ui.label(source).value,"typ manuscript");
+  }
+  await show(owner);
+  assert.equal(ui.label(source).value,"private");
+  await ui.type(source,"newer");
+  wait.resolve({rev:5});await tick();
+  assert.equal(ui.requests("compile-draft").length,0);
+  assert.equal(ui.label(source).value,"newer");
+  ui.show("other");await tick();await show(owner);
+  assert.equal(ui.label(source).value,"newer");
+  await ui.type(source,"typ manuscript");
+  assert.equal(ui.warns(),false);
+});
+
+test("changed manuscript versions and replacement files cannot inherit pending edits as a new base",async t=>{
+  let revision=4,filekey="original",offline=false;
+  const source="学术文稿排版源码", bib="编辑工程 BibTeX 源码";
+  const ui=await open(t,Editor,{"research-desk":({kind})=>{
+    if(offline)throw Error("offline");
+    return {...draft(kind),rev:kind==="typ"?revision:4,bibtex:{...draft(kind).bibtex,
+      workspace:{path:"references.bib",filekey,sha:"same"}}};
+  }});
+  await ui.type(source,"my paper");
+  await ui.type(bib,"my references");
+  ui.show("other");await tick();
+  revision=5;filekey="replacement";offline=true;
+  ui.show();await tick();
+  assert.equal(ui.label(source),undefined);
+  assert.equal(ui.warns(),true);
+  assert.equal(ui.label("未保存的 Typst 只读副本")?.value,"my paper");
+  assert.equal(ui.label("未保存的 BibTeX 只读副本")?.value,"my references");
+  offline=false;
+  ui.button("重新加载").fire("click");await tick();
+  assert.equal(ui.label(source).value,"my paper");
+  assert.equal(ui.label(bib).value,"my references");
+  assert.match(ui.box.textContent,/冲突/);
+  assert.ok(ui.button("保存草稿").disabled);
+  assert.ok(ui.button("保存 BibTeX").disabled);
+  ui.button("保存草稿").fire("click");ui.form().fire("submit");await tick();
+  assert.equal(ui.requests("save-draft").length+ui.requests("bib-save").length,0);
+  ui.button("LaTeX (.tex)").fire("click");await tick();
+  assert.ok(!ui.button("保存草稿").disabled);
+  ui.button("读取最新").fire("click");await tick();
+  ui.button("放弃修改并读取").fire("click");await tick();
+  assert.equal(ui.warns(),false);
+  assert.equal(ui.label(bib).value,"@book{one}");
+  assert.doesNotMatch(ui.box.textContent,/冲突/);
+});
+
+test("failed document or citation reads expose only copyable, unverified drafts to their original writer",async t=>{
+  let failure="", filekey="one";
+  const source="学术文稿排版源码", bib="编辑工程 BibTeX 源码";
+  const ui=await open(t,Editor,{
+    "research-desk":({kind})=>{
+      if(failure==="forbidden"&&kind==="tex")throw Object.assign(Error("denied"),{status:403});
+      if(failure==="offline"||failure==="forbidden")throw Error("offline");
+      return {...draft(kind),workspace:{path:"main."+kind,filekey}};
+    },
+    "bib-keys":()=>{if(failure==="index")throw Error("offline");return [{key:"one"}];}
+  });
+  const session={id:"c",project:"p",actor:"alice",toolEventStream:{generation:7}};
+  const show=async overrides=>{
+    ui.show("p",true,{session,project:{id:"p",role:"owner"},...overrides});await tick();
+  };
+  const copies=()=>ui.box.all().filter(el=>el.tagName==="TEXTAREA");
+  await show();
+  await ui.type(source,"my Typst");
+  ui.button("LaTeX (.tex)").fire("click");await tick();
+  await ui.type(source,"my LaTeX");
+  await ui.type(bib,"my BibTeX");
+  ui.show("other");await tick();
+  failure="offline";
+  await show();
+  const check=()=>{
+    assert.equal(ui.label(source),undefined);
+    assert.equal(ui.label(bib),undefined);
+    assert.equal(ui.warns(),true);
+    assert.match(ui.box.textContent,/尚未核验/);
+    assert.deepEqual(copies().map(el=>el.value),["my Typst","my LaTeX","my BibTeX"]);
+    for(const el of copies())assert.ok(el.readOnly&&!el.disabled&&!el.events.input);
+    for(const title of ["保存草稿","保存 BibTeX","编译 PDF"])assert.equal(ui.button(title),undefined);
+  };
+  check();
+  for(const override of [
+    {writable:false},{project:{id:"p",role:"reader"}},{project:{id:"p",role:"editor"}},
+    {session:{...session,actor:"bob"}},{session:{...session,toolEventStream:{generation:8}}},
+    {session:{...session,project:"other"}}
+  ]) {
+    await show(override);
+    assert.deepEqual(copies(),[]);
+  }
+  failure="forbidden";
+  await show();
+  assert.deepEqual(copies(),[]);
+  failure="index";
+  ui.button("重新加载").fire("click");await tick();
+  check();
+  filekey="replacement";
+  ui.button("重新加载").fire("click");await tick();
+  assert.deepEqual(copies().map(el=>el.value),["my BibTeX"]);
+  failure="";filekey="one";
+  ui.button("重新加载").fire("click");await tick();
+  assert.equal(ui.label(source).value,"my LaTeX");
+  assert.equal(ui.label(bib).value,"my BibTeX");
+  assert.ok(ui.warns());
+  for(const action of ["save-draft","bib-save","compile-draft"])assert.equal(ui.requests(action).length,0);
+});
+
+test("invalid save receipts keep each draft protected until the correct file and revision are confirmed",async t=>{
+  const workspace={path:"main.typ",filekey:"file",sha:"old",stamp:"binding"};
+  let paper={rev:5}, bib={rev:2,source:"new bib"};
+  const ui=await open(t,Editor,{
+    "research-desk":({kind})=>({...draft(kind),workspace}),
+    "save-draft":()=>paper,"bib-save":()=>bib,
+  });
+  await ui.type("学术文稿排版源码","new text");
+  await ui.type("编辑工程 BibTeX 源码","new bib");
+  const save=async()=>{ui.button("保存草稿").fire("click");await tick();};
+  await save();
+  assert.match(ui.find("role","alert").textContent,/文件身份/);
+  paper={rev:5,workspace:{path:"main.typ",filekey:"file"}};
+  await save();
+  assert.ok(ui.find("role","alert"));
+  paper={rev:5,workspace:{...workspace,sha:"new",stamp:"new"}};
+  await save();
+  assert.equal(ui.find("role","alert"),undefined);
+  ui.form().fire("submit");await tick();
+  assert.ok(ui.find("role","alert"));
+  assert.ok(ui.warns());
+  bib={rev:3,source:"new bib"};
+  ui.form().fire("submit");await tick();
+  assert.equal(ui.warns(),false);
+});
 
 test("only a fresh check of this manuscript's compiler enables one explicit retry after returning",async t=>{
   const view=createEnvironmentView();
@@ -447,12 +665,41 @@ test("Typst appends verified SVG bytes without writing until save and retains th
   assert.equal(ui.label("编辑工程 BibTeX 源码").value,"unsaved library");
   ui.show("other");await tick();ui.show();await tick();
   assert.equal(ui.label(source).value,state.source);
+  assert.equal(ui.label("编辑工程 BibTeX 源码").value,"unsaved library");
+  assert.ok(ui.button("替换稿件中的 references.bib 并保存").disabled);
+  ui.button("读取最新").fire("click");await tick();
+  ui.button("放弃修改并读取").fire("click");await tick();
   ui.find("data-append-chart",chart.id).fire("click");await tick();
   assert.equal(ui.label(source).value,state.source);
   assert.match(ui.box.textContent,/未重复追加/);
   ui.button("替换稿件中的 references.bib 并保存").fire("click");await tick();
   assert.equal(state.package.files[name],Buffer.from(chartSVG).toString("base64"));
   assert.equal(state.package.files["references.bib"],"@book{one}");
+});
+
+test("a late chart save clears its warning only after a fresh read confirms the complete package",async t=>{
+  let saved;
+  const receipt=Promise.withResolvers();
+  const ui=await open(t,Editor,chartRoutes({
+    "research-desk":({kind})=>({...draft(kind),dataFigures:[chart],...(kind==="typ"&&saved)}),
+    "save-draft":({base,content})=>{saved={rev:base+1,...content};return receipt.promise;}
+  }));
+  ui.find("data-append-chart",chart.id).fire("click");await tick();
+  ui.button("保存草稿").fire("click");await tick();
+  ui.show("other");await tick();
+  receipt.resolve({rev:5});await tick();
+  assert.ok(ui.warns());
+  const actual=saved;
+  saved={...actual,package:{...actual.package,files:{}}};
+  ui.show();await tick();
+  assert.ok(ui.warns());
+  assert.match(ui.box.textContent,/冲突/);
+  ui.show("other");await tick();
+  saved=actual;
+  ui.show();await tick();
+  assert.equal(ui.warns(),false);
+  assert.equal(ui.label("学术文稿排版源码").value,actual.source);
+  assert.equal(ui.requests("save-draft").length,1);
 });
 
 test("a stale or unrelated figure cannot be inserted into a draft",async t=>{
@@ -507,6 +754,8 @@ test("an uncommitted chart survives a failed save and clearing the text still pr
   ui.button("取消").fire("click");await tick();
   ui.button("保存草稿").fire("click");await tick();
   assert.match(ui.find("role","alert").textContent,/未确认新草稿版本/);
+  ui.show("other");await tick();ui.show();await tick();
+  assert.ok(ui.warns());
   rev=5;
   ui.button("保存草稿").fire("click");await tick();
   const [failed,saved]=ui.requests("save-draft");

@@ -31,7 +31,8 @@ import { DownloadPanel, downloadArtifact } from "./project-downloads.js";
 import { makeIntent } from "../api/rpc-client.js";
 import { InteractiveSvgRedrawStage } from "../workspaces/images-workspace.js";
 import { FigureExport, PlotOutput, useFigureDetail, usePlot } from "../workspaces/figure-io.js";
-import { usePaperDirectory, readPaper, saveLibrary, saveDraft, saveFile, compilePaper } from "./paper-source.js";
+import { usePaperDirectory, readPaper, recoverPaper, rememberPaper, saveLibrary, saveDraft, saveFile, compilePaper } from "./paper-source.js";
+import { draftScope, useWindowDrafts } from "../store/window-drafts.js";
 import * as _studioPrim from "../../ui/studio-primitives.js";
 const StudioSelect = _studioPrim.StudioSelect || _studioPrim.t;
 
@@ -212,8 +213,14 @@ export function OverviewStepsChecklist({ session, goals = [], livePreview = null
 }
 
 export function SplitLatexPaperStudio(props) {
-  const key = JSON.stringify([props.project?.id, props.session?.id, props.activeArtifact?.path]);
-  return h(PaperStudio, {...props,key});
+  const drafts = useWindowDrafts(props.manuscriptDrafts,undefined,props.request);
+  const item = props.activeArtifact;
+  const artifact = item?.kind==="latex" && typeof item.content==="string" ? item : null;
+  const view = draftScope(props.project,props.session,"split",artifact && [artifact.path,artifact.id]);
+  const writable = props.writable!==false && props.project?.role!=="reader";
+  const key = JSON.stringify([drafts.id,view,writable]);
+  // Readers must neither see local text during a read nor change a writer's selection.
+  return h(PaperStudio, {...props,key,writable,drafts:writable ? drafts : null,view,artifact});
 }
 
 const draftKey = "__draft__";
@@ -222,20 +229,22 @@ const engineNames = {tex:"LaTeX",typ:"Typst",bib:"BibTeX"};
 const defaultPath = kind => kind === "typ" ? "draft.typ" : "main.tex";
 const fileKind = path => /\.bib$/i.test(path) ? "bib" : /\.typ$/i.test(path) ? "typ" : "tex";
 
-function PaperStudio({ downloads, hideDownloads, project, session, activeArtifact, request, writable = true, onManageEnvironment, environmentView }) {
+function PaperStudio({ downloads, hideDownloads, project, session, artifact, request, writable = true, onManageEnvironment, environmentView, drafts, view }) {
   const pid = project?.id || "", chat = session?.id || "";
   const directory = usePaperDirectory(pid, request);
-  const artifact = activeArtifact?.kind === "latex" && typeof activeArtifact.content === "string" ? activeArtifact : null;
-  const [key, select] = React.useState(artifact ? artifactKey : draftKey);
-  const [kind, setKind] = React.useState("tex");
-  const [item, setItem] = React.useState(null);
-  const buffers = React.useMemo(()=>({
-    tex:{source:""}, typ:{source:""}, [artifactKey]:{source:artifact?.content || ""},
-  }),[artifact?.content]);
+  const [last] = React.useState(()=>drafts?.views.get(view));
+  const [key, select] = React.useState(last?.key || (artifact ? artifactKey : draftKey));
+  const [kind, setKind] = React.useState(last?.kind || "tex");
+  const [item, setItem] = React.useState(()=>last?.file ? {path:last.file,restore:true} : null);
   const deliverable = key === artifactKey && artifact;
   const path = item?.path || deliverable?.path || defaultPath(kind);
-  const scratch = deliverable ? buffers[artifactKey] : !item && !chat ? buffers[kind] : null;
+  const scratch = React.useMemo(()=>deliverable ? {source:deliverable.content} : !item && !chat ? {source:""} : null,
+    [deliverable?.content,item,chat]);
   const scope = {project:pid,chat,kind:fileKind(path)};
+  const id = draftScope(project,session,"split",key,path,deliverable?.id);
+  React.useLayoutEffect(()=>{
+    drafts?.views.set(view,{key,kind,file:item?.path});
+  },[view,key,kind,item]);
 
   function choose(value) {
     if (value.startsWith("folder:")) return directory.open(value.slice(7));
@@ -245,7 +254,7 @@ function PaperStudio({ downloads, hideDownloads, project, session, activeArtifac
     select(value);
   }
   const picker = {directory,artifact,item,selected:key,choose,kind,setKind};
-  return h(PaperEditor,{key:JSON.stringify([key,path]),picker,scope,scratch,path,
+  return h(PaperEditor,{key:id,id,drafts,picker,scope,scratch,path,
     model:session?.model || "",request,writable,onManageEnvironment,environmentView,downloads,hideDownloads});
 }
 
@@ -283,7 +292,7 @@ function PaperToolbar({downloads,picker,chat,locked,bib,mode,changeMode,build,pa
         bibFile ? "保存 BibTeX 文件" : build.status==="compiling" ? "编译中…" : "编译")));
 }
 
-function usePaperText(scope, picker, scratch, request) {
+function usePaperText(scope, picker, scratch, request, drafts, id) {
   const [state, set] = React.useState({});
   const [generation, retry] = React.useState(0);
   const {project,chat,kind} = scope;
@@ -291,19 +300,36 @@ function usePaperText(scope, picker, scratch, request) {
     if (!project || !request) return;
     const controller = new AbortController();
     const {signal} = controller;
-    set({});
-    readPaper(scope,picker.item,scratch,request,signal).then(doc=>{
-      if (!signal.aborted) set({doc,text:doc.source,bib:doc.bib?.source || ""});
+    const draft = drafts?.get(id);
+    set({unread:draft});
+    async function read() {
+      if (draft?.source?.wait) await draft.source.wait;
+      signal.throwIfAborted();
+      return readPaper(scope,picker.item,scratch,request,signal);
+    }
+    read().then(doc=>{
+      if (signal.aborted) return;
+      const restored = recoverPaper(doc,draft);
+      if (draft) drafts.set(id,rememberPaper(restored,draft));
+      set(restored);
     },err=>{
-      if (!signal.aborted) set({error:err.message || "读取失败"});
+      if (!signal.aborted) set({error:err.message || "读取失败",unread:draft});
     });
     return ()=>controller.abort();
   },[project,chat,kind,picker.item,scratch,generation]);
-  return {...state,noProject:!project,update:patch=>set(prev=>({...prev,...patch})),retry:()=>retry(n=>n+1)};
+  function update(patch) {
+    set(prev=>{
+      if (!prev.doc || prev.doc!==state.doc) return prev;
+      const next={...prev,...(typeof patch==="function"?patch(prev):patch)};
+      drafts?.set(id,rememberPaper(next,drafts.get(id)));
+      return next;
+    });
+  }
+  return {...state,noProject:!project,update,retry:()=>retry(n=>n+1)};
 }
 
 function useDraftWrites(doc, scope, request, writable, update) {
-  const [pending, count] = React.useState(0);
+  const count=delta=>update(({pending=0})=>({pending:pending+delta}));
   const current = React.useRef(null);
   const [timers] = React.useState(()=>new SaveTimers());
   React.useLayoutEffect(()=>{
@@ -314,8 +340,8 @@ function useDraftWrites(doc, scope, request, writable, update) {
   },[doc,writable]);
   function write(text, automatic) {
     const {signal} = current.current;
-    count(n=>n+1);
-    return saveDraft(doc,text,scope,request,automatic,signal).finally(()=>count(n=>n-1));
+    count(1);
+    return saveDraft(doc,text,scope,request,automatic,signal).finally(()=>count(-1));
   }
   function schedule(text) {
     const {signal} = current.current;
@@ -328,7 +354,7 @@ function useDraftWrites(doc, scope, request, writable, update) {
       }
     },false);
   }
-  return {schedule,pending:pending>0,clear:()=>timers.clear(),save:text=>write(text,false)};
+  return {schedule,clear:()=>timers.clear(),save:text=>write(text,false)};
 }
 
 function buildFailure(log, parsed=parseCompileDiagnostics(log)) {
@@ -360,7 +386,7 @@ function usePaperBuild(scope, state, picker, writes, writable, request, environm
   }
   React.useLayoutEffect(()=>{reset();},[doc,writable]);
   function submit() {
-    if (!doc || !writable || busy || state.savingBib || state.bib !== (doc.bib?.source || "")) return;
+    if (!doc || !writable || busy || state.savingBib || state.libraryConflict || state.bib !== (doc.bib?.source || "")) return;
     writes.clear();
     const started = Date.now();
     function finish(result) {
@@ -393,13 +419,16 @@ function useLibrary(state,scope,request,writable,job) {
   const save = usePreviewJob(request);
   React.useLayoutEffect(()=>{
     save.cancel();
-    if (doc) update({savingBib:false});
+    if (doc) {
+      update({savingBib:false});
+      toggle(!!state.libraryConflict || bib!==(doc.bib?.source || ""));
+    }
   },[doc,writable]);
-  if (!doc?.bib) return null;
-  const dirty = bib!==doc.bib.source;
+  if (!doc?.bib && !state.libraryConflict) return null;
+  const dirty = state.libraryConflict || bib!==doc.bib.source;
   function submit(event) {
     event.preventDefault();
-    if (!writable || !dirty || state.savingBib || job.busy) return;
+    if (!writable || !dirty || state.libraryConflict || state.savingBib || job.busy) return;
     return save.run(async send=>{
       update({savingBib:true});
       await saveLibrary(doc.bib,bib,scope,send);
@@ -407,11 +436,12 @@ function useLibrary(state,scope,request,writable,job) {
     },err=>update({savingBib:false,bibProblem:"参考库保存失败 · "+err.message}));
   }
   function change(e) {
+    if (!writable || state.libraryConflict || state.savingBib || job.busy) return;
     job.reset();
     update({bib:e.target.value,bibProblem:"",bibMessage:""});
   }
   function undo() {
-    update({bib:doc.bib.source,bibProblem:"",bibMessage:""});
+    update({bib:doc.bib?.source || "",bibProblem:"",bibMessage:"",libraryConflict:false});
   }
   return {open,toggle:()=>toggle(v=>!v),dirty,submit,change,undo};
 }
@@ -420,9 +450,9 @@ function LibraryPanel({state,library,disabled}) {
   const locked = disabled || state.savingBib;
   return h("form",{onSubmit:library.submit,className:"space-y-1.5 border-b p-2.5 text-xs"},
     h("div",{className:"flex items-center justify-between"},
-      h("strong",null,"工程参考库 · "+(state.doc.bib.workspace?.path || "BibTeX")),
-      h(Button,{type:"submit",size:"sm",variant:"secondary",disabled:locked||!library.dirty,className:"rounded-full"},"保存 BibTeX")),
-    h("textarea",{"aria-label":"分屏 BibTeX 源码",rows:4,disabled:locked,value:state.bib,
+      h("strong",null,"工程参考库 · "+(state.doc.bib?.workspace?.path || "BibTeX")),
+      h(Button,{type:"submit",size:"sm",variant:"secondary",disabled:locked||!library.dirty||state.libraryConflict,className:"rounded-full"},"保存 BibTeX")),
+    h("textarea",{"aria-label":"分屏 BibTeX 源码",rows:4,disabled:locked,readOnly:state.libraryConflict,value:state.bib,
       onChange:library.change,placeholder:"粘贴 BibTeX 条目",className:"w-full font-mono text-xs"}),
     h("span",{role:state.bibProblem?"alert":"status"},state.bibProblem || state.bibMessage ||
       "如需参与排版，请在文稿工作台将参考库加入文稿包。"));
@@ -433,11 +463,12 @@ function PaperStatus({state, directory, scratch, dirty, library, writable, undo,
   let message = saved;
   if (scratch) message = "仅预览当前源码，关闭后不会保存。";
   if (doc?.item && !saved) message = "保存至工程文件，单文件预览不使用会话文稿包。";
-  if (dirty) message = "有未保存的修改，保存后可切换。";
-  if (library?.dirty) message = "请先保存 BibTeX，或撤销修改。";
+  if (dirty) message = "有未保存的修改，仅在当前窗口保留。";
+  if (library?.dirty) message = "BibTeX 未保存，请先保存或撤销修改。";
   if (!writable) message = "只读模式";
   if (!doc) message = state.noProject ? "请先选择工程。" : "正在读取文稿…";
-  const problem = error || errorSave || directory.problem;
+  const conflict = state.sourceConflict || state.libraryConflict;
+  const problem = conflict ? "版本或绑定已更新，未保存的内容仅供复制，请核对后撤销修改。" : error || errorSave || directory.problem;
   if (!problem && !message) return null;
   return h("div",{role:problem?"alert":"status",className:"flex items-center gap-2 border-b px-3 py-1 text-xs"},
     problem || message,
@@ -458,14 +489,14 @@ function PaperLabels({path,code,jump}) {
     }));
 }
 
-function PaperCode({code,kind,input,active,jump,change,disabled}) {
+function PaperCode({code,kind,input,active,jump,change,disabled,readOnly}) {
   const lines = React.useMemo(()=>code.split(/\r?\n/),[code]);
   return h("div",{className:"sciauto-latex-code-pane"},
     h("div",{"aria-hidden":"true",className:"sciauto-line-gutter"},
       lines.map((_,i)=>h("span",{key:i,onClick:()=>jump(i+1),
         className:active===i+1?"font-bold text-destructive cursor-pointer":"cursor-pointer"},String(i+1)))),
     h("textarea",{ref:el=>{input.current=el;},"aria-label":engineNames[kind]+" 源码编辑器",
-      spellCheck:false,disabled,value:code,onChange:e=>change(e.target.value),
+      spellCheck:false,disabled,readOnly,value:code,onChange:e=>change(e.target.value),
       placeholder:"在此输入 "+engineNames[kind]+" 源码",className:"sciauto-latex-textarea"}));
 }
 
@@ -579,46 +610,49 @@ function useJump(code,mode,changeMode,build) {
   return {input,active,jump};
 }
 
-function PaperEditor({downloads,hideDownloads,picker,scope,scratch,path,model,request,writable,onManageEnvironment,environmentView}) {
-  const state = usePaperText(scope,picker,scratch,request);
+function PaperEditor({downloads,hideDownloads,picker,scope,scratch,path,model,request,writable,onManageEnvironment,environmentView,drafts,id}) {
+  const state = usePaperText(scope,picker,scratch,request,drafts,id);
   const {doc,text="",update} = state;
   const {kind,project,chat} = scope;
-  const writes = useDraftWrites(doc,scope,request,writable,update);
-  const job = usePaperBuild(scope,state,picker,writes,writable,request,environmentView);
+  const canSave = writable && !state.sourceConflict;
+  const writes = useDraftWrites(doc,scope,request,canSave,update);
+  const job = usePaperBuild(scope,state,picker,writes,canSave,request,environmentView);
   const library = useLibrary(state,scope,request,writable,job);
   const bibFile = kind==="bib";
   const [mode,changeMode] = React.useState(bibFile ? "code" : "split");
   const cursor = useJump(text,mode,changeMode,job.build);
-  const dirty = doc && !scratch && text!==doc.source;
+  const dirty = doc && (state.sourceConflict || text!==doc.source);
   const busy = job.busy || state.savingBib;
   const disabled = !project || !doc || !writable;
-  const locked = !!(writes.pending || dirty || busy || library?.dirty);
-  const blocked = !!(disabled || busy || library?.dirty);
+  const locked = !!(state.pending || state.errorSave || busy);
+  const blocked = !!(disabled || state.sourceConflict || busy || library?.dirty);
   const retry = useCompilerRetry(job.build.failure,environmentView,!blocked && job.submit);
   function change(value) {
-    if (disabled || (job.busy && doc.item)) return;
+    if (disabled || !canSave || (job.busy && doc.item)) return;
     job.reset();
-    if (scratch) scratch.source = value;
     update({text:value,saved:""});
     if (doc.rev != null) writes.schedule(value);
   }
   function undo() {
     writes.clear();
     job.reset();
-    update({text:doc.source,saved:"",errorSave:""});
+    update({text:doc.source,saved:"",errorSave:"",sourceConflict:false});
   }
   return h("section",{"data-split-latex-studio":"true",className:"sciauto-split-studio"},
     h(PaperToolbar,{downloads,picker,chat,locked,bib:library,mode,changeMode,build:job.build,path,submit:job.submit,blocked,bibFile,retry}),
     downloads && !hideDownloads && h(DownloadPanel,{queue:downloads}),
-    h(PaperStatus,{state,directory:picker.directory,scratch,dirty,library,writable,undo,busy:busy || writes.pending}),
+    h(PaperStatus,{state,directory:picker.directory,scratch,dirty,library,writable,undo,busy:busy || state.pending}),
+    state.unread && h("div",{className:"space-y-1.5 p-2.5 text-xs"},"未保存的修改仅供复制，重新读取后可核对。",
+      [state.unread.source,state.unread.library].map((field,index)=>field && h("textarea",{key:index,readOnly:true,
+        "aria-label":index?"未保存的参考库":"未保存的源码",value:field.text,className:"w-full font-mono text-xs"}))),
     kind==="tex" && h(PaperLabels,{path,code:text,jump:cursor.jump}),
     library?.open && h(LibraryPanel,{state,library,disabled:disabled||job.busy}),
     mode!=="paper" && !bibFile && h(InlineSelectionEditBar,{
       projectId:project,chatId:chat,modelId:model,filePath:path,value:text,textareaRef:cursor.input,
-      diagnostic:job.build.headlines[0] || "",writable:!disabled && !busy,request,onChangeValue:change}),
+      diagnostic:job.build.headlines[0] || "",writable:!disabled && canSave && !busy,request,onChangeValue:change}),
     mode==="code" && job.build.status==="error" && (retry || h(PaperPreview,{build:job.build,jump:cursor.jump,onManageEnvironment})),
     h("div",{"data-latex-layout":mode,className:"sciauto-latex-split"},
-      mode!=="paper" && h(PaperCode,{...cursor,kind,code:text,change,disabled:disabled || !!(job.busy && doc?.item)}),
+      mode!=="paper" && h(PaperCode,{...cursor,kind,code:text,change,readOnly:state.sourceConflict,disabled:disabled || !!(job.busy && doc?.item)}),
       mode!=="code" && h(PaperOutput,{build:job.build,jump:cursor.jump,onManageEnvironment,retry})));
 }
 

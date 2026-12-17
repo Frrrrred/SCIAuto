@@ -17,6 +17,7 @@ import { canReleaseTurn, releaseUnconfirmedTurn, revealPendingDraft } from "./ap
 import { useConversationScroll } from "./components/live-turn.js";
 import { createWorkbenchStore, computeContextBreakdown } from "./store/workbench-store.js";
 import { createDraftStore, draftKey, recoverHomeDraft } from "./store/draft-store.js";
+import { useWindowDrafts } from "./store/window-drafts.js";
 import { PRIMARY_WORKSPACES, RIGHT_TABS, parseRoute, currentRoute, navigateTo, navigateWorkspace } from "./router/spa-router.js";
 import { AccessibleTabs } from "./components/tabs.js";
 import { SplitResizer } from "./components/split-resizer.js";
@@ -155,6 +156,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
     [initialSnapshot],
   );
   const draftStore = React.useMemo(() => createDraftStore(), []);
+  const windowDrafts = useWindowDrafts(undefined,undefined,req);
   const delegationDrafts = React.useMemo(() => new Map(), [store]);
   const state = React.useSyncExternalStore(store.subscribe, store.getSnapshot);
 
@@ -375,7 +377,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
           onClick: () => followBranch(() => rpcClient.handoff(curPid, curCid)) }, "携带 Process.md 新窗口继续"),
       ),
       h("div", { ...conversationScroll.feed, "data-workspace-surface": routeState.surface, "data-tour-spotlight": ["lab", "vault", "manuscript"].includes(tourSpotlight) ? "true" : undefined, className: "sciauto-stream-scroll" },
-        h(ManuscriptAndLiteratureWorkspace, { downloads, environmentView:settingsView.environment, onManageEnvironment:task.open("manuscript"), key: "manuscript:"+attachmentKey, active: routeState.surface === "/manuscript", initialSubSection: routeState.subSection || "", project: activeProject, session, tourSpotlight, request: req, writable, onInsertPrompt: jumpWithPrompt, onManuscriptGatePass: (passed) => store.patch({ manuscriptVerified: Boolean(passed) }), onMutated: () => loadRail(curPid, curCid) }),
+        h(ManuscriptAndLiteratureWorkspace, { manuscriptDrafts: windowDrafts, downloads, environmentView:settingsView.environment, onManageEnvironment:task.open("manuscript"), key: "manuscript:"+attachmentKey, active: routeState.surface === "/manuscript", initialSubSection: routeState.subSection || "", project: activeProject, session, tourSpotlight, request: req, writable, onInsertPrompt: jumpWithPrompt, onManuscriptGatePass: (passed) => store.patch({ manuscriptVerified: Boolean(passed) }), onMutated: () => loadRail(curPid, curCid) }),
         routeState.surface === "/mission-control"
           ? h(MissionAutomationsWorkspace, {
               key: curPid, project: activeProject, projects, initialSection: routeState.subSection || "all", request: req,
@@ -396,7 +398,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
                   ? h(LabWorkflowWorkspace, { downloads, target:routeState, unavailable:catalog?.error, view:views.lab, key: attachmentKey, project: activeProject, session, goals, tourSpotlight, request: req, writable, onInsertPrompt: jumpWithPrompt, onVaultChanged: (paths) => store.patch({ sealedPaths: paths }), onRefreshSession: () => curCid && loadSession(curPid, curCid) })
                   : routeState.surface === "/manuscript" ? null
                     : routeState.surface === "/settings"
-                      ? h(CapabilitiesAndSettingsWorkspace, { taskReturn:task.back, key: "ws-settings", settingsView, resolvingProject:opening && !curPid, modelActions, initialSection: routeState.subSection || "rules", project: activeProject, session, railSnap, watermarks: projectPolicy, request: req, writable, onInsertSkill: jumpWithPrompt, onWatermarksChanged: (wm) => { if (store.getSnapshot().activeProject?.id === curPid) store.patch({ watermarks: wm, watermarksProject: curPid }); }, onMutated: () => loadRail(curPid, curCid), onNavigateSurface: (path) => jumpSurface(path) })
+                      ? h(CapabilitiesAndSettingsWorkspace, { windowDrafts, taskReturn:task.back, key: "ws-settings", settingsView, resolvingProject:opening && !curPid, modelActions, initialSection: routeState.subSection || "rules", project: activeProject, session, railSnap, watermarks: projectPolicy, request: req, writable, onInsertSkill: jumpWithPrompt, onWatermarksChanged: (wm) => { if (store.getSnapshot().activeProject?.id === curPid) store.patch({ watermarks: wm, watermarksProject: curPid }); }, onMutated: () => loadRail(curPid, curCid), onNavigateSurface: (path) => jumpSurface(path) })
                       : h(ConversationWorkspace, {
                           outgoing:state.outgoing?.[attachmentKey],
                           onOpenLiveChat:cid=>ownsSelection() && navigateProject(curPid,cid,true),
@@ -461,10 +463,10 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
       onResizePx: (nextPx) => store.patch({ rightWidthPx: nextPx }), onSelectTab: (id) => openRightDock(id), onCloseDock: () => store.patch({ rightCollapsed: true }),
     },
       rightTab === "context" && h(OverviewStepsChecklist, { session, goals, livePreview, onOpenSplitTab: (tabId) => openRightDock(tabId) }),
-      rightTab === "context" && h(OpenContextFourCardRail, { project: activeProject, session, railSnap, writable, request: req, onMutated: () => loadRail(curPid, curCid) }),
+      rightTab === "context" && h(OpenContextFourCardRail, { windowDrafts, project: activeProject, session, railSnap, writable, request: req, onMutated: () => loadRail(curPid, curCid) }),
       rightTab === "context" && ownsSelection() && h(ContextInsightPanel, { key: attachmentKey, session, project: activeProject, watermarks: activePolicy, spotlight: tourSpotlight === "context", request: req, handoff: writable ? rpcClient.handoff : null, onHandoffCreated: nextCid => followProject(curPid, nextCid) }),
       rightTab === "artifact" && h(ClaudeArtifactStudio, { artifact: activeArtifact?.versions ? activeArtifact : null, allArtifacts: allSessionArtifacts, theme, writable, project: activeProject, request: req, onSelectArtifact: (picked) => setActiveArtifact(picked) }),
-      rightTab === "latex" && h(SplitLatexPaperStudio, { downloads, hideDownloads, environmentView:settingsView.environment, onManageEnvironment:task.open("latex"), project: activeProject, session, activeArtifact, request: req, writable }),
+      rightTab === "latex" && h(SplitLatexPaperStudio, { manuscriptDrafts: windowDrafts, downloads, hideDownloads, environmentView:settingsView.environment, onManageEnvironment:task.open("latex"), project: activeProject, session, activeArtifact, request: req, writable }),
       rightTab === "figure" && h(SplitFigureStudio, { downloads, hideDownloads, project: activeProject, session, activeArtifact, writable, request: req, onInsertPrompt: jumpWithPrompt }),
       rightTab === "notebook" && h(SplitNotebookStudio, { environmentView:settingsView.environment, onManageEnvironment:task.open("notebook"), project: activeProject, session, request: req, writable, onInsertPrompt: jumpWithPrompt }),
       rightTab === "terminal" && h(SplitTerminalStudio, { project: activeProject, request: req }),

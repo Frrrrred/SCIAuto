@@ -2373,6 +2373,8 @@ internal static partial class Desktop {
         internal Func<string, SetupResult> ConfigureEnvironment { get; set; }
         internal Func<string, SetupResult> InstallDependency { get; set; }
         internal Action<Uri, Uri> SessionChanged { get; set; }
+        internal Func<bool, bool> ConfirmDiscard { get; set; }
+        bool checkingExit;
         Task<Uri> sessionCheck;
         readonly Stopwatch sessionClock = Stopwatch.StartNew();
         readonly CrashBudget crashBudget = new CrashBudget();
@@ -2402,7 +2404,7 @@ internal static partial class Desktop {
             selfTestMode = isSelfTest;
             exitOnUserClose = closeExitsApp;
             devToolsEnabled = enableDevTools;
-            AllowPermanentClose = closeExitsApp;
+            ConfirmDiscard = AskToDiscard;
             Text = "SCIAuto";
             BackColor = Color.FromArgb(23, 23, 23);
             ForeColor = Color.FromArgb(236, 236, 236);
@@ -3221,9 +3223,54 @@ internal static partial class Desktop {
             }
         }
 
+        bool AskToDiscard(bool knownDirty) {
+            string message = knownDirty ? "仍有未保存的草稿，退出后将丢失。" :
+                "暂时无法确认是否有未保存的草稿。退出可能导致草稿丢失。";
+            return MessageBox.Show(Visible ? this : null, message + "\r\n仍要退出桌面端吗？", "SCIAuto",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+
+        async Task<bool?> CheckDraftsAsync() {
+            try {
+                if (!CoreWebView2Initialized || webView.Source == null ||
+                    !IsTrustedLoopbackSource(webView.Source.AbsoluteUri)) return false;
+                // Disposing WebView2 bypasses beforeunload. Ask only for the cancellation bit.
+                string reply = await webView.CoreWebView2.ExecuteScriptAsync(
+                    "!window.dispatchEvent(new Event('sciauto-check-drafts',{cancelable:true}))");
+                bool dirty;
+                if (Boolean.TryParse(reply, out dirty)) return dirty;
+            } catch { return null; }
+            return null;
+        }
+
+        internal async Task<bool> ConfirmExitAsync() {
+            if (checkingExit || IsDisposed || Disposing) return false;
+            checkingExit = true;
+            int page = documentGeneration;
+            try {
+                var check = CheckDraftsAsync();
+                bool? dirty = await Task.WhenAny(check, Task.Delay(1500)) == check ? await check : null;
+                if (dirty != false) await Task.Yield(); // Keep modal UI outside WebView callbacks.
+                if (IsDisposed || Disposing || page != documentGeneration) return false;
+                bool leave = dirty == false || ConfirmDiscard(dirty.HasValue);
+                return leave && !IsDisposed && !Disposing && page == documentGeneration;
+            } finally { checkingExit = false; }
+        }
+
+        async void RequestUserClose() {
+            await Task.Yield(); // Leave the first FormClosing callback before closing again.
+            if (IsDisposed || !await ConfirmExitAsync()) return;
+            AllowPermanentClose = true;
+            Close();
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e) {
-            if (!AllowPermanentClose && !exitOnUserClose && e.CloseReason == CloseReason.UserClosing) {
+            if (!AllowPermanentClose && e.CloseReason == CloseReason.UserClosing) {
                 e.Cancel = true;
+                if (exitOnUserClose) {
+                    RequestUserClose();
+                    return;
+                }
                 PrepareHideToTray();
                 Hide();
                 return;
@@ -3331,7 +3378,7 @@ internal static partial class Desktop {
                     uiSync.Post(_ => { if (!closing) SafeNavigate("/", true); }, null);
                 } else if (idx == 1) {
                     uiSync.Post(_ => { if (!closing) ShutdownTray(false); }, null);
-                    break;
+                    // A draft can cancel the exit. Keep listening for subsequent requests.
                 }
             }
         }
@@ -3455,13 +3502,20 @@ internal static partial class Desktop {
             }
         }
 
-        void ShutdownTray(bool stopBackend) {
-            if (closing) return;
+        bool CanShutdownTray(bool stopBackend) {
+            if (closing) return false;
+            if (!stopBackend || !(configuring || connectingBackend)) return true;
+            MessageBox.Show("工作台正在配置或启动，请完成后再停止服务。", "SCIAuto", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return false;
+        }
+
+        async void ShutdownTray(bool stopBackend) {
+            if (!CanShutdownTray(stopBackend)) return;
+            var window = mainWindow;
+            if (window != null && !window.IsDisposed) {
+                if (!await window.ConfirmExitAsync() || window != mainWindow || !CanShutdownTray(stopBackend)) return;
+            }
             if (stopBackend) {
-                if (configuring || connectingBackend) {
-                    MessageBox.Show("工作台正在配置或启动，请完成后再停止服务。", "SCIAuto", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    return;
-                }
                 try { StopConfiguredBackend(); }
                 catch (Exception ex) {
                     MessageBox.Show(ex.Message, "停止服务失败，已保留托盘", MessageBoxButtons.OK, MessageBoxIcon.Error);
