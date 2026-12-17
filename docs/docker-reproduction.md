@@ -1,6 +1,6 @@
 # 在新电脑上安装和复现 SCIAuto 科研环境
 
-本文以 [Windows x64 v1.0.0-r10](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r10) 为例。从零构建和环境包导入从 r8 开始提供。本文的「本机连接诊断」需要 r9 或更高版本。Linux 和 macOS 发行包请参照各自的版本说明。
+本文以 [Windows x64 v1.0.0-r11](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r11) 为例。从零构建和环境包导入从 r8 开始提供。本文的「本机连接诊断」需要 r9 或更高版本。Linux 和 macOS 发行包请参照各自的版本说明。
 
 | 你的目标 | 选择 |
 |---|---|
@@ -24,7 +24,7 @@
 
 **网络来源**　安装包自带应用文件和构建配方。Docker 从基础镜像仓库获取固定摘要的 Python 基础层，已有相同基础层时可以复用。其他依赖来自 Debian 软件源、PyPI 等，排版组件还会下载并校验 GitHub Releases 上的 Tectonic 可执行文件。这里不会从 GitHub 容器仓库拉取预制的 SCIAuto 或 SCIAutoMemory 应用镜像。切换向导中的软件源只影响对应的 Debian 和 PyPI 下载。
 
-**可选记忆组件**　r10 可单独运行 `SCIAuto.exe --download-memory`，从 [SCIAutoMemory 独立发布页](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1)下载并校验 Linux amd64 镜像，导入为 `local/sciautomemory:1.1.0-r1`。选择本地构建时，安装助手额外下载依赖，生成 `local/sciautomemory:1.1.0-source`。两种方式均不会自动启动服务、导入个人记忆或切换已有数据卷。按[记忆服务部署说明](hindsight-local.md)启动并检查服务后，再在「研究记忆」中启用。已有本机服务可继续沿用。
+**可选记忆组件**　从 r10 开始可单独运行 `SCIAuto.exe --download-memory`，从 [SCIAutoMemory 独立发布页](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1)下载并校验 Linux amd64 镜像，导入为 `local/sciautomemory:1.1.0-r1`。选择本地构建时，安装助手额外下载依赖，生成 `local/sciautomemory:1.1.0-source`。两种方式均不会自动启动服务、导入个人记忆或切换已有数据卷。按[记忆服务部署说明](hindsight-local.md)启动并检查服务后，再在「研究记忆」中启用。已有本机服务可继续沿用。
 
 ### 在命令行从零构建
 
@@ -145,6 +145,6 @@ try {
 
 ## 升级与回退
 
-升级前保留旧安装包、对应环境包及配置备份，单独备份工程。等任务结束后，在托盘选择「停止服务并退出」。摘要不符时重新核对来源或重新传输。已有同名镜像冲突时保留原环境，在空白引擎验证新包。若需回退，先在 r10 中撤销不再需要的回环规则，再使用原安装包及匹配的旧镜像和配置，核对工程后再恢复工作，不要清空 Docker 卷。
+升级前保留旧安装包、对应环境包及配置备份，单独备份工程。等任务结束后，在托盘选择「停止服务并退出」。摘要不符时重新核对来源或重新传输。已有同名镜像冲突时保留原环境，在空白引擎验证新包。若需回退，先在当前版本中撤销不再需要的回环规则，再使用原安装包及匹配的旧镜像和配置，核对工程后再恢复工作，不要清空 Docker 卷。
 
 如果安装助手提示文件已存在且未覆盖，先核对旧版的安装登记和文件来源。手工替换过的程序目录可能包含未登记文件。保留原件并比较新旧安装包与该文件的 SHA-256。只有确认是同一份程序文件时，才将冲突原件移到安装目录外备份并重试。保留有差异的文件，尤其是用户编辑过的 `desktop.env`。

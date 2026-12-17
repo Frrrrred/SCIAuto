@@ -22,15 +22,15 @@ function Get-Asset([string]$url,[string]$save,[string]$sha) {
 $homeDir="$env:LOCALAPPDATA\Programs\SCIAuto"
 $app=Join-Path $homeDir 'SCIAuto.exe'
 $stateDir="$env:LOCALAPPDATA\SCIAuto\state"
-$setup='C:\setup-r10.exe'
+$setup='C:\setup-r11.exe'
 function Invoke-NewInstall {
  if((Test-Path $app) -or (Test-Path $stateDir) -or (Test-Path "$env:USERPROFILE\.cc-switch")){throw 'not empty'}
  Write-Proof "SCIAuto and CC Switch initially absent; OS=$([Environment]::OSVersion.Version); webview=$([bool](Test-Path 'C:\Program Files (x86)\Microsoft\EdgeWebView\Application'))"
- Get-Asset 'https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-offline.exe' $setup '39c70048872c23bbad9321f26aa4af69cd4a42777cd4986bc93faf1f563b2068'
+ Get-Asset 'https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SCIAuto-1.0.0-windows-x64-offline.exe' $setup '8fb72f6d8fbeb9c6a2b8de7a8dd929d229a30edcd75b2310e841d366d84b3279'
  Assert-Guest $setup @('--quiet')
  if(!(Test-Path $app)){throw 'install missing'}
  $manifest=Get-Content "$homeDir\components.json" -Raw|ConvertFrom-Json
- if($manifest.distributionCommit -ne '4cfd38eac67664a39179fc1e90615b98131ed70d'){throw 'identity'}
+ if($manifest.distributionCommit -ne 'bc1319cdf46c01c2656228cbb4047eb488931591'){throw 'identity'}
  Write-Proof "installed $($manifest.distributionCommit)"
 }
 function Get-Python {

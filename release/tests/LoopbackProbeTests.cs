@@ -125,9 +125,10 @@ internal static class LoopbackProbeTests {
             using (var self = Process.GetCurrentProcess()) {
                 Check(LoopbackProbe.Owners()[port] == self.Id, "IPv4 listener ownership and byte order");
                 var native = LoopbackProbe.Identity(self.Id);
-                Check(native != null && native.Started == self.StartTime.ToUniversalTime().ToFileTimeUtc() &&
-                      String.Equals(native.Program, self.MainModule.FileName, StringComparison.OrdinalIgnoreCase),
-                      "process FILETIME and absolute program path");
+                Check(native != null, "read identity of running executable on a fixed local drive");
+                Check(native.Started == self.StartTime.ToUniversalTime().ToFileTimeUtc(), "process FILETIME");
+                Check(String.Equals(native.Program, self.MainModule.FileName, StringComparison.OrdinalIgnoreCase),
+                      "absolute program path");
                 Check(native.ParentPid > 0 && native.ParentPid != self.Id, "direct parent PID from process handle");
                 Check(!LoopbackProbe.StillOwns(new LoopbackEndpoint {
                     Kind = "cc", Pid = self.Id, Port = port, Started = 1, Program = self.MainModule.FileName

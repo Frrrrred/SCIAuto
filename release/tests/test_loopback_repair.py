@@ -40,12 +40,15 @@ class LoopbackRepair(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows desktop")
     def test_native_safety_and_layout(self):
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-        with tempfile.TemporaryDirectory() as tmp:
+        # Some Windows runners expose TEMP through an 8.3 alias or redirect.
+        # Exercise the real identity guard from a canonical checkout path.
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
             exe = Path(tmp) / "LoopbackTests.exe"
             subprocess.run([compiler, "/nologo", "/codepage:65001", "/platform:x64",
                             "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll", "/r:System.Web.Extensions.dll",
                             "/out:" + str(exe), *windows_package.loopback_dependencies(),
                             HERE / "LoopbackProbeTests.cs", HERE / "LoopbackRepairTests.cs"], check=True, timeout=40)
-            result = subprocess.run([exe], cwd=tmp, capture_output=True, timeout=45)
+            result = subprocess.run([exe], cwd=tmp, env=dict(os.environ, TEMP=tmp, TMP=tmp),
+                                    capture_output=True, timeout=45)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn(b"PASS", result.stdout)

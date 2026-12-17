@@ -1,4 +1,4 @@
-name: Verify published Windows r10 on clean hosts
+name: Verify published Windows r11 on clean hosts
 on:
   workflow_dispatch:
 permissions:
@@ -22,6 +22,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Download the public runtime without credentials
-        run: curl -fsSL --retry 2 -o "$RUNNER_TEMP/clean.zip" https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r10/SCIAuto-1.0.0-windows-x64-quick.zip
+        run: curl -fsSL --retry 2 -o "$RUNNER_TEMP/clean.zip" https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r11/SCIAuto-1.0.0-windows-x64-quick.zip
       - name: Build the four local images and import the optional memory service
         run: bash release/tests/clean/linux.sh
