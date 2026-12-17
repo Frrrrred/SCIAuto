@@ -8,7 +8,7 @@ unset DOCKER_HOST DOCKER_CONTEXT
 test -z "$(docker image ls --format '{{.Repository}}' | grep -E 'sciauto' || true)"
 test ! -e "$HOME/.cc-switch"
 test ! -e "$HOME/.config/sciauto"
-echo 'fd4bb33bda8ba43ca2e281c1b0baed6565544b02d4ddf31637bbe84cf1377616  clean.zip' | sha256sum -c -
+echo '63a3a95dafcfff6c2d38f45b58fdf3de73f46e6b5f48a6c4f4ad01d7f29b70f4  clean.zip' | sha256sum -c -
 python3 -IB -m zipfile -e clean.zip ./clean
 R=$PWD/clean/SCIAuto
 S=$PWD/fresh-state

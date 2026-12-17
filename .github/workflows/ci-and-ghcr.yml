@@ -61,6 +61,8 @@ jobs:
           python -B -m unittest -v workbench.tests.test_exclusive_files workbench.tests.test_cc_linked frontend.tests.test_cc_account_rpc frontend.tests.test_goal_team frontend.tests.test_hindsight
           python -B -m unittest -v workbench.tests.test_provider_probe_contract frontend.tests.test_session_turns.ConversationTurns.test_turn_preview_arrives_while_the_model_is_still_blocked frontend.tests.test_session_turns.ConversationTurns.test_live_metadata_only_publishes_public_tool_progress_and_coalesces_tokens frontend.tests.test_local_http.DesktopHTTPTests.test_home_prompt_and_first_delta_cross_the_live_http_gateway_before_completion
           python -B -m unittest -v workbench.tests.test_v14_stage1_release_catalog_and_whitelist workbench.tests.test_v14_stage2_docs_and_visual_integrity
+          python -B -m unittest -v workbench.tests.test_codex_locator workbench.tests.test_official_diagnostics workbench.tests.test_windows_codex_onboarding
+          python -B -m unittest -v workbench.tests.test_r13_literature workbench.tests.test_r13_online_contract workbench.tests.test_r13_public_search workbench.tests.test_r13_skill_network workbench.tests.test_r13_sources frontend.tests.test_r13_mcp_first_turn
           python -B -m unittest -v frontend.tests.test_windows_ssh_client.Bundle release.tests.test_windows_python_runtime
           python -B -m unittest -v workbench.tests.test_memory_service workbench.tests.test_cc_portable.InstallLocations release.tests.test_memory_download release.tests.test_hindsight_recipe
           python -B -m unittest -v release.tests.test_loopback_repair release.tests.test_loopback_port
@@ -74,6 +76,7 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           node --test frontend/test_v14_stage3_in_app_release_center.mjs
+          node --test frontend/test_r13_connector.mjs frontend/test_r13_network_receipt.mjs
           node --test frontend/test_ccswitch_entry.mjs frontend/test_ccswitch_recovery.mjs
           node --test frontend/test_loopback_diagnostics.mjs frontend/test_environment_management.mjs frontend/test_hindsight_workspace.mjs frontend/test_memory_sources.mjs
           node --test frontend/test_first_turn_recovery.mjs frontend/test_session_menu_lifecycle.mjs frontend/test_hindsight.mjs
