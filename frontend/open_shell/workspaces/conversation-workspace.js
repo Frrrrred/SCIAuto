@@ -14,6 +14,7 @@ import { CollapsibleThinkingCard } from "../../ui/prose-craft.js";
 import { humanizeToolName } from "../../ui/live-execution-hud.js";
 import { GoalActivity, SpecialTurnEcho } from "../components/goal-activity.js";
 import { LiveTurn } from "../components/live-turn.js";
+import { networkReceipt, networkDetails } from "../components/network-receipt.js";
 import { taskState } from "../store/task-state.js";
 import { extractTurnArtifacts, ArtifactInlineCard } from "../../ui/generative-artifacts.js";
 import { PierreSplitDiffReviewer, OpenSessionChangesSummaryBar } from "../../ui/split-diff-reviewer.js";
@@ -77,7 +78,8 @@ function parseToolRecord(tool, previous) {
     try { record = JSON.parse(rawVal); }
     catch { record = null; }
   }
-  return { id, name, command, stdout, rawVal, record:displayRecord(record,command,stdout), revision:{} };
+  const network = networkReceipt(name,record);
+  return { id, name, command, stdout, rawVal, network, record:displayRecord(record,command,stdout), revision:{} };
 }
 
 function useToolRecords(messages, project, chat) {
@@ -175,9 +177,10 @@ function inferDeliverables(msg, tools, parsed) {
   return out;
 }
 
-function ToolOutput({ value, kind, className, revision }) {
+function ToolOutput({ value, kind, className, revision, network }) {
   const [expanded, setExpanded] = React.useState(null);
-  const text = typeof value === "string" ? value : JSON.stringify(value);
+  const text = React.useMemo(() => network ? networkDetails(value) :
+    typeof value === "string" ? value : JSON.stringify(value), [network, value]);
   const long = text.length > 2048;
   const current = React.useMemo(() => ({}), [revision,text]);
   const full = expanded === current;
@@ -242,7 +245,7 @@ function WorkedStepsTimeline({ tools = [], parsed, projectId = "", chatId = "", 
         "ul",
         { className: "sciauto-worked-list" },
         tools.map((t, ti) => {
-          const { rawVal, record } = parsed[ti];
+          const { rawVal, record, network } = parsed[ti];
           const cli = ["sciauto_cli_factory", "bound_scientific_cli"].includes(t.name) || record?.tool === "typst.compile";
           const verified = cli && record?.status === "verified" && record.actionId && record.output && record.container;
           const StepIcon = pickStepGlyph(t);
@@ -250,7 +253,7 @@ function WorkedStepsTimeline({ tools = [], parsed, projectId = "", chatId = "", 
           const delLines = Number(t.diffDel ?? record?.deletedLines ?? 0);
           const duration = t.duration || record?.duration || "";
           const rowOpen = expandedRow === parsed[ti].revision;
-          const summary = humanizeToolName(t.name, t.summary || record?.summary || t.label || record?.label || "");
+          const summary = network?.label || humanizeToolName(t.name, t.summary || record?.summary || t.label || record?.label || "");
           return h(
             "li",
             { key: t.id || ti, className: "sciauto-worked-item" },
@@ -274,6 +277,8 @@ function WorkedStepsTimeline({ tools = [], parsed, projectId = "", chatId = "", 
                 addLines > 0 && h("span", { className: "sciauto-diff-add" }, `+${addLines}`),
                 delLines > 0 && h("span", { className: "sciauto-diff-del" }, `-${delLines}`),
                 record?.compute && h("span", {className:"sciauto-step-duration sciauto-compute-summary"}, record.compute),
+                network && h("span", {className:"sciauto-step-duration sciauto-compute-summary","data-network-receipt":"true"},
+                  rowOpen && network.details ? network.details : network.summary),
                 cli && !verified && h("span", { className: "sciauto-step-duration" }, "包装器预览 · 尚无执行回执"),
                 verified &&
                   h(
@@ -291,7 +296,7 @@ function WorkedStepsTimeline({ tools = [], parsed, projectId = "", chatId = "", 
             ),
             rowOpen &&
               rawVal &&
-              h(ToolOutput, { className: "sciauto-step-raw-drawer", kind:"receipt", value:rawVal }),
+              h(ToolOutput, { className: "sciauto-step-raw-drawer", kind:"receipt", value:rawVal, network }),
           );
         }),
       ),
