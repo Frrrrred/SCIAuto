@@ -255,7 +255,10 @@ class Protection(TestCase):
         check()
         self.assertFalse(db.parent.exists())
         db.mkdir(parents=True)
-        self.blocked(check, "experiment_protection_unavailable")
+        # SQLite itself may reject a directory. The guard must refuse it before
+        # opening any path, even on systems that do not permit test symlinks.
+        with patch.object(experiment_protection.sqlite3, "connect", side_effect=AssertionError("opened directory")):
+            self.blocked(check, "experiment_protection_unavailable")
         db.rename(root / "folder")
         try:
             db.symlink_to(self.root / ".sciauto" / "project.sqlite3")
