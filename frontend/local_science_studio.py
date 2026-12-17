@@ -68,11 +68,18 @@ def _verify_stream_sha(stream, expected_sha: str | None) -> None:
     stream.seek(0)
 
 
+def _stream_version(stream):
+    stat = os.fstat(stream.fileno())
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _inspect_open_stream(stream, size: int, rel_posix: str, opts: dict, *, expected_sha: str | None = None):
     from workbench.volume_decode import LIMIT
 
     cat = detect_scientific_category(rel_posix)
     if cat in ("volume", "array") and size > LIMIT:
+        if cat == "volume":
+            version = _stream_version(stream)
         _verify_stream_sha(stream, expected_sha)
         low = rel_posix.lower()
         ext = Path(rel_posix).suffix.lower()
@@ -83,7 +90,17 @@ def _inspect_open_stream(stream, size: int, rel_posix: str, opts: dict, *, expec
                 if low.endswith(".nii.gz"):
                     raise DataError("压缩 NIfTI 超过 256 MiB，请选择未压缩的 .nii 查看流式切片")
                 kind = "nifti" if low.endswith(".nii") else "dicom" if ext in (".dcm", ".dicom") else "mrc"
-                out = science_volumes.inspect_mmap(mm, kind, opts)
+
+                def verify_version():
+                    if _stream_version(stream) != version:
+                        raise DataError("体数据在读取时发生变化，请重新选择。")
+
+                # A same-size overwrite can preserve both timestamps on Windows. Only a
+                # verified digest permits sharing statistics across mapped reads.
+                stats_key = (expected_sha, version) if expected_sha is not None else None
+                out = science_volumes.inspect_mmap(mm, kind, opts, stats_key=stats_key, verify_version=verify_version)
+                if expected_sha:
+                    out["sourceSha256"] = expected_sha
             else:
                 from workbench import array_decode
 
@@ -120,7 +137,6 @@ def inspect_workspace_file(project_root, rel_path, options=None, *, expected_sha
     target, rel_posix = _resolve_file(project_root, rel_path)
     if detect_scientific_category(rel_posix):
         st = target.stat()
-        opts.setdefault("_cacheKey", (str(target), st.st_size, st.st_mtime_ns))
         with target.open("rb") as stream:
             return _inspect_open_stream(stream, st.st_size, rel_posix, opts, expected_sha=expected_sha)
     return _inspect_bytes(target.read_bytes(), rel_posix, opts)
@@ -143,7 +159,7 @@ def _inspect_bytes(raw, rel_posix, opts, *, expected_sha=None):
         from workbench import science_volumes
 
         kind = "nifti" if low.endswith((".nii", ".nii.gz")) else "dicom" if ext in (".dcm", ".dicom") else "mrc"
-        out = science_volumes.inspect(raw, kind, opts)
+        out = science_volumes.inspect(raw, kind, opts, stats_key=raw_sha)
     elif cat == "molecule":
         out = _parse_molecule(raw.decode("utf-8", errors="replace"), ext, opts)
     elif cat in ("point-cloud", "mesh"):
@@ -198,7 +214,6 @@ def inspect_project_member(project, lease, secret, item, options=None):
             local_members.verify_reference(fd, lease, secret, item, key, directory, stat)
         member = local_members.reference(secret, lease, rel, key, False, stat)
         opts = dict(options or {})
-        opts.setdefault("_cacheKey", (key, stat.st_size, stat.st_mtime_ns))
         with os.fdopen(os.dup(fd), "rb") as stream:
             result = _inspect_open_stream(stream, stat.st_size, rel, opts, expected_sha=item.get("sha256"))
     project.check(lease)

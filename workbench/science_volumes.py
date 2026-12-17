@@ -137,6 +137,16 @@ def _index(options,key,extent,default):
 
 
 _VOLUME_STATS_CACHE: dict[tuple, dict | None] = {}
+_JS_SAFE_INTEGER = 2**53 - 1
+
+
+def _integer_extrema(voxels, no_scale):
+    # Preserve exact integer extrema until the JSON/JavaScript range check is complete.
+    low, high = int(voxels.min()), int(voxels.max())
+    if no_scale and (low < -_JS_SAFE_INTEGER or high > _JS_SAFE_INTEGER):
+        from .plot_data import DataError
+        raise DataError("当前帧体素超出浏览器安全整数范围，无法准确预览。请使用支持 64 位整数的工具读取原始数据。")
+    return float(low), float(high)
 
 
 def _compute_exact_frame_stats(voxels, slope, inter):
@@ -146,8 +156,7 @@ def _compute_exact_frame_stats(voxels, slope, inter):
     no_scale = (slope, inter) == (1, 0)
     if np.issubdtype(voxels.dtype, np.integer):
         count = int(voxels.size)
-        raw_min = float(voxels.min())
-        raw_max = float(voxels.max())
+        raw_min, raw_max = _integer_extrema(voxels, no_scale)
         raw_sum = float(voxels.sum(dtype=np.float64))
         if no_scale:
             low, high, total = raw_min, raw_max, raw_sum
@@ -197,7 +206,26 @@ def _compute_exact_frame_stats(voxels, slope, inter):
     return {"min": low, "max": high, "mean": mean, "finiteCount": count, "scope": "full-frame"} if count else None
 
 
-def _render_volume_slices(data, meta, options, *, strided_stats=False):
+def _frame_stats(voxels, slope, inter, frame, stats_key, verify_version):
+    # Only the file reader can provide a verified content identity.
+    key = (stats_key, voxels.shape, voxels.dtype.str, frame, slope, inter)
+    with _LOCK:
+        hit = stats_key is not None and key in _VOLUME_STATS_CACHE
+        stats = _VOLUME_STATS_CACHE.get(key) if hit else None
+    if not hit:
+        stats = _compute_exact_frame_stats(voxels, slope, inter)
+    # A mapped source may change during scanning. Validate before publishing even to the cache.
+    if verify_version:
+        verify_version()
+    if not hit and stats_key is not None:
+        with _LOCK:
+            if len(_VOLUME_STATS_CACHE) >= 16:
+                _VOLUME_STATS_CACHE.clear()
+            _VOLUME_STATS_CACHE[key] = stats
+    return dict(stats) if stats else None
+
+
+def _render_volume_slices(data, meta, options, *, strided_stats=False, stats_key=None, verify_version=None):
     import numpy as np
     frames=data.shape[3] if data.ndim==4 else 1
     frame=_index(options,"frame",frames,0)
@@ -221,24 +249,14 @@ def _render_volume_slices(data, meta, options, *, strided_stats=False):
         sub = physical(plane[np.ix_(rows, cols)])
         sampled[name] = sub.tolist() if np.isfinite(sub).all() else [[intensity(v) for v in row] for row in sub.tolist()]
         coords[name] = {"cols": cols.tolist(), "rows": rows.tolist()}
-    cache_tok = options.get("_cacheKey")
-    if cache_tok is not None:
-        ckey = (cache_tok, frame, slope, inter)
-        if ckey in _VOLUME_STATS_CACHE:
-            stats = dict(_VOLUME_STATS_CACHE[ckey]) if _VOLUME_STATS_CACHE[ckey] else None
-        else:
-            stats = _compute_exact_frame_stats(voxels, slope, inter)
-            if len(_VOLUME_STATS_CACHE) >= 16:
-                _VOLUME_STATS_CACHE.clear()
-            _VOLUME_STATS_CACHE[ckey] = dict(stats) if stats else None
-    else:
-        stats = _compute_exact_frame_stats(voxels, slope, inter)
+    selected = intensity(np.asarray(physical(voxels[x,y,z])).item())
+    stats = _frame_stats(voxels, slope, inter, frame, stats_key, verify_version)
     return dict(meta,category="volume",dimensions=list(dims),frames=frames,frame=frame,
-                selectedValue=intensity(np.asarray(physical(voxels[x,y,z])).item()),
+                selectedValue=selected,
                 sliceIndices=dict(zip("xyz",indices)),slices=sampled,sampleCoordinates=coords,stats=stats)
 
 
-def inspect_mmap(mm, kind, options):
+def inspect_mmap(mm, kind, options, *, stats_key=None, verify_version=None):
     from .plot_data import DataError
     try:
         if kind == "mrc":
@@ -247,12 +265,17 @@ def inspect_mmap(mm, kind, options):
             data, meta = _nifti_mmap(mm)
         else:
             raise ValueError("Streaming mmap preview currently supports MRC and uncompressed NIfTI volumes")
+        if any(v is not None and (not math.isfinite(v) or v <= 0) for v in meta["spacing"]):
+            raise ValueError("Invalid voxel spacing")
+        if meta["affine"] is not None and not all(math.isfinite(v) for row in meta["affine"] for v in row):
+            raise ValueError("Invalid world transform")
     except (ValueError, OSError, RuntimeError, ImportError) as error:
         raise DataError(f"{kind.upper()} 体数据流式解码失败：{str(error)[:300]}") from error
-    return _render_volume_slices(data, meta, options, strided_stats=True)
+    return _render_volume_slices(data, meta, options, strided_stats=True,
+                                 stats_key=stats_key, verify_version=verify_version)
 
 
-def inspect(raw,kind,options):
+def inspect(raw,kind,options, *, stats_key=None):
     from .plot_data import DataError
     if kind=="dicom" and raw[128:132]!=b"DICM":
         raise DataError("DICOM 文件缺少 DICM 文件头，请选择完整的 Part 10 图像。")
@@ -260,4 +283,4 @@ def inspect(raw,kind,options):
         data,meta=_load(raw,kind)
     except (ValueError,OSError,RuntimeError,ImportError) as error:
         raise DataError(f"{kind.upper()} 体数据解码失败：{str(error)[:300]}") from error
-    return _render_volume_slices(data, meta, options, strided_stats=False)
+    return _render_volume_slices(data, meta, options, strided_stats=False, stats_key=stats_key)

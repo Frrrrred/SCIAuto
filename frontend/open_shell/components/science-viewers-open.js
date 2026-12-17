@@ -2,7 +2,7 @@
 // Covers Cryo-EM/MRI volumes, 3D Molecules, 3D Meshes & Point Clouds, N-D Tensors, Sequence Alignments, Phylogenetic Trees & IEEE-754 Office/Tabular Audits.
 import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
-import { mrcVolume } from "../../ui/mrc-volume.mjs";
+import { mrcVolume, checkedPreviewItem, checkVolume, sliceKey, validIndex, volumeAxes, volumePlane, volumeReadout, volumeSelection } from "../../ui/mrc-volume.mjs";
 import * as moleculeInputMod from "../../ui/molecule-input.mjs";
 import * as pointCloudMod from "../../ui/point-cloud.mjs";
 import * as meshMetricsMod from "../../ui/mesh-metrics.mjs";
@@ -43,8 +43,9 @@ export function resolveScienceTargetPath(file) {
   return file?.path || stagedMatch?.[1] || file?.name || "";
 }
 
-function HeatmapSlice({ grid, label, onHover, onSelect, levels, inverted = false, pixelAspect = 1 }) {
+function HeatmapSlice({ grid, label, onHover, onLeave, onSelect, levels, inverted = false, plane }) {
   const lastHoverKey = React.useRef("");
+  React.useEffect(() => { lastHoverKey.current = ""; }, [grid, !!onHover]);
   if (!grid?.length || !grid[0]?.length) {
     return h("p", { className: "text-xs text-muted-foreground" }, "暂无二维切片矩阵");
   }
@@ -60,16 +61,17 @@ function HeatmapSlice({ grid, label, onHover, onSelect, levels, inverted = false
     }
   }
   const span = maxV - minV;
-  const safeAspect = Number.isFinite(pixelAspect) && pixelAspect > 0 ? pixelAspect : 1;
-  const cellH = Math.max(3, Math.min(14, 240 / (cols * safeAspect), 200 / rows));
-  const cellW = cellH * safeAspect;
+  // Volume aspect is measured over the original field of view, before sampling.
+  const aspect = plane?.pixelAspect ?? 1;
+  const cellH = Math.max(plane ? 0 : 3, Math.min(14, 240 / (cols * aspect), 200 / rows));
+  const cellW = cellH * aspect;
 
   function resolveCell(event) {
     const ds = event?.target?.dataset;
     if (!ds || ds.row === undefined || ds.col === undefined) return null;
     const rIdx = Number(ds.row),
       cIdx = Number(ds.col);
-    if (!Number.isInteger(rIdx) || !Number.isInteger(cIdx) || !grid[rIdx]) return null;
+    if (!Number.isInteger(rIdx) || !Number.isInteger(cIdx) || !grid[rIdx] || cIdx < 0 || cIdx >= cols) return null;
     return { i: cIdx, j: rIdx, value: grid[rIdx][cIdx], key: `${rIdx}-${cIdx}` };
   }
 
@@ -77,14 +79,19 @@ function HeatmapSlice({ grid, label, onHover, onSelect, levels, inverted = false
     "div",
     { className: "space-y-1" },
     h("div", { className: "text-[11px] font-medium text-muted-foreground" }, label),
+    plane && h("div", { className: "text-[11px] text-muted-foreground" }, plane.caption),
     h(
       "svg",
       {
-        width: Math.round(cols * cellW),
-        height: Math.round(rows * cellH),
+        width: plane ? cols * cellW : Math.round(cols * cellW),
+        height: plane ? rows * cellH : Math.round(rows * cellH),
         viewBox: `0 0 ${cols * cellW} ${rows * cellH}`,
         className: "sciauto-science-canvas",
         "aria-label": label,
+        onMouseLeave: onLeave && (() => {
+          lastHoverKey.current = "";
+          onLeave();
+        }),
         onClick: onSelect
           ? (e) => {
               const hit = resolveCell(e);
@@ -132,53 +139,46 @@ function HeatmapSlice({ grid, label, onHover, onSelect, levels, inverted = false
   );
 }
 
-function VolumeViewer({ data, select }) {
+function volumeStats(stats, pending) {
+  if (stats === undefined) return null;
+  if (pending) return "正在读取全帧统计…";
+  if (stats === null) return "全帧无有限体素";
+  return `全帧有限体素 ${stats.finiteCount} · 范围 [${stats.min}, ${stats.max}] · 均值 ${stats.mean}`;
+}
+
+function VolumeViewer({ data, selection, pending, select }) {
   const [hover, setHover] = React.useState(null);
-  const [draftSlices, setDraftSlices] = React.useState({});
-  const debounceTimer = React.useRef(null);
-  const keys = ["x", "y", "z"];
-  const dims = Array.isArray(data.dimensions) ? data.dimensions : [1, 1, 1];
-  const spacing = Array.isArray(data.spacing) ? data.spacing : [1, 1, 1];
+  React.useEffect(() => { if (pending) setHover(null); }, [pending]);
+  const dims = data.dimensions;
+  const {cursor, spacing, text, world} = volumeReadout(data, selection, hover, pending);
+  const unit = data.unit === "unknown" ? "" : data.unit || "";
 
-  React.useEffect(() => {
-    setDraftSlices({});
-  }, [data.sliceIndices?.x, data.sliceIndices?.y, data.sliceIndices?.z]);
-  React.useEffect(() => () => clearTimeout(debounceTimer.current), []);
-
-  const cursor = keys.map((k) => (draftSlices[k] !== undefined ? draftSlices[k] : (data.sliceIndices?.[k] ?? 0)));
-
-  function onAxisSlide(axis, nextVal) {
-    setDraftSlices((prev) => ({ ...prev, [axis]: nextVal }));
-    clearTimeout(debounceTimer.current);
-    debounceTimer.current = setTimeout(() => select?.({ ["slice" + axis.toUpperCase()]: nextVal }), 80);
+  function renderPlane(name) {
+    const plane = volumePlane(data, name, spacing);
+    const probe = !pending && plane.probe;
+    return h(HeatmapSlice, {
+      key: name, plane, grid: data.slices[name],
+      label: `${name.toUpperCase()} 正交切面`,
+      inverted: Boolean(data.inverted),
+      onHover: probe ? hit => setHover(probe(hit)) : undefined,
+      onLeave: () => setHover(null),
+      onSelect: probe ? hit => {
+        const {pos} = probe(hit);
+        select({sliceX:pos[0], sliceY:pos[1], sliceZ:pos[2]});
+      } : undefined,
+    });
   }
-
-  function probe(plane, i, j, value) {
-    const pos = cursor.slice();
-    const coords = data.sampleCoordinates?.[plane];
-    if (coords) {
-      pos[keys.indexOf(plane[0])] = coords.cols?.[i] ?? i;
-      pos[keys.indexOf(plane[1])] = coords.rows?.[j] ?? j;
-    }
-    return { pos, value, scope };
-  }
-
-  const scope = JSON.stringify([data.path, data.frame, cursor]);
-  const active = hover?.scope === scope ? hover : { pos: cursor, value: data.selectedValue };
-  const world = data.affine?.slice(0, 3).map((row) =>
-    Number((row[3] + active.pos.reduce((sum, v, i) => sum + v * row[i], 0)).toFixed(6)),
-  );
 
   return h(
     "div",
     { "data-science-viewer": "volume", "data-volume-path": data.path, className: "space-y-2.5 text-xs" },
     h("div", { className: "flex flex-wrap items-center justify-between gap-2" },
       h("output", { "aria-label": "体素维度", className: "font-mono font-medium text-foreground" }, `I × J × K: ${dims.join(" × ")}`),
-      h("span", { "aria-label": "体素间距", className: "font-mono text-[11px] text-muted-foreground" }, `间距 ${spacing.map((v) => v ?? "未知").join(" × ")} ${data.unit === "unknown" ? "" : data.unit || ""}`),
+      h("span", { "aria-label": "体素间距", className: "font-mono text-[11px] text-muted-foreground" }, `间距 ${spacing.map((v) => v ?? "未知").join(" × ")} ${unit}`),
     ),
-    data.stats &&
-      h("p", { className: "text-[11px] text-muted-foreground" }, `有限体素 ${data.stats.finiteCount} · 范围 [${data.stats.min}, ${data.stats.max}] · 均值 ${data.stats.mean}`),
-    keys.map(
+    data.stats !== undefined &&
+      h("p", { className: "text-[11px] text-muted-foreground" }, volumeStats(data.stats, pending)),
+    volumeAxes.map(
       (axis, i) =>
         dims[i] > 1 &&
         h(
@@ -191,7 +191,7 @@ function VolumeViewer({ data, select }) {
             min: 0,
             max: dims[i] - 1,
             value: cursor[i],
-            onChange: (e) => onAxisSlide(axis, Number(e.target.value)),
+            onChange: (e) => select({[sliceKey(axis)]:Number(e.target.value)}),
             className: "flex-1",
           }),
         ),
@@ -206,31 +206,22 @@ function VolumeViewer({ data, select }) {
           "aria-label": "时间帧",
           min: 0,
           max: data.frames - 1,
-          value: data.frame || 0,
-          onChange: (e) => select?.({ frame: Number(e.target.value) }),
+          value: selection.frame ?? data.frame,
+          onChange: (e) => {
+            const frame = Number(e.target.value);
+            if (e.target.value !== "" && validIndex(frame, data.frames)) select({frame});
+            else e.target.value = selection.frame ?? data.frame;
+          },
           className: "w-20 font-mono text-xs",
         }),
       ),
-    h("output", { "aria-label": "体素读数", className: "block font-mono text-[11px]" }, `IJK (${active.pos.join(", ")}) = ${active.value ?? "非有限值"}`),
-    world && h("output", { "aria-label": "物理坐标", className: "block font-mono text-[11px] text-muted-foreground" }, `${data.worldSpace || "World"} (${world.join(", ")}) ${data.unit || ""}`),
+    h("output", { "aria-label": "体素读数", className: "block font-mono text-[11px]" }, text),
+    pending && data.affine && h("span", {"aria-hidden":"true", className:"block font-mono text-[11px]"}, "\u00a0"),
+    world && h("output", { "aria-label": "物理坐标", className: "block font-mono text-[11px] text-muted-foreground" }, `${data.worldSpace || "World"} (${world.join(", ")}) ${unit}`),
     h(
       "div",
-      { className: "flex flex-wrap gap-2.5" },
-      ["xy", "xz", "yz"].map((plane) =>
-        data.slices?.[plane]
-          ? h(HeatmapSlice, {
-              key: plane,
-              grid: data.slices[plane],
-              label: `${plane.toUpperCase()} 正交切面`,
-              inverted: Boolean(data.inverted),
-              onHover: ({ i, j, value }) => setHover(probe(plane, i, j, value)),
-              onSelect: ({ i, j, value }) => {
-                const { pos } = probe(plane, i, j, value);
-                select?.({ sliceX: pos[0], sliceY: pos[1], sliceZ: pos[2] });
-              },
-            })
-          : null,
-      ),
+      { className: "flex flex-wrap gap-2.5", "aria-busy": String(pending) },
+      ["xy", "xz", "yz"].map(renderPlane),
     ),
   );
 }
@@ -838,36 +829,13 @@ function checkDocument(data) {
   if (data.paragraphs!=null && !Array.isArray(data.paragraphs)) throw Error("段落数据不完整");
 }
 
-function checkInspectionPath(path,item) {
-  if (path===item.path) return;
-  if (typeof path!=="string") throw Error("未收到预览文件路径");
-  const upload = !item.ticket && !item.path.includes("/") && path.startsWith("uploads/") && path.toLowerCase().endsWith("-"+item.path.toLowerCase());
-  if (!upload) throw Error("返回文件与选中文件不符");
-}
-
-function checkMember(member,item,path) {
-  if (!item.ticket && member==null) return;
-  if (member?.path!==path || typeof member.ticket!=="string" || !member.ticket || (item.ticket && member.ticket!==item.ticket))
-    throw Error("文件引用已改变，请重新选择");
-}
-
-function checkSource({category,sourceSha256,streamed},expected) {
-  // The mmap decoders verify the requested digest on the server but do not echo it.
-  if (sourceSha256===undefined) {
-    if (!expected || (streamed===true && ["array","volume"].includes(category))) return;
-    throw Error("未收到附件版本，请重新选择");
-  }
-  if (typeof sourceSha256!=="string" || !/^[a-f0-9]{64}$/.test(sourceSha256) || (expected && expected!==sourceSha256))
-    throw Error("附件版本已改变，请重新选择");
-}
-
-function verifyInspection(data,item) {
+function verifyInspection(data,item,selection) {
   if (data?.ok===false) throw Error(data.error?.message || data.error || "预览失败");
   if (!data?.category) throw Error("未收到有效预览");
-  checkInspectionPath(data.path,item);
-  checkMember(data.member,item,data.path);
-  checkSource(data,item.sha256);
+  const next = checkedPreviewItem(item,data);
+  if (data.category==="volume" || selection.sliceX != null) checkVolume(data,selection);
   if (data.category==="office" || data.category==="table") checkDocument(data);
+  return next;
 }
 
 export function ScientificFileViewer({ project, file, request }) {
@@ -890,16 +858,17 @@ function useInspection(project,file,targetPath,request,selection) {
     const {signal}=controller;
     async function inspect() {
       if (!project || !targetPath || !request) throw Error("请先选择项目和文件");
-      setState(prev=>({loading:true,data:prev.data}));
       const data=await request("science-inspect",{project,item:item.current,options:selection},signal);
       if (signal.aborted) return;
-      verifyInspection(data,item.current);
-      if (data.member) item.current={...item.current,path:data.member.path,ticket:data.member.ticket};
-      if (data.sourceSha256) item.current={...item.current,sha256:data.sourceSha256};
-      setState({data});
+      item.current = verifyInspection(data,item.current,selection);
+      setState({data,selection});
     }
-    inspect().catch(err=>{if (!signal.aborted) setState({error:err?.message || "解析科学数据文件失败"});});
-    return ()=>controller.abort();
+    const run=()=>inspect().catch(err=>{if (!signal.aborted) setState({error:err?.message || "解析科学数据文件失败"});});
+    // Invalidate the previous request immediately, even while coalescing slider input.
+    setState(prev=>({loading:true,data:prev.data}));
+    const timer=selection.sliceX != null ? setTimeout(run,80) : undefined;
+    if (selection.sliceX == null) run();
+    return ()=>{clearTimeout(timer);controller.abort();};
   },[project,targetPath,selection,request,attempt]);
   return {...state,retry};
 }
@@ -916,7 +885,10 @@ function ScientificFileContents({ project, file, targetPath, request }) {
 
   const d = state.data;
   const patchSelection = (patch) => setSelection((old) => ({ ...old, ...patch }));
-  if (d.category === "volume") return h(VolumeViewer, { data: d, select: patchSelection });
+  if (d.category === "volume") return h(VolumeViewer, {
+    data: d, selection, pending: !!state.loading || state.selection !== selection,
+    select: patch => setSelection(old => ({...volumeSelection(d), ...old, ...patch})),
+  });
   if (d.category === "molecule") return h(MoleculeViewer, { data: d, select: patchSelection });
   if (d.category === "array") return h(ArrayViewer, { data: d, select: setSelection });
   if (d.category === "point-cloud" || d.category === "mesh") return h(GeometryViewer, { data: d });
