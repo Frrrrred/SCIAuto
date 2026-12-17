@@ -193,6 +193,18 @@ def _handle_workflow_create(lib, key, args: dict) -> dict:
         return {**res_wf, "topology": _topology(project, lease, st_c)}
 
 
+def _preview_history(project, lease, jobs, state, chat):
+    if state.get("status") != "ready" or state.get("done") or state.get("actor") != lease.sid:
+        return False
+    if not chat or chat != state.get("chatId"):
+        return False
+    from local_experiment_recipe import supported
+    if not supported(state):
+        return None
+    from local_experiments import has_history
+    return has_history(project, lease, jobs, chat)
+
+
 def _handle_workflow_topology(lib, key, args: dict) -> dict:
     target_key = lib._home_target_key(key)
     with lib.lane_reader(target_key) as (project, lease, _jobs):
@@ -206,8 +218,14 @@ def _handle_workflow_topology(lib, key, args: dict) -> dict:
             if not chat or chat != st.get("chatId") or not args.get("workflowRevision") or args.get("verifyFiles") is not True:
                 raise DomainError("invalid_scope", "请在原会话选择对应版本的流程后核对成果。", http_status=422)
             scope = (_jobs, chat)
-        return _topology(project, lease, st, expected=args.get("workflowRevision"),
-                         full=args.get("verifyFiles") is True, impact_scope=scope, results_only=args.get("resultsOnly") is True)
+        result = _topology(project, lease, st, expected=args.get("workflowRevision"),
+                           full=args.get("verifyFiles") is True, impact_scope=scope, results_only=args.get("resultsOnly") is True)
+        preview = _preview_history(project, lease, _jobs, st, args.get("chat"))
+        if preview is None:
+            result["reuseSupported"] = False
+        elif preview:
+            result["hasExperimentHistory"] = True
+        return result
 
 
 def _batch_entries(args):
@@ -440,7 +458,7 @@ def register_actions(reg) -> None:
     reg.register(RpcActionSpec("workflow-create", _handle_workflow_create, access_mode="write", domain="workflows"))
     reg.register(RpcActionSpec("workflow-topology", _handle_workflow_topology, access_mode="read", domain="workflows"))
     reg.register(RpcActionSpec("workflow-results-batch", _handle_results_batch, access_mode="read", domain="workflows"))
-    for op in ("list", "record", "check", "compare", "reuse", "fork"):
+    for op in ("list", "record", "check", "compare", "reuse", "fork", "candidates", "assess", "cite"):
         mode = "write" if op in ("record", "fork") else "read"
         reg.register(RpcActionSpec("workflow-experiment-"+op, _handle_experiment, access_mode=mode, domain="workflows"))
     reg.register(RpcActionSpec("workflow-node", _handle_workflow_node, access_mode="write", domain="workflows"))

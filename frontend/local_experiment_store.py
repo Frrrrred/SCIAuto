@@ -25,12 +25,17 @@ def summary(record):
     return dict(item, nodeCount=len(snap["nodes"]), outputCount=sum(len(n["outputs"]) for n in snap["nodes"]))
 
 
-def page(db, scope, offset):
+def has_history(db, scope):
+    return bool(_present(db) and db.execute(
+        "SELECT 1 FROM experiment_versions WHERE scope=? LIMIT 1", (scope,)).fetchone())
+
+
+def page(db, scope, offset, *, project_record=summary):
     reply = dict(items=[], total=0, offset=offset, limit=PAGE)
     if _present(db):
         reply["total"] = db.execute("SELECT COUNT(*) FROM experiment_versions WHERE scope=?", (scope,)).fetchone()[0]
         rows = db.execute(_SELECT+" ORDER BY rowid DESC LIMIT ? OFFSET ?", (scope, PAGE, offset))
-        reply["items"] = [summary(_decode(row, scope)) for row in rows]
+        reply["items"] = [project_record(_decode(row, scope)) for row in rows]
     return reply
 
 

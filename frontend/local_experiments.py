@@ -1,6 +1,5 @@
 """Session-scoped DAG observations and explicit, revalidated result references."""
 from contextlib import contextmanager
-import json
 import re
 import sqlite3
 
@@ -8,20 +7,26 @@ from sciauto.contracts import DomainError
 from workbench import (dag_executor as dag, experiment_comparison, experiment_lineage, experiment_snapshot,
                        process_monitor, rule_files)
 import local_experiment_fork as drafts
+import local_experiment_reuse as reuse
 import local_experiment_store as store
 
 
 _HASH = re.compile("[0-9a-f]{64}")
 _ID = re.compile("[0-9a-f]{32}")
+_reference = reuse.reference
+_FLOW = {"workflowId": dag.WF_ID_RE, "workflowRevision": _HASH}
 _FIELDS = {
     "list": {},
-    "record": {"workflowId": dag.WF_ID_RE, "workflowRevision": _HASH},
+    "record": _FLOW,
+    "candidates": _FLOW,
+    "assess": dict(_FLOW, versionId=_HASH),
+    "cite": dict(_FLOW, versionId=_HASH, reviewId=_HASH, purpose=re.compile("reference")),
     "check": {"versionId": _HASH},
     "compare": {"leftId": _HASH, "rightId": _HASH},
     "reuse": {"versionId": _HASH},
     "fork": {"versionId": _HASH, "intent": _ID},
 }
-_OPTIONAL = {"list": {"offset"}, "record": {"label"}, "check": {"includeLinks"}}
+_OPTIONAL = {"list": {"offset"}, "candidates": {"offset"}, "record": {"label"}, "check": {"includeLinks"}}
 
 
 def _invalid():
@@ -140,19 +145,6 @@ def _check(ctx, record, include_links):
                 metrics=saved["metrics"], lineage=graph)
 
 
-def _reference(record):
-    snap = record["snapshot"]
-    outputs = []
-    lines = ["SCIAuto 已核验本地结果引用（仅限声明的输入、输出与执行回执，未独立复现或核验当前依赖包）",
-             "实验版本 "+record["id"], "流程 "+snap["workflowId"], "流程修订 "+snap["workflowRevision"]]
-    for node in snap["nodes"]:
-        role = "计算输出" if node["tool"] == "sciauto_run_python" else "辅助写入"
-        for path, sha in node["outputs"].items():
-            outputs.append(dict(path=path, sha256=sha))
-            lines.append(f'{role} {node["id"]} · {json.dumps(path, ensure_ascii=False)}  SHA-256 {sha}')
-    return dict(versionId=record["id"], reference="\n".join(lines), outputs=outputs)
-
-
 def _one(ctx, op, args, record):
     if op == "check":
         return _check(ctx, record, args.get("includeLinks", False))
@@ -182,7 +174,47 @@ def _compare(ctx, args, left, right):
         return dict(result, leftId=args["leftId"], rightId=args["rightId"], left=a, right=b)
 
 
+def has_history(project, lease, jobs, chat):
+    """Optional topology hint only. Failure must not interfere with ordinary work."""
+    try:
+        with _access((project, lease, jobs, chat, store.scope_key(lease, chat))) as (db, scope):
+            return store.has_history(db, scope)
+    except (DomainError, PermissionError, OSError, sqlite3.Error, ValueError):
+        return False
+
+
+def _draft(ctx, db, args):
+    state = _require_source(ctx, args)
+    reuse.require_unused(db, ctx[0], state)
+    return state
+
+
+def _review_draft(ctx, op, args):
+    with _access(ctx) as (db, scope):
+        draft = _draft(ctx, db, args)
+        if op == "candidates":
+            return reuse.candidates(db, scope, draft, args)
+        record = store.get(db, scope, args["versionId"])
+    saved = record["snapshot"]
+    trace = {}
+    live, source = _current(ctx, saved, trace)
+    reply = reuse.assess(draft, record, live, source, trace)
+    # No cached authorization. Rebind both endpoints after potentially lengthy file checks.
+    with _access(ctx) as (db, scope):
+        if store.get(db, scope, record["id"]) != record:
+            raise DomainError("experiment_stale", "历史记录已变化，请重新核对。", http_status=409)
+        if reply["status"] == "eligible":
+            experiment_snapshot.check_publication(db, source, trace)
+            _require_source(ctx, saved)
+        _draft(ctx, db, args)
+        if op == "cite":
+            return reuse.cite(reply, args, record)
+        return reply
+
+
 def _dispatch(ctx, op, args):
+    if op in ("candidates", "assess", "cite"):
+        return _review_draft(ctx, op, args)
     with _access(ctx) as (db, scope):
         if op == "list":
             return store.page(db, scope, args.get("offset", 0))
