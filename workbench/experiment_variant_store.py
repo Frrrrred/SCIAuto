@@ -94,6 +94,54 @@ def _output_hashes(comparison, snapshot):
     return hashes
 
 
+def _environment(facts):
+    from .experiment_environment import MAX_ENTRIES
+    hashes = {"launcherStamp", "launcherPathSha256", "executableSha256", "cudaConfigSha256"}
+    body = dict(facts)
+    token = body.pop("environmentSha256")
+    _require(body.keys() == hashes | {"schemaVersion", "pythonVersion", "platform", "condaStatus",
+                                     "condaCount", "condaSha256", "cudaVisibility"})
+    _require(dag_receipts.digest(body) == token)
+    _require(type(body["schemaVersion"]) is int and body["schemaVersion"] == 1)
+    _require(all(re.fullmatch("[0-9a-f]{64}", body[k]) for k in hashes))
+    _require(body["platform"] in ("win32", "linux", "darwin", "other"))
+    _require(body["cudaVisibility"] in ("unset", "configured", "disabled"))
+    count, package = body["condaCount"], body["condaSha256"]
+    _require(type(count) is int and 0 <= count <= MAX_ENTRIES)
+    _require(body["condaStatus"] == ("present" if count else "absent"))
+    _require(re.fullmatch("[0-9a-f]{64}", package) if count else package is None)
+
+
+def _executions(manifest, facts):
+    nodes = [s["id"] for s in manifest["steps"] if s["tool"] == "sciauto_run_python"]
+    _require(nodes and len(set(nodes)) == len(nodes))
+    runs = manifest["executions"]
+    _require([r["node"] for r in runs] == nodes)
+    for run in runs:
+        _require(run["transport"] == "host" and run["language"] == "python")
+        _require(all(run[k] == facts[k] for k in ("launcherPathSha256", "launcherStamp")))
+        _require(re.fullmatch("[0-9a-f]{64}", run["inputSha256"]))
+        _require(re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", run["version"]))
+        _require(facts["pythonVersion"] in (None, run["version"]))
+
+
+def _snapshot(archive, manifest, comparison):
+    """C5.3 had neither section. Validate C5.4 entirely against the archived evidence."""
+    fields = {"environment", "isolation"}
+    if fields.isdisjoint(manifest) and fields.isdisjoint(comparison):
+        return
+    from . import experiment_io
+    for key in fields:
+        _require(dag_receipts.digest(manifest[key]) == dag_receipts.digest(comparison[key]))
+    _environment(manifest["environment"])
+    _executions(manifest, manifest["environment"])
+    original = sum(item.file_size for item in archive.infolist() if item.filename.startswith("before/"))
+    source = manifest["isolation"]["inputBytes"]
+    _require(type(source) is int and source >= 0)
+    isolation = experiment_io.describe({"input":source, "original":original}, ["input"], ["original"])
+    _require(dag_receipts.digest(isolation) == dag_receipts.digest(manifest["isolation"]))
+
+
 def _payload(archive, comparison, snapshot):
     _members(archive)
     manifest = strict_loads(archive.read("manifest.json"))
@@ -105,6 +153,7 @@ def _payload(archive, comparison, snapshot):
     _require(archive.getinfo("comparison.json").file_size <= MAX_JSON)
     embedded = strict_loads(archive.read("comparison.json"))
     _require(dag_receipts.digest(embedded) == dag_receipts.digest(comparison))
+    _snapshot(archive, manifest, comparison)
     if "changes" in manifest:
         _require(dag_receipts.digest(manifest["changes"]) == dag_receipts.digest(comparison["changes"]))
     for name, sha in files.items():
