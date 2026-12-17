@@ -1,14 +1,16 @@
 // Runs against the unmodified packaged workbench. Drive real controls, never replace requests.
 (() => {
   "use strict";
-  const {stage,chat,scripts}=/*INPUT*/null;
+  const {stage,chat,scripts,viewport,inspectDigests}=/*INPUT*/null;
   let sha=null;
   const q=selector=>document.querySelector(selector);
   const action=name=>q('[data-experiment-action="'+name+'"]');
   const field=name=>q('[aria-label="'+name+'"]');
   const history=()=>q('[data-experiment-history="true"]');
   const select=()=>field("选择实验工作流");
-  const steps=[];
+  const steps=[],hitChecks=[],digests=[];
+  const dimensions=()=>[innerWidth,innerHeight,devicePixelRatio];
+  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   let phase="startup";
   function check(ok,message) {
     if (!ok) throw new Error(message);
@@ -23,17 +25,33 @@
     }
     throw new Error("timeout");
   }
+  async function reachable(el,name) {
+    el.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});
+    await frame();
+    const box=el.getBoundingClientRect();
+    check(!el.disabled && box.width>0 && box.height>0 &&
+      el.contains(document.elementFromPoint(box.left+box.width/2,box.top+box.height/2)),
+      "unreachable "+name);
+  }
   async function click(name,get=()=>action(name)) {
     const el=await until(name,()=>get() && !get().disabled && get());
-    el.scrollIntoView({block:"center"});
+    if (viewport) {
+      await reachable(el,name);
+      hitChecks.push(name);
+    } else el.scrollIntoView({block:"center"});
     el.click();
     steps.push(name);
   }
   async function snap(name,el) {
     await document.fonts.ready;
     el.scrollIntoView({block:"center",inline:"nearest"});
-    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    await frame();
     check(el.scrollWidth<=el.clientWidth+1,"overflow");
+    if (viewport) {
+      check(dimensions().every((n,i)=>n===viewport[i]),"viewport");
+      check(document.documentElement.scrollWidth<=innerWidth+1,"page width");
+      check(field("科研工程与工作空间导航").offsetWidth===252,"rail width");
+    }
     window.__c41={capture:name};
     await until("capture "+name,()=>window.__c41.captured===name);
   }
@@ -76,6 +94,32 @@
     check(/threshold.*3.*2/.test(el.textContent),"parameters");
     check(/accuracy.*75.*100.*差值 25/.test(el.textContent),"metrics");
     await snap("compare",el);
+    if (inspectDigests) await inspect(el);
+  }
+  async function inspect(el) {
+    const details=el.querySelector('details[data-experiment-digests="true"]');
+    check(details && !details.open,"collapsed digests");
+    check(el.querySelector('[data-experiment-metric="true"]')?.textContent.includes("accuracy"),"metric row");
+    await click("expand",()=>details.querySelector("summary"));
+    await until("expanded",()=>details.open);
+    const values=details.querySelectorAll('[data-experiment-digest="true"]');
+    check(values.length>0,"missing hashes");
+    for (const value of values) {
+      const full=value.textContent.trim();
+      const button=value.parentElement.querySelector('[data-experiment-action="copy-hash"]');
+      check(/^[a-f0-9]{64}$/.test(full) && button,"full digest");
+      check(value.getClientRects().length>0 && value.scrollWidth<=value.clientWidth+1,"hash clipped");
+      digests.push([button.dataset.digestSide,full]);
+      await reachable(button,"copy-hash"); // Confirm click target without writing the OS clipboard.
+    }
+    for (const path of ["base_run.json","variant_run.json"]) {
+      const fields=Array.from(details.querySelectorAll('[data-experiment-field="true"]'));
+      check(fields.some(f=>f.textContent.includes(path)),"full path");
+    }
+    check(el.scrollWidth<=el.clientWidth+1,"expanded overflow");
+    await snap("digests",details);
+    await click("collapse",()=>details.querySelector("summary"));
+    await until("collapsed",()=>!details.open);
   }
   async function reference() {
     await click("verify");
@@ -117,8 +161,11 @@
       await snap("draft",q("[data-inline-dag-panel]"));
     }
     const rail=field("科研工程与工作空间导航").offsetWidth;
-    window.__c41={done:true,result:{stage,rail,steps,sha}};
+    window.__c41={done:true,result:{stage,rail,steps,sha,hitChecks,digests,viewport:dimensions()}};
   }
   window.__c41={};
-  run().catch(()=>{ window.__c41={error:"Failed stage "+stage+" at "+phase}; });
+  run().catch(err=>{
+    const reason=/^[a-zA-Z0-9 _-]{1,48}$/.test(err.message)?err.message:"error";
+    window.__c41={error:"Failed stage "+stage+" at "+phase+" "+reason};
+  });
 })();

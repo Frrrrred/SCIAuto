@@ -13,6 +13,70 @@ from zipfile import ZipFile
 
 
 class CandidateExperiments(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows process wait")
+    def test_browser_release_requires_real_process_exit(self):
+        from release.tests.candidate_session import wait_for_browser
+        import subprocess
+        with self.assertRaisesRegex(RuntimeError, "browser identity"):
+            wait_for_browser(0)
+        with self.assertRaisesRegex(RuntimeError, "profile release timeout"):
+            wait_for_browser(os.getpid(), timeout_ms=0)
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", "pass"]) as child:
+            wait_for_browser(child.pid)
+            self.assertEqual(child.poll(),0)
+        wait_for_browser(child.pid)
+
+    def test_failed_child_keeps_the_native_reason_without_raw_session_text(self):
+        from release.tests import candidate_experiments as runner
+        from unittest.mock import patch
+        import subprocess
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        output = b"http://127.0.0.1:9911/#SyntheticSecret\nRuntimeError: Candidate window: profile release timeout\n"
+        child = subprocess.CompletedProcess(["ignored"],1,stderr=output)
+        with patch.object(subprocess,"CREATE_NO_WINDOW",0,create=True), patch.object(subprocess,"run",return_value=child):
+            with self.assertRaisesRegex(RuntimeError, "profile release timeout"):
+                runner._phase(root, "reopen", root/"probe", {})
+        record = (root/"reopen"/"failure.json").read_text(encoding="utf8")
+        self.assertNotIn("Secret",record)
+        self.assertNotIn("http",record)
+        self.assertIn("profile release timeout",record)
+
+    def test_emulated_viewport_checks_controls_geometry_and_png_identity(self):
+        from release.tests import candidate_displays as displays
+        from release.tests import candidate_experiments as runner
+        from struct import pack
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shot = root/"compare.png"
+        viewport = [1536, 864, 1.25]
+        header = b"\x89PNG\r\n\x1a\n"+pack(">I", 13)+b"IHDR"
+        shot.write_bytes(header+pack(">II", 1920, 1080))
+        expected = runner.checksum(shot)
+        ui = dict(rail=252, viewport=viewport, hitChecks=["lab","compare"], steps=["lab","compare"])
+        phase = dict(ui=ui, captures={shot.name:expected})
+        displays.validate_display(root, phase, viewport)
+        for bad in ({"viewport":[1536,864,1]}, {"hitChecks":["lab"]}, {"rail":0}):
+            with self.subTest(data=bad), self.assertRaises(AssertionError):
+                displays.validate_display(root, dict(phase, ui=dict(ui, **bad)), viewport)
+        shot.write_bytes(header+pack(">II", 1536, 864))
+        with self.assertRaisesRegex(AssertionError, "dimensions"):
+            displays.validate_display(root, phase, viewport)
+        shot.write_bytes(header+pack(">II", 1920, 1080)+b"altered")
+        with self.assertRaisesRegex(AssertionError, "digest"):
+            displays.validate_display(root, phase, viewport)
+
+    def test_expanded_comparison_requires_the_reported_sides_and_full_digests(self):
+        from release.tests.candidate_session import check_displayed_digests
+        row = dict(node="evaluate", field="codeSha256", before="1"*64, after="2"*64)
+        pair = {"differences":[row,dict(node="evaluate",field="parameters.seed",before=1,after=2)]}
+        shown = [["before","1"*64], ["after","2"*64]]
+        check_displayed_digests(pair,shown)
+        for broken in ([], shown[1:], [shown[0],shown[0]], [["before","1"*12],shown[1]],
+                       [["after","1"*64],["before","2"*64]]):
+            with self.subTest(broken=broken), self.assertRaises(AssertionError):
+                check_displayed_digests(pair,broken)
+        with self.assertRaises(AssertionError):
+            check_displayed_digests({"differences":[]}, [])
+
     def test_receipt_requires_approval_evidence_and_stable_outputs(self):
         from release.tests import candidate_experiments as runner
         timeline = []
@@ -25,6 +89,15 @@ class CandidateExperiments(unittest.TestCase):
                                  ids=["a","b"], draft="new", outputs={"result":"same"},
                                  captures={s+".png":"checksum" for s in shots}))
         runner.validate(timeline)
+        with self.assertRaisesRegex(AssertionError, "expanded comparison"):
+            runner.validate(timeline, inspect_digests=True)
+        expanded = [dict(item, captures=dict(item["captures"], **{"digests.png":"checksum"}),
+                         ui=dict(item["ui"], digests=[["before","1"*64]]))
+                    if item["stage"] != "blocked" else item for item in timeline]
+        runner.validate(expanded, inspect_digests=True)
+        del expanded[1]["captures"]["digests.png"]
+        with self.assertRaisesRegex(AssertionError, "screenshots"):
+            runner.validate(expanded, inspect_digests=True)
         for index, field, value in ((0,"captures",{}), (1,"outputs",{}), (2,"status","verified"),
                                     (3,"ids",["a","d"]), (3,"draft","changed"), (0,"ui",{"steps":[]})):
             with self.subTest(index=index, field=field), self.assertRaises(AssertionError):
@@ -33,6 +106,21 @@ class CandidateExperiments(unittest.TestCase):
                 runner.validate(changed)
         with self.assertRaises(AssertionError):
             runner.validate(timeline[:-1])
+
+    def test_rejected_matrix_inputs_never_replace_old_release_records(self):
+        from release.tests import candidate_displays as displays
+        from release.tests import candidate_experiments as runner
+        from unittest.mock import patch
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        marker = root/"receipt.json"
+        marker.write_bytes(b"unchanged")
+        with patch.object(displays.os,"name","nt"):
+            with self.assertRaises(ValueError):
+                displays.run(root/"missing", marker, "0"*64)
+            with self.assertRaises(FileExistsError):
+                displays.run(root, marker, runner.checksum(marker))
+        self.assertFalse((root/"missing").exists())
+        self.assertEqual(marker.read_bytes(),b"unchanged")
 
     def test_wrong_archive_is_rejected_before_startup(self):
         from release.tests import candidate_experiments as runner

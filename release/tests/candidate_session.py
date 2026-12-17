@@ -4,10 +4,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import subprocess
 import sys
+import time
 from threading import Thread
 from unittest.mock import patch
 
@@ -114,17 +116,42 @@ def serve(lib, dest):
                 raise RuntimeError("Listener remained open")
 
 
+def wait_for_browser(pid, timeout_ms=15000):
+    # A WebView2 environment can retain its browser until the host exits. Wait in
+    # its parent, with synchronization access only. Never stop a delayed process.
+    import _winapi
+    if type(pid) is not int or not 0 < pid <= 0xffffffff:
+        raise RuntimeError("Candidate window: missing browser identity")
+    try:
+        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+    except OSError as exc:
+        if exc.winerror == 87:  # ERROR_INVALID_PARAMETER, PID already gone
+            return
+        raise
+    try:
+        if _winapi.WaitForSingleObject(handle, timeout_ms) != _winapi.WAIT_OBJECT_0:
+            raise RuntimeError("Candidate window: profile release timeout")
+    finally:
+        _winapi.CloseHandle(handle)
+
+
 def window(host, dest, url, values):
     script = Path(__file__).with_name("candidate_workflow.js").read_text(encoding="utf8")
     scenario = dest/"scenario.js"
     scenario.write_text(script.replace("/*INPUT*/null", json.dumps(values)), encoding="utf8")
     exe = ROOT/"payload/SCIAuto/SCIAuto.exe"
     command = [host, exe, dest/"state", scenario, dest/"captures"]
+    if values.get("viewport"):
+        command.append(json.dumps(values["viewport"]))
     result = subprocess.run(command, input=(url+"\n").encode(), cwd=exe.parent, capture_output=True,
                             creationflags=subprocess.CREATE_NO_WINDOW, timeout=185)
     reply = json.loads(result.stdout)
+    start = time.monotonic()
+    if reply.get("ok") or reply.get("browserPid"):
+        wait_for_browser(reply.get("browserPid"))
     if result.returncode or not reply["ok"]:
         raise RuntimeError("Candidate window: "+str(reply["error"]))
+    reply["result"]["releaseMs"] = round((time.monotonic()-start)*1000)
     return reply["result"]
 
 
@@ -136,7 +163,14 @@ def confirm_calculations(folder, ui):
         raise AssertionError("Reference in WebView2 differs from the file on disk")
 
 
-def verify(lib, pid, chat, folder, stage):
+def check_displayed_digests(pair, shown):
+    expected = [[side, row[side]] for row in pair["differences"] for side in ("before", "after")
+                if isinstance(row[side], str) and re.fullmatch("[a-f0-9]{64}", row[side])]
+    if not expected or sorted(shown) != sorted(expected):
+        raise AssertionError("Comparison digests or sides disagree with the original evidence")
+
+
+def verify(lib, pid, chat, folder, stage, shown=None):
     def call(action, **kwargs):
         return lib.lab_resources(pid, "r18-front", dict(action="workflow-experiment-"+action, chat=chat, **kwargs))
 
@@ -145,6 +179,8 @@ def verify(lib, pid, chat, folder, stage):
         raise AssertionError("Unexpected record count or order")
     ids = [r["id"] for r in rows]
     pair = call("compare", leftId=ids[0], rightId=ids[1])
+    if shown is not None:
+        check_displayed_digests(pair, shown)
     if pair["metrics"][0]["delta"] not in ("25","25.0") or pair["duplicate"]:
         raise AssertionError("Comparison does not match the computed inputs")
     if pair["left"]["reusable"] != (stage != "blocked"):
@@ -190,19 +226,20 @@ def check_database(folder):
     return draft.stem
 
 
-def main(stage, host):
+def main(stage, host, options="{}"):
     dest = ROOT/stage
     lib = runtime()
     pid, chat, folder = prepare(lib) if stage=="record" else resume(lib, stage)
     print("Prepared isolated project:", stage, flush=True)
-    values = dict(stage=stage, chat=chat,
+    values = dict(json.loads(options), stage=stage, chat=chat,
                   scripts={key:program(key, value)["args"]["code"] for key, (value, _) in FLOWS.items()})
     with serve(lib, dest) as url:
         ui = window(host, dest, url, values)
     if ui["stage"] != stage or ui["rail"] != 252:
         raise AssertionError("Unexpected desktop stage")
     confirm_calculations(folder, ui)
-    result = verify(lib, pid, chat, folder, stage)
+    inspect = values.get("inspectDigests") and stage != "blocked"
+    result = verify(lib, pid, chat, folder, stage, ui["digests"] if inspect else None)
     for key in ("local_backend", "local_server", "local_experiments", "workbench.experiment_snapshot"):
         if not Path(sys.modules[key].__file__).resolve().is_relative_to(APP):
             raise RuntimeError("Module outside the candidate wheel")

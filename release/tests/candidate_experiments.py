@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import re
 import subprocess
 import sys
 from zipfile import ZipFile
@@ -72,22 +73,33 @@ def profile(root, base):
     return env
 
 
-def _phase(root, stage, host):
+def _phase(root, stage, host, options):
     target = root/stage
     target.mkdir()
-    proc = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", HERE/"candidate_session.py", stage, host],
-                          cwd=root, env=profile(root, os.environ), timeout=260, check=False,
+    cmd = [sys.executable, "-I", "-B", "-X", "utf8", HERE/"candidate_session.py", stage, host, json.dumps(options)]
+    proc = subprocess.run(cmd, cwd=root, env=profile(root, os.environ), timeout=260, capture_output=True,
                           creationflags=subprocess.CREATE_NO_WINDOW)
-    proc.check_returncode()
+    if proc.returncode:
+        # Only propagate controlled errors from the isolated test driver, never a raw traceback.
+        msg = re.search(rb"^RuntimeError: Candidate window: ([a-zA-Z0-9 _.-]{1,100})\r?$", proc.stderr, re.M)
+        reason = msg[1].decode("ascii") if msg else "session process failed"
+        record = dict(stage=stage, code=proc.returncode, reason=reason)
+        (target/"failure.json").write_text(json.dumps(record), encoding="utf8")
+        raise RuntimeError(f"{stage}: {reason}")
     receipt = json.loads((target/"outcome.json").read_text(encoding="utf8"))
     if receipt["stage"] != stage or not receipt["closed"]:
         raise RuntimeError("Incomplete native session")
     return receipt
 
 
-def _validate_stage(phase):
+def _validate_stage(phase, inspect_digests):
     stage = phase["stage"]
-    if set(phase["captures"]) != {label+".png" for label in STAGES[stage]}:
+    expected = {label+".png" for label in STAGES[stage]}
+    if inspect_digests and "compare.png" in expected:
+        expected.add("digests.png")
+        if not phase["ui"].get("digests"):
+            raise AssertionError("Missing expanded comparison evidence")
+    if set(phase["captures"]) != expected:
         raise AssertionError("Incomplete native screenshots")
     if phase["status"] != ("changed" if stage == "blocked" else "verified"):
         raise AssertionError("Unexpected evidence status")
@@ -96,22 +108,24 @@ def _validate_stage(phase):
         raise AssertionError("Unexpected number or target of script approvals")
 
 
-def validate(phases):
+def validate(phases, *, inspect_digests=False):
     if [r["stage"] for r in phases] != list(STAGES):
         raise AssertionError("Missing or reordered release stages")
     for phase in phases:
         if any(phase[key] != phases[0][key] for key in ("ids", "draft", "outputs")):
             raise AssertionError("Experiment identity or output changed on restart")
-        _validate_stage(phase)
+        _validate_stage(phase, inspect_digests)
 
 
-def run(root, archive, expected, host):
+def run(root, archive, expected, host, *, viewport=None, inspect_digests=False):
     root = root.resolve(strict=True)
     if any(root.iterdir()):
         raise ValueError("A new, empty working directory is required")
     digests = extract(archive, expected, root/"payload")
-    phases = [_phase(root, stage, host.resolve(strict=True)) for stage in STAGES]
-    validate(phases)
+    options = dict(viewport=viewport, inspectDigests=inspect_digests)
+    phases = [_phase(root, stage, host.resolve(strict=True), options) for stage in STAGES]
+    validate(phases, inspect_digests=inspect_digests)
     receipt = dict(digests=digests, stages=phases, runtime=sys.version.split()[0],
                    verified=datetime.now(timezone.utc).isoformat(), provider="none", scheduled=False)
     (root/"receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf8")
+    return receipt

@@ -22,14 +22,15 @@ internal sealed class CandidateWindow {
                                               RegexOptions.ECMAScript);
     static readonly Regex Label = new Regex(@"\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z");
     readonly Stopwatch timer = Stopwatch.StartNew();
-    readonly TaskCompletionSource<bool> stopped = new TaskCompletionSource<bool>();
     readonly Uri address;
     readonly string script, output;
+    readonly double[] viewport;
     readonly Form form;
     readonly Type host;
     string phase = "initialization";
     string error;
     object result;
+    uint browserPid;
 
     sealed class Status {
         public string capture { get;set; }
@@ -55,8 +56,14 @@ internal sealed class CandidateWindow {
     }
 
     CandidateWindow(string[] args) {
-        if (args.Length != 4 || args.Any(p => !Regex.IsMatch(p, @"\A[A-Za-z]:[\\/]")))
+        if ((args.Length != 4 && args.Length != 5) || args.Take(4).Any(p => !Regex.IsMatch(p, @"\A[A-Za-z]:[\\/]")))
             throw new ArgumentException();
+        if (args.Length == 5) {
+            viewport = Json.Deserialize<double[]>(args[4]);
+            if (viewport.Length != 3 || !(viewport[0] >= 960 && viewport[0] <= 2560 &&
+                viewport[1] >= 640 && viewport[1] <= 1440 && viewport[2] >= 1 && viewport[2] <= 1.5))
+                throw new ArgumentException();
+        }
         if (!String.Equals(Path.GetFileName(args[0]), "SCIAuto.exe", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException();
         address = ReadAddress();
@@ -98,9 +105,20 @@ internal sealed class CandidateWindow {
         if (!Label.IsMatch(label)) throw new ArgumentException();
         string path = Path.Combine(output, label + ".png");
         using (var f = new FileStream(path, FileMode.CreateNew, FileAccess.Write)) {
-            await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, f);
+            if (viewport == null) {
+                await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, f);
+                return;
+            }
+            // Capture the emulated viewport, including pixels outside the native host client area.
+            var shot = await core.CallDevToolsProtocolMethodAsync("Page.captureScreenshot",
+                "{\"format\":\"png\",\"captureBeyondViewport\":true}");
+            var json = new JavaScriptSerializer { MaxJsonLength = 32000000 };
+            var png = Convert.FromBase64String(json.Deserialize<Screenshot>(shot).data);
+            await f.WriteAsync(png, 0, png.Length);
         }
     }
+
+    sealed class Screenshot { public string data { get;set; } }
 
     async Task Acknowledge(CoreWebView2 core, string label) {
         await Capture(core, label);
@@ -135,7 +153,12 @@ internal sealed class CandidateWindow {
         try {
             await (Task)host.GetMethod("EnsureWebViewReadyAsync", Instance).Invoke(form, null);
             var core = view.CoreWebView2;
-            core.Environment.BrowserProcessExited += (s,e) => stopped.TrySetResult(true);
+            browserPid = core.BrowserProcessId;
+            if (viewport != null) {
+                await core.CallDevToolsProtocolMethodAsync("Emulation.setDeviceMetricsOverride",
+                    Json.Serialize(new { width=(int)viewport[0], height=(int)viewport[1],
+                                         deviceScaleFactor=viewport[2], mobile=false }));
+            }
             Navigate();
             await WaitForShell(core);
             await RunScript(core);
@@ -153,9 +176,9 @@ internal sealed class CandidateWindow {
         try {
             var view = (WebView2)host.GetProperty("WebViewControl", Instance).GetValue(form);
             await Exercise(view);
+            if (viewport != null && view.CoreWebView2 != null)
+                await view.CoreWebView2.CallDevToolsProtocolMethodAsync("Emulation.clearDeviceMetricsOverride","{}");
             view.Dispose();
-            if (await Task.WhenAny(stopped.Task, Task.Delay(15000)) != stopped.Task && error == null)
-                error = "profile release timeout";
         } catch (Exception ex) {
             error = "window " + ex.GetBaseException().GetType().Name;
         } finally {
@@ -172,7 +195,8 @@ internal sealed class CandidateWindow {
             Application.Run(form);
         }
         if (error == null && result == null) error = "unexpected window close";
-        string line = Json.Serialize(new {ok=error == null, result=error == null ? result : null, error=error});
+        // Let the Python supervisor verify WebView2 exit after this host releases its COM objects.
+        string line = Json.Serialize(new {ok=error == null, result=error == null ? result : null, error=error, browserPid=browserPid});
         if (line.Contains(address.Fragment.Substring(1)) || Regex.IsMatch(line, @"(?i)https?://"))
             throw new InvalidDataException();
         Console.WriteLine(line);
