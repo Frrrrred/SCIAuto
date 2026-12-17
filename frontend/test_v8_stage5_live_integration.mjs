@@ -167,8 +167,17 @@ test("V8.S5.01: SplitLatexPaperStudio formats structured {line, message} compile
   await new Promise((r) => setTimeout(r, 30));
 
   const compileBtn = box.findAll((el) => el.getAttribute("data-compile-manuscript-btn") === "true")[0];
+  // The digest and subsequent render may finish on different turns under load.
+  async function waitForCompile(count) {
+    const deadline = performance.now() + 2000;
+    while (saveBases.length < count || !box.textContent.includes("Undefined control sequence") ||
+           box.textContent.includes("编译中…")) {
+      if (performance.now() >= deadline) assert.fail("Compile did not settle: " + box.textContent);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
   compileBtn.dispatchEvent({ type: "click" });
-  await new Promise((r) => setTimeout(r, 30));
+  await waitForCompile(1);
 
   assert.doesNotMatch(box.textContent, /\[object Object\]/, "Structured compile error must NEVER render [object Object]");
   assert.match(box.textContent, /第\s*3\s*行/, "Structured compile error must surface exact line 3");
@@ -176,7 +185,7 @@ test("V8.S5.01: SplitLatexPaperStudio formats structured {line, message} compile
 
   // Second edit + compile MUST send updated newsha (sha_after_1), NOT stale sha_v1
   compileBtn.dispatchEvent({ type: "click" });
-  await new Promise((r) => setTimeout(r, 30));
+  await waitForCompile(2);
   assert.deepEqual(saveBases, ["sha_v1", "sha_after_1"], "Second host-edit-save must use newsha from previous save");
   root.unmount();
 });
