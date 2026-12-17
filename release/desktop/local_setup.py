@@ -550,14 +550,18 @@ _LEGACY_INDEX = ".sciauto-owned-files.json"
 _CONFLICT = "虚拟环境含不属于当前安装的文件或已修改的组件。请保留原环境并选择独立空目录。"
 
 
+def _validate_member_part(part):
+    if (part.endswith((" ", ".")) or re.search(r'[\x00-\x1f<>:"\\|?*]', part)
+            or re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", part.split(".")[0], re.I)):
+        raise ValueError(_CONFLICT)
+
+
 def _package_member(name):
     rel = Path(name)
     if rel.anchor or len(rel.parts) < 2 or rel.as_posix() != name:
         raise ValueError(_CONFLICT)
     for part in rel.parts:
-        if (part.endswith((" ", ".")) or re.search(r'[\x00-\x1f<>:"\\|?*]', part)
-                or re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", part.split(".")[0], re.I)):
-            raise ValueError(_CONFLICT)
+        _validate_member_part(part)
     if rel.parts[0] not in _APP_ROOTS and not re.fullmatch(r"sciauto-[\w.+-]+\.dist-info", rel.parts[0]):
         raise ValueError(_CONFLICT)
     return rel

@@ -110,6 +110,10 @@ class TrialPackage(unittest.TestCase):
             server.library.wait_for_exit.assert_called_once()
 
     def test_normal_interpreter_cannot_be_used_as_a_preview(self):
-        with patch.object(sys,"flags",isolated=False), self.assertRaises(RuntimeError):
-            self.trial.main(str(self.root))
+        from types import SimpleNamespace
+        required = dict(isolated=1, dont_write_bytecode=1, no_site=1)
+        for key in required:
+            flags = SimpleNamespace(**(required | {key: 0}))
+            with self.subTest(missing=key), patch.object(sys, "flags", flags), self.assertRaises(RuntimeError):
+                self.trial.main(str(self.root))
         self.assertFalse(any(self.root.iterdir()))

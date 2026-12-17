@@ -113,7 +113,7 @@ def serve(server, url):
 
 
 def isolated_session(session):
-    if not (sys.flags.isolated and sys.flags.dont_write_bytecode and sys.flags.no_site):
+    if not all((sys.flags.isolated, sys.flags.dont_write_bytecode, sys.flags.no_site)):
         raise RuntimeError("Use SCIAuto.exe --trial with an isolated interpreter")
     local_path(Path(sys.executable))
     runtime = local_path(Path(__file__)).parent
