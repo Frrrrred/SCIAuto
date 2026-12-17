@@ -16,7 +16,8 @@ from workbench.tests.test_experiment_snapshot import seed_workflow
 
 
 ACTIONS = {"workflows-list", "workflow-topology"} | {
-    "workflow-experiment-" + op for op in ("list", "record", "check", "compare", "reuse", "fork")
+    "workflow-experiment-" + op for op in ("list", "record", "check", "compare", "reuse", "fork",
+                                          "candidates", "assess", "cite")
 }
 
 

@@ -3,6 +3,7 @@ import { activeProgram, nodeBatch, ProgramProgress, useProgramRefresh } from "./
 import { ProgramReview, scriptReview } from "./program-review.js";
 import { useRecompute, ClaimComparison } from "./workflow-recompute.js";
 import { ExperimentHistory } from "./experiment-history.js";
+import { ExperimentReuse } from "./experiment-reuse.js";
 export { ClaimComparison, readTopology, currentEvidence, reviewNodes };
 import { t as Button } from "./sciauto-button-primitive.js";
 import * as _studioPrim from "./studio-primitives.js";
@@ -1053,6 +1054,8 @@ function WorkflowBody({downloads,project,session,request,writable,workflows,pick
             executing.current || live ? "执行中…" : "▶ 运行就绪步骤"),
       ),
     ),
+    canRun && !busy && !live && !problem && !nodeEditor && !needsRestore && !recompute.reviewing &&
+      h(ExperimentReuse,{project,session,request,workflow:curWf,graph:topology,pending}),
     h(ExperimentHistory,{store:history,project,session,request,writable,workflow:curWf,graph:topology,loadList,
       blocked:Boolean(busy || review || recompute.reviewing || problem)}),
     !recompute.reviewing && curWf?.status==="complete" && curWf.id===pickedId && curWf.workflowRevision && topology?.status==="complete" &&

@@ -135,5 +135,26 @@ test("real local RPC: two retained DAGs compare, yield a bound reference and cre
     assert.equal(opened.workflowId,draft.workflowId);
     assert.equal(opened.workflowRevision,draft.workflowRevision);
     assert.match(box.textContent,/待审.*未执行/);
+    assert.equal(opened.hasExperimentHistory,true);
+    const preview=replies("workflow-experiment-candidates").at(-1);
+    assert.equal(preview.workflowRevision,draft.workflowRevision);
+    assert.equal(preview.scanned,2);
+    const assess=find("data-version-id",left.id);
+    assert.equal(assess?.attrs["data-match"],"candidate");
+    assess.fire("click");
+    await settled();
+    assert.ok(find("data-reuse-assessment","eligible"),box.textContent.slice(-800));
+    const assessment=replies("workflow-experiment-assess").at(-1);
+    assert.equal(assessment.versionId,left.id);
+    assert.equal(assessment.cost.historicalMs,12);
+    assert.equal(assessment.outputs[0].sha256,output.sha256);
+    assert.equal(replies("workflow-experiment-cite").length,0);
+    find("data-reuse-action","cite").fire("click");
+    await settled();
+    const cited=find("data-reuse-reference","true").value;
+    for (const token of [draft.workflowRevision,left.id,output.sha256,...["split","sample","datasetSha256"].map(k=>first.metrics[0].bindings[k])])
+      assert.ok(cited.includes(token),token);
+    assert.equal(replies("workflow-experiment-cite").length,1);
+    assert.equal(replies("workflow-experiment-fork").length,1);
     assert.ok(!calls.some(c=>c.args.action==="workflow-node"));
   });
