@@ -46,6 +46,7 @@ def desktop_dependencies() -> list[str]:
         "/reference:System.IO.Compression.FileSystem.dll",
         str(HERE / "ManagedPython.cs"),
         str(HERE / "Provision.cs"),
+        str(HERE / "Trial.cs"),
     ]
 
 
@@ -278,8 +279,7 @@ def _build_snapshot(args, runtime: Path, raw: dict) -> None:
         runtime / "THIRD_PARTY_NOTICES.md",
         runtime / raw["wheel"],
         runtime / "local_setup.py",
-        *([runtime / "environment_bundle.py"] if "environmentBundleSHA256" in raw else []),
-        *([runtime / "installation_check.py"] if "installationCheckSHA256" in raw else []),
+        *(runtime / name for key, name in runtime_payload.ROOT_HELPERS if key in raw),
         runtime / "install_runtime.py",
         runtime / ".dockerignore",
         *python_files,

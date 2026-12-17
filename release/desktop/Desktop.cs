@@ -4294,6 +4294,8 @@ internal static partial class Desktop {
     [STAThread] static int Main(string[] args) {
         try { SetProcessDPIAware(); } catch { }
         RegisterWebView2SearchPath();
+        // A trial must never enter installation, tray discovery or recovery.
+        if (Trial.Requested(args)) return Trial.Run(args);
         return RunDesktopMain(args);
     }
 

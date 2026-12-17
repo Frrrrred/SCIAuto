@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
 from contextlib import ExitStack, contextmanager
 import hashlib
+import io
 from http.client import HTTPException
 import json
 import os
@@ -501,8 +504,8 @@ def _wheel_files(wheel_path: Path) -> dict[Path, bytes]:
         for entry in wheel.infolist():
             if entry.is_dir():
                 continue
-            rel = Path(entry.filename)
-            if rel.anchor or ".." in rel.parts or rel in contents or not rel.parts:
+            rel = _package_member(entry.filename)
+            if rel in contents:
                 raise ValueError(f"Unsafe or duplicate path in wheel: {entry.filename}")
             contents[rel] = wheel.read(entry)
     if not contents:
@@ -542,38 +545,187 @@ def _remove_new_directory(folder, identity):
         folder.rmdir()
 
 
-def _sync_package_files(purelib: Path, files: dict[Path, bytes], undo: ExitStack) -> None:
-    # Previous releases replaced these packages wholesale. Retire stale modules
-    # and bytecode, but leave unrelated packages and unchanged files in place.
-    roots = [purelib / name for name in ("sciauto", "workbench", "frontend", "docker", "release")]
+_APP_ROOTS = ("sciauto", "workbench", "frontend", "docker", "release")
+_LEGACY_INDEX = ".sciauto-owned-files.json"
+_CONFLICT = "虚拟环境含不属于当前安装的文件或已修改的组件。请保留原环境并选择独立空目录。"
+
+
+def _package_member(name):
+    rel = Path(name)
+    if rel.anchor or len(rel.parts) < 2 or rel.as_posix() != name:
+        raise ValueError(_CONFLICT)
+    for part in rel.parts:
+        if (part.endswith((" ", ".")) or re.search(r'[\x00-\x1f<>:"\\|?*]', part)
+                or re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", part.split(".")[0], re.I)):
+            raise ValueError(_CONFLICT)
+    if rel.parts[0] not in _APP_ROOTS and not re.fullmatch(r"sciauto-[\w.+-]+\.dist-info", rel.parts[0]):
+        raise ValueError(_CONFLICT)
+    return rel
+
+
+def _receipt_digest(value):
+    if not re.fullmatch(r"sha256=[\w-]{43}",value,re.ASCII):
+        raise ValueError(_CONFLICT)
+    return base64.urlsafe_b64decode(value[7:]+"=").hex()
+
+
+def _row_hash(raw, rel, record, value, size):
+    if rel == record:
+        if value or size:
+            raise ValueError(_CONFLICT)
+        return hashlib.sha256(raw).hexdigest()
+    if not size.isascii() or not size.isdecimal():
+        raise ValueError(_CONFLICT)
+    return _receipt_digest(value)
+
+
+def _record_entries(raw, record):
+    entries = {}
+    try:
+        rows = csv.reader(io.StringIO(raw.decode("utf8")),strict=True)
+        for name, value, size in rows:
+            rel = _package_member(name)
+            if rel in entries:
+                raise ValueError(_CONFLICT)
+            entries[rel] = _row_hash(raw, rel, record, value, size)
+    except csv.Error as exc:
+        raise ValueError(_CONFLICT) from exc
+    if record not in entries:
+        raise ValueError(_CONFLICT)
+    return entries
+
+
+def _record_path(files):
+    records = [p for p in files if len(p.parts) == 2 and p.match("sciauto-*.dist-info/RECORD")]
+    if len(records) > 1:
+        raise ValueError(_CONFLICT)
+    return records[0] if records else None
+
+
+def _wheel_hashes(files):
+    hashes = {p: hashlib.sha256(data).hexdigest() for p, data in files.items()}
+    record = _record_path(files)
+    if record and _record_entries(files[record], record) != hashes:
+        raise ValueError(_CONFLICT)
+    return hashes
+
+
+def _single_file(path):
+    info = _local_entry(path)
+    if not info or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(_CONFLICT)
+    return info
+
+
+def _managed_files(purelib):
+    roots = [purelib / name for name in _APP_ROOTS]
     roots.extend(purelib.glob("sciauto-*.dist-info"))
-    existing = set()
-    folders = []
+    existing = {}
+
+    def unreadable(error):
+        raise error
+
     for root in roots:
-        if not _local_entry(root):
+        info = _local_entry(root)
+        if info is None:
             continue
-        for parent, dirs, names in os.walk(root):
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(_CONFLICT)
+        for parent, dirs, names in os.walk(root, onerror=unreadable):
             folder = Path(parent)
             for name in dirs:
                 _local_entry(folder / name)
-            folders.append(folder)
-            existing.update((folder / name).relative_to(purelib) for name in names)
-    _update_package_files(purelib, files, undo)
-    for rel in existing.difference(files):
+            for name in names:
+                path = folder / name
+                existing[path.relative_to(purelib)] = _single_file(path)
+    return existing
+
+
+def _prior_entries(purelib, existing):
+    record = _record_path(existing)
+    if record:
+        return _record_entries((purelib / record).read_bytes(), record), True
+    # Standalone legacy bundles without wheel metadata have a private ownership
+    # index only after a successful deployment. Never infer ownership from a folder.
+    index = purelib / _LEGACY_INDEX
+    if _local_entry(index):
+        _single_file(index)
+        entries = json.loads(index.read_bytes())
+        if not isinstance(entries, dict) or any(not re.fullmatch("[0-9a-f]{64}", str(v)) for v in entries.values()):
+            raise ValueError(_CONFLICT)
+        return {_package_member(name): value for name, value in entries.items()}, False
+    return {}, False
+
+
+def _file_unchanged(path, before):
+    after = _single_file(path)
+    if not os.path.samestat(before,after) or (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):
+        raise ValueError(_CONFLICT)
+
+
+def _package_plan(purelib, hashes, *, expected=None):
+    _local_entry(purelib)
+    existing = _managed_files(purelib)
+    prior, standard = _prior_entries(purelib, existing)
+    if set(prior) != set(existing) or (expected is not None and prior != expected):
+        raise ValueError(_CONFLICT)
+    repairs = {}
+    for rel, before in existing.items():
+        digest = sha256_file(purelib / rel)
+        if digest != prior[rel]:
+            # Old standalone bundles also support same-content repair. Preserve
+            # the user's bytes before repairing. Never repair across a change.
+            if standard or hashes.get(rel) != prior[rel]:
+                raise ValueError(_CONFLICT)
+            repairs[rel] = digest
+        _file_unchanged(purelib / rel, before)
+    return existing, repairs
+
+
+def _preserve_local_edits(purelib, repairs, existing, undo):
+    for rel, digest in repairs.items():
+        backup = purelib / (".sciauto-recovered-" + digest + ".bak")
+        content = (purelib / rel).read_bytes()
+        _file_unchanged(purelib / rel, existing[rel])
+        if hashlib.sha256(content).hexdigest() != digest:
+            raise ValueError(_CONFLICT)
+        if _local_entry(backup):
+            _single_file(backup)
+            if backup.read_bytes() != content:
+                raise ValueError(_CONFLICT)
+        else:
+            _write_if_changed(backup, content, undo=undo, expected=None)
+        print(f"旧版安装修复前已保留 {rel} 的本地修改至 {backup.name}", file=sys.stderr)
+
+
+def _sync_package_files(purelib: Path, files: dict[Path, bytes], undo: ExitStack) -> None:
+    hashes = _wheel_hashes(files)
+    existing, repairs = _package_plan(purelib, hashes)
+    _preserve_local_edits(purelib, repairs, existing, undo)
+    _update_package_files(purelib, files, undo, existing)
+    retired = existing.keys() - files.keys()
+    for rel in retired:
         path = purelib / rel
-        info = _local_entry(path)
-        if info:
-            backup = path.read_bytes()
-            path.unlink()
-            undo.callback(_restore_file, path, backup, stat.S_IMODE(info.st_mode))
-    for folder in reversed(folders):
+        backup = path.read_bytes()
+        _file_unchanged(path,existing[rel])
+        path.unlink()
+        undo.callback(_restore_file, path, backup, stat.S_IMODE(existing[rel].st_mode))
+    if not _record_path(files):
+        owners = {p.as_posix(): digest for p, digest in hashes.items()}
+        _write_if_changed(purelib / _LEGACY_INDEX, json.dumps(owners, sort_keys=True).encode(), undo=undo)
+    folders = {purelib / p for rel in retired for p in rel.parents if p.parts}
+    for folder in sorted(folders, key=lambda path: -len(path.parts)):
         if not any(folder.iterdir()):
             folder.rmdir()
             undo.callback(folder.mkdir, exist_ok=True)
 
 
-def _write_if_changed(target: Path, content: bytes, *, undo=None) -> None:
+def _write_if_changed(target: Path, content: bytes, *, undo=None, expected=...) -> None:
     info = _local_entry(target)
+    if expected is None and info is not None:
+        raise ValueError(_CONFLICT)
+    if expected is not ... and expected is not None:
+        _file_unchanged(target, expected)
     if info is None:
         with ExitStack() as partial:
             with target.open("xb") as output:
@@ -587,25 +739,27 @@ def _write_if_changed(target: Path, content: bytes, *, undo=None) -> None:
     before = target.read_bytes()
     if before == content:
         return
-    identity = _replace_content(target, content)
+    identity = _replace_content(target, content, expected)
     if undo is not None:
         undo.callback(_restore_file, target, before, stat.S_IMODE(info.st_mode),
                       written=content, identity=identity)
 
 
-def _replace_content(target, content):
+def _replace_content(target, content, expected=...):
     stream = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
     try:
         with stream:
             stream.write(content)
             identity = os.fstat(stream.fileno())
+        if expected is not ...:
+            _file_unchanged(target, expected)
         os.replace(stream.name, target)
         return identity
     finally:
         Path(stream.name).unlink(missing_ok=True)
 
 
-def _update_package_files(purelib, files, undo):
+def _update_package_files(purelib, files, undo, existing):
     directories = {parent for rel in files for parent in rel.parents if parent.parts}
     for parent in sorted(directories, key=lambda p: len(p.parts)):
         folder = purelib / parent
@@ -613,25 +767,29 @@ def _update_package_files(purelib, files, undo):
             folder.mkdir()
             undo.callback(_remove_new_directory, folder, folder.stat())
     for rel, content in files.items():
-        _write_if_changed(purelib / rel, content, undo=undo)
+        _write_if_changed(purelib / rel, content, undo=undo, expected=existing.get(rel))
 
 
 def _install_verified_pure_wheel_into_venv(venv_py: Path, wheel_path: Path, purelib: Path, scripts_dir: Path,
-                                          *, rollback=None) -> None:
+                                          *, rollback=None) -> str | None:
     """Offline install a SHA-256-verified pure-Python wheel into a verified, isolated venv."""
+    files = _wheel_files(wheel_path)
+    _check_entry_points(venv_py, scripts_dir)
     purelib.mkdir(parents=True, exist_ok=True)
     scripts_dir.mkdir(parents=True, exist_ok=True)
 
     # Hold only changed bytes until wrappers and the selected profile are published.
     with ExitStack() as undo:
-        _sync_package_files(purelib, _wheel_files(wheel_path), undo)
+        _sync_package_files(purelib, files, undo)
         _write_entry_points(venv_py, scripts_dir, undo)
         pending = undo.pop_all()
         if rollback is not None:
             rollback.callback(pending.close)
+    record = _record_path(files)
+    return hashlib.sha256(files[record]).hexdigest() if record else None
 
 
-def _write_entry_points(venv_py, scripts_dir, undo):
+def _entry_points(venv_py, scripts_dir):
     entry_points = {
         "sciauto-workbench": ("frontend.local_server", "main"),
         "sciauto-cli": ("workbench.bound_cli", "main"),
@@ -644,7 +802,25 @@ def _write_entry_points(venv_py, scripts_dir, undo):
         else:
             wrapper = scripts_dir / cmd_name
             script = f'#!/bin/sh\nexec "{venv_py}" -B -c "from {mod_name} import {fn_name}; raise SystemExit({fn_name}())" "$@"\n'
-        _write_if_changed(wrapper, script.encode(), undo=undo)
+        yield wrapper,script.encode()
+
+
+def _check_entry_points(venv_py,scripts_dir):
+    _local_entry(scripts_dir)
+    # Older local layouts used bin/python even with a Windows command shim.
+    candidates = {venv_py, scripts_dir.parent/"bin/python",scripts_dir.parent/"Scripts/python.exe"}
+    managed = {(p,data) for py in candidates for p,data in _entry_points(py,scripts_dir)}
+    for wrapper, script in _entry_points(venv_py,scripts_dir):
+        if _local_entry(wrapper):
+            _single_file(wrapper)
+            if (wrapper,wrapper.read_bytes()) not in managed:
+                raise ValueError(_CONFLICT)
+
+
+def _write_entry_points(venv_py, scripts_dir, undo):
+    _check_entry_points(venv_py,scripts_dir)
+    for wrapper, script in _entry_points(venv_py,scripts_dir):
+        _write_if_changed(wrapper, script, undo=undo)
         if os.name != "nt":
             wrapper.chmod(0o755)
 
@@ -736,6 +912,7 @@ def provision_local_python_env(
     if previous_profile is not None:
         _require_same_profile(prior, previous_profile)
     manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
+    _guard_python_upgrade(runtime_dir, state_dir, prior, manifest)
     wheel_name = manifest["wheel"]
     wheel_path = runtime_dir / wheel_name
     if not wheel_path.is_file():
@@ -764,9 +941,13 @@ def provision_local_python_env(
         managedVenv=venv_dir is None, venvDir=str(target_venv), venvPython=str(venv_py),
     )
     path = state_dir / "setup-profile.json"
-    data = (json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode()
     with ExitStack() as rollback:
-        _install_verified_pure_wheel_into_venv(venv_py, wheel_path, purelib, scripts_dir, rollback=rollback)
+        record_hash = _install_verified_pure_wheel_into_venv(venv_py, wheel_path, purelib, scripts_dir,
+                                                            rollback=rollback)
+        profile.pop("installedRecordSHA256", None)
+        if isinstance(record_hash, str):
+            profile["installedRecordSHA256"] = record_hash
+        data = (json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode()
         _check_python_owner(path, prior, rollback)
         _write_if_changed(path, data)
         rollback.pop_all()
@@ -1328,6 +1509,7 @@ def _python_profile(runtime_dir: Path, state_dir: Path, running: dict | None) ->
     custom = _custom_venv(profile, state_dir)
     python = _profile_base_python(runtime_dir, profile, custom)
     if _profile_matches(profile, manifest, python):
+        _guard_python_upgrade(runtime_dir, state_dir, profile, manifest)
         _refresh_desktop_revision(runtime_dir, path, profile, manifest)
         return profile
     if running:
@@ -1867,9 +2049,64 @@ def _launch_profile(state_dir: Path) -> str:
     return f"{mode}:{port if port.isascii() and port.isdecimal() else 'invalid'}"
 
 
+def _run_preflight(args):
+    """Use the exact bytes checked here. Do not import code from a target environment."""
+    try:
+        root = Path(__file__).resolve().parent
+        if root != args.runtime.absolute():
+            raise ValueError
+        _single_file(root / "components.json")
+        _single_file(root / "local_setup.py")
+        manifest = json.loads((root / "components.json").read_bytes())
+        helper = root / "upgrade_preflight.py"
+        _single_file(helper)
+        source = helper.read_bytes()
+        if sha256_file(root / "local_setup.py") != manifest["localSetupSHA256"]:
+            raise ValueError
+        if hashlib.sha256(source).hexdigest() != manifest["upgradePreflightSHA256"]:
+            raise ValueError
+        namespace = {"__name__": "upgrade_preflight", "__file__": str(helper)}
+        exec(compile(source, str(helper), "exec"), namespace)
+        return namespace["inspect_upgrade"](sys.modules[__name__], args)
+    except (KeyError, OSError, ImportError, SyntaxError, ValueError, TypeError, RecursionError):
+        return {"ok": False, "blocked": True, "schemaVersion": 1, "checks": {},
+                "blockers": ["preflight_integrity"], "candidate": None, "current": None}
+
+
+def _guard_python_upgrade(runtime_dir, state_dir, prior, manifest):
+    """Only guard transitions. Preserve legacy installers and ordinary same-build starts."""
+    if os.name != "nt" or not prior or _saved_mode(prior) != "local-python":
+        return
+    if "upgradePreflightSHA256" not in manifest:
+        return
+    keys = ("version", "applicationCommit", "wheelSHA256")
+    if all(prior.get(key) == manifest.get(key) for key in keys):
+        return
+    args = argparse.Namespace(runtime=runtime_dir, state=state_dir, current_runtime=None, projects_dir=None)
+    report = _run_preflight(args)
+    if not report["ok"]:
+        reasons = ", ".join(report["blockers"])
+        raise RuntimeError(f"本地升级预检未通过（{reasons}）。请保留原环境，关闭实例并核查任务、安装包和磁盘空间。")
+    if report["candidate"] != {key: manifest.get(key) for key in keys}:
+        raise RuntimeError("预检期间安装包已更改，请重新检查。")
+    _require_same_profile(_profile_snapshot(state_dir / "setup-profile.json"), prior)
+
+
+def _preflight_cli(args):
+    report = _run_preflight(args)
+    print(json.dumps(report, ensure_ascii=False, allow_nan=False))
+    return 0 if report["ok"] else 2
+
+
 def _cli() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    preflight = sub.add_parser("preflight-upgrade", help="只读检查本机 Python 升级条件，不启动应用或执行升级")
+    preflight.add_argument("--runtime", type=Path, required=True, help="运行本脚本的已解包候选目录")
+    preflight.add_argument("--state", type=Path, required=True, help="当前状态目录")
+    preflight.add_argument("--current-runtime", type=Path, help="旧版目录，用于额外比对当前清单及已安装应用")
+    preflight.add_argument("--projects-dir", type=Path, help="显式核对既有库路径，不能覆盖已保存的选择")
 
     p_disc = sub.add_parser("discover-python")
     p_disc.set_defaults(func=lambda _a: print(json.dumps(discover_python_interpreters(), ensure_ascii=False)))
@@ -1938,6 +2175,8 @@ def _cli() -> int:
     p_run_hp.add_argument("--wheel-sha256")
 
     args = parser.parse_args()
+    if args.cmd == "preflight-upgrade":
+        return _preflight_cli(args)
     if args.cmd == "fetch-memory":
         try:
             print(json.dumps(_fetch_memory(args)))

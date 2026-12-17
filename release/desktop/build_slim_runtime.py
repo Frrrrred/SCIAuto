@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 
 from frontend.workbench_ui import WORKBENCH_UI_FILES  # noqa: E402
 from release.desktop.local_setup import MIRROR_PROFILES, ROLE_DOCKERFILE, local_image_tag, sha256_file  # noqa: E402
+from release.desktop.runtime_payload import ROOT_HELPERS  # noqa: E402
 
 # Only pinned, zip-importable pure Python wheels. Keep their original license files.
 DESKTOP_TOOLS = {
@@ -395,6 +396,34 @@ def _docker_inputs(runtime: Path, manifest: dict) -> None:
         spec["inputSHA256"] = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
+def _copy_runtime_assets(repo_root: Path, out_dir: Path) -> None:
+    shutil.copyfile(HERE / "local_setup.py", out_dir / "local_setup.py")
+    for _, name in ROOT_HELPERS:
+        shutil.copyfile(HERE / name, out_dir / name)
+    # Freeze both halves of the POSIX CLI contract before packaging on another host.
+    (out_dir / "launch.sh").write_bytes((HERE / "launch.sh").read_bytes().replace(b"\r\n", b"\n"))
+    shutil.copyfile(HERE / "install_runtime.py", out_dir / "install_runtime.py")
+    tray_ico_src = repo_root / "release/SCIAutoTray.ico"
+    if not tray_ico_src.is_file():
+        raise FileNotFoundError(f"Missing required tray icon asset: {tray_ico_src}")
+    shutil.copyfile(tray_ico_src, out_dir / "SCIAutoTray.ico")
+    for rel in (
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+        "third_party/hacl/CPython-LICENSE",
+        "third_party/webview2/Microsoft.Web.WebView2.Core.dll",
+        "third_party/webview2/Microsoft.Web.WebView2.WinForms.dll",
+        "third_party/webview2/WebView2Loader.dll",
+        "third_party/webview2/LICENSE.txt",
+    ):
+        src_rel = repo_root / rel
+        if not src_rel.is_file() and rel.startswith("third_party/webview2/"):
+            continue
+        dst = out_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_rel, dst)
+
+
 def populate_slim_runtime_dir(
     *,
     repo_root: Path,
@@ -423,32 +452,7 @@ def populate_slim_runtime_dir(
 
     clean_wheel = out_dir / expected_wheel_name
     wheel_sha = sanitize_runtime_wheel(raw_wheel, clean_wheel, extra=extras)
-
-    shutil.copyfile(HERE / "local_setup.py", out_dir / "local_setup.py")
-    shutil.copyfile(HERE / "environment_bundle.py", out_dir / "environment_bundle.py")
-    shutil.copyfile(HERE / "installation_check.py", out_dir / "installation_check.py")
-    # Freeze both halves of the POSIX CLI contract before packaging on another host.
-    (out_dir / "launch.sh").write_bytes((HERE / "launch.sh").read_bytes().replace(b"\r\n", b"\n"))
-    shutil.copyfile(HERE / "install_runtime.py", out_dir / "install_runtime.py")
-    tray_ico_src = repo_root / "release/SCIAutoTray.ico"
-    if not tray_ico_src.is_file():
-        raise FileNotFoundError(f"Missing required tray icon asset: {tray_ico_src}")
-    shutil.copyfile(tray_ico_src, out_dir / "SCIAutoTray.ico")
-    for rel in (
-        "LICENSE",
-        "THIRD_PARTY_NOTICES.md",
-        "third_party/hacl/CPython-LICENSE",
-        "third_party/webview2/Microsoft.Web.WebView2.Core.dll",
-        "third_party/webview2/Microsoft.Web.WebView2.WinForms.dll",
-        "third_party/webview2/WebView2Loader.dll",
-        "third_party/webview2/LICENSE.txt",
-    ):
-        src_rel = repo_root / rel
-        if not src_rel.is_file() and rel.startswith("third_party/webview2/"):
-            continue
-        dst = out_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src_rel, dst)
+    _copy_runtime_assets(repo_root, out_dir)
 
     (out_dir / ".dockerignore").write_text(
         "*\n"
@@ -490,8 +494,7 @@ def populate_slim_runtime_dir(
         "wheelBytes": clean_wheel.stat().st_size,
         "desktopTools": dict(DESKTOP_TOOLS) if extras else {},
         "localSetupSHA256": sha256_file(out_dir / "local_setup.py"),
-        "environmentBundleSHA256": sha256_file(out_dir / "environment_bundle.py"),
-        "installationCheckSHA256": sha256_file(out_dir / "installation_check.py"),
+        **{key: sha256_file(out_dir / name) for key, name in ROOT_HELPERS},
         "hindsightRecipeSHA256": dockerfile_shas["docker-recipe/Dockerfile.hindsight"],
         "hindsightImage": "local/sciautomemory:1.1.0-source",
         "unixLauncherSHA256": sha256_file(out_dir / "launch.sh"),

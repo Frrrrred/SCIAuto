@@ -9,6 +9,24 @@ else:
     from local_setup import ROLE_DOCKERFILE
 
 
+# Current releases ship these at the runtime root. Older manifests predate
+# individual helpers, so never copy a loose file without a declared digest.
+ROOT_HELPERS = (
+    ("environmentBundleSHA256", "environment_bundle.py"),
+    ("installationCheckSHA256", "installation_check.py"),
+    ("upgradePreflightSHA256", "upgrade_preflight.py"),
+    ("trialServerSHA256", "trial_server.py"),
+)
+
+
+def _declared_digests(manifest):
+    for key, path in (*ROOT_HELPERS, ("hindsightRecipeSHA256", "docker-recipe/Dockerfile.hindsight")):
+        if key in manifest:
+            if not manifest[key]:
+                raise ValueError(f"Missing {path} digest")
+            yield path, manifest[key]
+
+
 def _recipe_files(manifest, strict):
     roles = manifest["roles"]
     if strict and set(roles) != set(ROLE_DOCKERFILE):
@@ -36,17 +54,8 @@ def _digests(manifest, windows):
     checks = {_wheel_name(manifest, strict): manifest.get("wheelSHA256"),
               "local_setup.py": manifest.get("localSetupSHA256"),
               "install_runtime.py": manifest.get("installRuntimeSHA256"),
-              **dict(_recipe_files(manifest, strict))}
-    for key, path in (("installationCheckSHA256", "installation_check.py"),
-                      ("hindsightRecipeSHA256", "docker-recipe/Dockerfile.hindsight")):
-        if key in manifest:
-            checks[path] = manifest[key]
-            if not checks[path]:
-                raise ValueError(f"Missing {path} digest")
-    if "environmentBundleSHA256" in manifest:
-        checks["environment_bundle.py"] = manifest["environmentBundleSHA256"]
-        if not checks["environment_bundle.py"]:
-            raise ValueError("Missing environment_bundle.py digest")
+              **dict(_recipe_files(manifest, strict)),
+              **dict(_declared_digests(manifest))}
     if windows:
         if manifest.get("trayIcon", "SCIAutoTray.ico") != "SCIAutoTray.ico":
             raise ValueError("Invalid SCIAutoTray.ico mapping")

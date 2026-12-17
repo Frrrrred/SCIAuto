@@ -465,6 +465,42 @@ internal static class Setup {
         }
     }
 
+    static bool ServiceMayBeActive(string path) {
+        try {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return true;
+            if (new FileInfo(path).Length > 65536) return true;
+            var parser = new System.Web.Script.Serialization.JavaScriptSerializer();
+            var record = parser.Deserialize<Dictionary<string,object>>(File.ReadAllText(path));
+            object pid;
+            if (record == null || !record.TryGetValue("pid", out pid) || !(pid is int) || (int)pid <= 0)
+                return true;
+            // A reused PID is ambiguous. Never signal or kill it.
+            try { using (var process = Process.GetProcessById((int)pid)) return !process.HasExited; }
+            catch (ArgumentException) { return false; }
+        } catch (FileNotFoundException) { return false; }
+          catch (DirectoryNotFoundException) { return false; }
+          catch (Exception) { return true; }
+    }
+
+    internal static void RequireIdleForInstall(string state, string stopEvent) {
+        const string busy = "无法确认工作台已停止，安装尚未写入。请保存成果、核对运行中的任务，从托盘停止服务并退出后再试。";
+        if (String.IsNullOrEmpty(stopEvent)) throw new IOException(busy);
+        EventWaitHandle active;
+        if (EventWaitHandle.TryOpenExisting(stopEvent, out active)) {
+            active.Dispose();
+            throw new IOException(busy);
+        }
+        if (!WaitForTrayExit(stopEvent.Replace("SCIAutoTrayStop-", "SCIAutoTray-"), 0) ||
+                ServiceMayBeActive(Path.Combine(state, "local-server.json")) ||
+                ServiceMayBeActive(Path.Combine(state, "host-pair-daemon.json")))
+            throw new IOException(busy);
+    }
+
+    static void CheckDesktopIdle(string desktopName) {
+        string state = DesktopStateDirectory;
+        RequireIdleForInstall(state, TrayStopEventName(WindowsIdentity.GetCurrent().User.Value, state, desktopName));
+    }
+
     static void SignalExistingTrayHostExit(string desktopName) {
         string stateDir = DesktopStateDirectory;
         string sid = WindowsIdentity.GetCurrent().User.Value;
@@ -773,8 +809,11 @@ internal static class Setup {
                 a == "--configure" || a == "--setup");
         string installedExe = Path.Combine(InstallDirectory, "SCIAuto.exe");
         if (quiet && standard && !migrate && !args.Contains("--repair") && (update || user) &&
-            CanSkipQuiet(update || user, CanResume(), UserRegistration.ShortcutsMatch()))
-            return configure ? Configure(installedExe,forwardArgs,true,report) : 0;
+            CanSkipQuiet(update || user, CanResume(), UserRegistration.ShortcutsMatch())) {
+            if (!configure) return 0;
+            CheckDesktopIdle(desktopName);
+            return Configure(installedExe,forwardArgs,true,report);
+        }
         string tempDir = null, staging = null;
         FileStream retained=null;
         try {
@@ -831,7 +870,7 @@ internal static class Setup {
             if (fresh) retained=UserInstall.HoldEnvironment(InstallDirectory,expectedEnv,
                 quiet ? null : new Func<string,bool>(ConfirmEnvironment));
             report("正在检查已运行的 SCIAuto…");
-            SignalExistingTrayHostExit(desktopName);
+            CheckDesktopIdle(desktopName);
             if (msi) {
                 string msiExe = Path.Combine(Environment.SystemDirectory, "msiexec.exe");
                 report(update ? "正在等待 Windows 校验并更新 SCIAuto…" : "正在等待 Windows 校验并安装 SCIAuto…");

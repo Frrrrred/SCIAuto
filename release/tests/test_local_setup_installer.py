@@ -197,6 +197,8 @@ class LocalSetupInstallerTest(unittest.TestCase):
             wheel_data = (out_dir / published["wheel"]).read_bytes()
             self.assertEqual(published["wheelSHA256"], hashlib.sha256(wheel_data).hexdigest())
             self.assertEqual(published["wheelBytes"], len(wheel_data))
+            self.assertEqual(published["applicationCommit"], "1ae1530a3533c25d563f7d1f69dbef6bfd61fbb4")
+            self.assertEqual(published["distributionCommit"], "d62450557fa7fce31c354dc415042ad8c15b9a29")
             from release.desktop import local_setup, runtime_payload
             self.assertEqual(local_setup.normalize_roles(None), list(local_setup.CANONICAL_ROLES))
             self.assertEqual(local_setup.normalize_roles("paper"), ["workbench", "paper"])
@@ -206,6 +208,12 @@ class LocalSetupInstallerTest(unittest.TestCase):
             for windows in (True, False):
                 snapshot = runtime_payload.slim_payload(out_dir, published, windows=windows)
                 self.assertEqual(snapshot["environment_bundle.py"], helper.read_bytes())
+                for key, name in (("upgradePreflightSHA256", "upgrade_preflight.py"),
+                                  ("trialServerSHA256", "trial_server.py")):
+                    with self.subTest(windows=windows, helper=name):
+                        self.assertIn(name, snapshot.keys())
+                        self.assertEqual(snapshot[name], (repo/"release/desktop"/name).read_bytes())
+                        self.assertEqual(published[key], hashlib.sha256(snapshot[name]).hexdigest())
             original = helper.read_bytes()
             helper.write_bytes(original + b"# drift\n")
             with self.assertRaisesRegex(ValueError, "environment_bundle"):
@@ -535,6 +543,62 @@ class LocalSetupInstallerTest(unittest.TestCase):
                 self.assertEqual(target.read_text("utf-8").strip(), url)
             self.assertFalse(target.exists())
 
+    def test_runtime_assets_require_the_icon_and_notices_but_allow_partial_webview_inputs(self):
+        from release.desktop.build_slim_runtime import _copy_runtime_assets
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            out = repo / "out"
+            out.mkdir()
+            with self.assertRaisesRegex(FileNotFoundError, "SCIAutoTray.ico"):
+                _copy_runtime_assets(repo, out)
+            for name in ("release/SCIAutoTray.ico", "LICENSE", "third_party/hacl/CPython-LICENSE",
+                         "third_party/webview2/LICENSE.txt"):
+                source = repo / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(name.encode())
+            with self.assertRaisesRegex(FileNotFoundError, "THIRD_PARTY_NOTICES"):
+                _copy_runtime_assets(repo, out)
+            (repo / "THIRD_PARTY_NOTICES.md").write_bytes(b"notices")
+            _copy_runtime_assets(repo, out)
+            self.assertEqual((out / "third_party/webview2/LICENSE.txt").read_bytes(),
+                             b"third_party/webview2/LICENSE.txt")
+            self.assertFalse((out / "third_party/webview2/WebView2Loader.dll").exists())
+
+    def test_trial_entry_compiles_only_with_the_desktop(self):
+        from release.desktop import windows_package
+        trial = str(_REPO/"release/desktop/Trial.cs")
+        self.assertEqual(windows_package.desktop_dependencies().count(trial), 1)
+        self.assertNotIn(trial, windows_package.bootstrap_dependencies())
+
+    def test_preflight_and_trial_digest_required_when_declared_and_legacy_omits_unlisted_files(self):
+        from release.desktop import build_slim_runtime, runtime_payload
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = root / "runtime"
+            manifest = build_slim_runtime.populate_slim_runtime_dir(
+                repo_root=_REPO, raw_wheel=self._make_synthetic_wheel(root), out_dir=rt,
+                version="1.0.0", application_commit="a"*40, distribution_commit="b"*40, platform="linux/amd64")
+            helpers = {"upgradePreflightSHA256":"upgrade_preflight.py", "trialServerSHA256":"trial_server.py"}
+            for key,name in helpers.items():
+                with self.subTest(name=name):
+                    self.assertIn(key,manifest.keys())
+                    bad = dict(manifest, **{key:None})
+                    (rt/"components.json").write_text(json.dumps(bad),"utf8")
+                    with self.assertRaisesRegex(ValueError, name):
+                        runtime_payload.slim_payload(rt, bad, windows=True)
+                    (rt/"components.json").write_text(json.dumps(manifest),"utf8")
+                    data = (rt/name).read_bytes()
+                    (rt/name).unlink()
+                    with self.assertRaisesRegex(FileNotFoundError, name):
+                        runtime_payload.slim_payload(rt, manifest, windows=True)
+                    (rt/name).write_bytes(data)
+            legacy = {k:v for k,v in manifest.items() if k not in helpers}
+            (rt/"components.json").write_text(json.dumps(legacy),"utf8")
+            for windows in (True,False):
+                payload = runtime_payload.slim_payload(rt, legacy, windows=windows)
+                self.assertIn("local_setup.py", payload)
+                self.assertTrue(set(helpers.values()).isdisjoint(payload))
+
     def test_slim_packagers_reject_mixed_components_before_staging(self):
         from types import SimpleNamespace
         from release.desktop import build_slim_runtime, package_unix, windows_package
@@ -556,6 +620,7 @@ class LocalSetupInstallerTest(unittest.TestCase):
                 self.assertFalse(args.work.exists() or args.out.exists())
 
             for name in (manifest["wheel"], "install_runtime.py", "local_setup.py",
+                         "upgrade_preflight.py", "trial_server.py",
                          ".dockerignore", manifest["roles"]["science"]["dockerfile"]):
                 with self.subTest(name=name):
                     original = (rt/name).read_bytes()
@@ -784,7 +849,11 @@ class LocalSetupInstallerTest(unittest.TestCase):
                     ], check=True, timeout=30)
                     # Native controls use absolute output paths. Do not leave their helpers holding
                     # a Windows working-directory handle on the short-lived capture folder.
-                    check = subprocess.run([str(exe), tmp], cwd=root.parent, capture_output=True, timeout=30)
+                    env = None
+                    if main == "TrayLayout":
+                        env = dict(os.environ, SCIAUTO_TEST_PYTHON=sys.executable,
+                                   SCIAUTO_TEST_TRAY_SERVER=str(Path(__file__).with_name("tray_probe_server.py").resolve()))
+                    check = subprocess.run([str(exe), tmp], cwd=root.parent, env=env, capture_output=True, timeout=30)
                     self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             for image in ("ready", "compact", "installing", "configure", "error", "tray", "tray-offline",
                           "workspaces", "python", "docker", "tray-docker"):
@@ -834,6 +903,8 @@ class LocalSetupInstallerTest(unittest.TestCase):
                 self.assertEqual(quick.read("SCIAuto/SCIAuto.exe"), (work_dir / "SCIAuto.exe").read_bytes())
                 self.assertFalse(any(p.endswith(".msi") or p.endswith("Bootstrap.exe") for p in quick.namelist()))
                 self.assertEqual(quick.read("SCIAuto/components.json"), (rt / "components.json").read_bytes())
+                for name in ("upgrade_preflight.py", "trial_server.py"):
+                    self.assertEqual(quick.read("SCIAuto/"+name), (rt/name).read_bytes())
                 expected = {p.removeprefix("SCIAuto/"): hashlib.sha256(quick.read(p)).hexdigest()
                             for p in quick.namelist()}
                 index = (work_dir / "installed.sha256").read_text(encoding="utf8").splitlines()
@@ -892,6 +963,8 @@ class LocalSetupInstallerTest(unittest.TestCase):
 
                 self.assertIn("environment_bundle.py", msi_files)
                 self.assertIn("installation_check.py", msi_files)
+                self.assertIn("upgrade_preflight.py", msi_files)
+                self.assertIn("trial_server.py", msi_files)
                 self.assertIn("Dockerfile.hindsight", msi_files)
                 view_sc = db.OpenView("SELECT Shortcut, Directory_ FROM Shortcut")
                 view_sc.Execute(None)

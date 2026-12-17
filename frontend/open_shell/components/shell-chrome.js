@@ -1814,6 +1814,8 @@ function officialPageHint(model, files, mode, draft) {
 }
 
 function ComposerGuidance({catalog, writable, sessionModel, onManageModels, onReloadModels}) {
+  if (catalog?.trialRestricted) return h("div",{className:"sciauto-compose-guidance",role:"status"},
+    "隔离试用不连接模型。可浏览示例工作流和新建临时项目，退出试用后不保留。");
   if (catalog?.retry) return null;
   if (writable === false) return h("div",{className:"sciauto-compose-guidance",role:"status"},"项目只读，无法发送消息。");
   if (!catalog) return h("div",{className:"sciauto-compose-guidance",role:"status"},"正在读取模型列表…");

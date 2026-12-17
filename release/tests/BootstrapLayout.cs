@@ -85,6 +85,7 @@ internal static class BootstrapLayout {
             Check(!Setup.WaitForTrayExit(testMutex, 0), "do not replace the files of an active tray");
         }
         Check(Setup.WaitForTrayExit(testMutex, 0), "exit check must release its own handle");
+        CheckSafeUpgrade();
         var args = new[] { "--configure", @"--python=C:\Program Files\Python\python.exe",
             @"--library=\\NAS\Shared folder\docs\", "--value=a\\\"b", "", "--quiet" };
         int count;
@@ -96,6 +97,40 @@ internal static class BootstrapLayout {
                 Check(Marshal.PtrToStringUni(Marshal.ReadIntPtr(parsed, (i + 1) * IntPtr.Size)) == args[i], "wizard argument " + i);
         } finally { LocalFree(parsed); }
         Console.WriteLine("Per-desktop event names and wizard arguments OK");
+    }
+
+    static void ExpectBlocked(Action check) {
+        try { check(); }
+        catch (IOException) { return; }
+        throw new InvalidOperationException("Upgrade did not stop on busy or ambiguous state");
+    }
+
+    static void CheckSafeUpgrade() {
+        string temp = Path.Combine(Path.GetTempPath(), "test-upgrade-" + Guid.NewGuid().ToString("N"));
+        string stop = Setup.TrayStopEventName("temporary-sid",temp,"test");
+        Action check = () => Setup.RequireIdleForInstall(temp,stop);
+        check();
+        using (var tray = new Mutex(false,stop.Replace("SCIAutoTrayStop-", "SCIAutoTray-")))
+            ExpectBlocked(check);
+        using (var signal = new EventWaitHandle(false,EventResetMode.ManualReset,stop)) {
+            ExpectBlocked(check);
+            Check(!signal.WaitOne(0), "an upgrade must not request automatic tray exit");
+        }
+        Directory.CreateDirectory(temp);
+        foreach (string file in new[]{"local-server.json","host-pair-daemon.json"}) {
+            string record = Path.Combine(temp,file);
+            try {
+                File.WriteAllText(record, "non-json");
+                ExpectBlocked(check);
+                File.WriteAllText(record, "{\"pid\":" + Process.GetCurrentProcess().Id + "}");
+                ExpectBlocked(check);
+                File.WriteAllText(record, "{\"pid\":2147483647}");
+                check();
+                Check(File.Exists(record), "stale service records are never removed during inspection");
+            } finally { File.Delete(record); }
+        }
+        Directory.Delete(temp);
+        ExpectBlocked(() => Setup.RequireIdleForInstall(temp,null));
     }
 
     static void CheckPayload() {

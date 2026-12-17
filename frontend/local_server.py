@@ -538,7 +538,8 @@ class WorkbenchHandler(LocalRenderer):
         )
 
     def do_POST(self):
-        if urlsplit(self.path).path == "/safe-mode":
+        trial = getattr(self.server, "trial", False)
+        if not trial and urlsplit(self.path).path == "/safe-mode":
             self._handle_post_safe_mode()
             return
         if not self.authorized():
@@ -549,6 +550,9 @@ class WorkbenchHandler(LocalRenderer):
             return
         route = self.server.routes.get(self.path)
         if route is None:
+            if trial:
+                self.reply(403, _mod("local_trial").restriction().to_payload())
+                return
             self.reply(404, {"error": "无此本地接口"})
             return
         self.dispatch(route)
@@ -803,8 +807,9 @@ def desktop_socket(root, library, port):
         return srv
 
 
-def server_for(root, library, port=0):
+def server_for(root, library, port=0, *, trial=False):
     server = desktop_socket(root, library, port)
+    server.trial = trial
     try:
         return _configure_server(server, library)
     except BaseException:
@@ -923,8 +928,11 @@ def _configure_server(server, library):
     from workbench import automations
 
     bind_desktop_routes(server.routes, library)
-    server.routes.update(startup_routes(getattr(library, "login_startup", None) or Startup()))
-    server._automation_scheduler = automations.start_scheduler(library)
+    if getattr(server, "trial", False):
+        server.routes = _mod("local_trial").preview_routes(server.routes)
+    else:
+        server.routes.update(startup_routes(getattr(library, "login_startup", None) or Startup()))
+        server._automation_scheduler = automations.start_scheduler(library)
     return server, f"http://127.0.0.1:{server.server_port}/#{key}"
 
 

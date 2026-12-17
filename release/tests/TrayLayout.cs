@@ -51,29 +51,50 @@ internal static partial class Desktop {
         }
     }
 
+    static string ReadFixtureLine(StreamReader output) {
+        var line = output.ReadLineAsync();
+        if (!line.Wait(4000) || String.IsNullOrEmpty(line.Result))
+            throw new Exception("Missing loopback fixture reply");
+        return line.Result;
+    }
+
     static void CheckWebProbe(string response, bool ready, string html = "", bool requireBuiltIn = true, Func<int,bool> instanceProbe = null) {
-        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
-        listener.Start();
-        try {
-            int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
-            var probe = System.Threading.Tasks.Task.Run(() => instanceProbe == null ? DockerWebReady(port, requireBuiltIn) : instanceProbe(port));
-            if (!listener.AcceptTcpClientAsync().ContinueWith(t => {
-                using (var client = t.Result)
-                using (var stream = client.GetStream()) {
-                    stream.ReadTimeout = 2000;
-                    var reader = new StreamReader(stream);
+        // A newly compiled EXE may not listen under Windows inbound policy.
+        // Only the socket lives in the test runner's interpreter. Exercise
+        // the real desktop client and check the received request here.
+        var python = Environment.GetEnvironmentVariable("SCIAUTO_TEST_PYTHON");
+        var script = Environment.GetEnvironmentVariable("SCIAUTO_TEST_TRAY_SERVER");
+        if (!File.Exists(python) || !Path.IsPathRooted(python) || !File.Exists(script) || !Path.IsPathRooted(script))
+            throw new Exception("Missing Python loopback test fixture");
+        var info = new System.Diagnostics.ProcessStartInfo(python, "-I -B -S -X utf8 \"" + script + "\"") {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true
+        };
+        using (var server = System.Diagnostics.Process.Start(info)) {
+            try {
+                var data = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 " + response +
+                    "\r\nContent-Length: " + html.Length + "\r\nConnection: close\r\n\r\n" + html);
+                server.StandardInput.WriteLine(Convert.ToBase64String(data));
+                server.StandardInput.Close();
+                int port = Int32.Parse(ReadFixtureLine(server.StandardOutput));
+                bool result = instanceProbe == null ? DockerWebReady(port, requireBuiltIn) : instanceProbe(port);
+                var headers = Convert.FromBase64String(ReadFixtureLine(server.StandardOutput));
+                using (var reader = new StringReader(System.Text.Encoding.ASCII.GetString(headers))) {
                     if (instanceProbe != null && reader.ReadLine() != "GET /local/instance HTTP/1.1")
                         throw new Exception("Unexpected session probe target");
                     string line;
                     while (!String.IsNullOrEmpty(line=reader.ReadLine()))
                         if (line.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase))
                             throw new Exception("No credentials on the readiness probe");
-                    var data = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 " + response +
-                        "\r\nContent-Length: " + html.Length + "\r\nConnection: close\r\n\r\n" + html);
-                    stream.Write(data,0,data.Length);
                 }
-            }).Wait(4000) || probe.Result != ready) throw new Exception("Docker web readiness: "+response);
-        } finally { listener.Stop(); }
+                if (!server.WaitForExit(4000) || server.ExitCode != 0 || result != ready)
+                    throw new Exception("Docker web readiness: " + response);
+            } finally {
+                if (!server.HasExited) {
+                    try { server.Kill(); } catch (InvalidOperationException) { }
+                    if (!server.WaitForExit(4000)) throw new Exception("Loopback fixture did not exit");
+                }
+            }
+        }
     }
 
     internal static void VerifyMenuLayout() {
