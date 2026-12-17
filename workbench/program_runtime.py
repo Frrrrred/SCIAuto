@@ -5,43 +5,37 @@ import inspect
 from .program_records import _sci_counts, _sci_header, _sci_unpack
 
 
-def _sci_protect_copy(origin):
-    """Catch ordinary accidental I/O in trusted local scripts. Not a security sandbox."""
+def _copy_names(paths):
+    from .rule_files import valid_component
+
+    if not isinstance(paths, (dict, tuple, list)):
+        raise ValueError("副本缺少文件声明。")
+    for path in paths:
+        if not isinstance(path, str) or not all(map(valid_component, path.split("/"))):
+            raise ValueError("副本的输入或输出声明无效。")
+        first = path.split("/")[0].casefold()
+        if first.startswith(".sciauto") or first in (".git", ".svn", ".hg"):
+            raise ValueError("副本不能使用控制文件。")
+    return tuple(sorted(paths))
+
+
+def guarded_copy(code, origin, *, inputs, outputs, checkpoint_id):
+    """Bind the reviewed file contract to the bytes sent to the private Python child."""
+    import hashlib
     import os
-    import sys
-    from pathlib import Path
+    from . import copy_access, program_checkpoint
 
-    work = Path.cwd().resolve()
-    original = Path(origin).resolve()
-    writes = os.O_CREAT | os.O_RDWR | os.O_WRONLY | os.O_TRUNC | os.O_APPEND
-
-    def check(path, writing):
-        if isinstance(path, int):
-            return
-        resolved = Path(os.fsdecode(path)).resolve()
-        if resolved.is_relative_to(original) or (writing and not resolved.is_relative_to(work)):
-            raise PermissionError("重算只允许在本次临时目录内写入，不能访问原工程。")
-
-    def audit(event, args):
-        if event == "open":
-            check(args[0], args[2] & writes)
-        elif event in ("os.remove", "os.rmdir", "os.mkdir", "os.truncate", "os.chmod",
-                       "os.utime", "os.chown", "os.chdir"):
-            check(args[0], True)
-        elif event == "os.rename":
-            check(args[0], True)
-            check(args[1], True)
-        elif event in ("os.link", "os.symlink", "os.exec", "os.spawn", "os.posix_spawn", "os.system",
-                       "subprocess.Popen", "socket.connect", "socket.bind", "socket.getaddrinfo"):
-            raise PermissionError("本机副本重算不可创建链接、启动外部程序或请求网络。")
-
-    sys.addaudithook(audit)
-
-
-def guarded_copy(code, origin):
-    # Execute separately to preserve __future__ imports in instrumented user scripts.
-    return (inspect.getsource(_sci_protect_copy) + "\n_sci_protect_copy(" + repr(str(origin)) +
-            ")\nexec(compile(" + repr(code) + ", '<recompute>', 'exec'))\n")
+    read, write = _copy_names(inputs), _copy_names(outputs)
+    if len(set(map(os.path.normcase, read + write))) != len(read) + len(write):
+        raise ValueError("副本的文件声明重复。")
+    if not write:
+        raise ValueError("副本缺少声明输出。")
+    name = program_checkpoint._name(dict(checkpoint_id=checkpoint_id))
+    slot = ".sciauto-progress/" + hashlib.sha256(name.encode()).hexdigest() + ".bin"
+    guard = inspect.getsource(copy_access) + "\ninstall" + repr((str(origin), read, write, slot))
+    # Keep helpers private and preserve __future__ imports in the reviewed script.
+    return (f"exec(compile({guard!r}, '<copy-access>', 'exec'), {{}})\n"
+            f"exec(compile({code!r}, '<recompute>', 'exec'))\n")
 
 
 def _sci_io(filename, limit):

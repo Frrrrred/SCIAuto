@@ -93,7 +93,10 @@ def _run_python_program(ctx, root, args, progress, *, packages=()):
         from workbench.program_runtime import guarded_copy
         if use_docker:
             raise PermissionError("重算时执行环境发生变化，请重新预览。")
-        code = guarded_copy(code, ctx.recompute_origin)
+        if progress is None:
+            raise PermissionError("副本重算需要已确认的程序断点。")
+        code = guarded_copy(code, ctx.recompute_origin, inputs=progress.inputs,
+                            outputs=getattr(ctx, "recompute_outputs", None), checkpoint_id=progress.name)
     code_bytes = code.encode("utf-8")
     started = time.monotonic()
     if use_docker is True and rpc_avail:

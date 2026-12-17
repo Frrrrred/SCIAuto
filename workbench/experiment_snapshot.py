@@ -65,7 +65,7 @@ def _launcher():
                 launcherStamp=runtime_paths.python_launcher_stamp(path))
 
 
-def _script_digest(args, inputs, *, origin=None):
+def _script_digest(args, inputs, *, origin=None, outputs=None):
     # Checkpoint execution hashes the instrumented payload. Rebuild strings only;
     # program_checkpoint.prepare would create progress directories.
     code = args["code"]
@@ -76,7 +76,8 @@ def _script_digest(args, inputs, *, origin=None):
         code = program_runtime.instrument("python", code, path, sha256(spec.encode()).hexdigest(),
                                           program_checkpoint.MAX_STATE)
     if origin is not None:
-        code = program_runtime.guarded_copy(code, origin)
+        code = program_runtime.guarded_copy(code, origin, inputs=inputs, outputs=outputs,
+                                            checkpoint_id=program_checkpoint._name(args))
     return sha256(code.encode()).hexdigest()
 
 
