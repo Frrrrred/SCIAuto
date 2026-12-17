@@ -293,9 +293,10 @@ export function createWorkbenchLoader(client, store, drafts) {
       if (opened.archived) throw Error("该工程已归档，请先在侧栏恢复工程。");
       const cid = owner.cid || opened.chats[0]?.id || "";
       const route=store.getSnapshot().routeState;
-      if (route?.workflowId && route.projectId===pid && route.chatId!==cid)
+      const missingChat = owner.cid && !opened.chats.some(c => c.id === owner.cid);
+      if (route?.workflowId && route.projectId===pid && (route.chatId!==cid || missingChat))
         throw Error("未找到该流程的原会话，请返回总控刷新任务。");
-      if (owner.cid && !opened.chats.some(c => c.id === owner.cid))
+      if (missingChat)
         throw Error("找不到指定会话，可能已归档或删除，请重新选择会话。");
       const { pid: draftPid, cid: draftCid } = draftOwner();
       if (!draftPid) landing = null;

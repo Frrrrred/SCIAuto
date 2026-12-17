@@ -149,7 +149,15 @@ class IntentValidation(unittest.TestCase):
         offered = dict(sourceJob="job", callId="call", kind="answer", revision=1, digest="d" * 64, questions=questions)
         conv = dict(turnDecision=offered, options=dict(mode=mode), messages=[dict(role="assistant")])
         self.enterContext(patch.object(self.lib, "conversation", return_value=conv))
-        self.enterContext(patch.object(self.lib, "navigation", return_value=dict(tasks=[dict(project=self.pid, id=self.chat)])))
+        # Snapshot reads use the scoped, read-only decision projection. Resolution
+        # independently rechecks the current conversation before dispatch.
+        def decisions(db,lease,chat_ids=None,*,faults=None):
+            current = conv["turnDecision"]
+            if not current or lease.project != self.pid or (chat_ids is not None and self.chat not in chat_ids):
+                return {}
+            return {self.chat:current}
+        self.enterContext(patch.object(mission_control.mission_pending, "pending_decisions", side_effect=decisions))
+        self.enterContext(patch.object(self.lib, "_mission_details", return_value={"options":conv["options"]}))
         self.models = self.enterContext(patch.object(self.lib, "models", return_value=dict(recommended="model", version="v")))
         self.send = self.enterContext(patch.object(self.lib, "send_turn", return_value=dict(status="done")))
         items = mission_control.snapshot_mission_control(self.lib, self.pid)["inbox"]

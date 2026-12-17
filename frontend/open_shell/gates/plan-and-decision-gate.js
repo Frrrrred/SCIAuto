@@ -2,6 +2,8 @@ import { n as react } from "./sciauto-jsx-runtime.js";
 import { t as Button } from "./sciauto-button-primitive.js";
 import { CheckSvg, ShieldCheckSvg, TargetSvg } from "./sciauto-icons.js";
 import { taskStatusLabel } from "../api/turn-submit.js";
+import { taskState } from "../store/task-state.js";
+import { draftKey } from "../store/draft-store.js";
 
 const React = react(),
   h = React.createElement;
@@ -367,4 +369,27 @@ function PlanFields({ reference, sending, onRevisePlan, onApprovePlan }) {
       }, h(CheckSvg, { className: "size-3" }), "批准并执行"),
     ),
   );
+}
+
+export function useSessionStatus({ session, activeProject, railSnap, routeState, outgoing }) {
+  const [dismissed, setDismissed] = React.useState({});
+  const key = draftKey(activeProject?.id, session?.id);
+  const dismissBootstrap = () => setDismissed(prev => ({ ...prev, [key]: true }));
+  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  const goals = useSessionGoals(activeProject?.id, session);
+  const inlineWfs = Array.isArray(railSnap?.evolution?.inlineWorkflows) ? railSnap.evolution.inlineWorkflows : [];
+  const {tools:pendingTools,pendingToolsCount} = useSessionTools(activeProject?.id,session);
+  const turnDecision = session?.turnDecision || null;
+  const handoffBoot = session?.handoffBootstrap && !dismissed[key] ? session.handoffBootstrap : null;
+  const phase = taskState(session).status;
+  const livePreview = phase !== "unknown" && session?.active && session?.preview ? session.preview : null;
+  const gatedWfCount = inlineWfs.reduce((acc, w) => acc + (Array.isArray(w.gatedNodes) ? w.gatedNodes.length : w.status === "awaiting_human_gate" ? 1 : 0), 0);
+  const staleWfCount = inlineWfs.reduce((acc, w) => acc + (Array.isArray(w.staleNodes) ? w.staleNodes.length : 0), 0);
+  const isPlanReady = session?.options?.mode === "plan" && turnDecision?.kind === "proceed" && !session.active;
+  const recentToolErrors = (Array.isArray(messages.at(-1)?.tools) ? messages.at(-1).tools : []).filter((t) => String(t?.value || t?.result || "").includes('"ok": false') || t?.isError).length;
+  const circuitTripped = Boolean(session?.preview?.circuitBreaker?.tripped || session?.circuitBreaker?.tripped) || recentToolErrors >= 3;
+  const reviewPendingCount = (railSnap?.evolution?.microCandidates?.length || 0) + (railSnap?.memory?.hypothesisProposals?.length || 0);
+  const isHomeEmpty = routeState.surface === "/" && !outgoing?.[key] && messages.length === 0 && goals.length === 0 && phase === "idle" && !session?.pendingTurn && !handoffBoot && gatedWfCount === 0 && pendingTools.length === 0 && !turnDecision && !isPlanReady && !circuitTripped;
+  return { messages, goals, pendingTools, pendingToolsCount, turnDecision, handoffBoot, dismissBootstrap, livePreview,
+    gatedWfCount, staleWfCount, isPlanReady, recentToolErrors, circuitTripped, reviewPendingCount, isHomeEmpty };
 }

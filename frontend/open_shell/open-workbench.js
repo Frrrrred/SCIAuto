@@ -18,7 +18,6 @@ import { useConversationScroll } from "./components/live-turn.js";
 import { createWorkbenchStore, computeContextBreakdown } from "./store/workbench-store.js";
 import { createDraftStore, draftKey, recoverHomeDraft } from "./store/draft-store.js";
 import { useWindowDrafts } from "./store/window-drafts.js";
-import { taskState } from "./store/task-state.js";
 import { PRIMARY_WORKSPACES, RIGHT_TABS, parseRoute, currentRoute, navigateTo, navigateWorkspace } from "./router/spa-router.js";
 import { AccessibleTabs } from "./components/tabs.js";
 import { SplitResizer } from "./components/split-resizer.js";
@@ -28,7 +27,7 @@ import { CommandPaletteModal, runQuickAction } from "./components/command-palett
 import { FIRST_TASK_SAMPLE, IllustratedStarterDeck } from "./components/visual-graphics.js";
 import { TutorialGuideModal, guideActions, useTourSpotlight } from "./components/tutorial-guide.js";
 import { CriticalNodeStrip } from "./gates/critical-node-strip.js";
-import { useSessionGoals, useSessionTools, toolAnswer } from "./gates/plan-and-decision-gate.js";
+import { useSessionStatus, toolAnswer } from "./gates/plan-and-decision-gate.js";
 import { ConversationWorkspace, ContextInsightPanel, ProjectFilesInspector } from "./workspaces/conversation-workspace.js";
 import { LabWorkflowWorkspace } from "./workspaces/lab-workspace.js";
 import { ManuscriptAndLiteratureWorkspace } from "./workspaces/manuscript-workspace.js";
@@ -73,29 +72,6 @@ function useComposerDraft(loader, draftStore, store, state) {
   }, [store,attachmentKey,hidden,draftStore,editorPid,editorCid]);
   return { editorCid, attachmentKey, draft, setDraft, stagedFiles, stagedFolder, setStagedFiles,
     sending: state.sendingKeys.includes(attachmentKey) };
-}
-
-function useSessionStatus({ session, activeProject, railSnap, routeState, outgoing }) {
-  const [dismissed, setDismissed] = React.useState({});
-  const key = draftKey(activeProject?.id, session?.id);
-  const dismissBootstrap = () => setDismissed(prev => ({ ...prev, [key]: true }));
-  const messages = Array.isArray(session?.messages) ? session.messages : [];
-  const goals = useSessionGoals(activeProject?.id, session);
-  const inlineWfs = Array.isArray(railSnap?.evolution?.inlineWorkflows) ? railSnap.evolution.inlineWorkflows : [];
-  const {tools:pendingTools,pendingToolsCount} = useSessionTools(activeProject?.id,session);
-  const turnDecision = session?.turnDecision || null;
-  const handoffBoot = session?.handoffBootstrap && !dismissed[key] ? session.handoffBootstrap : null;
-  const phase = taskState(session).status;
-  const livePreview = phase !== "unknown" && session?.active && session?.preview ? session.preview : null;
-  const gatedWfCount = inlineWfs.reduce((acc, w) => acc + (Array.isArray(w.gatedNodes) ? w.gatedNodes.length : w.status === "awaiting_human_gate" ? 1 : 0), 0);
-  const staleWfCount = inlineWfs.reduce((acc, w) => acc + (Array.isArray(w.staleNodes) ? w.staleNodes.length : 0), 0);
-  const isPlanReady = session?.options?.mode === "plan" && turnDecision?.kind === "proceed" && !session.active;
-  const recentToolErrors = (Array.isArray(messages.at(-1)?.tools) ? messages.at(-1).tools : []).filter((t) => String(t?.value || t?.result || "").includes('"ok": false') || t?.isError).length;
-  const circuitTripped = Boolean(session?.preview?.circuitBreaker?.tripped || session?.circuitBreaker?.tripped) || recentToolErrors >= 3;
-  const reviewPendingCount = (railSnap?.evolution?.microCandidates?.length || 0) + (railSnap?.memory?.hypothesisProposals?.length || 0);
-  const isHomeEmpty = routeState.surface === "/" && !outgoing?.[key] && messages.length === 0 && goals.length === 0 && phase === "idle" && !session?.pendingTurn && !handoffBoot && gatedWfCount === 0 && pendingTools.length === 0 && !turnDecision && !isPlanReady && !circuitTripped;
-  return { messages, goals, pendingTools, pendingToolsCount, turnDecision, handoffBoot, dismissBootstrap, livePreview,
-    gatedWfCount, staleWfCount, isPlanReady, recentToolErrors, circuitTripped, reviewPendingCount, isHomeEmpty };
 }
 
 function startupError(error) {
