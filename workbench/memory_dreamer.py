@@ -92,7 +92,8 @@ def document_checkpoints(fab, approved):
         with closing(fab._connect()) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS dream_documents(path TEXT PRIMARY KEY,version TEXT,summary TEXT)")
             target=memory_sources.member(fab.root,name,{})
-            raw=target.read_bytes()
+            with memory_sources.open_source(fab.root, target) as stream:
+                raw=stream.read()
             version=hashlib.sha256(raw).hexdigest()
             if any(e["provenance"].get("_resolved",{}).get(loc)!=version for loc,_,_,e in ranges):
                 continue

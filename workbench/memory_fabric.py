@@ -228,6 +228,100 @@ def _atomic_write_ctrl_file(dest: Path, data: bytes) -> None:
     atomic_write_bytes(dest, data, retry_perm=True)
 
 
+_HYPOTHESIS_TYPES = {
+    "tested": "working_hypothesis",
+    "supported": "verified_observation",
+    "falsified": "negative_result",
+}
+
+
+def _hypothesis_decision(outcome, evidence_note):
+    decision = str(outcome or "").strip().lower()
+    if decision not in _HYPOTHESIS_TYPES:
+        raise ValueError("请明确登记人工意见或选择支持、证伪")
+    note = evidence_note.strip() if isinstance(evidence_note, str) else ""
+    if not note or len(note) > 600:
+        raise ValueError("请填写 1 至 600 字的人工意见或实验核验依据")
+    return decision, note
+
+
+def _result_sources(provenance):
+    if not isinstance(provenance, dict):
+        raise ValueError("升格须提供新增实验结果出处，如 results.txt:L2")
+    sources = {}
+    if "file_line" in provenance:
+        sources["file_line"] = provenance["file_line"]
+    hashes = _normalize_data_sha_map(provenance.get("data_sha256"))
+    if hashes:
+        sources["data_sha256"] = hashes
+    if not sources or set(provenance) != set(sources):
+        raise ValueError("请单独提供新增实验结果的文件行号或数据 SHA-256，文献和会话不能代替实验结果")
+    return sources
+
+
+def _checked_sources(root, current, sources, proposal=None):
+    cache = {}
+    previous = memory_sources.resolve(root, current, cache)
+    if current.get("_resolved") != previous:
+        raise ValueError("原假设出处已变化或未核验，请刷新后复核")
+    if not sources:
+        return previous, {}
+    results = memory_sources.resolve(root, sources, cache, require_result=True)
+    if proposal is not None and proposal.get("resultSnapshot") != results:
+        raise ValueError("提案中的实验结果已改变或缺少版本记录，请重新提交证据")
+    known = {v for v in previous.values() if isinstance(v, str)}
+    if not set(results.values()) - known:
+        raise ValueError("未提供新增实验结果，重复或空白来源仅可登记人工意见")
+    return previous, results
+
+
+def _merge_result_sources(prov, sources):
+    if "file_line" in sources:
+        def lines(record):
+            refs = record.get("file_line", [])
+            return refs if isinstance(refs, list) else [refs]
+        prov["file_line"] = list(dict.fromkeys(lines(prov) + lines(sources)))
+    if "data_sha256" in sources:
+        prov["data_sha256"] = {**(prov.get("data_sha256") or {}), **sources["data_sha256"]}
+
+
+def _record_hypothesis(cur, decision, note, reviewer, sources, checked, now, proposal):
+    prov = dict(cur["provenance"])
+    if "_hypothesis" in prov:
+        prov.setdefault("_hypothesisHistory", []).append(prov["_hypothesis"])
+    event = {"outcome": decision, "evidenceNote": note, "reviewer": reviewer,
+             "updatedMs": now, "expectedRevision": cur["revision"]}
+    if proposal:
+        event["proposalId"] = proposal["proposalId"]
+    prov["_hypothesis"] = event
+    if sources:
+        event["resultSources"] = sources
+        _merge_result_sources(prov, sources)
+        prov["_resolved"] = {**checked[0], **checked[1]}
+        if "_classification" in prov:
+            prov.setdefault("_classificationHistory", []).append(prov["_classification"])
+        prov["_classification"] = {"previous": cur["claim_type"], "type": _HYPOTHESIS_TYPES[decision],
+                                   "actor": reviewer, "revision": cur["revision"] + 1}
+    return json.dumps(prov, ensure_ascii=False, sort_keys=True)
+
+
+def _guard_hypothesis_classification(current, target):
+    if target == current["claim_type"] or target not in ("verified_observation", "negative_result"):
+        return
+    previous = current["provenance"].get("_classificationHistory", [])
+    if current["claim_type"] == "working_hypothesis" or any(x.get("type") == "working_hypothesis" for x in previous):
+        raise ValueError("请先保留工作假设，再从假设演化台提交新增实验结果及核验结论")
+
+
+def _read_proposal_records(path):
+    items = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(items, list) or any(
+        not isinstance(x, dict) or not {"memoryId", "proposalId", "status"} <= x.keys() for x in items
+    ):
+        raise ValueError("无效的假设提案记录")
+    return items
+
+
 class MemoryFabric:
     """Host-governed scientific memory store.
     Note: `decide_proposal` and `auto_approve=True` are exclusively invoked by authenticated host UI routes
@@ -332,6 +426,8 @@ class MemoryFabric:
             norm_prov["_origin"] = {"chat":origin_chat,"actor":origin_actor}
         if "data_sha256" in norm_prov and norm_prov["data_sha256"] is not None:
             norm_prov["data_sha256"] = _normalize_data_sha_map(norm_prov["data_sha256"])
+        if "file_line" in norm_prov or norm_prov.get("data_sha256") or claim_type == "working_hypothesis":
+            memory_sources.prepare_first_ledger(self.root)
         if auto_approve:
             norm_prov["_resolved"] = memory_sources.resolve(self.root,norm_prov)
 
@@ -370,14 +466,20 @@ class MemoryFabric:
             row = db.execute("SELECT * FROM memory_entries WHERE id=?", (str(mem_id or "").strip(),)).fetchone()
         return self._row_to_dict(row) if row else None
 
-    def list_entries(self, *, review_state: str | None = None, auto_refresh: bool = False) -> list[dict]:
+    def list_entries(self, *, review_state: str | None = None, auto_refresh: bool = False,
+                     ids=None) -> list[dict]:
         if auto_refresh and review_state in ("approved", None):
             self.refresh_provenance_validity()
         with closing(self._connect()) as db:
+            clauses, args = [], []
             if review_state:
-                rows = db.execute("SELECT * FROM memory_entries WHERE review_state=? ORDER BY updated_ms DESC", (review_state,)).fetchall()
-            else:
-                rows = db.execute("SELECT * FROM memory_entries ORDER BY updated_ms DESC").fetchall()
+                clauses.append("review_state=?")
+                args.append(review_state)
+            if ids is not None:
+                clauses.append("id IN (SELECT value FROM json_each(?))")
+                args.append(json.dumps(list(ids)))
+            where = " WHERE " + " AND ".join(clauses) if clauses else ""
+            rows = db.execute("SELECT * FROM memory_entries" + where + " ORDER BY updated_ms DESC", args).fetchall()
         items = [self._row_to_dict(r) for r in rows]
         if review_state=="stale":
             cache={}
@@ -424,6 +526,7 @@ class MemoryFabric:
         if action=="reject" and edited_claim_type is not None:
             raise ValueError("驳回时不能修改分类")
         claim_type = cur["claim_type"] if edited_claim_type is None else edited_claim_type
+        _guard_hypothesis_classification(cur, claim_type)
         if cur["review_state"]=="approved":
             prov.setdefault("_reviewHistory",[]).append({k:cur[k] for k in
                 ("title","body","claim_type","review_state","reviewer","revision","updated_ms")})
@@ -439,6 +542,8 @@ class MemoryFabric:
             if cur["review_state"]=="stale" and not revalidate_stale:
                 raise ValueError("证据已失效，需要重新核验原始出处或提交新提案")
             if not prov.get("_legacySource"):
+                if claim_type == "working_hypothesis":
+                    memory_sources.prepare_first_ledger(self.root)
                 resolved = memory_sources.resolve(self.root,prov)
                 if prov.get("_resolved") and resolved!=prov["_resolved"]:
                     raise ValueError("原出处已变化，请提交包含新证据和结论的新提案")
@@ -732,6 +837,20 @@ class MemoryFabric:
         with host_control_write_scope(p):
             return fs_atomic.locked_json_update(p, _mut, default_factory=dict, on_written=_rec)
 
+    def _working_hypothesis(self, mem_id):
+        current = self.get_entry(mem_id)
+        if current is None:
+            raise KeyError(f"未找到假设条目: {mem_id}")
+        if current["review_state"] != "approved" or current["claim_type"] != "working_hypothesis":
+            raise ValueError("仅可核验已批准且仍有效的工作假设")
+        return current
+
+    def _refresh_hypothesis_index(self):
+        try:
+            self.rebuild_markdown_views()
+        except OSError as exc:
+            raise OSError("核验结论已写入，记忆索引未刷新。请检查磁盘后重建索引，无需重复批准。") from exc
+
     def evolve_hypothesis(
         self,
         mem_id: str,
@@ -740,85 +859,84 @@ class MemoryFabric:
         evidence_note: str = "",
         provenance: dict | None = None,
         reviewer: str = "user",
+        expected_revision: int | None = None,
         _from_agent_tool: bool = False,
+        _proposal: dict | None = None,
+        check_write=None,
     ) -> dict:
-        """Literature-Hypothesis metabolism (`working_hypothesis -> tested | supported | falsified`).
-        - `supported` upgrades `claim_type` to `verified_observation`
-        - `falsified` upgrades `claim_type` to `negative_result` (priority 0 so dead ends are never repeated)
-        """
+        """Record a human opinion, or bind a formal decision to reviewed, fresh results."""
         if _from_agent_tool:
             raise PermissionError("智能体严禁越权直接定稿假设演化状态，须提交人工复核")
-        norm_out = str(outcome or "").strip().lower()
-        if norm_out not in ("tested", "supported", "falsified"):
-            raise ValueError("outcome 必须为 tested / supported / falsified")
-        cur = self.get_entry(mem_id)
-        if cur is None:
-            raise KeyError(f"未找到待演化记忆条目: {mem_id}")
-        next_type = {
-            "tested": "working_hypothesis",
-            "supported": "verified_observation",
-            "falsified": "negative_result",
-        }[norm_out]
-        ts_ms = int(time.time() * 1000)
-        prov = dict(cur["provenance"])
-        if provenance:
-            norm_p = _turn_alias(provenance)
-            if not _has_valid_provenance(norm_p):
-                raise ValueError("假设演化必须附带合法的可核验证据 provenance")
-            for k in ("data_sha256", "turn", "file_line", "doi"):
-                if k in norm_p:
-                    prov[k] = norm_p[k]
-            prov["_resolved"] = memory_sources.resolve(self.root, {k: prov[k] for k in ("data_sha256", "turn", "file_line", "doi") if k in prov})
-        hist = list(prov.get("_hypothesisHistory") or [])
-        if "_hypothesis" in prov:
-            hist.append(prov["_hypothesis"])
-        prov["_hypothesis"] = {
-            "outcome": norm_out,
-            "evidenceNote": str(evidence_note or "").strip()[:600],
-            "reviewer": str(reviewer or "user"),
-            "updatedMs": ts_ms,
-        }
-        if hist:
-            prov["_hypothesisHistory"] = hist[-12:]
-        prov["_classification"] = {"previous": cur["claim_type"], "type": next_type, "actor": str(reviewer or "user"), "revision": int(cur["revision"]) + 1}
-
-        new_body = cur["body"]
-        if evidence_note.strip():
-            new_body = f"{cur['body'].rstrip()}\n\n[实验核验结论 · {norm_out}] {evidence_note.strip()}"[:4000]
-        prov_json = json.dumps(prov, ensure_ascii=False, sort_keys=True)
-        old_rev = int(cur["revision"])
+        decision, note = _hypothesis_decision(outcome, evidence_note)
+        cur = self._working_hypothesis(mem_id)
+        if type(expected_revision) is not int or cur["revision"] != expected_revision:
+            raise ValueError("缺少假设版本或版本已变化，请刷新后重新审阅")
+        sources = {} if decision == "tested" else _result_sources(provenance)
+        next_type = _HYPOTHESIS_TYPES[decision]
         rev_str = str(reviewer or "user")
+        old_rev = cur["revision"]
+        ts_ms = int(time.time() * 1000)
+        new_body = cur["body"]
+        if sources:
+            new_body += f"\n\n[实验核验结论 · {decision}] {note}"
         with host_control_write_scope(self.db_path), host_db_tx_scope(self.db_path):
+            checked = _checked_sources(self.root, cur["provenance"], sources, _proposal)
+            prov_json = _record_hypothesis(cur, decision, note, rev_str, sources, checked, ts_ms, _proposal)
             with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                if check_write is not None:
+                    check_write()
                 upd = db.execute(
-                    "UPDATE memory_entries SET body=?, claim_type=?, provenance=?, review_state='approved', reviewer=?, revision=?, updated_ms=? WHERE id=? AND revision=?",
+                    "UPDATE memory_entries SET body=?, claim_type=?, provenance=?, reviewer=?, revision=?, updated_ms=? "
+                    "WHERE id=? AND revision=? AND review_state='approved' AND claim_type='working_hypothesis'",
                     (new_body, next_type, prov_json, rev_str, old_rev + 1, ts_ms, mem_id, old_rev),
                 )
                 if upd.rowcount != 1:
-                    raise ValueError(f"记忆条目 `{mem_id}` 并发冲突，请刷新后重试")
+                    raise ValueError("假设版本已变化，请刷新后重新审阅")
             record_host_db_patch(
-                self.db_path,
-                "memory_entries",
-                mem_id,
-                {2: new_body, 3: next_type, 5: prov_json, 7: "approved", 8: rev_str, 9: old_rev + 1, 11: ts_ms},
+                self.db_path, "memory_entries", mem_id,
+                {2: new_body, 3: next_type, 5: prov_json, 8: rev_str, 9: old_rev + 1, 11: ts_ms},
             )
-        self.rebuild_markdown_views()
+        self._refresh_hypothesis_index()
         return self.get_entry(mem_id)  # type: ignore[return-value]
 
     def _proposals_path(self) -> Path:
         return self.mem_dir / "hypothesis_proposals.json"
+
+    def _reconcile_hypothesis_receipts(self, items):
+        """A committed SQLite decision wins over an interrupted JSON receipt write."""
+        pending = {item["proposalId"]: item for item in items if item["status"] == "pending_human_gate"}
+        if not pending or not self.db_path.is_file():
+            return
+        with closing(self._connect()) as db:
+            for key in {item["memoryId"] for item in pending.values()}:
+                row = db.execute("SELECT provenance FROM memory_entries WHERE id=?", (key,)).fetchone()
+                if not row:
+                    continue
+                prov = json.loads(row[0])
+                for event in [prov.get("_hypothesis", {}), *prov.get("_hypothesisHistory", [])]:
+                    target = pending.get(event.get("proposalId"))
+                    if target:
+                        target.update(status="approved", reviewedBy=event.get("reviewer"))
 
     def list_hypothesis_proposals(self, *, status: str | None = "pending_human_gate") -> list[dict]:
         p = self._proposals_path()
         if not p.is_file():
             return []
         try:
-            items = json.loads(p.read_text(encoding="utf-8"))
-            if not isinstance(items, list):
-                return []
-            return [x for x in items if status is None or x.get("status") == status]
-        except Exception:
+            items = _read_proposal_records(p)
+        except ValueError as exc:
+            if status is None:
+                raise ValueError("假设提案记录损坏，已阻止覆盖，请恢复原始记录") from exc
             return []
+        self._reconcile_hypothesis_receipts(items)
+        return [x for x in items if status is None or x.get("status") == status]
+
+    def _save_hypothesis_proposals(self, items):
+        path = self._proposals_path()
+        raw = (json.dumps(items, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        _atomic_write_ctrl_file(path, raw)
+        record_host_file_digest(path, hashlib.sha256(raw).hexdigest(), raw)
 
     def propose_hypothesis_evolution(
         self,
@@ -829,80 +947,61 @@ class MemoryFabric:
         provenance: dict,
         proposer: str = "agent",
     ) -> dict:
-        """Create an Epoch-bound human approval card for evolving a `working_hypothesis` without mutating approved memory prematurely."""
-        norm_out = str(proposed_outcome or "").strip().lower()
-        if norm_out not in ("tested", "supported", "falsified"):
-            raise ValueError("proposed_outcome 必须为 tested / supported / falsified")
-        cur = self.get_entry(mem_id)
-        if cur is None:
-            raise KeyError(f"未找到假设条目: {mem_id}")
-        norm_p = _turn_alias(provenance or {})
-        if not _has_valid_provenance(norm_p):
-            raise ValueError("提交假设演化提案必须绑定真实实验运行或文件证据 provenance")
-        p = self._proposals_path()
-        items = self.list_hypothesis_proposals(status=None)
-        prop_id = "hprop_" + hashlib.sha256(f"{mem_id}:{cur['revision']}:{norm_out}:{evidence_note}".encode("utf-8")).hexdigest()[:12]
-        record = {
-            "proposalId": prop_id,
-            "memoryId": mem_id,
-            "memoryTitle": cur["title"],
-            "expectedRevision": int(cur["revision"]),
-            "proposedOutcome": norm_out,
-            "evidenceNote": str(evidence_note or "").strip()[:600],
-            "provenance": norm_p,
-            "proposer": str(proposer or "agent"),
-            "status": "pending_human_gate",
-            "createdMs": int(time.time() * 1000),
-        }
-        items = [x for x in items if x.get("proposalId") != prop_id]
-        items.append(record)
-        raw = (json.dumps(items[-40:], ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        with host_control_write_scope(p):
-            _atomic_write_ctrl_file(p, raw)
-            record_host_file_digest(p, hashlib.sha256(raw).hexdigest(), raw)
+        """Freeze what the reviewer will see, including the result file versions."""
+        decision, note = _hypothesis_decision(proposed_outcome, evidence_note)
+        with host_control_write_scope(self._proposals_path()):
+            cur = self._working_hypothesis(mem_id)
+            sources = {} if decision == "tested" else _result_sources(provenance)
+            _, snapshot = _checked_sources(self.root, cur["provenance"], sources)
+            record = {
+                "memoryId": mem_id, "memoryTitle": cur["title"], "expectedRevision": cur["revision"],
+                "proposedOutcome": decision, "evidenceNote": note, "proposer": str(proposer or "agent"),
+                "provenance": sources or _turn_alias(provenance or {}), "resultSnapshot": snapshot,
+            }
+            items = self.list_hypothesis_proposals(status=None)
+            for item in items:
+                if item.get("status") == "pending_human_gate" and all(item.get(k) == v for k, v in record.items()):
+                    return item
+            record.update(proposalId="hprop_" + uuid.uuid4().hex[:16], status="pending_human_gate",
+                          createdMs=int(time.time() * 1000))
+            items.append(record)
+            self._save_hypothesis_proposals(items)
         return record
 
-    def approve_hypothesis_proposal(self, proposal_id: str, *, reviewer: str = "user", steering_note: str = "") -> dict:
-        p = self._proposals_path()
+    def _pending_hypothesis_proposal(self, proposal_id):
         items = self.list_hypothesis_proposals(status=None)
         target = next((x for x in items if x.get("proposalId") == proposal_id), None)
-        if target is None:
-            raise KeyError(f"未找到待审批假设提案: {proposal_id}")
-        cur = self.get_entry(target["memoryId"])
-        if cur is None or int(cur["revision"]) != int(target["expectedRevision"]):
-            raise ValueError("底层假设版本已发生变更（Epoch 失效），请重新审阅最新证据")
-        note = target["evidenceNote"]
-        if steering_note.strip():
-            note = f"{note}（人工批注：{steering_note.strip()}）"
-        updated = self.evolve_hypothesis(
-            target["memoryId"],
-            outcome=target["proposedOutcome"],
-            evidence_note=note,
-            provenance=target["provenance"],
-            reviewer=reviewer,
-            _from_agent_tool=False,
-        )
-        target["status"] = "approved"
-        target["reviewedBy"] = reviewer
-        raw = (json.dumps(items, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        with host_control_write_scope(p):
-            _atomic_write_ctrl_file(p, raw)
-            record_host_file_digest(p, hashlib.sha256(raw).hexdigest(), raw)
+        if target is None or target.get("status") != "pending_human_gate":
+            raise ValueError("假设提案已处理或不存在，请刷新")
+        return items, target
+
+    def approve_hypothesis_proposal(self, proposal_id: str, *, reviewer: str = "user", steering_note: str = "",
+                                    check_write=None) -> dict:
+        with host_control_write_scope(self._proposals_path(), self.db_path):
+            items, target = self._pending_hypothesis_proposal(proposal_id)
+            note = target["evidenceNote"]
+            if steering_note.strip():
+                note = f"{note}（人工批注：{steering_note.strip()}）"
+            updated = self.evolve_hypothesis(
+                target["memoryId"], outcome=target["proposedOutcome"], evidence_note=note,
+                provenance=target["provenance"], reviewer=reviewer,
+                expected_revision=target.get("expectedRevision"), _proposal=target, check_write=check_write,
+            )
+            target.update(status="approved", reviewedBy=reviewer)
+            try:
+                self._save_hypothesis_proposals(items)
+            except OSError as exc:
+                raise OSError("核验结论已写入，提案回执未保存。请刷新核对状态，无需重复批准。") from exc
         return updated
 
-    def reject_hypothesis_proposal(self, proposal_id: str, *, reviewer: str = "user", reason: str = "") -> dict:
-        p = self._proposals_path()
-        items = self.list_hypothesis_proposals(status=None)
-        target = next((x for x in items if x.get("proposalId") == proposal_id), None)
-        if target is None:
-            raise KeyError(f"未找到待审批假设提案: {proposal_id}")
-        target["status"] = "rejected"
-        target["reviewedBy"] = reviewer
-        target["rejectReason"] = str(reason or "")[:300]
-        raw = (json.dumps(items, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        with host_control_write_scope(p):
-            _atomic_write_ctrl_file(p, raw)
-            record_host_file_digest(p, hashlib.sha256(raw).hexdigest(), raw)
+    def reject_hypothesis_proposal(self, proposal_id: str, *, reviewer: str = "user", reason: str = "",
+                                   check_write=None) -> dict:
+        with host_control_write_scope(self._proposals_path()):
+            items, target = self._pending_hypothesis_proposal(proposal_id)
+            target.update(status="rejected", reviewedBy=reviewer, rejectReason=str(reason or "")[:300])
+            if check_write is not None:
+                check_write()
+            self._save_hypothesis_proposals(items)
         return target
 
     def audit_doc_rot(self) -> dict:

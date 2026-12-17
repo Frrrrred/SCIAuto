@@ -166,12 +166,18 @@ class R18EvolutionAndMetabolismTests(unittest.TestCase):
                 created_by="user",
                 auto_approve=True,
             )
-            # Evolve hypothesis to `falsified` -> automatically becomes `negative_result` (priority 0)!
+            # A non-significant result alone is only a review note, not falsification.
+            reviewed = fab.evolve_hypothesis(
+                hyp["id"], outcome="tested", expected_revision=hyp["revision"], evidence_note="p=0.42，待复测",
+            )
+            self.assertEqual(reviewed["claim_type"], "working_hypothesis")
+            (ws / "exp2.txt").write_text("paired yield delta at 370 K vs 350 K = -18% (95% CI -21% to -15%)\n", encoding="utf8")
             falsified = fab.evolve_hypothesis(
                 hyp["id"],
                 outcome="falsified",
-                evidence_note="实验测得 p=0.42，350K 以上因热猝灭反而下降 18%。",
-                provenance={"file_line": "exp1.txt:L1"},
+                expected_revision=reviewed["revision"],
+                evidence_note="独立复测 370K 比 350K 量子产率下降 18%，区间与单调递增预测相反。",
+                provenance={"file_line": "exp2.txt:L1"},
                 reviewer="user",
             )
             self.assertEqual("negative_result", falsified["claim_type"])

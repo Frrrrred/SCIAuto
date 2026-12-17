@@ -598,6 +598,64 @@ function HindsightPanel({ pid, title, rows, request, onInsertPrompt, onMutated, 
       h(KnowledgeWorkbench,{ online:panel.enabled && panel.connected===true, bank:panel.bank, write, busy, call, button, onInsertPrompt, onMutated })));
 }
 
+const hypothesisActions = {
+  tested: "登记人工意见",
+  supported: "支持→已核观测",
+  falsified: "证伪→阴性账本",
+};
+const hypothesisButton = "h-6 rounded-full px-2 text-[10px]";
+
+function HypothesisReview({ hyp, busy, writable, submit }) {
+  const [note, setNote] = React.useState("");
+  const [source, setSource] = React.useState("");
+  const latest = hyp.provenance?._hypothesis;
+  const incomplete = busy || !note.trim() || !Number.isInteger(hyp.revision);
+  const field = "w-full min-w-0 rounded-lg border bg-background px-2 py-0.5 text-[11px]";
+  const action = (outcome, variant) => h(Button, {
+    type: "button", size: "sm", variant, className: hypothesisButton,
+    "data-hypothesis-outcome": outcome,
+    disabled: incomplete || (outcome !== "tested" && !source.trim()),
+    onClick: () => submit({
+      memoryId: hyp.id, expectedRevision: hyp.revision, outcome, evidenceNote: note.trim(),
+      ...(outcome === "tested" ? {} : { provenance: { file_line: source.trim() } }),
+    }, () => { setNote(""); setSource(""); }),
+  }, hypothesisActions[outcome]);
+  return h("div", { "data-hypothesis-id": hyp.id, className: "min-w-0 space-y-1 rounded-lg border bg-card/70 p-2" },
+    h("strong", { className: "block break-words font-medium text-foreground" }, hyp.title),
+    h("p", { className: "break-words text-[11px] text-muted-foreground" }, hyp.body),
+    renderProvenanceChips(hyp.provenance),
+    latest && h("p", { className: "break-words text-[11px] text-muted-foreground" },
+      "上次登记 · ", latest.outcome, " · ", latest.evidenceNote),
+    writable && h("div", { className: "space-y-1 pt-1" },
+      h("input", {
+        "aria-label": "假设核验结论 " + hyp.id, placeholder: "人工意见或实验核验依据", maxLength: 600,
+        disabled: busy, className: field, value: note, onChange: e => setNote(e.target.value),
+      }),
+      h("input", {
+        "aria-label": "实验结果来源 " + hyp.id, placeholder: "新增实验结果，如 results.txt:L2",
+        disabled: busy, className: field, value: source, onChange: e => setSource(e.target.value),
+      }),
+      h("div", { className: "flex flex-wrap items-center gap-1" },
+        action("tested", "ghost"), action("supported", "secondary"), action("falsified", "outline"))));
+}
+
+function HypothesisProposal({ proposal, writable, busy, review }) {
+  const id = proposal.proposalId || proposal.id;
+  const label = hypothesisActions[proposal.proposedOutcome];
+  const decide = (decision, text, variant) => h(Button, {
+    type: "button", size: "sm", variant, className: hypothesisButton,
+    disabled: busy || !id || (!label && decision === "approve"),
+    onClick: () => review(id, decision),
+  }, text);
+  return h("div", { className: "space-y-1 rounded-lg border bg-card/70 p-2" },
+    h("strong", { className: "block break-words font-medium" }, proposal.memoryTitle || proposal.memoryId),
+    h("p", null, "建议", label || proposal.proposedOutcome),
+    h("p", { className: "break-words text-[11px] text-muted-foreground" }, proposal.evidenceNote),
+    renderProvenanceChips(proposal.provenance),
+    writable && h("div", { className: "flex gap-1 pt-1" },
+      decide("approve", "确认演化", "secondary"), decide("reject", "暂不采纳", "ghost")));
+}
+
 export function LiveMemoryCard({ memory, evolution, project, session, request, writable, onMutated, onInsertPrompt, HindsightWorkspace }) {
   const [filterCat, setFilterCat] = React.useState("all");
   const [searchText, setSearchText] = React.useState("");
@@ -607,7 +665,6 @@ export function LiveMemoryCard({ memory, evolution, project, session, request, w
   const [expandedMemBodies, setExpandedMemBodies] = React.useState({});
   const { busy, error, run } = useRailMutation();
   const [docRot, setDocRot] = React.useState(null);
-  const [hypoNotes, setHypoNotes] = React.useState({});
 
   const dirEntries = Array.isArray(memory?.directory?.entries) ? memory.directory.entries : [];
   const canWriteMem = writable && memory?.directory?.canWrite !== false && !project?.personal;
@@ -647,12 +704,12 @@ export function LiveMemoryCard({ memory, evolution, project, session, request, w
       },
     }, "审阅记忆提案失败", () => setEditingProposal(null));
 
-  const evolveHyp = (memId, outcome) =>
-    mutateMem(Boolean(project?.id && memId), "lab-resources", {
+  const evolveHyp = (decision, clear) =>
+    mutateMem(Boolean(project?.id && decision.memoryId), "lab-resources", {
       project: project.id,
       op: "r18-front",
-      args: { action: "evolve-hypothesis", chat: session?.id || "", memoryId: memId, outcome, evidenceNote: hypoNotes[memId] || "" },
-    }, "演化科研假设状态失败", () => setHypoNotes((p) => ({ ...p, [memId]: "" })));
+      args: { action: "evolve-hypothesis", chat: session?.id || "", ...decision },
+    }, "登记假设核验结果失败", clear);
 
   const triggerDocRotAudit = () =>
     run(Boolean(project?.id), () => request("lab-resources", { project: project.id, op: "r18-front", args: { action: "audit-doc-rot" } }), "执行文档引用体检失败", (res) => setDocRot(res), false);
@@ -723,27 +780,17 @@ export function LiveMemoryCard({ memory, evolution, project, session, request, w
       h("div", { className: "flex items-center justify-between" },
         h("strong", { className: "text-[11px] font-semibold text-foreground" }, `工作假设演化台 (${hypotheses.length})`),
         h("span", { className: "sciauto-chip" }, "实证演化")),
-      hypotheses.map((hyp) => h("div", { key: hyp.id, className: "space-y-1 rounded-lg border bg-card/70 p-2" },
-        h("strong", { className: "block font-medium text-foreground" }, hyp.title),
-        h("p", { className: "text-[11px] text-muted-foreground" }, hyp.body),
-        canWriteMem && h("div", { className: "flex flex-wrap items-center gap-1 pt-1" },
-          h("input", {
-            "aria-label": `假设核验结论 ${hyp.id}`,
-            placeholder: "附实验结论与指标（可选）…",
-            value: hypoNotes[hyp.id] || "",
-            onChange: (e) => setHypoNotes((p) => ({ ...p, [hyp.id]: e.target.value })),
-            className: "min-w-0 flex-1 rounded-lg border bg-background px-2 py-0.5 text-[11px]",
-          }),
-          h(Button, { type: "button", size: "sm", variant: "secondary", disabled: busy, onClick: () => evolveHyp(hyp.id, "supported"), className: "h-6 rounded-full px-2 text-[10px]" }, "支持→已核观测"),
-          h(Button, { type: "button", size: "sm", variant: "outline", disabled: busy, onClick: () => evolveHyp(hyp.id, "falsified"), className: "h-6 rounded-full px-2 text-[10px]" }, "证伪→阴性账本"))))),
+      h("p", { className: "text-[11px] text-muted-foreground" },
+        "意见保留待验状态。升格须提供新增结果并人工核验，未显著不等于证伪。"),
+      hypotheses.map(hyp => h(HypothesisReview, {
+        key: JSON.stringify([project?.id, session?.id, hyp.id, hyp.revision]),
+        hyp, busy, writable: canWriteMem, submit: evolveHyp,
+      }))),
     hypoProposals.length > 0 && h("div", { "data-hypothesis-proposals": "true", className: "mt-2 space-y-1.5 rounded-xl border border-amber-500/40 bg-background/70 p-2 text-xs" },
       h("strong", { className: "block text-[11px] font-semibold text-amber-500" }, `待确认假设演化提案 (${hypoProposals.length})`),
-      hypoProposals.map((hp) => h("div", { key: hp.id, className: "space-y-1 rounded-lg border bg-card/70 p-2" },
-        h("p", { className: "font-medium text-foreground" }, `建议演化为：${hp.proposedOutcome === "falsified" ? "证伪→阴性账本" : "支持→已核观测"}`),
-        hp.evidenceNote && h("p", { className: "text-[11px] text-muted-foreground" }, hp.evidenceNote),
-        canWriteMem && h("div", { className: "flex gap-1 pt-1" },
-          h(Button, { type: "button", size: "sm", variant: "secondary", disabled: busy, onClick: () => reviewHypProposal(hp.id, "approve"), className: "h-6 rounded-full px-2 text-[10px]" }, "确认演化"),
-          h(Button, { type: "button", size: "sm", variant: "ghost", disabled: busy, onClick: () => reviewHypProposal(hp.id, "reject"), className: "h-6 rounded-full px-2 text-[10px]" }, "暂不采纳"))))),
+      hypoProposals.map(proposal => h(HypothesisProposal, {
+        key: proposal.proposalId || proposal.id, proposal, busy, writable: canWriteMem, review: reviewHypProposal,
+      }))),
     microCandidates.length > 0 && h("div", { "data-micro-candidates": "true", className: "mt-2 space-y-1.5 rounded-xl border border-teal-500/40 bg-background/70 p-2 text-xs" },
       h("strong", { className: "block text-[11px] font-semibold text-teal-500" }, `待晋升工程经验候选 (${microCandidates.length})`),
       microCandidates.map((mc) => h("div", { key: mc.id, className: "space-y-1 rounded-lg border bg-card/70 p-2" },

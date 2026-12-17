@@ -118,21 +118,24 @@ class R19FrontendRpcBridgeTests(unittest.TestCase):
                 provenance={"file_line": "real_note.md:L1"},
                 created_by="user",
             )
-            fab.decide_proposal(hyp["id"], action="approve", reviewer="user")
+            current = fab.decide_proposal(hyp["id"], action="approve", reviewer="user")
 
             evo = lib.lab_resources(pid, "r18-front", {"action": "evolution-state"})
             self.assertEqual(1, len(evo["microSkills"]["active"]))
             self.assertLessEqual(evo["toolpacks"]["coreToolCount"], 20)
 
+            (ws / "run.txt").write_text("Held-out split recall change -1.2% (95% CI -1.6% to -0.8%)\n", encoding="utf8")
+            review = dict(action="evolve-hypothesis", memoryId=hyp["id"], outcome="falsified",
+                          evidenceNote="Recall dropped by 1.2% on held-out split.",
+                          expectedRevision=current["revision"], provenance={"file_line": "run.txt:L1"})
+            for missing in ("outcome", "expectedRevision", "provenance"):
+                with self.subTest(missing=missing), self.assertRaises(ValueError):
+                    lib.lab_resources(pid, "r18-front", {k: v for k, v in review.items() if k != missing})
+            self.assertEqual(fab.get_entry(hyp["id"]), current)
             evolved = lib.lab_resources(
                 pid,
                 "r18-front",
-                {
-                    "action": "evolve-hypothesis",
-                    "memoryId": hyp["id"],
-                    "outcome": "falsified",
-                    "evidenceNote": "Recall dropped by 1.2% on held-out split.",
-                },
+                review,
             )
             self.assertEqual("negative_result", evolved["entry"]["claim_type"])
 

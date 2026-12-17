@@ -234,10 +234,77 @@ class MissionDesktop(TestCase):
         item, = self.snapshot()["inbox"]
         self.assertEqual(item["proposalId"], prop["proposalId"])
         self.assertIn("Hypothesis", item["title"])
+        self.assertIn("人工意见", item["title"])
+        self.assertIn("notes.txt:L1", item["subtitle"])
         legacy = dict(item, id=f"inbox:mem_entry:{self.pid}:{prop['proposalId']}")
         self.assertTrue(self.resolve(legacy, "reject")["ok"])
         self.assertEqual(fabric.list_hypothesis_proposals(), [])
         self.assertEqual(fabric.get_entry(mem["id"])["review_state"], "approved")
+
+    def test_formal_result_card_freezes_sources_and_requires_explicit_decisions(self):
+        (self.ws / "question.md").write_text("question", encoding="utf8")
+        result = self.ws / "run.txt"
+        result.write_text("effect beyond margin", encoding="utf8")
+        fabric = memory_fabric.MemoryFabric(self.ws)
+        hyp = fabric.propose_memory(title="Effect", body="Testable", claim_type="working_hypothesis",
+                                    provenance=dict(file_line="question.md:L1"), created_by="user", auto_approve=True)
+        prop = fabric.propose_hypothesis_evolution(hyp["id"], proposed_outcome="supported",
+                                                  evidence_note="gain", provenance=dict(file_line="run.txt:L1"))
+        item, = self.snapshot()["inbox"]
+        self.assertIn("支持", item["title"])
+        self.assertIn("run.txt:L1", item["subtitle"])
+        args = dict(action="review-hypothesis-proposal", proposalId=prop["proposalId"])
+        for request in (args, dict(args, decision="not-an-action")):
+            with self.assertRaises(ValueError):
+                self.library.lab_resources(self.pid, "r18-front", request)
+        result.write_text("changed", encoding="utf8")
+        with self.assertRaises(ValueError):
+            self.resolve(item, "approve")
+        self.assertEqual(fabric.get_entry(hyp["id"]), hyp)
+        self.assertTrue(self.resolve(item, "reject")["ok"])
+        with self.assertRaises(ValueError):
+            self.library.lab_resources(self.pid, "r18-front", dict(args, decision="approve"))
+
+    def test_revocation_while_waiting_for_hypothesis_review_prevents_both_writes(self):
+        from workbench.project import AccessDenied, Project
+        (self.ws / "initial.md").write_bytes(b"question")
+        (self.ws / "trial.txt").write_bytes(b"new result")
+        fabric = memory_fabric.MemoryFabric(self.ws)
+        source = dict(file_line="trial.txt:L1")
+        check = Project.check
+        def revoke_after_lock(project, lease, operation="read"):
+            if waiting and operation == "write":
+                project.leave(lease)
+            return check(project, lease, operation)
+        def locked(*args, **kwargs):
+            nonlocal waiting
+            waiting = True
+            return original(*args, **kwargs)
+        for operation in ("direct", "approve", "reject", "mission-approve", "mission-reject"):
+            waiting = False
+            hyp = fabric.propose_memory(title=operation, body="hypothesis", claim_type="working_hypothesis",
+                                        provenance=dict(file_line="initial.md:L1"), created_by="user", auto_approve=True)
+            prop = fabric.propose_hypothesis_evolution(hyp["id"], proposed_outcome="supported",
+                                                      evidence_note="gain", provenance=source)
+            item = next(i for i in self.snapshot()["inbox"] if i["proposalId"] == prop["proposalId"])
+            if operation.endswith("reject"):
+                owner, method = memory_fabric.MemoryFabric, "_pending_hypothesis_proposal"
+            else:
+                owner, method = memory_fabric, "_checked_sources"
+            original = getattr(owner, method)
+            with self.subTest(operation=operation), patch.object(Project, "check", revoke_after_lock), \
+                    patch.object(owner, method, locked), self.assertRaises(AccessDenied):
+                if operation.startswith("mission-"):
+                    self.resolve(item, operation.removeprefix("mission-"))
+                elif operation == "direct":
+                    self.library.lab_resources(self.pid, "r18-front", dict(action="evolve-hypothesis",
+                        memoryId=hyp["id"], expectedRevision=hyp["revision"], outcome="supported",
+                        evidenceNote="new result", provenance=source))
+                else:
+                    self.library.lab_resources(self.pid, "r18-front", dict(action="review-hypothesis-proposal",
+                        proposalId=prop["proposalId"], decision=operation))
+            self.assertEqual(fabric.get_entry(hyp["id"]), hyp)
+            self.assertIn(prop, fabric.list_hypothesis_proposals())
 
     def test_step_and_diff_only_count_the_visible_generation(self):
         with self.library.selected(self.pid) as (project, lease, _), project.transaction(write=True) as db:

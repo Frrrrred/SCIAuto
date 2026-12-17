@@ -548,7 +548,8 @@ def _verified_sources(ws, sha_map):
     cache = {}
     sources = memory_fabric.memory_sources
     try:
-        size = sum(sources.member(ws, name, cache).stat().st_size for name in sha_map)
+        sources.prepare_first_ledger(ws)
+        size = sum(sources.source_size(ws, name, cache) for name in sha_map)
         if size > 8 * 1024 * 1024:
             return False
         sources.resolve(ws, {"data_sha256": sha_map}, cache)

@@ -203,10 +203,16 @@ def _memory_card(scope, entry, key):
 
 
 def _hypothesis_card(scope, proposal, key):
-    title = proposal.get("memoryTitle") or proposal.get("title") or proposal.get("memoryId") or key
-    evidence = proposal.get("evidenceNote") or proposal.get("statement") or ""
+    title = proposal.get("memoryTitle") or proposal.get("title") or proposal.get("memoryId", key)
+    evidence = proposal.get("evidenceNote") or proposal.get("statement")
+    action = {"tested": "登记人工意见", "supported": "支持→已核观测", "falsified": "证伪→阴性账本"}
+    label = action.get(proposal.get("proposedOutcome"), "待核验")
+    prov = proposal.get("provenance", {})
+    sources = prov.get("file_line") or list(prov.get("data_sha256") or {})
+    source = "、".join(sources) if isinstance(sources, list) else sources
+    detail = " · ".join(filter(None, (source, evidence)))
     return _action(scope, f"inbox:hyp_prop:{scope['projectId']}:{key}", "memory_proposal",
-                   f"待审假设演化：{title}", str(evidence)[:72], subKind="hypothesis_evolution", proposalId=key)
+                   f"待审假设 · {label} · {title}", detail, subKind="hypothesis_evolution", proposalId=key)
 
 
 def _skill_card(scope, skill, key):
@@ -529,9 +535,6 @@ def _review_proposal(ws, kind, key, reject, args):
         skills = experience_evolver.RepoMicroSkillStore(ws)
         return skills.dismiss_candidate(key) if reject else skills.promote_candidate(key)
     fabric = memory_fabric.MemoryFabric(ws)
-    if kind == "hyp_prop":
-        review = fabric.reject_hypothesis_proposal if reject else fabric.approve_hypothesis_proposal
-        return review(key, reviewer="user")
     return fabric.decide_proposal(key, action="reject" if reject else "approve", reviewer="user",
                                   expected_revision=args.get("memoryRevision"), edited_claim_type=args.get("claimType"))
 
@@ -663,7 +666,14 @@ def resolve_inbox_item(library, project_id: str, args: dict) -> dict:
     reject = decision != "approve"
     if kind == "perm":
         result = _answer_tool(library, pid, chat, key, args.get("revision", 1), reject)
-    elif kind in ("mem_entry", "hyp_prop", "micro"):
+    elif kind == "hyp_prop":
+        with library.selected(library._home_target_key(pid)) as (project, lease, _):
+            project.check(lease, "write")
+            fabric = memory_fabric.MemoryFabric(project.path)
+            review = fabric.reject_hypothesis_proposal if reject else fabric.approve_hypothesis_proposal
+            result = review(key, reviewer="user", check_write=lambda: project.check(lease, "write"))
+        library._publish_event("supervision", project=pid)
+    elif kind in ("mem_entry", "micro"):
         _, ws = automations._require_project_write_lease(library, pid)
         if not ws:
             raise ValueError("未找到待办所属工程")

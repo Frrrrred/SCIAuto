@@ -89,11 +89,11 @@ def _handle_review_hypothesis_proposal(lib, key, args: dict) -> dict:
         chat_id = str(args.get("chat") or "").strip()
         fab = memory_fabric.MemoryFabric(project.path)
         prop_id = str(args.get("proposalId") or "").strip()
-        decision = str(args.get("decision") or "approve").strip().lower()
-        if decision == "reject":
-            res_hp = fab.reject_hypothesis_proposal(prop_id, reviewer="user")
-        else:
-            res_hp = fab.approve_hypothesis_proposal(prop_id, reviewer="user")
+        decision = str(args.get("decision") or "").strip().lower()
+        if decision not in {"approve", "reject"}:
+            raise ValueError("请明确选择确认或驳回假设提案")
+        review = fab.reject_hypothesis_proposal if decision == "reject" else fab.approve_hypothesis_proposal
+        res_hp = review(prop_id, reviewer="user", check_write=lambda: project.check(lease, "write"))
         lib._publish_event("rail", project=target_key, chat=chat_id)
         return {"ok": True, "result": res_hp, "proposals": fab.list_hypothesis_proposals()}
 
@@ -131,8 +131,10 @@ def _handle_evolve_hypothesis(lib, key, args: dict) -> dict:
         fab = memory_fabric.MemoryFabric(project.path)
         entry = fab.evolve_hypothesis(
             str(args.get("memoryId") or "").strip(),
-            outcome=str(args.get("outcome") or "supported").strip(),
-            evidence_note=str(args.get("evidenceNote") or "").strip(),
+            outcome=str(args.get("outcome") or "").strip(),
+            expected_revision=args.get("expectedRevision"),
+            evidence_note=args.get("evidenceNote"),
+            check_write=lambda: project.check(lease, "write"),
             provenance=args.get("provenance") if isinstance(args.get("provenance"), dict) else None,
             reviewer="user",
         )

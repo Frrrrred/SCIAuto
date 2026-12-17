@@ -1,12 +1,14 @@
 """Resolve declared scientific memory sources from local, versioned records."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 
-from .event_log import is_reparse_or_link
+from . import member_io
+from .event_log import host_control_write_scope, is_reparse_or_link
 
 
 class EvidenceChanged(ValueError):
@@ -19,40 +21,114 @@ class EvidenceBlinded(ValueError):
     status="blinded"
 
 
+def ledger_expected(root):
+    """Recognize prior file evidence even if its access-control database is now missing."""
+    from . import provenance
+    control = root / ".sciauto"
+    if os.path.lexists(provenance.workspace_vault_path(root) / "manifest.json"):
+        return True
+    if os.path.lexists(control / "memory" / "hypothesis_proposals.json"):
+        return True
+    path = control / "memory_fabric.sqlite3"
+    if not os.path.lexists(path):
+        return False
+    if is_reparse_or_link(control) or is_reparse_or_link(path):
+        return True
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            return db.execute(
+                "SELECT 1 FROM memory_entries WHERE json_type(provenance,'$.file_line') IS NOT NULL "
+                "OR json_type(provenance,'$.data_sha256') IS NOT NULL LIMIT 1"
+            ).fetchone() is not None
+    except (OSError, sqlite3.Error):
+        return True
+
+
+def prepare_first_ledger(root):
+    """Only a new file-backed memory may initialize its project's first lock ledger."""
+    from . import provenance
+    ledger = root / ".sciauto" / "provenance.sqlite3"
+    if os.path.lexists(ledger):
+        return
+    with host_control_write_scope(ledger):
+        if os.path.lexists(ledger):
+            return
+        if ledger_expected(root):
+            raise EvidenceMissing("工程盲锁账本缺失，请先恢复原账本")
+        provenance.ProvenanceLedger(root)
+
+
+def _read_locks(root):
+    from . import provenance
+    ledger = root / ".sciauto" / "provenance.sqlite3"
+    if not ledger.is_file() or is_reparse_or_link(ledger.parent) or is_reparse_or_link(ledger) or ledger.stat().st_nlink != 1:
+        raise EvidenceMissing("工程盲锁账本缺失或路径已变化，请先恢复原账本")
+    try:
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            locks = {r[0] for r in db.execute("SELECT path FROM blind_locks WHERE locked=1")}
+    except sqlite3.Error as exc:
+        raise EvidenceMissing("无法核对工程盲锁账本，请检查原账本") from exc
+    with provenance._BLIND_MEM_LOCK:
+        locks.update(provenance._INPROC_BLIND_LOCKS.get(provenance._ctrl_key(ledger), {}))
+    return locks
+
+
 def member(root, name, cache):
     parts = Path(name)
     if parts.is_absolute() or parts.drive or not parts.parts or any(p in ("..",".sciauto",".git") for p in (s.casefold() for s in parts.parts)):
         raise ValueError("无效的工程记忆来源路径")
     target = root / parts
-    if not target.is_file() or any(is_reparse_or_link(p) for p in (target,*target.parents) if p==root or root in p.parents):
-        raise EvidenceMissing(f"记忆来源缺失或路径已改变：{name}")
     if "locks" not in cache:
-        from .provenance import ProvenanceLedger
-        cache["locks"] = ProvenanceLedger(root).list_blind_locks()
-    key = parts.as_posix().casefold()
-    if any(key==p.casefold() or key.startswith(p.casefold()+"/") for p in cache["locks"]):
+        cache["locks"] = _read_locks(root)
+    from . import agent_tools
+    if agent_tools._is_blind_locked_nfc_nfd(parts.as_posix(), cache["locks"]):
         raise EvidenceBlinded("记忆来源受活动盲锁保护")
     return target
 
 
-def source_file(root, name, cache, lines=False):
-    file = member(root,name,cache)
-    key = (file,lines)
+@contextmanager
+def open_source(root, file):
+    try:
+        with member_io.open_file(root, file.relative_to(root).as_posix()) as stream:
+            yield stream
+    except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+        raise EvidenceMissing(f"记忆来源缺失或路径不受信任：{file.name}") from exc
+
+
+def source_size(root, name, cache):
+    with open_source(root, member(root, name, cache)) as stream:
+        return os.fstat(stream.fileno()).st_size
+
+
+def _has_result(chunk, number, required):
+    if isinstance(required, tuple) and not required[0] <= number <= required[1]:
+        return False
+    return bool(chunk.decode("utf-8-sig", errors="replace").strip())
+
+
+def _fingerprint(stream, lines, required):
+    if not lines and not required:
+        return hashlib.file_digest(stream, "sha256").hexdigest(), None
+    sha = hashlib.sha256()
+    count = 0
+    found = not required
+    chunks = stream if lines else iter(lambda: stream.read(262144), b"")
+    for count, chunk in enumerate(chunks, 1):
+        sha.update(chunk)
+        found = found or _has_result(chunk, count, required)
+    if not found:
+        raise ValueError("实验结果来源为空或指定范围没有有效内容")
+    return sha.hexdigest(), count if lines else None
+
+
+def source_file(root, name, cache, lines=False, *, required=None):
+    file = member(root, name, cache)
+    key = (file, lines, required)
     if key not in cache:
-        before = file.stat()
-        with file.open("rb") as stream:
-            if lines:
-                sha = hashlib.sha256()
-                count = 0
-                for line in stream:
-                    sha.update(line)
-                    count += 1
-                value = sha.hexdigest(),count
-            else:
-                value = hashlib.file_digest(stream,"sha256").hexdigest(),None
-        after = file.stat()
-        if (before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_ino,after.st_size,after.st_mtime_ns):
-            raise ValueError("核对期间来源文件已变化")
+        with open_source(root, file) as stream:
+            value = _fingerprint(stream, lines, required)
         cache[key] = value
     return cache[key]
 
@@ -103,12 +179,12 @@ def recorded(root, kind, source, origin, cache=None):
     raise err
 
 
-def resolve(root, prov, cache=None):
+def resolve(root, prov, cache=None, *, require_result=False):
     from .memory_fabric import _matches_prov_field
     cache = {} if cache is None else cache
     result = {}
     for name,sha in (prov.get("data_sha256") or {}).items():
-        actual,_ = source_file(root,name,cache)
+        actual,_ = source_file(root,name,cache,required=require_result)
         if actual!=sha:
             raise EvidenceChanged(f"数据完整性校验失败：源数据 {name} 当前哈希与声明值不一致")
         result["data:"+name] = actual
@@ -123,7 +199,8 @@ def resolve(root, prov, cache=None):
                 raise ValueError("出处字段格式无效")
             if kind=="file_line":
                 name,a,b = re.fullmatch(r"([^:]+):L?(\d+)(?:-L?(\d+))?",s).groups()
-                sha,count = source_file(root,name,cache,lines=True)
+                required = (int(a), int(b or a)) if require_result else None
+                sha,count = source_file(root,name,cache,lines=True,required=required)
                 if not 1<=int(a)<=int(b or a)<=count:
                     raise ValueError(f"工程来源行号超出范围：{s}")
                 result[s] = sha

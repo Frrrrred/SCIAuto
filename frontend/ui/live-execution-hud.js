@@ -264,6 +264,14 @@ function ProjectRuleCard(props) {
     open && canEdit && rules.version && ruleEditForm(rules,()=>setOpen(false)));
 }
 
+function hypothesisSummary(proposal) {
+  const outcome = { tested: "登记人工意见", supported: "支持→已核观测", falsified: "证伪→阴性账本" };
+  const sources = proposal.provenance || {};
+  const files = [sources.file_line, ...Object.keys(sources.data_sha256 || {})].flat().filter(Boolean);
+  return [outcome[proposal.proposedOutcome] || "待核验", proposal.memoryTitle || proposal.title,
+    ...files, proposal.evidenceNote].filter(Boolean).join(" · ");
+}
+
 export function OpenContextFourCardRail({
   project,
   session,
@@ -275,6 +283,7 @@ export function OpenContextFourCardRail({
 }) {
   const [newStep, setNewStep] = React.useState("");
   const [openLaneId, setOpenLaneId] = React.useState("");
+  const [reviewError, setReviewError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
 
   const plan = railSnap?.plan || { steps: [], summary: { total: 0, completed: 0 }, revision: 0 };
@@ -285,7 +294,7 @@ export function OpenContextFourCardRail({
   const memProposals = [
     ...(Array.isArray(entries) ? entries : []),
     ...(Array.isArray(proposals) ? proposals : []).map(prop => ({
-      ...prop, id: prop.proposalId || prop.id, title: prop.memoryTitle || prop.title,
+      ...prop, id: prop.proposalId || prop.id, title: hypothesisSummary(prop),
     })),
   ];
   const lanes = Array.isArray(railSnap?.agents?.lanes)
@@ -318,6 +327,7 @@ export function OpenContextFourCardRail({
 
   async function decideMemProposal(prop, decision) {
     if (!project?.id || typeof request !== "function" || busy) return;
+    setReviewError("");
     setBusy(true);
     try {
       await request("mission-control", {
@@ -333,6 +343,8 @@ export function OpenContextFourCardRail({
         },
       });
       onMutated?.();
+    } catch (error) {
+      setReviewError(error?.message || "记忆提案审阅失败，请刷新后核对");
     } finally {
       setBusy(false);
     }
@@ -397,6 +409,7 @@ export function OpenContextFourCardRail({
         h("strong", null, "受监督记忆"),
         h("code", { className: "sciauto-hud-step-pill" }, `${memProposals.length} 待审`),
       ),
+      reviewError && h("p", { role: "alert", className: "text-xs" }, reviewError),
       memProposals.length === 0
         ? h("p", { className: "sciauto-hud-rail-hint" }, "当前无待审记忆提案，阴性结论与标定常数已受出处保护。")
         : h(
@@ -406,7 +419,7 @@ export function OpenContextFourCardRail({
               h(
                 "li",
                 { key: mp.id, className: "sciauto-hud-step-row" },
-                h("span", { className: "sciauto-hud-step-title truncate" }, mp.title || mp.id),
+                h("span", { className: mp.memoryId ? "min-w-0 flex-1 break-all" : "sciauto-hud-step-title truncate" }, mp.title || mp.id),
                 writable &&
                   h(
                     "span",

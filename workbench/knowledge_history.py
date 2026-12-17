@@ -1,7 +1,6 @@
 """Append-only, user-adopted Reflect cards in the caller's authorized project transaction."""
 from __future__ import annotations
 
-from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -62,15 +61,6 @@ def _plain_source(db, filename):
 
 
 def _verify_files(root, prov, cache):
-    # Approved file evidence already has a ledger. Do not initialize a missing
-    # ledger on a read or assume an unavailable blind-lock list is empty.
-    if ("file_line" in prov or "data_sha256" in prov) and "locks" not in cache:
-        ledger = root / ".sciauto" / "provenance.sqlite3"
-        if not ledger.is_file() or is_reparse_or_link(ledger):
-            return False
-        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
-            db.execute("PRAGMA trusted_schema=OFF")
-            db.execute("SELECT path FROM blind_locks LIMIT 0")
     resolved = memory_sources.resolve(root, prov, cache)
     return resolved == prov.get("_resolved") or set(prov) == {"data_sha256"}
 

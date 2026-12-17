@@ -47,7 +47,8 @@ test("context rail distinguishes proposed memory from a change to an existing hy
   const { root, box } = mount(t);
   const memory = {
     fabric: { proposed: [{ id: "mem", title: "Observation" }] },
-    hypothesisProposals: [{ proposalId: "hyp", memoryId: "original", memoryTitle: "Positive effect" }],
+    hypothesisProposals: [{ proposalId: "hyp", memoryId: "original", memoryTitle: "Positive effect",
+      proposedOutcome: "falsified", evidenceNote: "opposite direction", provenance: { file_line: "run.txt:L2" } }],
   };
   const decisions = [];
   const request = async (_, { args }) => decisions.push(args);
@@ -55,6 +56,9 @@ test("context rail distinguishes proposed memory from a change to an existing hy
   await tick();
   assert.match(box.textContent, /Observation/);
   assert.match(box.textContent, /Positive effect/);
+  assert.match(box.textContent, /证伪/);
+  assert.match(box.textContent, /run.txt:L2/);
+  assert.match(box.textContent, /opposite direction/);
   for (const index of [0, 1]) {
     const buttons = box.all().filter(el => el.tagName === "BUTTON" && el.textContent === "采纳");
     buttons[index].fire("click");
@@ -62,6 +66,20 @@ test("context rail distinguishes proposed memory from a change to an existing hy
   }
   assert.deepEqual(decisions.map(d => [d.itemId, d.memoryId, d.proposalId]),
     [["inbox:mem_entry:p:mem", "mem", ""], ["inbox:hyp_prop:p:hyp", "", "hyp"]]);
+});
+
+test("context rail shows a rejected stale hypothesis approval", async t => {
+  const { root, find, box } = mount(t);
+  const memory = { hypothesisProposals: [{ proposalId: "P", memoryId: "H",
+    proposedOutcome: "supported", provenance: { data_sha256: { "run.txt": "a".repeat(64) } } }] };
+  const request = async () => { throw new Error("版本过期"); };
+  root.render(h(OpenContextFourCardRail, { project, request, railSnap: { memory } }));
+  await tick();
+  assert.match(box.textContent, /支持→已核观测/);
+  assert.match(box.textContent, /run.txt/);
+  box.all().find(node => node.tagName === "BUTTON" && node.textContent === "采纳").fire("click");
+  await tick();
+  assert.equal(find("role", "alert").textContent, "版本过期");
 });
 
 test("a mission opens the relevant inbox row without approving it", async t => {
