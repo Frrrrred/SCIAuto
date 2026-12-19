@@ -830,7 +830,7 @@ internal static partial class Desktop {
 
     // msvcrt.locking in local_setup.py owns the same byte. Never hold this
     // handle while asking the Python launcher to acquire its own service lock.
-    static FileStream AcquireLocalServiceLock() {
+    static FileStream AcquireLocalServiceLock(int waitMs = 45000) {
         Directory.CreateDirectory(stateDir);
         var handle = new FileStream(Path.Combine(stateDir, "local-server.lock"),
             FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
@@ -842,7 +842,7 @@ internal static partial class Desktop {
                     return handle;
                 } catch (IOException ex) {
                     if ((ex.HResult & 0xffff) != 33) throw; // ERROR_LOCK_VIOLATION
-                    if (timer.Elapsed.TotalSeconds >= 45)
+                    if (timer.ElapsedMilliseconds >= waitMs)
                         throw new IOException("本机工作台正在启动或更改配置，请稍后再试。", ex);
                     Thread.Sleep(100);
                 }
@@ -883,12 +883,48 @@ internal static partial class Desktop {
         }
     }
 
+    // Offer withdrawal only for the exact one-shot request written by the
+    // Windows uninstaller, still bound to the user's unchanged Python profile.
+    static string PendingReinstall() {
+        if (String.IsNullOrEmpty(stateDir) || !Path.IsPathRooted(stateDir) || stateDir.StartsWith(@"\\")) return null;
+        try {
+            string request=Path.Combine(stateDir,"reinstall-python.json");
+            string profile=Path.Combine(stateDir,"setup-profile.json");
+            if (!File.Exists(request)) return null;
+            for (var dir=new DirectoryInfo(stateDir); dir!=null; dir=dir.Parent)
+                if ((dir.Attributes & FileAttributes.ReparsePoint)!=0) return null;
+            if (((File.GetAttributes(request)|File.GetAttributes(profile)) & FileAttributes.ReparsePoint)!=0 ||
+                new FileInfo(request).Length>2048 || new FileInfo(profile).Length>1048576) return null;
+            using (var file=File.OpenRead(request))
+            using (var saved=File.OpenRead(profile)) {
+                string expected="{\"schemaVersion\":1,\"profileSHA256\":\""+Digest(profile)+"\"}\n";
+                var settings=ReadJson(profile);
+                if (file.Length!=expected.Length || File.ReadAllText(request)!=expected ||
+                    settings==null || SavedMode(settings)!="local-python") return null;
+                return expected + File.GetLastWriteTimeUtc(request).Ticks + "/" + File.GetLastWriteTimeUtc(profile).Ticks;
+            }
+        } catch (IOException) { return null; }
+          catch (UnauthorizedAccessException) { return null; }
+          catch (ArgumentException) { return null; }
+          catch (InvalidOperationException) { return null; }
+    }
+
+    static void WithdrawReinstall(string expected) {
+        using (AcquireLocalServiceLock(0)) {
+            if (expected==null || expected!=PendingReinstall())
+                throw new IOException("重建请求或配置已变化，请重新打开配置窗口。");
+            // Retain the small original receipt under an inactive, unique name.
+            File.Move(Path.Combine(stateDir,"reinstall-python.json"),
+                      Path.Combine(stateDir,"reinstall-python.withdrawn-"+Guid.NewGuid().ToString("N")+".json"));
+        }
+    }
+
     static void CheckPendingPythonReinstall() {
         string request = Path.Combine(stateDir,"reinstall-python.json");
         try { File.GetAttributes(request); }
         catch (FileNotFoundException) { return; }
         catch (DirectoryNotFoundException) { return; }
-        throw new IOException("请先在本机 Python 模式中确认重建，或核对后移出 " + request + "，再切换 Docker。");
+        throw new IOException("请先确认或撤销 Python 重建。若请求已过期，请核对后移出 " + request + "，再切换 Docker。");
     }
 
     static void CommitDockerConfiguration(string compose, object services, object settings) {
@@ -1775,12 +1811,26 @@ internal static partial class Desktop {
         diagnostics.BackColor = canvas;
         diagnostics.ForeColor = muted;
         tips.SetToolTip(diagnostics, "检查工作台与 CC Switch 的本机连接。修复前会单独确认。");
+        string pendingReinstall=PendingReinstall();
+        var withdraw=button("setupWithdraw","撤销重建",box(228,36,92,28),false);
+        withdraw.FlatAppearance.BorderSize=0;
+        withdraw.BackColor=canvas;
+        withdraw.ForeColor=ink;
+        withdraw.Visible=pendingReinstall!=null;
+        tips.SetToolTip(withdraw,"撤销卸载时登记的新建 Python 环境请求，保留原配置和环境。");
+        if (pendingReinstall!=null && width<580) {
+            logToggle.Bounds=box(6,36,60,28);
+            logToggle.Text="日志";
+            diagnostics.Bounds=box(66,36,74,28);
+            diagnostics.Text="连接诊断";
+            withdraw.Bounds=box(140,36,88,28);
+        }
         var btnApply = button("setupApply", "保存并配置", box(width - 154, 19, 128, 38), true);
         var btnCancel = button("setupCancel", "取消", box(width - 250, 19, 84, 38), false);
         var progressBar = new ProgressBar {
             Name = "setupProgress", Dock = DockStyle.Top, Height = px(3), Visible = false
         };
-        footer.Controls.AddRange(new Control[] { status, elapsed, logToggle, diagnostics, btnCancel, btnApply, progressBar });
+        footer.Controls.AddRange(new Control[] { status, elapsed, logToggle, diagnostics, withdraw, btnCancel, btnApply, progressBar });
         footer.Paint += (s, e) => { using (var pen = new Pen(line)) e.Graphics.DrawLine(pen, 0, 0, footer.Width, 0); };
         form.CancelButton = btnCancel;
         // Escape also cancels an active transfer. Closing the dialog is handled explicitly below.
@@ -1852,6 +1902,18 @@ internal static partial class Desktop {
         Func<bool> downloadHost = () => !bundledHost && host.SelectedIndex == 1;
         Func<string> selectedPython = () => rbPython.Checked ? pyCombo.Text.Trim() :
             host.SelectedIndex == 0 || downloadHost() ? "" : host.Text;
+        withdraw.Click += (s, e) => {
+            if (busy || pendingReinstall==null) return;
+            if (MessageBox.Show(form,"撤销卸载时登记的 Python 重建请求？\n\n保留原环境、项目和配置。若原环境有冲突，配置时仍需处理。",
+                "撤销重建", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2)
+                !=DialogResult.OK) return;
+            try {
+                WithdrawReinstall(pendingReinstall);
+                pendingReinstall=null;
+                withdraw.Visible=false;
+                showStatus("已撤销重建，原配置和环境已保留。",false);
+            } catch (Exception ex) { showStatus(ex.Message,true); }
+        };
         diagnostics.Click += (s, e) => {
             if (busy) return;
             var selected = selectedPython();
@@ -2012,6 +2074,7 @@ internal static partial class Desktop {
             body.SuspendLayout();
             body.AutoScrollPosition = Point.Empty;
             modes.Visible = common.Visible = btnCancel.Visible = btnApply.Visible = logToggle.Visible = diagnostics.Visible = !running;
+            withdraw.Visible = !running && pendingReinstall!=null;
             pyPanel.Visible = !running && rbPython.Checked;
             dockerPanel.Visible = !running && rbDocker.Checked;
             elapsed.Visible = motion.Visible = running;

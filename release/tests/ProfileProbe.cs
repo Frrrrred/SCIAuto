@@ -25,6 +25,30 @@ internal static partial class Desktop {
             throw new Exception("Could not reuse healthy service after successful up");
     }
 
+    static void ProbeWithdrawal(string folder) {
+        stateDir = Directory.CreateDirectory(Path.Combine(folder,"withdrawal")).FullName;
+        try {
+            string request=Path.Combine(stateDir,"reinstall-python.json");
+            string profile=Path.Combine(stateDir,"setup-profile.json");
+            File.WriteAllText(profile,"{\"mode\":\"local-python\"}");
+            string saved=Digest(profile);
+            File.WriteAllText(request,"{\"schemaVersion\":1,\"profileSHA256\":\""+saved+"\"}\n");
+            string receipt=PendingReinstall();
+            if (receipt==null) throw new Exception("missing withdrawal");
+            File.AppendAllText(profile," ");
+            try { WithdrawReinstall(receipt); throw new Exception("stale approval"); }
+            catch (IOException) { }
+            if (!File.Exists(request)) throw new Exception("lost request");
+            File.WriteAllText(profile,"{\"mode\":\"local-python\"}");
+            string original=Digest(request);
+            WithdrawReinstall(PendingReinstall());
+            var retained=Directory.GetFiles(stateDir,"reinstall-python.withdrawn-*.json");
+            if (File.Exists(request) || Digest(profile)!=saved || retained.Length!=1 || Digest(retained[0])!=original)
+                throw new Exception("unexpected withdrawal result");
+            CheckPendingPythonReinstall();
+        } finally { stateDir=folder; }
+    }
+
     internal static void ProbeDeferredDocker(string folder) {
         stateDir = root = folder;
         File.WriteAllText(Path.Combine(folder,"ready"),"probe");
@@ -41,7 +65,9 @@ internal static partial class Desktop {
         } catch (IOException ex) {
             if (!ex.Message.Contains("reinstall-python.json") || beforeReinstall!=Digest(path)) throw;
         }
+        if (PendingReinstall() != null) throw new Exception("unexpected withdrawal of an invalid request");
         File.Delete(request);
+        ProbeWithdrawal(folder);
         string compose = Path.Combine(folder, "compose.active.json");
         using (AcquireLocalServiceLock()) {
             var settings = ReadDockerProfile(path);
