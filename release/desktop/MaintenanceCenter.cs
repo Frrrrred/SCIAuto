@@ -67,7 +67,10 @@ internal static class MaintenanceCenter {
         list.AppendLine();
         foreach (var item in plan.Options.Where(o=>o.Id!="rebuild")) {
             bool retained=!String.IsNullOrEmpty(item.Unavailable);
-            list.AppendLine((retained ? "保留    " : "可选    ")+item.Title+"    "+
+            string title=item.Title;
+            if (title.StartsWith("保留",StringComparison.Ordinal) || title.StartsWith("清理",StringComparison.Ordinal))
+                title=title.Substring(2);
+            list.AppendLine((retained ? "保留    " : "可选    ")+title+"    "+
                 (retained && !item.Deep ? "" : MaintenanceReport.Size(retained ? item.RetainedBytes : item.Bytes)));
             if (retained) list.AppendLine("    "+item.Unavailable);
         }

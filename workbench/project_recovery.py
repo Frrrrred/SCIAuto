@@ -14,7 +14,7 @@ import tempfile
 
 from sciauto.contracts import DomainError
 from sciauto.json_codec import strict_loads
-from . import project_recovery_checks as checks, project_recovery_files as files, rule_files
+from . import file_handles, project_recovery_checks as checks, project_recovery_files as files, rule_files
 from .identity import current_sid, directory_key, file_owner, private_directory
 from .project_recovery_checks import DATABASE, require
 
@@ -54,10 +54,9 @@ def _reference(project_id, digest):
 
 
 def _write_new(path, raw):
-    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
+    with file_handles.private_new(path) as fd:
+        file_handles.write_bytes(fd, raw)
+        os.fsync(fd)
 
 
 def _save_receipt(path, parent_key, snapshot, result):

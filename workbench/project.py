@@ -165,7 +165,14 @@ class Project:
         private_directory(path)
         control = path / ".sciauto"
         private_directory(control)
-        db = sqlite3.connect(control / "project.sqlite3")
+        database = control / "project.sqlite3"
+        if os.name == "nt":
+            from .file_handles import private_new
+            with private_new(database):
+                pass
+            db = sqlite3.connect(database.as_uri() + "?mode=rw", uri=True)
+        else:
+            db = sqlite3.connect(database)
         try:
             db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
             owner = current_sid()

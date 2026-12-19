@@ -1,5 +1,5 @@
 """Stream private local cold copies through the existing no-follow member handles."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import os
 from pathlib import Path
@@ -8,7 +8,7 @@ import stat
 import sys
 import tempfile
 
-from . import rule_files, scoped_handles as fs
+from . import file_handles, rule_files, scoped_handles as fs
 from .identity import directory_key, private_directory
 from .project_recovery_checks import DATABASE, MEMORY, PROVENANCE, require
 from .provenance import PLACEHOLDER_SHA256
@@ -41,19 +41,14 @@ def _file(fd, info, target):
     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "不支持链接或特殊文件。")
     digest = hashlib.sha256()
     size = 0
-    output = None if target is None else target.open("xb")
-    try:
+    with (file_handles.private_new(target) if target is not None else nullcontext()) as output:
         while data := os.read(fd, 1<<20):
             digest.update(data)
             size += len(data)
-            if output:
-                output.write(data)
-        if output:
-            output.flush()
-            os.fsync(output.fileno())
-    finally:
-        if output:
-            output.close()
+            if output is not None:
+                file_handles.write_bytes(output, data)
+        if output is not None:
+            os.fsync(output)
     require(size==info.st_size and rule_files.signature(info)==rule_files.signature(os.fstat(fd)),
             "读取期间文件发生变化。")
     value = digest.hexdigest()
@@ -82,7 +77,7 @@ def _visit(parent, prefix, result, target):
             if rule_files.is_directory(info):
                 result[rel+"/"] = None
                 if destination:
-                    destination.mkdir(mode=0o700)
+                    private_directory(destination)
                 _visit(fd,rel+"/",result,destination)
             else:
                 if rel in _DATABASES:

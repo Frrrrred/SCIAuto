@@ -1,9 +1,10 @@
 """Native handle operations for publishing files in a pinned directory."""
+from contextlib import contextmanager, nullcontext
 import ctypes as ct
 import os
 
 from . import scoped_handles as fs
-from .identity import checked, function
+from .identity import checked, function, private_security_descriptor
 
 READ = 0x100081
 DELETE = 0x10000
@@ -60,6 +61,16 @@ def open_at(parent, name, access, disposition, kind, share=3, *, security_descri
                     disposition, 0x200020 | kind, None, 0)
     check_status(status)
     return fs.descriptor(handle.value)
+
+
+@contextmanager
+def private_new(path):
+    """Create only. An elevated Windows token may default to a group owner."""
+    with fs.path_fd(path.parent) as parent:
+        with (private_security_descriptor() if os.name == "nt" else nullcontext()) as security:
+            with open_at(parent, path.name, READ | 2, CREATE, FILE, share=0,
+                         security_descriptor=security) as fd:
+                yield fd
 
 
 def info(fd, data, length, code):
