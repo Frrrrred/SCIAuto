@@ -130,9 +130,9 @@ internal static class UserRegistration {
 
     internal static bool SafeToMigrate() { return Links().SafeToMigrate(); }
     internal static void Apply(Action commit, string sourceCode) { Links().Apply(()=>Register(commit,sourceCode)); }
-    internal static void Remove() {
+    internal static void Remove(List<string> leftovers) {
         if (!Registered) throw new IOException("卸载信息已更改，请重新打开安装程序。");
-        Links().Remove(Unregister);
+        Links().Remove(Unregister, leftovers);
     }
 
     // Inject only shell directories and the registry commit for isolated tests.
@@ -222,7 +222,7 @@ internal static class UserRegistration {
             }
         }
 
-        internal void Remove(Action commit) {
+        internal void Remove(Action commit, List<string> leftovers = null) {
             var moved = new Dictionary<string,string>();
             bool skipMenu = Redirected(menu);
             try {
@@ -241,11 +241,14 @@ internal static class UserRegistration {
                 throw;
             }
             // Registration is already gone. A locked temporary copy cannot undo that.
-            try {
-                foreach (string backup in moved.Values) File.Delete(backup);
-                RemoveEmptyMenu();
-            } catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            foreach (string backup in moved.Values) {
+                try { File.Delete(backup); }
+                catch (IOException) { if (leftovers!=null) leftovers.Add(backup); }
+                catch (UnauthorizedAccessException) { if (leftovers!=null) leftovers.Add(backup); }
+            }
+            try { RemoveEmptyMenu(); }
+            catch (IOException) { if (leftovers!=null) leftovers.Add(menu); }
+            catch (UnauthorizedAccessException) { if (leftovers!=null) leftovers.Add(menu); }
         }
     }
 }

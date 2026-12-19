@@ -20,7 +20,7 @@ from workbench import release_catalog
 
 VERSION = release_catalog.PRODUCT_VERSION
 # Increment with the desktop build, independently of the last published catalogue.
-BUILD_TAG = f"v{VERSION}-r16"
+BUILD_TAG = f"v{VERSION}-r17"
 TAG = re.compile(rf"v{re.escape(VERSION)}-r([1-9][0-9]{{0,5}})")
 ASSETS = tuple(name for name, _, _ in release_catalog._WINDOWS_ASSETS)
 HOST = "api.github.com"

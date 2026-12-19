@@ -58,7 +58,7 @@ internal sealed class InstallWindow : Form {
         }
     }
 
-    sealed class ActionButton : Button {
+    internal sealed class ActionButton : Button {
         readonly bool primary;
         public ActionButton(bool primary) {
             this.primary = primary;
@@ -501,19 +501,6 @@ internal static class Setup {
         RequireIdleForInstall(state, TrayStopEventName(WindowsIdentity.GetCurrent().User.Value, state, desktopName));
     }
 
-    static void SignalExistingTrayHostExit(string desktopName) {
-        string stateDir = DesktopStateDirectory;
-        string sid = WindowsIdentity.GetCurrent().User.Value;
-        string eventName = TrayStopEventName(sid, stateDir, desktopName);
-        if (eventName == null) return;
-        EventWaitHandle existingStop;
-        if (EventWaitHandle.TryOpenExisting(eventName, out existingStop)) {
-            using (existingStop) existingStop.Set();
-        }
-        if (!WaitForTrayExit(eventName.Replace("SCIAutoTrayStop-", "SCIAutoTray-"), 6000))
-            throw new IOException("SCIAuto 仍在运行。请保存工作，从右下角托盘退出 SCIAuto 后重试。如果窗口无响应，请在下次登录 Windows 后重试。");
-    }
-
     internal static bool InstalledForUser(string productCode, Func<string, int> query) {
         const int InstallStateDefault = 5;
         return !String.IsNullOrEmpty(productCode) && query(productCode) == InstallStateDefault;
@@ -769,11 +756,19 @@ internal static class Setup {
 
     static int Maintain(string desktopName) {
         try {
+            SetProcessDPIAware();
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
             return Locked(() => {
                 string previous;
                 if (LegacyMigration.Find(ReadEmbeddedProductCode(),MsiInstalled(),out previous)!=null)
                     throw new IOException("请通过 Windows Installer 管理已安装的 MSI 版本。");
-                return UserInstall.Uninstall(() => SignalExistingTrayHostExit(desktopName));
+                return UserInstall.Uninstall(() => {
+                    try { CheckDesktopIdle(desktopName); }
+                    catch (IOException ex) {
+                        throw new IOException("无法确认工作台已停止。请保存工作、核对运行任务，从托盘停止服务并退出安装版和便携版后重试。", ex);
+                    }
+                });
             });
         } catch (Exception ex) {
             MessageBox.Show(ex.Message, "卸载未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning);

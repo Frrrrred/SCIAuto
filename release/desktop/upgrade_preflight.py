@@ -255,11 +255,12 @@ def _inspect_profile(report, setup, args, profile, candidate):
     environment = _attempt(report, "environment_conflict", _environment, setup, profile, expected, report["checks"])
     report["checks"]["environment"] = environment
     if candidate:
-        # A separate rebuild targets the state volume, never the damaged environment.
-        destination = profile if environment else {"venvDir": str(args.state.absolute())}
+        # A requested fresh environment uses the state volume even if the old one is healthy.
+        reuse = environment if not vars(args).get("reinstall") else None
+        destination = profile if reuse else {"venvDir": str(args.state.absolute())}
         disk=_attempt(report,"disk_unknown",_disk,args.runtime.absolute(),destination,current_root,
-                      candidate[1:3],environment or {"bytes": 64 * 1024**2})
-        report["checks"]["disk" if environment else "recoveryDisk"]=disk
+                      candidate[1:3],reuse or {"bytes": 64 * 1024**2})
+        report["checks"]["disk" if reuse else "recoveryDisk"]=disk
         if disk and not disk["sufficient"]:
             report["blockers"].append("disk_space")
 

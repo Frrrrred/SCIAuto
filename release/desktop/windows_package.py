@@ -51,7 +51,9 @@ def desktop_dependencies() -> list[str]:
 
 def bootstrap_dependencies() -> list[str]:
     return loopback_dependencies() + [
-        str(HERE / name) for name in ("PortablePayload.cs", "UserInstall.cs", "UserRegistration.cs", "LegacyMigration.cs")
+        str(HERE / name) for name in ("PortablePayload.cs", "UserInstall.cs", "UserRegistration.cs", "LegacyMigration.cs",
+                                      "UninstallPlan.cs", "UninstallTransaction.cs", "UninstallInventory.cs",
+                                      "UninstallDialog.cs")
     ]
 
 

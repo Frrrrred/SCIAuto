@@ -98,6 +98,23 @@ class UpdateTests(TestCase):
             self.assertEqual(set(result["assets"]), set(FILES))
             self.assertEqual(result["releaseUrl"], WEB+"/tag/v1.0.0-r17")
 
+    def test_packaged_build_does_not_offer_its_own_release_or_a_downgrade(self):
+        import local_update as updates
+
+        revision = int(updates.TAG.fullmatch(updates.BUILD_TAG)[1])
+        self.assertGreaterEqual(revision, 17)
+        profile = dict(mode="local-python", version=updates.VERSION,
+                       applicationCommit="a"*40, wheelSHA256="b"*64)
+        (self.state/"setup-profile.json").write_text(json.dumps(profile))
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(updates, "_owned", return_value=True):
+            for number in (16, revision, revision+1):
+                tag = f"v{updates.VERSION}-r{number}"
+                self.send(release(tag))
+                result = self.request()
+                self.assertEqual(result["currentTag"], updates.BUILD_TAG)
+                self.assertEqual(result["status"], "available" if number > revision else "current")
+                self.assertEqual(result["releaseUrl"], WEB+"/tag/"+tag if number > revision else "")
+
     def test_draft_preview_unknown_family_and_invalid_release_metadata_block(self):
         for part in ({"draft": True}, {"prerelease": True}, {"prerelease":0}, {"published_at":None},
                      {"published_at":"2100-01-01T00:00:00Z"}, {"html_url":"https://elsewhere.test"},

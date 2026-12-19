@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 import zipfile
@@ -1055,6 +1056,7 @@ def provision_local_python_env(
         _check_python_owner(path, prior, rollback)
         _write_if_changed(path, data, expected=expected_profile)
         rollback.pop_all()
+    _complete_reinstall(state_dir, recovering)
     return profile
 
 
@@ -1290,6 +1292,7 @@ def _save_docker_config(compose_path, compose, profile_path, profile, *, prior=N
     with ExitStack() as undo:
         _write_if_changed(compose_path, content, undo=undo)
         _require_same_profile(_profile_snapshot(profile_path), prior)
+        _guard_docker_reinstall(profile_path.parent, prior)
         _write_if_changed(profile_path, (json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode())
         undo.pop_all()
 
@@ -1337,6 +1340,7 @@ def provision_local_docker_env(
 ) -> dict:
     """Generate active local Compose config and optionally build selected local Docker role images on the user's host."""
     prior = _guard_reconfiguration(state_dir, "local-docker", port)
+    _guard_docker_reinstall(state_dir, prior)
     if _upgrade is not None:
         _require_same_profile(prior, _upgrade[0])
     manifest = _verified_docker_manifest(runtime_dir)
@@ -1678,6 +1682,8 @@ def recover_local_python_workbench(runtime_dir: Path, state_dir: Path,
                 hashlib.sha256(record_bytes).hexdigest() != record_hash):
             raise RuntimeError(_UNKNOWN_PROCESS)
         profile, record = json.loads(profile_bytes), json.loads(record_bytes)
+        if _reinstall_request(state_dir, profile):
+            raise RuntimeError("已请求新建 Python 环境。请点击“重新配置环境”继续。")
         port = int(os.environ.get("SCIAUTO_WEB_PORT") or profile["port"])
         if (not _recovery_record_matches(state_dir, profile, record, port)
                 or not _recovery_runtime_matches(runtime_dir, profile)
@@ -2183,13 +2189,14 @@ def _run_preflight(args):
 class EnvironmentConflict(RuntimeError):
     def __init__(self, issue, recovery_id):
         self.reason = {
+            "reinstall": "卸载时已选择在重装后新建独立的 Python 环境。",
             "layout": "原 Python 环境目录或配置缺失，或路径无法安全确认。",
             "launcher": "原环境的 Python 解释器或启动脚本缺失、异常或无法读取。",
             "components": "原环境的应用组件缺失、有额外文件或与安装记录不符。",
             "receipt": "原环境的组件安装记录缺失或与上次配置不符。",
         }[issue]
         self.recovery_id = recovery_id
-        super().__init__(self.reason + "已保留原环境。请打开配置向导，在新目录重建 Python 环境。"
+        super().__init__(self.reason + "已保留原环境。请点击“重新配置环境”打开配置向导，在新目录重建 Python 环境。"
                          "（environment_conflict）")
 
 
@@ -2232,37 +2239,114 @@ def _is_python_upgrade(prior, manifest):
             and any(prior.get(key) != manifest.get(key) for key in _RELEASE_KEYS))
 
 
-def _upgrade_issue(runtime_dir, state_dir, prior, manifest, replacement):
+_REINSTALL_FILE = "reinstall-python.json"
+
+
+class _ReinstallRequest(NamedTuple):
+    stamp: os.stat_result
+    binding: tuple
+
+
+class _RecoveryApproval(NamedTuple):
+    request: _ReinstallRequest | None
+
+
+def _request_fields(pairs):
+    fields = dict(pairs)
+    if len(pairs) != 2 or set(fields) != {"schemaVersion", "profileSHA256"}:
+        raise ValueError
+    version = fields["schemaVersion"]
+    if type(version) is not int or version != 1:
+        raise ValueError
+    return fields
+
+
+def _read_reinstall(path, profile):
+    stamp = _single_file(path)
+    if stamp.st_size > 2048:
+        raise ValueError
+    data = path.read_bytes()
+    fields = json.loads(data.decode("utf-8"), object_pairs_hook=_request_fields)
+    before = _single_file(profile)
+    if not isinstance(fields, dict) or fields["profileSHA256"] != sha256_file(profile):
+        raise ValueError
+    _file_unchanged(profile, before)
+    _file_unchanged(path, stamp)
+    # Recreating an identical request or replacing the profile invalidates an open prompt.
+    binding = (hashlib.sha256(data).hexdigest(), stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns,
+               before.st_dev, before.st_ino, before.st_mtime_ns)
+    return _ReinstallRequest(stamp, binding)
+
+
+def _reinstall_request(state, prior):
+    path = state / _REINSTALL_FILE
+    try:
+        if os.name != "nt" or _local_entry(path) is None:
+            return None
+        if not prior or _saved_mode(prior) != "local-python":
+            raise ValueError
+        return _read_reinstall(path, state / "setup-profile.json")
+    except (OSError, ValueError, RecursionError) as exc:
+        raise RuntimeError("重装请求无效或已过期，已保留原配置。请核对后移出 reinstall-python.json 再试。") from exc
+
+
+def _guard_docker_reinstall(state, prior):
+    if _reinstall_request(state, prior):
+        raise RuntimeError("已保留原配置。请先在本机 Python 模式中确认重建，或核对后移出 reinstall-python.json，再切换 Docker。")
+
+
+def _complete_reinstall(state, approval):
+    if not approval or not approval.request:
+        return
+    path = state / _REINSTALL_FILE
+    try:
+        _file_unchanged(path, approval.request.stamp)
+        path.unlink()
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("新环境已切换，重装请求未能清除。请核对后移出 reinstall-python.json 再试。") from exc
+
+
+def _upgrade_issue(runtime_dir, state_dir, prior, manifest, replacement, reinstall=False):
     args = argparse.Namespace(runtime=runtime_dir, state=state_dir, current_runtime=None,
-                              projects_dir=None, replacement=replacement)
+                              projects_dir=None, replacement=replacement, reinstall=reinstall)
     report = _run_preflight(args)
-    isolated = (report["blockers"] == ["environment_conflict"]
-                and report["checks"].get("recoveryDisk", {}).get("sufficient"))
+    space = (report["checks"].get("recoveryDisk") or {}).get("sufficient") is True
+    isolated = report["blockers"] == ["environment_conflict"] and space
     if not report["ok"] and not isolated:
         reasons = ", ".join(report["blockers"])
         raise RuntimeError(f"本地升级预检未通过（{reasons}）。请保留原环境，关闭实例并核查任务、安装包和磁盘空间。")
+    if reinstall and not space:
+        raise RuntimeError("无法确认新环境的磁盘空间，请检查安装包和磁盘。")
     if report["candidate"] != {key: manifest.get(key) for key in _RELEASE_KEYS}:
         raise RuntimeError("预检期间安装包已更改，请重新检查。")
     _require_same_profile(_profile_snapshot(state_dir / "setup-profile.json"), prior)
     return report["checks"]["environmentIssue"] if isolated else None
 
 
+def _recovery_challenge(runtime_dir, state_dir, prior, manifest, issue, request):
+    _recovery_paths(state_dir, prior)
+    binding = [str(state_dir), str(runtime_dir), sys.executable, prior, manifest, issue]
+    if request:
+        _file_unchanged(state_dir / _REINSTALL_FILE, request.stamp)
+        binding.append(request.binding)
+    return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+
+
 def _guard_python_upgrade(runtime_dir, state_dir, prior, manifest, recovery_id=None, replacement=None):
-    """A challenge is valid only while the same isolated conflict is present."""
+    """Bind consent to one unchanged conflict or explicit reinstall request."""
+    request = _reinstall_request(state_dir, prior)
     issue = None
-    if _is_python_upgrade(prior, manifest):
-        issue = _upgrade_issue(runtime_dir, state_dir, prior, manifest, replacement)
-    if issue:
-        _recovery_paths(state_dir, prior)
-        binding = [str(state_dir), str(runtime_dir), sys.executable, prior, manifest, issue]
-        token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+    if request or _is_python_upgrade(prior, manifest):
+        issue = _upgrade_issue(runtime_dir, state_dir, prior, manifest, replacement, bool(request))
+    if request or issue:
+        token = _recovery_challenge(runtime_dir, state_dir, prior, manifest, issue, request)
         if recovery_id is None:
-            raise EnvironmentConflict(issue, token)
+            raise EnvironmentConflict(issue or "reinstall", token)
         if token == recovery_id:
-            return True
+            return _RecoveryApproval(request)
     if recovery_id is not None:
         raise RuntimeError("升级条件已变化，已保留原配置。请重新打开向导并检查环境。")
-    return False
+    return None
 
 
 def _preflight_cli(args):
@@ -2413,9 +2497,6 @@ def _cli() -> int:
             print(json.dumps(dict(error="environment_conflict", message=exc.reason,
                                   recoveryId=exc.recovery_id), ensure_ascii=False))
             return 23
-        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
         print(json.dumps(res, ensure_ascii=False))
         return 0
     if args.cmd in ("start-python", "recover-python", "stop-python"):
@@ -2436,4 +2517,9 @@ def _cli() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_cli())
+    # Preserve typed failures for callers while the desktop process receives one readable error.
+    try:
+        raise SystemExit(_cli())
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from None

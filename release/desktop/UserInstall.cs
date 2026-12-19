@@ -225,48 +225,29 @@ internal static class UserInstall {
         catch (UnauthorizedAccessException) { }
     }
 
-    static void RemoveFiles() {
-        string parent = Path.GetDirectoryName(Root);
-        RejectLink(parent);
-        var paths = Files().Select(name=>SafePath(Root,name)).Where(File.Exists).Where(CanRemove).ToArray();
-        var undo = new Stack<Action>();
-        string stage = Path.Combine(parent,"SCIAuto-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(stage);
-        try {
-            foreach (string path in paths) {
-                string saved = Path.Combine(stage,Guid.NewGuid().ToString("N"));
-                File.Move(path, saved);
-                undo.Push(() => File.Move(saved, path));
-            }
-            // Windows keeps the running image open. Retire only this small maintenance
-            // executable to the current user's temporary directory for normal OS cleanup.
-            string self = SafePath(Root,Maintenance);
-            string temp = Path.Combine(Path.GetTempPath(),"SCIAuto-" + Guid.NewGuid().ToString("N") + ".tmp");
-            File.Move(self,temp);
-            undo.Push(() => File.Move(temp,self));
-            UserRegistration.Remove();
-        } catch (Exception error) {
-            Rollback(undo,error,stage);
-            CleanEmpty(stage);
-            throw;
-        }
-        CleanStage(stage,true);
-        foreach (string dir in paths.Select(Path.GetDirectoryName).Distinct().OrderByDescending(d=>d.Length)) {
-            for (string p=dir; p.Length >= Root.Length; p=Path.GetDirectoryName(p)) CleanEmpty(p);
-        }
-        CleanEmpty(Root);
+    static void VerifyRegistration(string[] index) {
+        if (!UserRegistration.Registered ||
+            !Application.ExecutablePath.Equals(SafePath(Root,Maintenance),StringComparison.OrdinalIgnoreCase) ||
+            !index.SequenceEqual(UserRegistration.PreviousFiles()))
+            throw new IOException("卸载入口或安装记录不匹配，请通过 Windows 已安装的应用打开，必要时用同版安装包修复。");
     }
 
-    internal static int Uninstall(Action stopTray) {
-        if (!UserRegistration.Registered ||
-            !Application.ExecutablePath.Equals(SafePath(Root,Maintenance),StringComparison.OrdinalIgnoreCase))
-            return 1;
-        if (MessageBox.Show("卸载 SCIAuto 和快捷方式？项目、配置和专用运行环境将保留。", "卸载 SCIAuto",
-               MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK)
-            return 1602;
-        if (!UserRegistration.Registered) return 1;
-        stopTray();
-        RemoveFiles();
+    internal static int Uninstall(Action requireIdle) {
+        var index = PortablePayload.Index("SCIAuto.installed.sha256");
+        string state = Setup.DesktopStateDirectory;
+        string standard = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                       "SCIAuto", "state");
+        UninstallPlan.CheckDirectory(state);
+        VerifyRegistration(index);
+        requireIdle();
+        var plan = UninstallPlan.Inspect(Root,state,index,String.Equals(state,standard,StringComparison.OrdinalIgnoreCase));
+        var selected = UninstallDialog.Choose(plan);
+        if (selected == null) return 1602;
+        var leftovers = new List<string>();
+        plan.Apply(selected, () => { VerifyRegistration(index); requireIdle(); },
+                   () => UserRegistration.Remove(leftovers));
+        leftovers.AddRange(plan.Leftovers);
+        UninstallDialog.Completed(plan.ResultMessage(selected, leftovers), leftovers.Count != 0);
         return 0;
     }
 }

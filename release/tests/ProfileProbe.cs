@@ -31,6 +31,17 @@ internal static partial class Desktop {
         ConfigureLocalDocker(new List<string>{"workbench"}, "official", 56543,
             Path.Combine(folder, "projects"), false, null);
         string path = Path.Combine(folder, "setup-profile.json");
+        string request = Path.Combine(folder, "reinstall-python.json");
+        string beforeReinstall = Digest(path);
+        File.WriteAllText(request, "{}");
+        try {
+            ConfigureLocalDocker(new List<string>{"workbench"}, "official", 56543,
+                Path.Combine(folder, "projects"), false, null);
+            throw new Exception("pending Python request overwritten");
+        } catch (IOException ex) {
+            if (!ex.Message.Contains("reinstall-python.json") || beforeReinstall!=Digest(path)) throw;
+        }
+        File.Delete(request);
         string compose = Path.Combine(folder, "compose.active.json");
         using (AcquireLocalServiceLock()) {
             var settings = ReadDockerProfile(path);

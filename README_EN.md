@@ -259,7 +259,15 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 **Upgrade or roll back.** Unsaved manuscript drafts live in window memory. Save them, wait for jobs to finish, stop the service from the tray and exit normally. Back up projects, provider settings and `desktop.env`. Protect memory volumes separately. You can keep your existing memory service. Check SHA256SUMS for the chosen tag before installing. Unpack portable ZIPs into a fresh directory. To roll back, save new work separately and restore [Windows v1.0.0-r11](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r11) with a copy of the pre-upgrade backup. Keep the originals.
 
-**Reinstalling?** Uninstalling preserves projects and any edited Docker settings in `desktop.env`. Choose **Yes** to reuse that file only if you trust its source. **No** stops the installation and keeps the file intact.
+**Uninstall on Windows (r17 development build).** These options apply only to per-user EXE installations. Save your work and wait for jobs to finish. The uninstaller won’t stop the service or close the tray app for you. Do both before choosing **Settings → Apps → Installed apps → SCIAuto → Uninstall**. Older MSI installations and portable ZIPs retain their separate removal procedures.
+
+- **Uninstall the app only** is the default. It preserves your data and changes.
+- **Prepare for reinstallation** records a rebuild request only if the saved local Python configuration is valid. After reinstalling, confirm the request during setup to create a new environment. The previous environment stays in place.
+- **Custom** lets you choose independently whether to clear recognized caches, remove startup logs or request an environment rebuild.
+
+All three options preserve projects, credentials, Docker volumes, Python environments and files you edited.
+
+**Reinstalling?** If you kept an edited Docker configuration in `desktop.env`, choose **Yes** to reuse it only if you trust its source. **No** stops the installation and keeps the file intact.
 
 To reuse the settings during an unattended reinstall, run the Windows installer once with `--export-desktop-env-approval=<absolute-path>`. Choose a new local file outside the installation folder. Confirmation exports the approval without installing anything. Run the installer again under the same Windows account with `--quiet --keep-desktop-env-approval=<absolute-path>`. The installer checks the file at the original location and stops if its contents have changed. Approve the updated settings before retrying. Keep the approval file private. It contains no copy of the settings. Existing scripts can still use the legacy option.
 

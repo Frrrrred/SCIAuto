@@ -883,7 +883,16 @@ internal static partial class Desktop {
         }
     }
 
+    static void CheckPendingPythonReinstall() {
+        string request = Path.Combine(stateDir,"reinstall-python.json");
+        try { File.GetAttributes(request); }
+        catch (FileNotFoundException) { return; }
+        catch (DirectoryNotFoundException) { return; }
+        throw new IOException("请先在本机 Python 模式中确认重建，或核对后移出 " + request + "，再切换 Docker。");
+    }
+
     static void CommitDockerConfiguration(string compose, object services, object settings) {
+        CheckPendingPythonReinstall();
         string profile = Path.Combine(stateDir, "setup-profile.json");
         string suffix = "." + Guid.NewGuid().ToString("N");
         string backup = compose + suffix + ".bak";
@@ -1067,6 +1076,7 @@ internal static partial class Desktop {
                                       Action<string> log, List<string> pending = null, Dictionary<string, object> prior = null,
                                       DockerOptions options = null) {
         // Automatic rebuilds must keep the saved preference even during a one-launch override.
+        CheckPendingPythonReinstall();
         if (prior != null) port = SavedPort(prior);
         string savedPath = Path.Combine(stateDir, "setup-profile.json");
         var previous = prior ?? (File.Exists(savedPath) ? ReadJson(savedPath) : new Dictionary<string, object>());
