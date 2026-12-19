@@ -14,7 +14,7 @@ import { makeIntent } from "../api/rpc-client.js";
 import { DEFAULT_ROLE_TOKENS, MIN_ROLE_TOKENS, changeTeamOption, changeTeamPrice, teamOptionError } from "../api/team-options.js";
 import { StudioModelPicker } from "../../ui/model-picker.js";
 import { isOfficialModel, officialName, officialOptionLabel } from "../../ui/local-proxy.js";
-import { ReleaseBadgeModalTrigger } from "../../ui/release-center.js";
+import { SidebarUpdateButton } from "../../ui/release-center.js";
 import {
   PlusSvg,
   SquarePlusSvg,
@@ -1212,23 +1212,7 @@ export function LeftNavigationRail({
                 String(totalArchiveCount) + (archiveBundle.partial ? "+" : "")),
             )
           : h("span", null),
-        h(ReleaseBadgeModalTrigger, {
-          project: activeProject,
-          request: bridge,
-          onNavigateWorkspace: (route, routeTab) => {
-            if (route === "settings") {
-              onSelectWorkspace?.(routeTab === "providers" ? "/settings/models" : "/settings");
-            } else if (route === "skills") {
-              onSelectWorkspace?.("/skills");
-            } else if (route === "manuscript") {
-              onSelectWorkspace?.("/manuscript");
-            } else if (route === "automations") {
-              onSelectWorkspace?.("/automations");
-            } else {
-              onSelectWorkspace?.("/");
-            }
-          },
-        }),
+        h(SidebarUpdateButton, { request: bridge }),
         h(
           "button",
           {

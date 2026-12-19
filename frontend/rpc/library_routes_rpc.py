@@ -67,7 +67,8 @@ def _event_stream(lib, handler):
             if once:
                 return
         while not handler.server.closing.is_set():
-            seq, events = lib.event_bus.wait_since(cursor, timeout_sec=wait_sec, actor=actor, project=project_filter, closing=handler.server.closing)
+            with handler.server.waiting_for_events(handler.connection):
+                seq, events = lib.event_bus.wait_since(cursor, timeout_sec=wait_sec, actor=actor, project=project_filter, closing=handler.server.closing)
             if handler.server.closing.is_set():
                 break
             if events:

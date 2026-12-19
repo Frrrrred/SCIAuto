@@ -27,6 +27,13 @@ internal static class BootstrapLayout {
         Check(!LegacyMigration.ValidRequest(new[]{"--quiet","--msi","--repair"}), "no MSI update on repair");
         Check(!LegacyMigration.ValidRequest(new[]{"--configure","--repair"}), "no setup side effects on repair");
         Check(LegacyMigration.ValidRequest(new[]{"--repair","--quiet"}), "standalone quiet repair");
+        var transfer=new[]{UpdateHandoff.Flag,"v1.0.0-r20","v1.0.0-r19",new string('a',40),new string('b',32),"13"};
+        Check(UpdateHandoff.Valid(transfer,transfer[1]),"new revision can acknowledge update");
+        Check(!UpdateHandoff.Valid(transfer,transfer[2]),"wrong installer");
+        foreach(string prior in new[]{"v1.0.0-r20","v1.0.0-r21","v1.0.0-r19-dev","v2.0.0-r1",""}) {
+            transfer[2]=prior;
+            Check(!UpdateHandoff.Valid(transfer,transfer[1]),"update must be forward within series");
+        }
         string current="{3A51F60E-BA8F-577E-B32F-3495B2B9F9D4}";
         string older="{2D9ED275-9364-5B39-AEBE-10F5A530914B}";
         Check(LegacyMigration.ProductCode("1.0.0")==current,"packager product namespace");

@@ -4255,7 +4255,8 @@ form.bg-chat-input .sciauto-studio-model-trigger {
 .sciauto-release-rail-pill {
   display: inline-flex;
   align-items: center;
-  gap: 0.3rem;
+  justify-content: center;
+  min-width: 4rem;
   height: 1.55rem;
   padding: 0 0.52rem;
   border-radius: 999px;
@@ -4270,14 +4271,14 @@ form.bg-chat-input .sciauto-studio-model-trigger {
   transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
 }
 
-.sciauto-release-rail-pill:hover {
+.sciauto-release-rail-pill:not([aria-disabled="true"]):hover {
   color: var(--foreground);
   background-color: var(--sciauto-studio-row-hover);
   border-color: color-mix(in oklab, var(--foreground) 22%, var(--border));
 }
 
 .sciauto-release-rail-pill[data-update-available="true"] {
-  color: var(--foreground);
+  color: color-mix(in oklab, var(--sciauto-shared-emerald) 70%, var(--foreground));
   border-color: color-mix(in oklab, #10b981 45%, var(--border));
 }
 
@@ -4286,85 +4287,12 @@ form.bg-chat-input .sciauto-studio-model-trigger {
   outline-offset: 2px;
 }
 
-.sciauto-release-rail-dot {
-  width: 0.38rem;
-  height: 0.38rem;
-  border-radius: 999px;
-  background-color: #10b981;
-  flex-shrink: 0;
+.sciauto-release-rail-pill[aria-disabled="true"] {
+  cursor: default;
 }
 
-.sciauto-release-rail-sep {
-  opacity: 0.55;
-}
-
-.sciauto-release-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 9990;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1.25rem;
-  background-color: rgba(9, 9, 11, 0.58);
-  backdrop-filter: blur(4px);
-}
-
-.sciauto-release-modal-sheet {
-  width: min(58rem, calc(100vw - 2rem));
-  max-height: min(86vh, 48rem);
-  display: flex;
-  flex-direction: column;
-  border-radius: 15px;
-  border: 1px solid var(--sciauto-studio-float-border);
-  background-color: var(--background);
-  color: var(--foreground);
-  box-shadow: var(--sciauto-studio-float-shadow);
-  overflow: hidden;
-}
-
-.sciauto-release-modal-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.68rem 1rem;
-  border-bottom: 1px solid var(--sciauto-studio-float-border);
-  background-color: var(--sciauto-studio-float-bg);
-}
-
-.sciauto-release-modal-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.42rem;
-  font-size: 0.82rem;
-  font-weight: 650;
-  color: var(--foreground);
-}
-
-.sciauto-release-modal-close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 1.75rem;
-  height: 1.75rem;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--muted-foreground);
-  cursor: pointer;
-}
-
-.sciauto-release-modal-close:hover {
-  color: var(--foreground);
-  background-color: var(--sciauto-studio-row-hover);
-}
-
-.sciauto-release-modal-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 0.9rem 1rem 1.1rem;
+.sciauto-release-rail-pill[aria-busy="true"] {
+  cursor: progress;
 }
 
 

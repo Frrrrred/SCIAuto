@@ -402,7 +402,7 @@ internal sealed class InstallWindow : Form {
     }
 }
 
-internal static class Setup {
+internal static partial class Setup {
     internal const string Configuring = "应用已安装。等待环境配置完成…";
     internal const string ConfigurationPending = "应用已安装，可稍后配置。";
     internal const string PortableReady = "解压完成，工作台未能自动打开。";
@@ -826,6 +826,8 @@ internal static class Setup {
     }
 
     [STAThread] static int Main(string[] args) {
+        if (args.Any(a=>a.StartsWith(UpdateHandoff.Flag,StringComparison.OrdinalIgnoreCase)))
+            return AcceptDesktopUpdate(args);
         if (!ValidExtraction(args) || !LegacyMigration.ValidRequest(args)) return 1;
         if (args.Contains("--uninstall") || args.Contains("--maintenance"))
             return args.Length == 1 ? Maintain(GetCurrentDesktopName(),args[0]=="--maintenance") : 1;
@@ -912,7 +914,8 @@ internal static class Setup {
     }
 
     static int Deploy(string[] args, bool extract, bool quiet, string desktopName, Action<string> report,
-                      string portableFolder, string expectedSource=null, InstallRepair reviewed=null, bool reviewedLinks=false) {
+                      string portableFolder, string expectedSource=null, InstallRepair reviewed=null, bool reviewedLinks=false,
+                      string priorCommit=null) {
         string expectedEnv=EnvironmentApproval(args);
         var forwardArgs = args.Where(a => a != "--extract-msi" && a != "--msi" && a != "--repair" && a!="--migrate"
             && !a.StartsWith(KeepEnvironment+"=",StringComparison.Ordinal)
@@ -936,6 +939,8 @@ internal static class Setup {
             throw new IOException("找不到可安全迁移的当前用户 MSI 安装。");
         bool msi = standard && UseMsi(user,args.Contains("--msi"),update) && !migrate;
         bool fresh = standard && !user && !msi && !migrate;
+        if (priorCommit!=null && (!user || update || msi || migrate || InstallRepair.SameRelease()))
+            throw new IOException("已安装版本或安装方式已变化，未更新。");
         bool repair=args.Contains("--repair");
         if (repair && (!user || update || msi || migrate || !InstallRepair.SameRelease()))
             throw new IOException("没有匹配的同版安装记录。请使用最初安装的同一份安装包。");
@@ -945,7 +950,7 @@ internal static class Setup {
         bool configure = !quiet || forwardArgs.Any(a => a.StartsWith("--mode=", StringComparison.OrdinalIgnoreCase) ||
                 a == "--configure" || a == "--setup");
         string installedExe = Path.Combine(InstallDirectory, "SCIAuto.exe");
-        if (quiet && standard && !migrate && !args.Contains("--repair") && (update || user) &&
+        if (priorCommit==null && quiet && standard && !migrate && !args.Contains("--repair") && (update || user) &&
             CanSkipQuiet(update || user, CanResume(), UserRegistration.ShortcutsMatch())) {
             if (!configure) return 0;
             CheckDesktopIdle(desktopName);
@@ -1008,7 +1013,9 @@ internal static class Setup {
                 quiet ? null : new Func<string,bool>(ConfirmEnvironment));
             report("正在检查已运行的 SCIAuto…");
             CheckDesktopIdle(desktopName);
-            if (repair || (user && InstallRepair.SameRelease())) {
+            if (priorCommit!=null && priorCommit!=UpdateIdentity.Check(InstallDirectory,DesktopStateDirectory))
+                throw new IOException("原安装已更改，未更新。");
+            if (repair || (priorCommit==null && user && InstallRepair.SameRelease())) {
                 var plan=reviewed ?? InstallRepair.Inspect();
                 Action idle=()=>CheckDesktopIdle(desktopName);
                 string standardState=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -1037,7 +1044,14 @@ internal static class Setup {
                 int exitCode = RunMsiExec(msiExe, InstallArguments(target, update), tempDir, report);
                 if (exitCode != 0) return exitCode;
             } else {
-                UserInstall.Install(target,report,migrate ? source : null,retained);
+                Action<string> review=null;
+                if (priorCommit!=null) review=stage=>{
+                    CheckStagedUpgrade(stage);
+                    CheckDesktopIdle(desktopName);
+                    if (priorCommit!=UpdateIdentity.Check(InstallDirectory,DesktopStateDirectory))
+                        throw new IOException("原安装已变化，保留现有文件。");
+                };
+                UserInstall.Install(target,report,migrate ? source : null,retained,review);
             }
             report("正在核对已安装的桌面程序…");
             VerifyDesktop(installedExe);

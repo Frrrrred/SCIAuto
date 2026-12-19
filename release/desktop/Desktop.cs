@@ -1330,7 +1330,8 @@ internal static partial class Desktop {
             var errors = p.StandardError.ReadToEndAsync();
             var output = p.StandardOutput.ReadToEndAsync();
             int limit = operation == "ensure-host-pair" ? 45000 : operation == "stop-host-pair" ? 8000 :
-                        operation == "acceptance" ? 370000 : 0;
+                        operation == "acceptance" ? 370000 :
+                        operation == "check-stop-for-update" || operation == "stop-for-update" ? 30000 : 0;
             if (limit > 0 && !p.WaitForExit(limit)) {
                 try { p.Kill(); } catch (InvalidOperationException) { }
                 throw new IOException(failure);
@@ -2595,7 +2596,7 @@ internal static partial class Desktop {
         return menu;
     }
 
-    sealed class StudioDesktopWindow : Form {
+    sealed partial class StudioDesktopWindow : Form {
         readonly WebView2 webView;
         readonly Panel statusOverlay;
         readonly Label statusLabel;
@@ -2943,6 +2944,17 @@ internal static partial class Desktop {
   }
   const allowDev = " + allowDevLit + @";
   const pending = new Map();
+  let lastUpdateClick = -Infinity;
+  window.addEventListener('click', e => {
+    if (e.isTrusted && e.target?.closest?.('[data-release-badge-trigger=true][aria-disabled=false]')) lastUpdateClick = performance.now();
+  }, true);
+  Object.defineProperty(window, '__sciautoTakeUpdateClick', {
+    value: () => {
+      const age = performance.now() - lastUpdateClick;
+      lastUpdateClick = -Infinity;
+      return age >= 0 && age < 60000;
+    }
+  });
   let seq = 1;
   function postHost(payload) {
     try {
@@ -2989,6 +3001,7 @@ internal static partial class Desktop {
     supportsLocalImageBuild: true,
     supportsLoopbackDiagnostics: true,
     supportsScienceComponents: true,
+    supportsDesktopUpdate: true,
     version: " + versionLit + @",
     build: " + buildLit + @",
     platform: 'win32',
@@ -3271,6 +3284,9 @@ internal static partial class Desktop {
                     int page = documentGeneration;
                     Uri session = await RefreshSessionAsync();
                     if (page == documentGeneration) ResolveBridgePromise(reqId, session != null);
+                } else if (type=="configure-environment" && msg.ContainsKey("id") && (msg["id"] as string)=="desktop-update") {
+                    if (msg.Count==3 && !String.IsNullOrWhiteSpace(reqId)) QueueDesktopUpdate(reqId);
+                    else ResolveBridgePromise(reqId,"unavailable");
                 } else if (type == "configure-environment" || type == "install-dependency" || type == "open-docker-desktop") {
                     QueueEnvironmentSetup(msg, reqId, type);
                 } else if (type == "docker-first-run") {
@@ -3544,6 +3560,10 @@ internal static partial class Desktop {
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e) {
+            if (updateLocked && !AllowPermanentClose && e.CloseReason==CloseReason.UserClosing) {
+                e.Cancel=true;
+                return;
+            }
             if (!AllowPermanentClose && e.CloseReason == CloseReason.UserClosing) {
                 e.Cancel = true;
                 if (exitOnUserClose) {
@@ -3649,6 +3669,19 @@ internal static partial class Desktop {
                     if (Object.ReferenceEquals(cachedUrl, previous)) cachedUrl = fresh;
                 };
                 mainWindow.ConfigureEnvironment = Reconfigure;
+                mainWindow.ReserveUpdate=()=>{
+                    if (closing || connectingBackend || configuring) return false;
+                    configuring=true;
+                    return true;
+                };
+                mainWindow.ReleaseUpdate=()=>{ configuring=false; };
+                mainWindow.FinishUpdate=()=>{
+                    closing=true;
+                    trayIcon.Visible=false;
+                    mainWindow.AllowPermanentClose=true;
+                    mainWindow.Close();
+                    ExitThread();
+                };
                 mainWindow.InstallDependency = id => {
                     if (closing) return SetupResult.Unavailable;
                     if (connectingBackend || configuring) return SetupResult.Busy;
@@ -3795,6 +3828,7 @@ internal static partial class Desktop {
         }
 
         bool CanShutdownTray(bool stopBackend) {
+            if (mainWindow!=null && mainWindow.UpdateLocked) return false;
             if (closing) return false;
             if (!stopBackend || !(configuring || connectingBackend)) return true;
             MessageBox.Show("工作台正在配置或启动，请完成后再停止服务。", "SCIAuto", MessageBoxButtons.OK, MessageBoxIcon.Information);

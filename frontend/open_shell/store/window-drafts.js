@@ -29,6 +29,8 @@ export function createWindowDrafts(target=globalThis.window) {
   const entries=new Map(), views=new Map();
   const listen=unloadGuard(target);
   let disposed=false;
+  function reportGuard(event){if(!disposed)event.present=true;}
+  target?.addEventListener?.("sciauto-draft-guard",reportGuard);
   return {
     id:++nextId,
     views,
@@ -42,6 +44,7 @@ export function createWindowDrafts(target=globalThis.window) {
     },
     dispose() {
       disposed=true;
+      target?.removeEventListener?.("sciauto-draft-guard",reportGuard);
       listen(false);
       entries.clear();
       views.clear();

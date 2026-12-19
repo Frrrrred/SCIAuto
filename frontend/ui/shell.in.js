@@ -9,7 +9,7 @@ import {t as Da} from "./Search01Icon-uevAzKav.js";
 import {t as ui} from "./FolderOpenIcon-CdS9YTFE.js";
 import {t as LaptopGlyph} from "./LaptopIcon-bfM_4rhY.js";
 import {SciAutoBrandSvg} from "./sciauto-icons.js";
-import {ReleaseBadgeModalTrigger} from "./sciauto-release-center.js";
+import {SidebarUpdateButton} from "./sciauto-release-center.js";
 /* ICONS */
 const Q=react(), $=jsx(), h=Q.createElement, Ra=false, S7="group-hover/menu-item:bg-sidebar-accent";
 function Wi({host:e,surface:t}){
@@ -91,23 +91,7 @@ function MissionSidebarEntry(){
 }
 function SidebarReleasePill({shell}){
   return h("div",{className:"px-2.5 pt-1 pb-1.5"},
-    h(ReleaseBadgeModalTrigger,{
-      preload:true,
-      project:shell.project?.personal?null:shell.project,
-      request:shell.request,
-      onNavigateWorkspace:route=>{
-        if(route==="automations")shell.go("/automations");
-        else if(route==="settings"||route==="skills"){
-          const targetPath=["local","@settings"];
-          if(typeof location!=="undefined"&&location.pathname==="/hosts"&&typeof CustomEvent==="function"){
-            history.replaceState({...history.state,hostPath:targetPath},"");
-            window.dispatchEvent(new CustomEvent("sciauto-host-select",{detail:targetPath}));
-          }else{
-            shell.go("/hosts",{hostPath:targetPath});
-          }
-        }else shell.home();
-      },
-    }));
+    h(SidebarUpdateButton,{preload:true,request:shell.request}));
 }
 function M7(){
   const shell=useShell(), {nav,project}=shell;

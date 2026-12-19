@@ -412,7 +412,7 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
   }
 });
 
-test("V14 Stage 3.2: ReleaseBadgeModalTrigger opens and closes Release Center dialog and confirms dual-track mounting", async () => {
+test("V14 Stage 3.2: trial rail stays minimal and both settings tracks keep release identity and routes", async () => {
   const openMap = {
     "./sciauto-jsx-runtime.js": path.join(OPEN_SHELL, "jsx-runtime.js"),
     "./sciauto-button-primitive.js": path.join(OPEN_SHELL, "button-primitive.js"),
@@ -445,44 +445,40 @@ test("V14 Stage 3.2: ReleaseBadgeModalTrigger opens and closes Release Center di
     const box = doc.createElement("div");
     doc.body.appendChild(box);
     const root = rtMod.createRoot(box);
-    root.render(
-      h(relMod.ReleaseBadgeModalTrigger, {
-        project: null,
-        request: async () => ({
-          ...SAMPLE_RELEASE_PAYLOAD,
-          runtime: { ...SAMPLE_RELEASE_PAYLOAD.runtime, isolatedTrial: true, buildSource: "trial" },
-        }),
-        onNavigateWorkspace: (r, t) => jumps.push([r, t]),
-      }),
-    );
+    const request = async () => ({
+      ...SAMPLE_RELEASE_PAYLOAD,
+      runtime: { ...SAMPLE_RELEASE_PAYLOAD.runtime, isolatedTrial: true, buildSource: "trial" },
+    });
+    root.render(h(relMod.SidebarUpdateButton, { request, preload: true }));
     await tick();
 
     const pill = box.findAll((n) => n.getAttribute?.("data-release-badge-trigger") === "true")[0];
-    assert.ok(pill, "Sidebar version badge trigger pill must mount");
-    assert.match(pill.textContent, /v1\.0\.0/);
+    assert.ok(pill, "Sidebar update button must mount");
+    assert.equal(pill.textContent, "更新");
 
     pill.dispatchEvent({ type: "click" });
     await tick();
     await tick();
 
-    const dialogs = doc.body.findAll((n) => n.getAttribute?.("data-release-modal") === "true");
-    assert.equal(dialogs.length, 1, "Clicking version pill must open Release Center dialog");
-    assert.equal(dialogs[0].getAttribute("role"), "dialog");
-    const trial = () => dialogs[0].findAll((n) => n.getAttribute?.("data-release-trial") === "true")[0];
+    assert.equal(doc.body.findAll((n) => n.getAttribute?.("role") === "dialog").length, 0);
+    assert.equal(box.textContent, "更新");
+    root.render(h(relMod.ReleaseCenterPanel, {request, onNavigateWorkspace: (r, t) => jumps.push([r, t])}));
+    await tick();
+    const trial = () => box.findAll((n) => n.getAttribute?.("data-release-trial") === "true")[0];
     assert.equal(trial()?.textContent, "隔离试用");
-    assert.ok(dialogs[0].textContent.includes(SAMPLE_RELEASE_PAYLOAD.runtime.applicationCommit));
-    assert.ok(dialogs[0].textContent.includes(SAMPLE_RELEASE_PAYLOAD.runtime.wheelSha256));
-    dialogs[0].findAll((n) => n.getAttribute?.("data-release-lang-btn") === "en")[0].dispatchEvent({ type: "click" });
+    assert.ok(box.textContent.includes(SAMPLE_RELEASE_PAYLOAD.runtime.applicationCommit));
+    assert.ok(box.textContent.includes(SAMPLE_RELEASE_PAYLOAD.runtime.wheelSha256));
+    box.findAll((n) => n.getAttribute?.("data-release-lang-btn") === "en")[0].dispatchEvent({ type: "click" });
     await tick();
     assert.equal(trial()?.textContent, "Isolated trial");
 
-    // Clicking a workspace jump inside modal navigates AND closes modal
-    const modelJump = dialogs[0].findAll((n) => n.getAttribute?.("data-release-jump-route") === "settings")[0];
-    assert.ok(modelJump, "Modal must render jump button to Model Gateway");
+    const modelJump = box.findAll((n) => n.getAttribute?.("data-release-jump-route") === "settings")[0];
+    assert.ok(modelJump, "Settings must render jump button to Model Gateway");
     modelJump.dispatchEvent({ type: "click" });
     await tick();
     assert.deepEqual(jumps[0], ["settings", "providers"]);
-    assert.equal(doc.body.findAll((n) => n.getAttribute?.("data-release-modal") === "true").length, 0, "Modal must close after workspace jump");
+    assert.equal(doc.body.findAll((n) => n.getAttribute?.("data-release-modal") === "true").length, 0);
+    root.unmount();
   } finally {
     globalThis.document = prevDoc;
   }
@@ -494,9 +490,9 @@ test("V14 Stage 3.2: ReleaseBadgeModalTrigger opens and closes Release Center di
   assert.match(settingsWs, /ReleaseCenterPanel/, "Track B settings-workspace.js must mount ReleaseCenterPanel");
   assert.match(settingsWs, /关于与更新/, "Track B settings-workspace.js must expose '关于与更新' tab");
   const shellChrome = fs.readFileSync(path.join(OPEN_SHELL, "components/shell-chrome.js"), "utf8");
-  assert.match(shellChrome, /ReleaseBadgeModalTrigger/, "Track B shell-chrome.js must mount ReleaseBadgeModalTrigger");
+  assert.match(shellChrome, /h\(SidebarUpdateButton,/, "Track B shell-chrome.js must mount SidebarUpdateButton");
   const hostsIn = fs.readFileSync(path.join(HERE, "ui/hosts.in.js"), "utf8");
   assert.match(hostsIn, /ReleaseCenterPanel/, "Track A hosts.in.js must mount ReleaseCenterPanel");
   const shellIn = fs.readFileSync(path.join(HERE, "ui/shell.in.js"), "utf8");
-  assert.match(shellIn, /ReleaseBadgeModalTrigger/, "Track A shell.in.js must mount ReleaseBadgeModalTrigger");
+  assert.match(shellIn, /h\(SidebarUpdateButton,/, "Track A shell.in.js must mount SidebarUpdateButton");
 });

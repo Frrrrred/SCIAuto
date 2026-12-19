@@ -1154,6 +1154,7 @@ class AutomationScheduler:
         self._library = library
         self._poll_seconds = max(0.05, float(poll_seconds))
         self._local_stop = threading.Event()
+        self.update_lock = threading.Lock()
         self._thread = threading.Thread(target=self._loop, name="sciauto-automations-scheduler", daemon=True)
 
     def start(self) -> "AutomationScheduler":
@@ -1173,10 +1174,16 @@ class AutomationScheduler:
         closing_ev = getattr(getattr(self._library, "live", None), "closing", None)
         return self._local_stop.is_set() or (closing_ev is not None and closing_ev.is_set())
 
+    def _tick(self) -> None:
+        # The desktop updater holds this guard from its idle check through closing.
+        with self.update_lock:
+            if not self._closing_set():
+                tick_due_automations(self._library, stop_event=self._local_stop)
+
     def _loop(self) -> None:
         while not self._closing_set():
             try:
-                tick_due_automations(self._library, stop_event=self._local_stop)
+                self._tick()
             except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
                 logging.getLogger(__name__).debug("automation scheduler tick failed: %s", exc)
             until = time.monotonic() + self._poll_seconds

@@ -7,7 +7,7 @@ import csv
 from contextlib import ExitStack, contextmanager
 import hashlib
 import io
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 import re
@@ -1555,14 +1555,15 @@ def _local_settings(profile: dict, port: int) -> dict:
                 wheelSHA256=profile["wheelSHA256"])
 
 
-def _running_url(info: dict, profile: dict, url_file: Path) -> str:
+def _running_url(info: dict, profile: dict, url_file: Path, *, probe=True) -> str:
     port = int(os.environ.get("SCIAUTO_WEB_PORT") or profile.get("port") or 56543)
     if any(info.get(key) != value for key, value in _local_settings(profile, port).items()):
         raise RuntimeError(_STOP_BEFORE_CHANGE)
     if url_file.is_file():
         url = url_file.read_text("utf8").strip()
         parsed = urlsplit(url)
-        if parsed.netloc == f"127.0.0.1:{port}" and parsed.scheme == "http" and parsed.fragment and _is_port_reachable(port):
+        if (parsed.netloc == f"127.0.0.1:{port}" and parsed.scheme == "http" and parsed.fragment
+                and (not probe or _is_port_reachable(port))):
             return url
     raise RuntimeError("本机工作台尚未就绪。请稍后再试，或在托盘选择「重启服务」。")
 
@@ -2076,6 +2077,126 @@ def stop_local_python_workbench(state_dir: Path, *, only_if_inactive=False) -> N
     (state_dir / "browser-url").unlink(missing_ok=True)
 
 
+_UPDATE_UNKNOWN = "无法确认本机工作台完全空闲，请检查服务版本及运行状态，稍后重试。"
+_UPDATE_BUSY = {
+    "connections":"工作台仍有窗口连接或请求，请保存草稿并关闭其他窗口后重试。",
+    "terminal":"仍有本机或 SSH 终端，请先保存工作并正常关闭终端。",
+    "kernel":"仍有运行中的内核，请保存结果并关闭内核后重试。",
+    "tasks":"仍有任务、待确认记录或后台操作，请在工作台核对后重试。",
+    "devices":"仍有远程桌面、文稿设备或工具连接，请先断开后重试。",
+}
+
+
+def _update_reply(client):
+    response = client.getresponse()
+    length = response.length
+    if response.status != 200 or type(length) is not int or not 1 <= length <= 4096:
+        raise RuntimeError(_UPDATE_UNKNOWN)
+    body = response.read(length)
+    if len(body) != length:
+        raise RuntimeError(_UPDATE_UNKNOWN)
+    data = json.loads(body)
+    if not isinstance(data,dict):
+        raise RuntimeError(_UPDATE_UNKNOWN)
+    return data
+
+
+def _update_exchange(info, url, stop):
+    """Check the public instance digest before authenticating on that same loopback socket."""
+    token = urlsplit(url).fragment
+    if (not re.fullmatch(r"[A-Za-z0-9_-]{43}",token)
+            or url != f"http://127.0.0.1:{info['port']}/#{token}"):
+        raise RuntimeError(_UPDATE_UNKNOWN)
+    port = info["port"]
+    client = HTTPConnection("127.0.0.1",port,timeout=6)
+    try:
+        client.request("GET","/local/instance")
+        connection = client.sock
+        expected = hashlib.sha256(token.encode("ascii")).hexdigest()
+        if _update_reply(client)!={"instance":expected} or not connection or client.sock is not connection:
+            raise RuntimeError(_UPDATE_UNKNOWN)
+        client.auto_open = 0
+        headers = {"Authorization":"Bearer "+token,"Origin":f"http://127.0.0.1:{port}",
+                   "Content-Type":"application/json","Connection":"close"}
+        client.request("POST","/local/stop-for-update",body=json.dumps(dict(pid=info["pid"],stop=stop)),headers=headers)
+        return _update_reply(client)
+    except (OSError,HTTPException,ValueError,RecursionError):
+        raise RuntimeError(_UPDATE_UNKNOWN) from None
+    finally:
+        client.close()
+
+
+def _request_idle(info, url, stop):
+    deadline = time.monotonic()+2
+    for attempt in range(6):
+        reply = _update_exchange(info,url,stop)
+        if reply.get("pid")!=info["pid"] or type(reply.get("pid")) is not int:
+            raise RuntimeError(_UNKNOWN_PROCESS)
+        if reply == dict(pid=info["pid"], idle=True, closing=stop) and reply["idle"] is True and reply["closing"] is stop:
+            return
+        reason = reply.get("reason")
+        # Only a definite refusal is retryable. Never resend an ambiguous shutdown.
+        if (reply.get("idle") is False and reply.get("closing") is False
+                and reason=="connections" and attempt<5 and time.monotonic()<deadline):
+            time.sleep(.3)
+            continue
+        raise RuntimeError(_UPDATE_BUSY.get(reason,_UPDATE_UNKNOWN) if isinstance(reason,str) else _UPDATE_UNKNOWN)
+
+
+def _await_update_exit(info, record, url_file):
+    for _ in range(80):
+        with _process_instance(info["pid"]) as started:
+            if started is None:
+                break
+            if started != info["started"]:
+                raise RuntimeError(_UNKNOWN_PROCESS)
+        time.sleep(.1)
+    else:
+        raise RuntimeError("尚未确认工作台已退出，本次升级已暂停。")
+    if _local_entry(url_file) or _is_port_reachable(info["port"]) or json.loads(record.read_bytes())!=info:
+        raise RuntimeError(_UPDATE_UNKNOWN)
+
+
+def _service_for_update(state_dir, *, stop):
+    record, url_file = state_dir/"local-server.json", state_dir/"browser-url"
+    profile_path = state_dir/"setup-profile.json"
+    for path in (record,url_file,profile_path):
+        entry = _local_entry(path)
+        if entry and (not stat.S_ISREG(entry.st_mode) or entry.st_nlink!=1):
+            raise RuntimeError(_UPDATE_UNKNOWN)
+    profile = _profile_snapshot(profile_path)
+    if not profile or _saved_mode(profile)!="local-python":
+        raise RuntimeError(_UPDATE_UNKNOWN)
+    port = int(os.environ.get("SCIAUTO_WEB_PORT") or profile.get("port") or 56543)
+    if not 1<=port<=65535:
+        raise RuntimeError(_UPDATE_UNKNOWN)
+    info = _live_record(record)
+    if not info:
+        if _local_entry(url_file) or _is_port_reachable(port):
+            raise RuntimeError(_UPDATE_UNKNOWN)
+        return False
+    if type(info.get("port")) is not int or not all(profile.get(k) for k in ("venvPython","projectsDir","wheelSHA256")):
+        raise RuntimeError(_UPDATE_UNKNOWN)
+    url = _running_url(info,profile,url_file,probe=False)
+    with _process_instance(info["pid"]) as started:
+        if started!=info["started"] or json.loads(record.read_bytes())!=info:
+            raise RuntimeError(_UNKNOWN_PROCESS)
+        _request_idle(info,url,stop)
+    if stop:
+        _await_update_exit(info,record,url_file)
+    return True
+
+
+def stop_for_update(state_dir: Path, *, stop: bool):
+    """Called under _local_service_lock. Never call the forced stop path, even on timeout."""
+    if type(stop) is not bool:
+        raise RuntimeError(_UPDATE_UNKNOWN)
+    running = _service_for_update(state_dir,stop=stop)
+    if stop:
+        stop_local_python_workbench(state_dir,only_if_inactive=True)
+    return {"idle":True,"running":running and not stop}
+
+
 def _validate_apply_target(args):
     if not (args.docker_host or "").startswith("unix:///"):
         raise ValueError("SCIAuto 需要本机 Docker 引擎。")
@@ -2547,8 +2668,9 @@ def _cli() -> int:
     p_recover.add_argument("--profile-hash", required=True)
     p_recover.add_argument("--record-hash", required=True)
 
-    p_stop = sub.add_parser("stop-python")
-    p_stop.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
+    for command in ("stop-python","check-stop-for-update","stop-for-update"):
+        p_stop = sub.add_parser(command)
+        p_stop.add_argument("--state", "--state-dir", dest="state", type=Path, default=None)
 
     p_ens_dk = sub.add_parser("ensure-docker")
     p_ens_dk.add_argument("--runtime", "--runtime-dir", dest="runtime", type=Path, required=True)
@@ -2640,6 +2762,10 @@ def _cli() -> int:
                                   recoveryId=exc.recovery_id), ensure_ascii=False))
             return 23
         print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if args.cmd in ("check-stop-for-update","stop-for-update"):
+        with _local_service_lock(state_dir):
+            print(json.dumps(stop_for_update(state_dir,stop=args.cmd=="stop-for-update")))
         return 0
     if args.cmd in ("start-python", "recover-python", "stop-python"):
         with _local_service_lock(state_dir):

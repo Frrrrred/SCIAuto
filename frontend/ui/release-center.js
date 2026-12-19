@@ -14,24 +14,8 @@ const NullSvg = () => null;
 const ShieldCheckSvg = iconsMod.ShieldCheckSvg || NullSvg;
 const SparklesSvg = iconsMod.SparklesSvg || ShieldCheckSvg;
 const RefreshSvg = iconsMod.RefreshSvg || NullSvg;
-const CloseXSvg = iconsMod.CloseXSvg || NullSvg;
 const LayersSvg = iconsMod.LayersSvg || SparklesSvg;
 const TerminalSvg = iconsMod.TerminalSvg || SparklesSvg;
-
-function maybePortal(vnode, anchorEl) {
-  const portalFn = jsxRt.createPortal || React?.createPortal || null;
-  if (
-    typeof portalFn === "function" &&
-    typeof document !== "undefined" &&
-    document.body &&
-    typeof document.body.contains === "function" &&
-    anchorEl &&
-    document.body.contains(anchorEl)
-  ) {
-    return portalFn(vnode, document.body);
-  }
-  return vnode;
-}
 
 const RELEASES = "https://github.com/Frrrrred/SCIAuto/releases";
 const WINDOWS_TAG = "v1.0.0-r13"; // Archived offline notes only. Never an update signal.
@@ -153,9 +137,6 @@ const UI_COPY = {
     copiedBtn: "已复制",
     copyFailed: "复制失败，请手动选择命令",
     copyTip: "复制校验命令到系统剪贴板",
-    badgeTip: "检查更新、选择版本或查看更新日志",
-    badgeSuffix: "更新",
-    badgeLive: "有更新",
     check: "检查更新",
     browse: "在 GitHub 选择版本",
     notes: "更新日志",
@@ -173,9 +154,6 @@ const UI_COPY = {
       trial:"隔离试用仅提供离线版本信息。",
       unsupported:"当前服务不支持在线检查，可手动查看发布页。",
     },
-    modalLabel: "SCIAuto 版本与更新中心",
-    closeModalLabel: "关闭版本与更新中心",
-    closeModalTip: "关闭窗口 (Esc)",
   },
   en: {
     heading: "Release & What's New Center",
@@ -221,9 +199,6 @@ const UI_COPY = {
     copiedBtn: "Copied",
     copyFailed: "Copy failed. Select the command manually.",
     copyTip: "Copy verification command to clipboard",
-    badgeTip: "Check for updates, choose a version or read release notes",
-    badgeSuffix: "Update",
-    badgeLive: "Update available",
     check: "Check for updates",
     browse: "Choose a release on GitHub",
     notes: "Release notes",
@@ -241,9 +216,6 @@ const UI_COPY = {
       trial:"Only local release notes are available in an isolated trial.",
       unsupported:"This service cannot check online. You can browse releases manually.",
     },
-    modalLabel: "SCIAuto Release & What's New Center",
-    closeModalLabel: "Close Release Center",
-    closeModalTip: "Close dialog (Esc)",
   },
 };
 
@@ -317,40 +289,100 @@ function releaseSummary(data, previousTag) {
 // Never infer availability from the bundled changelog, the product version, or a download URL alone.
 function readUpdate(reply, previousTag) {
   if (reply?.runtime?.isolatedTrial === true) return {status:"trial"};
-  if (!reply?.update && previousTag === undefined) return {status:"unsupported"};
-  if (reply?.ok !== true || !reply.update) return {status:"invalid", currentTag:previousTag};
+  if (!reply?.update) return previousTag === undefined ? {status:"unsupported"} : {status:"invalid",currentTag:previousTag};
+  if (reply.ok !== true) return {status:"invalid", currentTag:previousTag};
   return releaseSummary(reply.update, previousTag);
 }
 
 async function manualCheck(request, currentTag) {
   try {
     const reply = await withDeadline(request("release-info", {project:"",op:"check-update",args:{}}), 45000);
+    if (reply?.update?.status === "available" && reply.update.cached !== false)
+      return {status:"invalid", currentTag};
     return readUpdate(reply, currentTag || "");
   } catch {
     return {status:"offline", currentTag};
   }
 }
 
+function desktopUpdater() {
+  const host = globalThis.sciautoDesktop;
+  return host?.isDesktopApp === true && host.platform === "win32" && host.supportsDesktopUpdate === true &&
+    typeof host.configureEnvironment === "function" ? host : null;
+}
+
+const updateReceipts = {
+  updated:["已启动","安装程序已启动，请在重新打开后核对更新结果。"],
+  busy:["稍后重试","请检查运行中的任务、终端与其他桌面操作，保存工作后再重试。"],
+  unsaved:["请保存","请先保存草稿，再重试更新。"],
+  cancelled:["已取消","已取消本次更新。"],
+  unavailable:["重试","无法启动桌面更新，请检查当前安装。"],
+  error:["重试","未能确认更新结果，请检查安装状态后重试。"],
+  current:["暂无更新","没有更新的正式版。"],
+  offline:["重试","未能连接发布服务，请检查网络后重试。"],
+  invalid:["重试","更新信息或安装包未通过核验，请稍后重试。"],
+};
+
+async function installDesktop(host) {
+  if (host !== desktopUpdater()) return "unavailable";
+  try {
+    // The native host independently selects, validates and applies the package.
+    const result = await withDeadline(host.configureEnvironment("desktop-update"), 30 * 60 * 1000);
+    if (typeof result === "string" && Object.hasOwn(updateReceipts, result)) return result;
+  } catch { /* Never display raw bridge errors. */ }
+  return "error";
+}
+
+function releaseBusy(state) {
+  return state.loading || state.installing || state.update.status === "checking";
+}
+
+function checkingBlocked(state) {
+  return releaseBusy(state) || !state.payload || ["trial","unsupported"].includes(state.update.status);
+}
+
+function trustedUpdater(event) {
+  if (event?.isTrusted !== true || event.nativeEvent?.isTrusted === false) return null;
+  return desktopUpdater();
+}
+
+async function startUpdate(host, update, currentTag, present, publish) {
+  if (update.status !== "available") return publish({update,receipt:{status:update.status}});
+  if (!currentTag || !present)
+    return publish({update:{status:"invalid",currentTag},receipt:{status:"invalid"}});
+  publish({update,installing:true});
+  const status = await installDesktop(host);
+  const retain = ["busy","unsaved","cancelled"].includes(status) && update.expires > Date.now();
+  const next = ["offline","invalid","current"].includes(status) ? status : "unchecked";
+  publish({installing:false,update:retain ? update : {status:next,currentTag},receipt:{status}});
+}
+
 // One local snapshot per host. Settings and the rail share checks, never project data.
 const releaseStores = new WeakMap();
 function createReleaseStore(request) {
   const listeners = new Set();
-  let state = {loading:false, payload:null, update:{status:"unchecked"}};
+  let state = {loading:false, payload:null, update:{status:"unchecked"}, installing:false, receipt:null};
   function publish(next) {
     state = {...state, ...next};
     listeners.forEach(listener => listener());
   }
   async function refresh() {
-    if (state.loading || state.update.status === "checking") return;
-    publish({loading:true});
+    if (releaseBusy(state)) return;
+    publish({loading:true, receipt:null});
     const payload = await callReleaseInfoRpc(request);
     publish({payload, loading:false, update:readUpdate(payload)});
   }
-  async function check() {
-    if (state.loading || !state.payload || ["checking","trial","unsupported"].includes(state.update.status)) return;
+  async function check(host) {
+    if (checkingBlocked(state)) return;
     const {currentTag} = state.update;
-    publish({update:{status:"checking", currentTag}});
-    publish({update:await manualCheck(request, currentTag)});
+    publish({update:{status:"checking", currentTag}, receipt:null});
+    const update = await manualCheck(request, currentTag);
+    if (!host) return publish({update}); // Settings checks never start the installer.
+    return startUpdate(host, update, currentTag, state.payload.ok === true && listeners.size > 0, publish);
+  }
+  function install(event) {
+    const host = trustedUpdater(event);
+    if (host) return check(host);
   }
   return {
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
@@ -358,7 +390,7 @@ function createReleaseStore(request) {
     expire(update) {
       if (update === state.update) publish({update:{status:"expired", currentTag:update.currentTag}});
     },
-    refresh, check,
+    refresh, check:() => check(null), install,
   };
 }
 
@@ -384,7 +416,7 @@ function useRelease(request, readSnapshot = true) {
     const timer = setTimeout(() => store.expire(update), Math.max(0, update.expires - Date.now()));
     return () => clearTimeout(timer);
   }, [store, update]);
-  return {...state, refresh:store.refresh, check:store.check};
+  return {...state, refresh:store.refresh, check:store.check, install:store.install};
 }
 
 function packageLinks(tag, lang) {
@@ -395,13 +427,13 @@ function packageLinks(tag, lang) {
 }
 
 function UpdateActions({release,copy,lang}) {
-  const {update,loading,check} = release;
+  const {update,check} = release;
   const {status,latestTag} = update;
   const checking = status === "checking";
   const live = status === "available";
   return h("section", {"aria-label":copy.check, className:"sciauto-release-badges-row"},
     h(Button, {type:"button", size:"sm", variant:"outline","data-release-check":"true",
-      "aria-busy":checking, disabled:loading || checking || !release.payload || ["trial","unsupported"].includes(status),
+      "aria-busy":checking, disabled:checkingBlocked(release),
       className:"sciauto-release-refresh-btn", onClick:check},
       h(RefreshSvg, {className:"sciauto-release-icon-sm"}), copy.check),
     h("span",{role:"status","data-update-status":"true"},copy.updateText[status], live && " "+latestTag),
@@ -579,7 +611,7 @@ export function ReleaseCenterPanel({
               type: "button",
               size: "sm",
               variant: "outline",
-            disabled: release.loading || release.update.status === "checking",
+            disabled: releaseBusy(release),
               "data-release-refresh": "true",
               "data-sciauto-tip": copy.refreshTip,
             onClick: release.refresh,
@@ -889,110 +921,44 @@ export function ReleaseCenterPanel({
   );
 }
 
-export function ReleaseBadgeModalTrigger({
-  project = null,
-  request,
-  preload = false,
-  onNavigateWorkspace,
-  versionLabel = "1.0.0",
-  lang = "zh",
-}) {
-  const [open, setOpen] = React.useState(false);
-  const triggerRef = React.useRef(null);
-  const copy = UI_COPY[lang === "en" ? "en" : "zh"];
-  const {update} = useRelease(request, preload);
-  const live = update.status === "available";
-  const tip = live ? copy.updateText.available+" "+update.latestTag : copy.badgeTip;
+function updateHint({payload,loading,update}) {
+  if (update.status === "trial") return ["更新","隔离试用不支持更新。"];
+  if (!desktopUpdater() || update.status === "unsupported")
+    return ["更新","此环境不支持一键更新，请使用支持更新的 Windows 桌面端。"];
+  if (!payload || loading) return ["更新","正在读取本机安装信息。"];
+}
 
+function buttonState({installing,update,receipt}) {
+  if (installing) return ["更新中","正在下载、校验并更新，请勿重复操作。"];
+  if (update.status === "checking") return ["检查中","正在检查正式版。"];
+  if (receipt) return updateReceipts[receipt.status] || ["重试","未能核对正式版，请稍后重试。"];
+  if (update.status === "available") return ["更新","有新版。点击后将重新检查、下载并更新，请先保存工作。"];
+  return ["更新","检查正式版，有新版时下载并更新。请先保存工作。"];
+}
+
+export function SidebarUpdateButton({request,preload=false}) {
+  const release = useRelease(request, preload);
+  const {receipt,update,installing} = release;
+  const [acknowledged,setAcknowledged] = React.useState(null);
   React.useEffect(() => {
-    if (!open || typeof window === "undefined" || typeof window.addEventListener !== "function") return undefined;
-    const onKey = (ev) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault?.();
-        setOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
-
-  const modalNode = open
-    ? h(
-        "div",
-        {
-          role: "dialog",
-          "aria-modal": "true",
-          "aria-label": copy.modalLabel,
-          "data-release-modal": "true",
-          onClick: (ev) => {
-            if (ev.target === ev.currentTarget) setOpen(false);
-          },
-          className: "sciauto-release-modal-backdrop",
-        },
-        h(
-          "div",
-          { className: "sciauto-release-modal-sheet" },
-          h(
-            "div",
-            { className: "sciauto-release-modal-bar" },
-            h(
-              "span",
-              { className: "sciauto-release-modal-title" },
-              h(ShieldCheckSvg, { className: "sciauto-release-icon-accent" }),
-              h("span", null, copy.modalLabel+" · "+(update.currentTag || "v"+versionLabel)),
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                "aria-label": copy.closeModalLabel,
-                "data-release-modal-close": "true",
-                "data-sciauto-tip": copy.closeModalTip,
-                onClick: () => setOpen(false),
-                className: "sciauto-release-modal-close",
-              },
-              h(CloseXSvg, { className: "sciauto-release-icon-sm" }),
-            ),
-          ),
-          h(
-            "div",
-            { className: "sciauto-release-modal-body" },
-            h(ReleaseCenterPanel, {
-              project,
-              request,
-              initialLang: lang,
-              compact: true,
-              onNavigateWorkspace: (route, routeTab) => {
-                setOpen(false);
-                onNavigateWorkspace?.(route, routeTab);
-              },
-            }),
-          ),
-        ),
-      )
-    : null;
-
-  return h(
-    React.Fragment,
-    null,
-    h(
-      "button",
-      {
-        ref: triggerRef,
-        type: "button",
-        "data-release-badge-trigger": "true",
-        "data-sciauto-tip": tip,
-        "data-update-available": String(live),
-        "aria-haspopup": "dialog",
-        "aria-expanded": String(open),
-        onClick: () => setOpen((prev) => !prev),
-        className: "sciauto-release-rail-pill",
-      },
-      live && h("span", { "aria-hidden":"true", "data-update-indicator":"true", className:"sciauto-release-rail-dot" }),
-      h("span", { className: "sciauto-release-mono" }, `v${versionLabel}`),
-      h("span", { className: "sciauto-release-rail-sep" }, "·"),
-      h("span", null, live ? copy.badgeLive : copy.badgeSuffix),
-    ),
-    modalNode ? maybePortal(modalNode, triggerRef.current) : null,
-  );
+    if (!receipt) return;
+    const timer = setTimeout(() => setAcknowledged(receipt), 4000);
+    return () => clearTimeout(timer);
+  }, [receipt]);
+  const active = Boolean(desktopUpdater()) && !checkingBlocked(release);
+  const live = active && update.status === "available";
+  const [label,tip] = updateHint(release) || buttonState(release);
+  return h("button", {
+    type:"button",
+    "data-release-badge-trigger":"true",
+    "data-update-available":String(live),
+    "data-update-indicator":live ? "true" : undefined,
+    "data-sciauto-tip":tip,
+    "aria-label":"更新。" + tip,
+    "aria-live":"polite",
+    "aria-busy":String(installing || update.status === "checking"),
+    "aria-disabled":String(!active),
+    onClick:release.install,
+    className:"sciauto-release-rail-pill",
+  }, receipt && receipt === acknowledged ? "更新" : label);
 }

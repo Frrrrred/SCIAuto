@@ -186,7 +186,8 @@ internal static class UserInstall {
         return true;
     }
 
-    internal static void Install(string package, Action<string> report, string migrateCode=null, FileStream retained=null) {
+    internal static void Install(string package, Action<string> report, string migrateCode=null, FileStream retained=null,
+                                 Action<string> beforePublish=null) {
         string parent = Path.GetDirectoryName(Root);
         RejectLink(parent);
         RejectLink(Root);
@@ -201,6 +202,7 @@ internal static class UserInstall {
             var prior=UserRegistration.PreviousFiles();
             Action<Action,bool> publish = (commit,retry) => {
                 report(upgrade ? "正在更新工作台文件…" : "正在安装工作台文件…");
+                if (beforePublish!=null) beforePublish(stage);
                 Publish(stage, Root, Files().Concat(new[]{Maintenance}), () => {
                     if (!Setup.PayloadMatches(Root,PortablePayload.Index("SCIAuto.installed.sha256"),preserve))
                         throw new InvalidDataException("安装后的文件校验失败。");

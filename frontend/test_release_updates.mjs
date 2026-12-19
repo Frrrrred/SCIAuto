@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
 
-const [{ReleaseBadgeModalTrigger:Badge,ReleaseCenterPanel:Center,preloadReleaseInfo}]=await loadShell("../ui/release-center.js");
+const [{SidebarUpdateButton:Badge,ReleaseCenterPanel:Center,preloadReleaseInfo}]=await loadShell("../ui/release-center.js");
 const releases="https://github.com/Frrrrred/SCIAuto/releases";
 const tags={currentTag:"v1.0.0-r16",latestTag:"v1.0.0-r17"};
 const assets=[".exe","-offline.exe","-quick.zip","-offline-quick.zip"].map(s=>"SCIAuto-1.0.0-windows-x64"+s).concat("SHA256SUMS");
@@ -13,8 +13,13 @@ function confirmed(patch={}) {
 }
 const unchecked={status:"unchecked",currentTag:tags.currentTag,assets:[],checkedAt:0};
 
-async function setup(t,update=unchecked,{trial=false,legacy=false}={}) {
-  const calls=[],checks=[],v=mount(t);
+async function setup(t,update=unchecked,{trial=false,legacy=false,desktop=true}={}) {
+  const calls=[],checks=[],native=[],results=[],v=mount(t);
+  const saved=Object.getOwnPropertyDescriptor(globalThis,"sciautoDesktop");
+  const bridge={isDesktopApp:true,platform:"win32",supportsDesktopUpdate:true,
+    configureEnvironment(...args){native.push(args);return results.shift()?.();}};
+  Object.defineProperty(globalThis,"sciautoDesktop",{configurable:true,value:desktop ? bridge : undefined});
+  t.after(()=>{if(saved) Object.defineProperty(globalThis,"sciautoDesktop",saved); else delete globalThis.sciautoDesktop;});
   const snapshot={ok:true,productVersion:"1.0.0",runtime:{isolatedTrial:trial},
     releases:[{tag:"v99.0.0",version:"99.0.0",zh:{title:"历史说明"}}],update:legacy ? undefined : update};
   async function request(action,args) {
@@ -24,21 +29,173 @@ async function setup(t,update=unchecked,{trial=false,legacy=false}={}) {
   }
   async function click(node) {
     assert.equal(node?.tagName,"BUTTON");
-    node.fire("click");
+    node.fire("click",{isTrusted:true});
     await tick();await tick();
   }
-  v.root.render(h(Badge,{request,project:{id:"private-project"}}));
+  function render(settings=false) {
+    v.root.render(h("div",null,h(Badge,{request}),settings ? h(Center,{request}) : null));
+  }
+  render();
   await tick();
   await preloadReleaseInfo(request);
   await tick();await tick();
   const badge=()=>v.find("data-release-badge-trigger","true");
-  return {...v,request,calls,checks,click,badge,snapshot,
-    open:()=>click(badge()),check:()=>v.find("data-release-check","true"),
+  return {...v,request,calls,checks,click,badge,snapshot,native,results,bridge,
+    open:async()=>{render(true);await tick();await tick();},check:()=>v.find("data-release-check","true"),
     dot:()=>v.find("data-update-indicator","true"),status:()=>v.find("data-update-status","true"),
     links:()=>v.box.all().filter(node=>node.tagName==="A").map(node=>node.attrs.href)};
 }
 
-test("sidebar stays neutral with local notes, then only an explicit check can offer a newer package",async t=>{
+test("sidebar is one button, checks once and passes only a fixed action to the native updater",async t=>{
+  const v=await setup(t,confirmed({cached:true}));
+  const button=v.badge();
+  assert.equal(button.tagName,"BUTTON");
+  assert.equal(button.attrs.type,"button");
+  assert.equal(button.attrs["aria-haspopup"],undefined);
+  assert.equal(v.box.textContent,"更新");
+  assert.equal(v.box.all().filter(n=>n.tagName==="BUTTON").length,1);
+  assert.equal(button.attrs["data-update-available"],"true");
+  assert.deepEqual(v.calls,[["release-info",{project:"",op:"snapshot",args:{}}]]);
+  assert.deepEqual(v.native,[]);
+  const pending=Promise.withResolvers(), receipt=Promise.withResolvers();
+  v.checks.push(()=>pending.promise);
+  v.results.push(()=>receipt.promise);
+  button.fire("click",{isTrusted:false});
+  button.fire("click",{isTrusted:true,nativeEvent:{isTrusted:false}});
+  await tick();
+  assert.equal(v.calls.length,1);
+  button.fire("click",{isTrusted:true});button.fire("click",{isTrusted:true});await tick();
+  assert.equal(v.badge(),button);
+  assert.equal(button.attrs["aria-busy"],"true");
+  assert.equal(button.attrs["aria-disabled"],"true");
+  assert.match(button.textContent,/检查中/);
+  assert.deepEqual(v.calls.slice(1),[["release-info",{project:"",op:"check-update",args:{}}]]);
+  assert.deepEqual(v.native,[]);
+  pending.resolve({ok:true,update:confirmed()});
+  await tick();await tick();
+  assert.equal(v.badge(),button);
+  assert.match(button.textContent,/更新中/);
+  await v.click(button);
+  assert.equal(v.calls.length,2);
+  assert.deepEqual(v.native,[["desktop-update"]]);
+  receipt.resolve("updated");
+  await tick();await tick();
+  assert.equal(button.attrs["aria-busy"],"false");
+  assert.equal(button.attrs["data-update-available"],"false");
+  assert.match(button.textContent,/已启动/);
+  assert.doesNotMatch(button.textContent+button.attrs["data-sciauto-tip"],/已更新|更新成功|完成更新/);
+  assert.equal(v.links().length,0);
+  assert.equal(v.find("data-release-modal","true"),undefined);
+  assert.doesNotMatch(v.box.textContent,/v1|版本|日志|GitHub|下载/);
+});
+
+test("unverified, unavailable or stale responses never dispatch the native update",async t=>{
+  const v=await setup(t);
+  const now=Math.floor(Date.now()/1000);
+  for (const patch of [{status:"current",latestTag:tags.currentTag},{status:"offline"},{status:"invalid"},
+    {status:"unknown"},{cached:true},{currentTag:""},{currentTag:"v1.0.0-r10"},{assets:[]},
+    {checkedAt:now-3601,lastSuccessAt:now-3601},{releaseUrl:"https://untrusted.invalid"}]) {
+    v.checks.push(()=>({ok:true,update:confirmed(patch)}));
+    await v.click(v.badge());
+    assert.equal(v.badge().attrs["data-update-available"],"false");
+    assert.equal(v.badge().attrs["aria-busy"],"false");
+    assert.deepEqual(v.native,[]);
+    assert.equal(v.links().length,0);
+    assert.doesNotMatch(v.box.textContent,/已更新/);
+  }
+});
+
+test("settings and rail serialize checks and ignore clicks without a trusted event",async t=>{
+  const v=await setup(t);
+  await v.open();
+  const slow=Promise.withResolvers();
+  v.badge().fire("click");
+  assert.equal(v.calls.length,1);
+  v.checks.push(()=>slow.promise);
+  await v.click(v.check());
+  await v.click(v.badge());
+  slow.resolve({ok:true,update:confirmed()});
+  await tick();await tick();
+  assert.equal(v.calls.length,2);
+  assert.deepEqual(v.native,[]);
+  const receipt=Promise.withResolvers();
+  v.results.push(()=>receipt.promise);
+  v.checks.push(()=>({ok:true,update:confirmed()}));
+  await v.click(v.badge());
+  assert.equal(v.check().disabled,true);
+  const refresh=v.find("data-release-refresh","true");
+  assert.equal(refresh.disabled,true);
+  await v.click(refresh);
+  await v.click(v.check());
+  assert.equal(v.calls.length,3);
+  assert.deepEqual(v.native,[["desktop-update"]]);
+  receipt.resolve("unsaved");
+  await tick();await tick();
+  assert.equal(v.check().disabled,false);
+  assert.match(v.badge().textContent,/请保存/);
+});
+
+test("a late, valid check cannot launch after the native bridge disappears",async t=>{
+  const v=await setup(t);
+  const slow=Promise.withResolvers();
+  v.checks.push(()=>slow.promise);
+  await v.click(v.badge());
+  delete v.bridge.supportsDesktopUpdate;
+  slow.resolve({ok:true,update:confirmed()});
+  await tick();await tick();
+  assert.deepEqual(v.native,[]);
+  assert.match(v.badge().attrs["data-sciauto-tip"],/不支持/);
+  assert.equal(v.badge().attrs["data-update-available"],"false");
+});
+
+test("temporary feedback returns to the compact label without a timer requesting any update",async t=>{
+  const v=await setup(t);
+  t.mock.timers.enable({apis:["setTimeout"]});
+  v.checks.push(()=>({ok:true,update:confirmed({status:"current",latestTag:tags.currentTag})}));
+  v.badge().fire("click",{isTrusted:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(v.badge().textContent,/暂无更新/);
+  t.mock.timers.tick(4100);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(v.badge().textContent,"更新");
+  assert.match(v.badge().attrs["data-sciauto-tip"],/没有更新/);
+  assert.equal(v.calls.length,2);
+  assert.deepEqual(v.native,[]);
+});
+
+test("native outcomes remain distinct and never surface raw errors or install without an explicit retry",async t=>{
+  const v=await setup(t);
+  for (const [result,tip] of [["busy",/终端|稍后/],["unsaved",/草稿|保存/],["cancelled",/取消/],
+    ["offline",/网络|连接/],["invalid",/核验|校验/],["current",/没有更新|最新/],
+    ["unavailable",/不支持|无法/],["error",/失败|无法|未能/],["private-data",/失败|无法|未能/],
+    [null,/失败|无法|未能/]]) {
+    v.checks.push(()=>({ok:true,update:confirmed()}));
+    v.results.push(()=>{if(result===null) throw Error("private-data");return result;});
+    await v.click(v.badge());
+    assert.match(v.badge().attrs["data-sciauto-tip"],tip);
+    assert.equal(v.badge().attrs["aria-busy"],"false");
+    assert.doesNotMatch(v.box.textContent+v.badge().attrs["data-sciauto-tip"],/private-data|已更新/);
+    assert.equal(v.native.length,v.calls.length-1);
+  }
+});
+
+test("unsupported hosts and trial builds keep a single quiet, focusable update button",async t=>{
+  for (const options of [{trial:true},{legacy:true},{desktop:false},{old:true},{other:true}]) {
+    const v=await setup(t,confirmed({cached:true}),options);
+    if(options.old) delete v.bridge.supportsDesktopUpdate;
+    if(options.other) v.bridge.platform="darwin";
+    if(options.old || options.other) {v.root.render(h(Badge,{request:v.request}));await tick();}
+    await v.click(v.badge());
+    assert.equal(v.badge().attrs["data-update-available"],"false");
+    assert.equal(v.badge().attrs["aria-disabled"],"true");
+    assert.match(v.badge().attrs["data-sciauto-tip"],/不支持|试用|Windows/);
+    assert.equal(v.box.textContent,"更新");
+    assert.equal(v.calls.length,1);
+    assert.deepEqual(v.native,[]);
+  }
+});
+
+test("sidebar stays neutral with local notes, then only an explicit settings check can offer a newer package",async t=>{
   const v=await setup(t);
   assert.match(v.badge().textContent,/更新/);
   assert.doesNotMatch(v.badge().textContent,/更新日志/);
@@ -72,9 +229,7 @@ test("sidebar stays neutral with local notes, then only an explicit check can of
   assert.ok(!("open" in details.attrs));
   assert.equal(details.all().filter(n => n.attrs?.["data-release-fingerprint"]).length, 2);
   assert.match(v.box.textContent, /自动校验轻量安装包/);
-  await v.click(v.find("data-release-modal-close","true"));
-  assert.ok(v.dot());
-  await v.open();
+  assert.deepEqual(v.native,[]); // The settings check is always read-only.
   assert.equal(v.calls.length,2);
   assert.ok(v.dot());
 });

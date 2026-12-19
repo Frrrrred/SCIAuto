@@ -44,6 +44,11 @@ def desktop_dependencies() -> list[str]:
         "/reference:System.IO.Compression.FileSystem.dll",
         str(HERE / "ManagedPython.cs"),
         str(HERE / "ScienceComponents.cs"),
+        str(HERE / "DesktopRevision.cs"),
+        str(HERE / "UpdateIdentity.cs"),
+        str(HERE / "OfficialUpdate.cs"),
+        str(HERE / "UpdateHandoff.cs"),
+        str(HERE / "DesktopUpdate.cs"),
         str(HERE / "ProvisionPins.cs"),
         str(HERE / "Provision.cs"),
         str(HERE / "Trial.cs"),
@@ -60,6 +65,7 @@ def bootstrap_dependencies() -> list[str]:
                                       "UninstallDialog.cs", "MaintenanceGroup.cs", "MaintenanceScan.cs",
                                       "MaintenanceReport.cs", "RetiredEnvironment.cs", "RetiredPackages.cs",
                                       "InstallRepair.cs", "RepairDialog.cs", "LegacyInventory.cs",
+                                      "DesktopRevision.cs", "UpdateIdentity.cs", "UpdateHandoff.cs", "InstallerUpdate.cs",
                                       "ProvisionPins.cs", "ManagedPython.cs", "MigrationBridge.cs", "MaintenanceCenter.cs")
     ]
 

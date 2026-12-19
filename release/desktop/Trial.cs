@@ -415,7 +415,11 @@ internal static partial class Desktop {
 
             async Task Release(CoreWebView2 core) {
                 trial.phase = "release";
-                await core.ExecuteScriptAsync("document.querySelector('[data-release-badge-trigger]').click()");
+                await core.ExecuteScriptAsync("document.querySelector('[data-workspace-nav=\"/settings\"]').click()");
+                const string about = "Array.from(document.querySelectorAll('[data-surface=settings] [role=tab]'))" +
+                    ".find(tab => tab.textContent.trim() === '关于与更新')";
+                await Until(core, "!!" + about);
+                await core.ExecuteScriptAsync(about + ".click()");
                 await Until(core, "!!document.querySelector('[data-release-trial=true]')");
                 if (trial.revision == null || trial.wheel == null) {
                     trial.phase = "identity-missing";

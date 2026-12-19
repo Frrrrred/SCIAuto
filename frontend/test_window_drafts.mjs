@@ -6,6 +6,12 @@ const [{createWindowDrafts, draftScope, useWindowDrafts}]=await loadShell("store
 
 test("one beforeunload warning protects all unsaved scopes but never view state or a disposed workbench",()=>{
   const target=new EventTarget(), drafts=createWindowDrafts(target);
+  const updateReady=()=>{
+    const readiness=new Event("sciauto-draft-guard");
+    target.dispatchEvent(readiness);
+    return readiness.present===true;
+  };
+  assert.equal(updateReady(),true);
   const warns=()=>{
     const blocked=name=>!target.dispatchEvent(new Event(name,{cancelable:true}));
     const browser=blocked("beforeunload");
@@ -23,6 +29,7 @@ test("one beforeunload warning protects all unsaved scopes but never view state 
   assert.equal(warns(),false);
   drafts.set("c","unsaved");
   drafts.dispose();
+  assert.equal(updateReady(),false);
   drafts.set("c","late");
   assert.equal(warns(),false);
   assert.equal(drafts.get("c"),undefined);

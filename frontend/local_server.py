@@ -364,7 +364,9 @@ class WorkbenchHandler(LocalRenderer):
             return
         self.handle_one_request()
         while not self.close_connection and not self._server_closing():
-            if not self._wait_readable(self.KEEP_ALIVE_IDLE_SEC):
+            if (not self.server.keepalive(self.connection, True)
+                    or not self._wait_readable(self.KEEP_ALIVE_IDLE_SEC)
+                    or not self.server.keepalive(self.connection, False)):
                 self.close_connection = True
                 break
             self.handle_one_request()
@@ -669,6 +671,8 @@ class DesktopServer(ThreadingHTTPServer):
         self.handlers = BoundedSemaphore(MAX_HANDLERS)
         self.streams = BoundedSemaphore(MAX_STREAMS)
         self.active_requests = set()
+        self.idle_connections = set()
+        self.event_waiters = set()
         self.active_lock = Lock()
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -695,7 +699,38 @@ class DesktopServer(ThreadingHTTPServer):
     def _release_request(self, request):
         with self.active_lock:
             self.active_requests.discard(request)
+            self.idle_connections.discard(request)
+            self.event_waiters.discard(request)
             self.handlers.release()
+
+    def keepalive(self, request, idle):
+        with self.active_lock:
+            if self._shutting_down or request not in self.active_requests:
+                return False
+            if idle:
+                self.idle_connections.add(request)
+            else:
+                self.idle_connections.discard(request)
+            return True
+
+    @contextmanager
+    def waiting_for_events(self, request):
+        # Only the authenticated, read-only event subscription while blocked on
+        # the bus. Sending frames, terminal output, HTTP bodies etc. stay active.
+        with self.active_lock:
+            if request in self.active_requests:
+                self.event_waiters.add(request)
+        try:
+            yield
+        finally:
+            with self.active_lock:
+                self.event_waiters.discard(request)
+
+    def _only_update_connection(self):
+        if len(self.active_requests - self.idle_connections - self.event_waiters) != 1:
+            return False
+        idle = list(self.idle_connections)
+        return not idle or not any(select.select(idle, [], idle, 0))
 
     def process_request_thread(self, request, address):
         try:
@@ -706,7 +741,7 @@ class DesktopServer(ThreadingHTTPServer):
     def _signal_closing(self):
         with self.active_lock:
             self._shutting_down = True
-            active = tuple(self.active_requests)
+            active = tuple(self.active_requests - self.event_waiters)
         if hasattr(self, "closing"):
             self.closing.set()
         bus = getattr(getattr(self, "library", None), "event_bus", None)
@@ -730,14 +765,49 @@ class DesktopServer(ThreadingHTTPServer):
 
     def request_quit(self):
         with self.active_lock:
-            if self._shutting_down:
-                return {"closing": True}
-            self._shutting_down = True
-            self.closing.set()
-            thread = Thread(target=self.shutdown, name="SCIAuto shutdown", daemon=True)
-            thread.start()
-            self._shutdown_thread = thread
+            if not self._shutting_down:
+                self._begin_quit_locked()
         return {"closing": True}
+
+    def _begin_quit_locked(self):
+        thread = Thread(target=self.shutdown, name="SCIAuto shutdown", daemon=True)
+        thread.start()  # The worker first takes active_lock, so start failure leaves us running.
+        self._shutdown_thread = thread
+        self._shutting_down = True
+        self.closing.set()
+
+    def request_update_stop(self, pid, stop):
+        refused = dict(pid=os.getpid(), idle=False, closing=False, reason="unknown")
+        # Windows venv python.exe waits for the actual interpreter. The setup
+        # process pins that direct launcher's PID and creation time throughout.
+        launcher = sys.platform == "win32" and sys.prefix != sys.base_prefix and pid == os.getppid()
+        if (type(pid) is not int or pid <= 0 or (pid != os.getpid() and not launcher) or type(stop) is not bool
+                or self.bind_host != "127.0.0.1" or getattr(self, "trial", False)
+                or os.environ.get("SCIAUTO_CONTAINER_MODE") == "1"
+                or not os.environ.get("SCIAUTO_BROWSER_URL_FILE")):
+            return refused
+        refused["pid"] = pid
+        deadline = time.monotonic() + 4
+        try:
+            gate = _mod("local_update_idle")
+            # Serialize admission with shutdown, including requests on reused sockets.
+            with self.active_lock:
+                if self._closed or self._shutting_down or self.closing.is_set():
+                    return refused
+                if not self._only_update_connection():
+                    return dict(refused, reason="connections")
+                with gate.idle(self, deadline):
+                    if time.monotonic() >= deadline:
+                        return refused
+                    if not self._only_update_connection():
+                        return dict(refused, reason="connections")
+                    if stop:
+                        self._begin_quit_locked()
+                    return dict(pid=pid, idle=True, closing=stop)
+        except Exception as exc:
+            if "gate" in locals() and isinstance(exc, gate.Active):
+                refused["reason"] = exc.reason
+            return refused
 
     def server_close(self):
         # Unwind in reverse order. Even a failing device must leave no listener or workers behind.
@@ -874,6 +944,7 @@ def _configure_server(server, library):
         "/local/download-folder": (_lazy_lib_route("local_downloads", "settings", library), ("op", "version")),
         "/local/save-download": (_lazy_lib_route("local_downloads", "receive", library), ()),
         "/local/quit": (server.request_quit, ()),
+        "/local/stop-for-update": (lambda pid, stop: server.request_update_stop(pid, stop), ("pid", "stop")),
         "/local/tool-events": (library.tool_events, ("project", "chat", "after")),
         "/local/stop-turn": (library.stop_turn, ("project", "chat", "job")),
         "/local/fork-chat": (library.fork_chat, ("project", "chat", "intent")),
