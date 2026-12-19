@@ -1825,3 +1825,67 @@ test("a disconnected Mac picker keeps the native menu fallback",async t=>{
   assert.match(v.details().textContent,/菜单栏/);
   assert.doesNotMatch(v.details().textContent,/已完成|已保存/);
 });
+
+test("fresh desktop separates document checks from the external analysis interpreter",async t=>{
+  const sample={...report(false),workbenchTools:{pdfText:"missing",timeZones:"verified"},
+    scienceCapabilities:{sample:"verified",modules:{numpy:true,scipy:false}}};
+  Object.assign(sample.checks[1],{executionTarget:"external",sample:{mean:4,stdev:2}});
+  const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
+  const summary=()=>v.find("aria-label","科研能力").textContent;
+  assert.match(summary(),/工作台.*PDF 正文缺失.*时区通过/);
+  assert.match(summary(),/外部科研 Python.*基础样例通过/);
+  assert.match(summary(),/常用科研包.*未安装 SciPy/);
+  assert.match(summary(),/完整 Docker.*未启用/);
+  await v.click(v.button("核对 Python"));
+  assert.match(v.details().textContent,/3\.12\.16.*pypdf/);
+  await v.click(v.button("核对 Docker"));
+  assert.equal(v.card("docker").attrs["aria-expanded"],"true");
+  assert.equal(v.calls.length,1);
+  assert.deepEqual(v.actions,[]);
+  sample.workbenchTools={pdfText:"verified",timeZones:"failed"};
+  await v.click(v.button("重新检测"));
+  assert.match(summary(),/PDF 正文通过.*时区失败/);
+  sample.workbenchTools={pdfText:"private",timeZones:false};
+  await v.click(v.button("重新检测"));
+  assert.match(summary(),/PDF 正文未核验.*时区未核验/);
+  assert.doesNotMatch(summary(),/private/);
+});
+
+test("container summary requires the mapped project and authenticated tool observations",async t=>{
+  const sample={...report(true),scienceScope:"project",workbenchTools:{pdfText:"verified",timeZones:"verified"},
+    scienceCapabilities:{sample:"verified",projectR:true,modules:{numpy:true,scipy:true,pandas:true,matplotlib:true}}};
+  sample.checks[1].sample={mean:4,stdev:2};
+  sample.checks[2].status="ok";
+  sample.checks[3].status="ok";
+  const services=sample.checks[5];
+  services.status="ok";
+  const [science,typeset,paper]=services.components;
+  for (const s of services.components) Object.assign(s,{ok:true,state:"ready"});
+  science.capabilities={python:true,Rscript:true};
+  typeset.capabilities={typst:true,xelatex:true};
+  const v=await screen(t,Settings,{read:()=>structuredClone(sample)});
+  const summary=()=>v.find("aria-label","科研能力").textContent;
+  assert.match(summary(),/完整 Docker.*待核验.*文献/);
+  await v.click(v.button("核对 Docker"));
+  assert.equal(v.card("container_sidecars").attrs["aria-expanded"],"true");
+  paper.toolCount=12;
+  await v.click(v.button("重新检测"));
+  assert.match(summary(),/完整 Docker.*服务检测通过/);
+  assert.doesNotMatch(summary(),/全部就绪|Notebook 已就绪/);
+  sample.checks[2].status="optional";
+  await v.click(v.button("重新检测"));
+  assert.match(summary(),/完整 Docker.*待核验.*计算/);
+  sample.checks[2].status="ok";
+  typeset.capabilities.xelatex=false;
+  await v.click(v.button("重新检测"));
+  assert.match(summary(),/完整 Docker.*待核验.*排版/);
+  typeset.capabilities.xelatex=true;
+  delete sample.scienceCapabilities.modules.numpy;
+  await v.click(v.button("重新检测"));
+  assert.match(summary(),/完整 Docker.*待核验.*计算/);
+  sample.scienceScope="service";
+  await v.click(v.button("重新检测"));
+  assert.doesNotMatch(summary(),/服务检测通过/);
+  assert.match(summary(),/完整 Docker.*未核对项目/);
+  assert.deepEqual(v.actions,[]);
+});

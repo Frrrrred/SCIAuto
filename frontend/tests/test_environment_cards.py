@@ -325,6 +325,45 @@ class EnvironmentCards(TestCase):
         self.assertEqual(missing["scienceCapabilities"]["sample"],"unverified")
         self.assertFalse(missing["condaResearchSciReady"])
 
+    def test_desktop_tools_do_not_inherit_the_science_interpreter_or_opaque_errors(self):
+        from workbench import capability_matrix
+        from zoneinfo import ZoneInfoNotFoundError
+
+        observed = dict(version="3.12.1", mean=4, stdev=2, pypdf=True, numpy=True)
+        with patch("workbench.runtime_paths.locate_science_python", return_value="external/python"), \
+                patch.object(capability_matrix, "_host_report", return_value=observed), \
+                patch.dict(sys.modules, {"pypdf": None}), \
+                patch("zoneinfo.ZoneInfo") as zone:
+            zone.no_cache.side_effect = ZoneInfoNotFoundError("private")
+            result = self.report()
+            self.assertEqual(result["workbenchTools"], dict(pdfText="missing", timeZones="missing"))
+            self.assertTrue(result["scienceCapabilities"]["modules"]["numpy"])
+            self.assertEqual(self.card("python")["executionTarget"], "external")
+            self.assertNotIn("private", json.dumps(result))
+            self.assertNotIn(sys.executable, json.dumps(result["workbenchTools"]))
+
+    def test_desktop_probes_require_real_text_and_time_offsets_and_refresh(self):
+        from datetime import timezone
+        broken = SimpleNamespace(PdfReader=Mock(side_effect=ValueError("private")))
+        with patch.dict(sys.modules, {"pypdf": broken}), patch("zoneinfo.ZoneInfo") as zone:
+            zone.no_cache.return_value = timezone.utc
+            self.assertEqual(self.report()["workbenchTools"], dict(pdfText="failed", timeZones="failed"))
+            self.assertEqual(self.card("python")["executionTarget"], "workbench")
+            broken.PdfReader.assert_called_once()
+            broken.PdfReader.side_effect = None
+            broken.PdfReader.return_value.pages = [SimpleNamespace(extract_text=lambda: "")]
+            self.assertEqual(self.report(refresh=True)["workbenchTools"]["pdfText"], "failed")
+
+    def test_desktop_probes_extract_one_page_and_resolve_both_time_zones(self):
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            import pypdf  # noqa: F401
+            ZoneInfo("Asia/Shanghai")
+            ZoneInfo("America/New_York")
+        except (ImportError, ZoneInfoNotFoundError):
+            self.skipTest("Needs the optional document and regional time zone data")
+        self.assertEqual(self.report()["workbenchTools"], dict(pdfText="verified", timeZones="verified"))
+
     def test_host_module_report_uses_same_sample_without_duplicate_or_stale_checks(self):
         from workbench import capability_matrix
         import local_laboratory as lab

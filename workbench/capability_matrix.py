@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime, timedelta
 import importlib.util
+from io import BytesIO
 import json
 import os
 import subprocess
@@ -10,6 +12,7 @@ import statistics
 import re
 import sqlite3
 import sys
+from zoneinfo import ZoneInfoNotFoundError
 
 from . import runtime_paths
 
@@ -20,16 +23,74 @@ _DETAILS = {"ready": "就绪", "offline": "离线", "legacy": "需要更新容�
 _ROLES = {"science-runner": "science", "typesetter": "typesetter", "paper-mcp": "sciauto-research-mcp"}
 
 
+def sample_pdf() -> bytes:
+    """One unencrypted page for both desktop diagnostics and installer checks."""
+    stream = b"BT /F1 14 Tf 30 90 Td (SCIAuto offline PDF) Tj ET"
+    objects = (
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+    )
+    data = b"%PDF-1.4\n"
+    offsets = [b"0000000000 65535 f \n"]
+    for index, obj in enumerate(objects, 1):
+        offsets.append(b"%010d 00000 n \n" % len(data))
+        data += b"%d 0 obj\n" % index + obj + b"\nendobj\n"
+    return (data + b"xref\n0 6\n" + b"".join(offsets) +
+            b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % len(data))
+
+
+def _pdf_text():
+    from pypdf import PdfReader
+
+    page, = PdfReader(BytesIO(sample_pdf())).pages
+    return page.extract_text().strip() == "SCIAuto offline PDF"
+
+
+def _regional_time():
+    from zoneinfo import ZoneInfo
+
+    # Test a fixed winter date so the result is independent of the user's clock.
+    instant = datetime(2020, 1, 15, 12)
+    offsets = {"Asia/Shanghai": 8, "America/New_York": -5}
+    return all(ZoneInfo.no_cache(name).utcoffset(instant) == timedelta(hours=hours)
+               for name, hours in offsets.items())
+
+
+def _tool_status(probe, package):
+    try:
+        return "verified" if probe() else "failed"
+    except ZoneInfoNotFoundError:
+        return "missing"
+    except ModuleNotFoundError as exc:
+        return "missing" if exc.name == package else "failed"
+    except Exception:
+        # A damaged optional component must not break unrelated diagnostics or leak local paths.
+        return "failed"
+
+
+def workbench_tools():
+    """These operations run in the workbench even when jobs run in a different interpreter."""
+    return dict(pdfText=_tool_status(_pdf_text, "pypdf"), timeZones=_tool_status(_regional_time, "tzdata"))
+
+
 def _sample(raw):
     if raw.get("mean") == 4 and raw.get("stdev") == 2:
         return {"mean":4, "stdev":2}
     return None
 
 
+def _workbench_python(python):
+    return bool(python) and os.path.normcase(python) == os.path.normcase(sys.executable)
+
+
 def _host_report(python):
     if not python or not os.path.isfile(python):
         return {}
-    if os.path.normcase(python) == os.path.normcase(sys.executable):
+    if _workbench_python(python):
         values = (2, 4, 6)
         return dict(version=sys.version.split()[0], mean=statistics.mean(values), stdev=statistics.stdev(values),
                     **{m: importlib.util.find_spec(m) is not None for m in _MODULES})
@@ -66,7 +127,7 @@ def science_capabilities(python):
 def _sandbox_python(science):
     ok = science.get("ok") is True and science.get("capabilities", {}).get("python") is True
     modules = science.get("pythonModules", {}) if ok else {}
-    return dict(ok=ok, version=science.get("pythonVersion") if ok else None,
+    return dict(ok=ok, version=science.get("pythonVersion") if ok else None, executionTarget="sandbox",
                 moduleChecks=science.get("moduleChecks",{}) if ok else {},
                 modules={m: modules.get(m) is True for m in _MODULES}, sample=science.get("sample") if ok else None)
 
@@ -82,6 +143,7 @@ def python_report(science=None):
     sample = _sample(raw)
     ok = bool(valid and tuple(map(int,version.split("."))) >= (3,11,0) and sample)
     return dict(ok=ok, version=version if valid else None, path=python, sample=sample, moduleChecks=_module_checks(raw),
+                executionTarget="workbench" if _workbench_python(python) else "external",
                 modules={m:raw.get(m) is True for m in _MODULES})
 
 

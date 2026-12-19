@@ -393,7 +393,7 @@ def _science_check(science, refresh, container_mode):
 
 
 def doctor_check(library=None, *, refresh=False, runtime=None) -> dict:
-    from .capability_matrix import inspect_services, science_capabilities
+    from .capability_matrix import inspect_services, science_capabilities, workbench_tools
 
     a6_count = gateway_observations()
     catalog_status, admitted_count = _catalog_summary(library)
@@ -423,6 +423,7 @@ def doctor_check(library=None, *, refresh=False, runtime=None) -> dict:
             "id": "python",
             "label": "Python 环境",
             "status": "ok" if python["ok"] else "error",
+            "executionTarget": python["executionTarget"],
             "detail": py_detail,
             **({"sample":python["sample"]} if python["ok"] and python["sample"] else {}),
         },
@@ -446,6 +447,7 @@ def doctor_check(library=None, *, refresh=False, runtime=None) -> dict:
         "ok": python["ok"] and a6_count == 0 and admitted_count > 0 and catalog_status == "online",
         "safeMode": is_safe_mode(library),
         "scienceCapabilities": science_capabilities(python),
+        "workbenchTools": workbench_tools(),
         "platform": sys.platform,
         "containerMode": container_mode,
         "osName": os.name,

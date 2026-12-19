@@ -4,6 +4,7 @@ import * as icons from "./sciauto-icons.js";
 import { desktopVenvName, macTypstCommand, typstVersion } from "./mac-typst.js";
 import { createPackageShelf, SciencePackages } from "./science-packages.js";
 import { EnvironmentActivity, LocalImageBuild, LoopbackDiagnostics, imageBuildTarget } from "./environment-build.js";
+import { PROXY_NAME } from "./local-proxy.js";
 
 const React = react(), h = React.createElement;
 
@@ -863,6 +864,18 @@ function VerifiedSample({check}) {
   return h("p",null,"示例数据 2、4、6 计算通过，均值 4，样本标准差 2。仅检查基础解释器，不读取项目数据。");
 }
 
+function WorkbenchGuidance({doctor,check}) {
+  if (check.id==="container_sidecars") return h("p",null,
+    "服务检测只核对计算、排版和文献工具。Notebook 镜像、模型账户和外网站点需单独验证。");
+  if (check.id!=="python" || !doctor.workbenchTools) return null;
+  const {pdfText,timeZones}=doctor.workbenchTools;
+  const repair=doctor.containerMode ? "请更新工作台镜像并重新检测。" : "请用包含所需组件的安装包修复工作台后重新检测。";
+  return h(React.Fragment,null,
+    h("p",null,"PDF 正文与时区在工作台中检测。更改项目包不会修改工作台的 pypdf 和时区数据。"),
+    (pdfText!=="verified" || timeZones!=="verified") && h("p",null,repair),
+    check.executionTarget==="external" && h("p",null,"当前科研任务使用上方的外部解释器。请在该环境中核对科研包。"));
+}
+
 function EnvironmentDetails({check, environment, onManageModels, writable}) {
   const {doctor} = environment;
   const container = doctor.containerMode === true;
@@ -878,6 +891,7 @@ function EnvironmentDetails({check, environment, onManageModels, writable}) {
     h("strong", null, check.label),
     check.id==="docker" && !container ? h(DockerSteps,{check,image:environment.view.snapshot().image}) : h(Measurements,{check,container}),
     h(VerifiedSample,{check}),
+    h(WorkbenchGuidance,{doctor,check}),
     h(SandboxStatus, {check,managed}),
     guidance(check,doctor,environment.view,nativePython,tools),
     supportsProjectPackages(doctor,check) && h(SciencePackages,{language:check.id,environment,writable}),
@@ -916,35 +930,97 @@ function ModuleChecks({modules}) {
     (value===true?found:value===false?missing:unknown).push(name);
   }
   return h("div",{className:"flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground"},
+    h("span",null,"常用科研包"),
     found.length>0 && h("span",null,"已检测到 "+found.join("、")),
     missing.length>0 && h("span",null,"未安装 "+missing.join("、")),
     unknown.length>0 && h("span",null,"未核验 "+unknown.join("、")));
 }
 
+function samplePassed(python,sample,scope) {
+  return sample==="verified" && verifiedSample(python) &&
+    (!["project","service"].includes(scope) || runnerConfirms(python.service || {},"python",false));
+}
+
 function sampleStatus(python,sample,scope) {
   if (python?.status!=="ok" || sample==="failed") return "Python 未通过检测";
-  if (["project","service"].includes(scope) && !runnerConfirms(python.service || {},"python",false))
-    return "基础样例未核验";
-  return sample==="verified" && verifiedSample(python) ? "基础样例通过" : "基础样例未核验";
+  return samplePassed(python,sample,scope) ? "基础样例通过" : "基础样例未核验";
+}
+
+function projectRDetected(doctor) {
+  const r=doctor.checks.find(c=>c.id==="r");
+  return doctor.scienceCapabilities.projectR===true && r?.status==="ok" &&
+    runnerConfirms(r.service || {},"Rscript",false);
 }
 
 function ProjectR({doctor}) {
   if (doctor.scienceScope!=="project") return null;
-  const r=doctor.checks.find(c=>c.id==="r");
-  const detected=doctor.scienceCapabilities.projectR===true && r?.status==="ok" &&
-    runnerConfirms(r.service || {},"Rscript",false);
-  return h("span",null,detected?"项目 Rscript 已检测到":"项目 Rscript 待核验");
+  return h("span",null,projectRDetected(doctor)?"项目 Rscript 已检测到":"项目 Rscript 待核验");
 }
 
-function ScienceCapabilities({doctor}) {
+function desktopProbe(value) {
+  if (value==="verified") return "通过";
+  if (value==="missing") return "缺失";
+  return value==="failed" ? "失败" : "未核验";
+}
+
+function checkedService(parts,id) {
+  return parts.find(s=>s.id===id && s.ok===true && s.state==="ready");
+}
+
+function projectScience(doctor,python) {
+  const runner=python?.service;
+  const data=doctor.scienceCapabilities;
+  return runner?.state==="ready" && runner.ok===true && projectRDetected(doctor) &&
+    samplePassed(python,data.sample,doctor.scienceScope) &&
+    ["numpy","scipy","pandas","matplotlib"].every(name=>data.modules?.[name]===true);
+}
+
+function typesetterDetected(parts) {
+  const typeset=checkedService(parts,"typesetter")?.capabilities;
+  return typeset?.xelatex===true && typeset?.typst===true;
+}
+
+function paperToolsDetected(parts) {
+  const count=checkedService(parts,"paper-mcp")?.toolCount;
+  return Number.isInteger(count) && count>0;
+}
+
+function dockerSummary(doctor,python,services) {
+  if (!doctor.containerMode) return "未启用";
+  if (doctor.scienceScope!=="project") return "未核对项目";
+  const parts=partsOf(services), pending=[];
+  if (!projectScience(doctor,python)) pending.push("计算");
+  if (!typesetterDetected(parts)) pending.push("排版");
+  if (!paperToolsDetected(parts)) pending.push("文献");
+  return pending.length ? "待核验 · "+pending.join("、") : "服务检测通过";
+}
+
+function WorkbenchSummary({doctor,python,select}) {
+  const tools=doctor.workbenchTools;
+  if (!tools) return null;
+  const services=doctor.checks.find(c=>c.id==="container_sidecars");
+  const target=doctor.containerMode && services ? services : doctor.checks.find(c=>c.id==="docker");
+  const jump=(row,label)=>row && h(Button,{type:"button",variant:"outline",size:"sm",
+    onClick:()=>select(row.id)},label);
+  return h("div",{className:"flex flex-wrap items-center gap-x-3 gap-y-1"},
+    h("strong",null,"工作台"),
+    h("span",null,"PDF 正文"+desktopProbe(tools.pdfText)),
+    h("span",null,"时区"+desktopProbe(tools.timeZones)),
+    h("span",null,"完整 Docker · "+dockerSummary(doctor,python,services)),
+    h("div",{className:"ml-auto flex flex-wrap gap-1"},jump(python,"核对 Python"),jump(target,"核对 Docker")));
+}
+
+function ScienceCapabilities({doctor,select}) {
   const data=doctor?.scienceCapabilities;
   if (!data) return null;
   const scope=doctor.scienceScope;
   const python=doctor.checks.find(c=>c.id==="python");
   const status=sampleStatus(python,data.sample,scope);
+  const source=python?.executionTarget==="external" ? "外部科研 Python" : "工作台 Python";
   return h("section",{"aria-label":"科研能力",className:"space-y-1 rounded-lg border p-2 break-words"},
+    h(WorkbenchSummary,{doctor,python,select}),
     h("div",{className:"flex flex-wrap items-center gap-x-3 gap-y-1"},
-      h("strong",null,scopeNames[scope] || "工作台 Python"),
+      h("strong",null,scopeNames[scope] || source),
       h("span",null,status), h(ProjectR,{doctor})),
     python?.status==="ok" && data.sample!=="failed" && h(ModuleChecks,{modules:data.modules}),
     doctor.safeMode===true && h("p",{role:"status"},"安全模式下部分任务受限。"));
@@ -967,7 +1043,7 @@ export function EnvironmentChecks({environment, writable, onManageModels, taskRe
   return h("section", {"aria-label":"环境管理",className:"sciauto-environment space-y-3 text-xs"},
     h(EnvironmentHeader,{...environment,taskReturn}),
     h(ScienceScopeNotice,{doctor}),
-    !problem && !pending && h(ScienceCapabilities,{doctor}),
+    !problem && !pending && h(ScienceCapabilities,{doctor,select:view.select}),
     problem && h("div", {role:"alert", className:"sciauto-env-alert"},
       doctor && "保留上次检测结果。", problem),
     !doctor && pending && h("span", {role:"status"}, "正在检测运行环境…"),
@@ -976,5 +1052,5 @@ export function EnvironmentChecks({environment, writable, onManageModels, taskRe
         selected:current === check, container:doctor.containerMode === true}))),
     current && h(EnvironmentDetails, {key:current.id, check:current, environment, writable, onManageModels}),
     writable && doctor?.safeMode===false && (doctor.containerMode===true || windowsHost(doctor)) &&
-      h(LoopbackDiagnostics,{disabled:pending || !!problem || actionBusy(action)}));
+      h(LoopbackDiagnostics,{proxyName:PROXY_NAME,disabled:pending || !!problem || actionBusy(action)}));
 }
