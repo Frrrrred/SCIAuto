@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
 import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
 const [{HostsAndComputeWorkspace: Hosts},{CapabilitiesAndSettingsWorkspace: Settings}] =
   await loadShell("workspaces/hosts-workspace.js","workspaces/settings-workspace.js");
@@ -347,7 +348,10 @@ async function screen(t,handlers={},View=Hosts,init={}) {
   return {box,field,btn,click,fill,render,calls,api,submit};
 }
 
-const fingerprint="SHA256:"+"A".repeat(43);
+// Same generated, non-secret key bytes as tests/test_ssh_trust.py.
+const offeredKey=Buffer.concat([Buffer.from("\0\0\0\x0bssh-ed25519\0\0\0 "),Buffer.from(Array.from({length:32},(_,n)=>n))]);
+const fingerprint="SHA256:"+createHash("sha256").update(offeredKey).digest("base64").replace(/=+$/,"");
+const publicLine="ssh-ed25519 "+offeredKey.toString("base64");
 
 test("the general SSH terminal uses the host selected for the run, not the first authenticated profile", async t=>{
   const b={...host,alias:"other",version:"v2",hostName:"other.invalid"};
@@ -685,16 +689,31 @@ test("historical copies without command records explicitly remain unverified",as
 const firstHost={alias:host.alias,version:host.version,confirmation:{
   hostName:host.hostName,port:host.port,algorithm:"ssh-ed25519",fingerprint}};
 
-test("first SSH use displays a fingerprint and waits for a separate explicit confirmation",async t=>{
+async function selectProof(v,content) {
+  const input=v.field("可信主机公钥或 known_hosts 文件");
+  assert.ok(input,"No local proof selector");
+  const file=typeof content==="string"?new File([content],"host.pub"):content;
+  input.files=[file];
+  input.fire(input.events.change?"change":"input");
+  await settle();
+}
+
+test("first SSH use validates an independent public key locally and still requires explicit approval",async t=>{
   const v=await screen(t,{"ssh-identity":()=>firstHost,
     "ssh-confirm-host":args=>args});
   await v.click("认证测试"); await v.fill("SSH 密码或私钥口令","session-only"); await v.submit();
-  assert.ok(v.box.textContent.includes(fingerprint));
+  assert.ok(!v.box.textContent.includes(fingerprint));
   assert.ok(!v.box.textContent.includes("session-only"));
   assert.equal(v.calls.filter(([name])=>name==="ssh-confirm-host").length,0);
   assert.ok(!v.field("SSH 密码或私钥口令"));
+  await v.click("确认主机并连接");
+  assert.ok(!v.calls.some(([name])=>name==="ssh-confirm-host"));
+  await selectProof(v,publicLine+" administrator-comment");
+  assert.match(v.box.textContent,/公钥匹配/);
+  assert.ok(!JSON.stringify(v.calls).includes("administrator-comment"));
+  assert.ok(!v.calls.some(([name])=>name==="ssh-confirm-host"));
   v.api["ssh-identity"]=()=>({alias:host.alias,version:host.version,host:"compute"});
-  await v.click("确认指纹并连接");
+  await v.click("确认主机并连接");
   const trust=v.calls.filter(([name])=>name==="ssh-confirm-host");
   assert.deepEqual(trust,[["ssh-confirm-host",{alias:host.alias,version:host.version,fingerprint}]]);
   assert.equal(v.calls.filter(([name])=>name==="ssh-identity").length,2);
@@ -706,8 +725,29 @@ test("closing or receiving a different endpoint cannot approve the presented key
   await v.click("认证测试");await v.submit();await v.click("取消");
   v.api["ssh-identity"]=()=>({...firstHost,confirmation:{...firstHost.confirmation,port:2222}});
   await v.click("认证测试");await v.submit();
-  assert.ok(!v.btn("确认指纹并连接"));
-  assert.match(v.box.textContent,/指纹回执不符/);
+  assert.ok(!v.btn("确认主机并连接"));
+  assert.match(v.box.textContent,/主机身份回执不符/);
+  assert.ok(!v.calls.some(([name])=>name==="ssh-confirm-host"));
+});
+
+test("replacing or closing an SSH proof revokes approval even with late file reads",async t=>{
+  const v=await screen(t,{"ssh-identity":()=>firstHost});
+  await v.click("认证测试"); await v.submit();
+  await selectProof(v,"fixture.invalid "+publicLine);
+  assert.match(v.box.textContent,/公钥匹配/);
+  let finish;
+  const pending=()=>({size:128,text:()=>new Promise(done=>{finish=done;})});
+  await selectProof(v,pending());
+  await v.click("确认主机并连接");
+  await selectProof(v,"other.invalid "+publicLine);
+  finish(publicLine); await settle();
+  assert.doesNotMatch(v.box.textContent,/公钥匹配/);
+  await v.click("确认主机并连接");
+  await selectProof(v,pending());
+  await v.click("取消");
+  await v.click("认证测试"); await v.submit();
+  finish(publicLine); await settle();
+  await v.click("确认主机并连接");
   assert.ok(!v.calls.some(([name])=>name==="ssh-confirm-host"));
 });
 

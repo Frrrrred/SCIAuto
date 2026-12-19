@@ -80,7 +80,7 @@ def arguments(row,password):
 def connection_error(stderr):
     detail = bytes(stderr).lower()
     if b"identification has changed" in detail or b"revoked host key" in detail:
-        return InvalidProfile("SSH 主机密钥已变化或已撤销，连接已停止。请先联系管理员核对指纹。")
+        return InvalidProfile("SSH 主机密钥已变化或已撤销，连接已停止。请联系管理员确认主机身份。")
     unknown = re.search(rb"(?m)^no (ed25519|ecdsa|rsa) host key is known for .+ and you have requested strict checking\.", detail)
     if unknown and b"host key verification failed" in detail:
         return trust.UnknownHost(unknown[1].decode("ascii"))

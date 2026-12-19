@@ -24,6 +24,7 @@ import { openProjectFolder } from "../api/workbench-loader.js";
 import { ModalDialog } from "../components/modal-dialog.js";
 import { isScientificPreviewFile, ScientificFileViewer } from "../components/science-viewers-open.js";
 import { RemoteWorkflow } from "./remote-workflow.js";
+import { supportedHostKey, verifyHostFile } from "./ssh-host-proof.js";
 import { SshHostForm, dropSshHost, emptyHost, putSshHost, validHost, sshLabel, sshDraft } from "./connection-fields.js";
 
 const React = react(),
@@ -45,15 +46,15 @@ function checkedOffer(host,result) {
   const c=result.confirmation;
   if (result.alias!==host.alias || result.version!==host.version ||
       c.hostName!==host.hostName || c.port!==host.port || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(c.fingerprint) ||
-      !/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))$/.test(c.algorithm))
-    throw Error("主机指纹回执不符，请重新核对主机。");
+      !supportedHostKey(c.algorithm))
+    throw Error("主机身份回执不符，请重新核对主机。");
   return c;
 }
 
 async function confirmHost(request,{alias,version},fingerprint) {
   const saved=await request("ssh-confirm-host",{alias,version,fingerprint});
   if (saved?.alias!==alias || saved.version!==version || saved.fingerprint!==fingerprint)
-    throw Error("无法确认指纹已保存，请重新测试连通。");
+    throw Error("无法确认主机公钥已保存，请重新测试连通。");
 }
 
 function useVerification({hostItem,request,onVerified}) {
@@ -91,17 +92,42 @@ function useVerification({hostItem,request,onVerified}) {
   return {...state,secret,setSecret,verifyAuth,accept:e=>verifyAuth(e,true)};
 }
 
-function FingerprintReview({offer,accept,onClose}) {
+function HostKeyReview({offer,accept,onClose}) {
+  const sequence=React.useRef(0);
+  const [review,setReview]=React.useState({});
+  React.useLayoutEffect(()=>()=>{sequence.current++;},[offer]);
+  async function select(event) {
+    const current=++sequence.current, file=event.target.files?.[0];
+    event.target.value="";
+    setReview({busy:true});
+    try {
+      const kind=await verifyHostFile(offer,file);
+      if (sequence.current===current) setReview({current,kind,offer});
+    } catch (error) {
+      if (sequence.current===current) setReview({error:error.message});
+    }
+  }
+  const matched=()=>review.offer===offer && review.current===sequence.current;
+  function approve(event) {
+    if (!matched()) return;
+    sequence.current++;
+    accept(event);
+  }
   return h("div",{className:"space-y-3 text-xs","data-ssh-host-review":"true"},
-    h("p",null,"首次连接这台主机。请向管理员或通过服务器控制台核对下方指纹。"),
+    h("p",null,"首次连接请使用管理员通过独立渠道提供的主机公钥，或已验证的 known_hosts 文件。"),
     h("div",{className:"rounded-xl border p-3 space-y-1.5"},
       h("strong",null,(offer.hostName.includes(":")?"["+offer.hostName+"]":offer.hostName)+":"+offer.port),
-      h("p",{className:"text-muted-foreground"},offer.algorithm),
-      h("code",{className:"block break-all font-mono",style:{userSelect:"all"}},offer.fingerprint)),
-    h("p",{className:"text-muted-foreground"},"确认后，工作台会记住此地址和端口的指纹。指纹变化时会停止连接。"),
+      h("p",{className:"text-muted-foreground"},offer.algorithm)),
+    h("label",{className:"sciauto-field text-xs"},"主机公钥 (.pub) 或 known_hosts",
+      h("input",{type:"file",className:"w-full text-xs","aria-label":"可信主机公钥或 known_hosts 文件",onChange:select})),
+    h("p",{className:"text-muted-foreground"},"文件仅在本机校验，不上传。请勿选择个人私钥。确认后将记住此地址和端口的公钥。"),
+    review.busy && h("p",{role:"status"},"正在本机校验主机公钥…"),
+    review.error && h("p",{role:"alert",className:"sciauto-banner-error"},review.error),
+    matched() && h("p",{role:"status",className:"sciauto-banner-ok"},review.kind==="public"?
+      "公钥匹配。请确认此公钥由管理员为上方地址和端口提供。":"主机地址、端口和公钥匹配。"),
     h("div",{className:"flex justify-end gap-2"},
       h(Button,{type:"button",size:"sm",variant:"ghost",onClick:onClose},"取消"),
-      h(Button,{type:"button",size:"sm",variant:"default",onClick:accept},"确认指纹并连接")));
+      h(Button,{type:"button",size:"sm",variant:"default",disabled:!matched(),onClick:approve},"确认主机并连接")));
 }
 
 function SshPasswordAuthModal(props) {
@@ -111,13 +137,13 @@ function SshPasswordAuthModal(props) {
     ModalDialog,
     {
       open: true,
-      title: offer ? "确认主机指纹" : `SSH 主机认证与连通测试 · ${hostItem.alias}`,
+      title: offer ? "验证主机身份" : `SSH 主机认证与连通测试 · ${hostItem.alias}`,
       subtitle: sshLabel(hostItem)+(hostItem.proxyJump?" · 经 "+hostItem.proxyJump:""),
       maxWidth: "30rem",
       dataAttr: "data-ssh-auth-modal",
       onClose,
     },
-    offer ? h(FingerprintReview,{offer,accept,onClose}) : h(
+    offer ? h(HostKeyReview,{offer,accept,onClose}) : h(
       "form",
       { onSubmit: verifyAuth, className: "space-y-3 text-xs" },
       err && h("p", { role: "alert", className: "rounded-lg px-2.5 py-1.5 sciauto-banner-error" }, err),

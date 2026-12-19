@@ -26,7 +26,7 @@ _file_lock = Lock()
 
 class UnknownHost(InvalidProfile):
     def __init__(self, kind):
-        super().__init__("请先在 SSH 主机中测试连通并核对主机指纹。")
+        super().__init__("请先在「SSH 主机」的「认证测试」中使用可信主机公钥验证身份。")
         self.kind = kind
 
 
@@ -59,7 +59,7 @@ def fingerprint(kind, key):
 def parse_key(text, row, algorithm):
     lines = [line.split() for line in text.splitlines() if line.strip() and not line.startswith("#")]
     if len(lines) != 1 or len(lines[0]) != 3:
-        raise InvalidProfile("无法获取唯一的 SSH 指纹，请检查主机和端口后重试。")
+        raise InvalidProfile("无法获取唯一的 SSH 主机公钥，请检查主机和端口后重试。")
     target, kind, key = lines[0]
     if target.lower() != host_label(row) or kind not in _TYPES[algorithm]:
         raise InvalidProfile(_BAD_KEY)
@@ -80,9 +80,9 @@ def read_public_key(program, row, algorithm):
     except FileNotFoundError as exc:
         raise InvalidProfile("未找到 ssh-keyscan，请检查 OpenSSH 客户端安装。") from exc
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise InvalidProfile("读取主机指纹失败，请检查网络后重试。") from exc
+        raise InvalidProfile("读取主机公钥失败，请检查网络后重试。") from exc
     if reply.returncode or len(reply.stdout) > 32768:
-        raise InvalidProfile("未能读取主机指纹，请检查主机地址和端口。")
+        raise InvalidProfile("未能读取主机公钥，请检查主机地址和端口。")
     return parse_key(reply.stdout.decode("ascii", errors="replace"), row, algorithm)
 
 
@@ -108,7 +108,7 @@ def confirm(db, pending, row, fp):
     db.execute("""INSERT INTO ssh_host_trust(host,port,key_type,public_key) VALUES(?,?,?,?)
                   ON CONFLICT(host,port) DO NOTHING""", (*offer[1], *offer[3]))
     if stored(db, row) != offer[3]:
-        raise Busy("此地址已信任其他主机指纹，请停止连接并联系管理员。")
+        raise Busy("此地址已信任其他主机公钥，请停止连接并联系管理员。")
     return dict(alias=row["alias"], version=row["version"], fingerprint=fp)
 
 

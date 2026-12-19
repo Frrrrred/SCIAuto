@@ -59,7 +59,7 @@ def check_execution(db, row):
     if execution_version(active) != execution_version(row) or connection(active) != connection(row):
         raise Busy("主机配置已变化，请重新确认")
     if active.get("_trustedKey") != row.get("_trustedKey"):
-        raise Busy("主机指纹已变化，请重新确认")
+        raise Busy("主机公钥已变化，请重新验证主机身份")
     return active
 
 
@@ -165,9 +165,9 @@ def identity(project,lease,alias,version,password="",lib=None):
         host=identify(row,password)
     except trust.UnknownHost as error:
         if row.get("proxyJump"):
-            raise profiles.InvalidProfile("跳板连接需在工作台运行环境的 OpenSSH 中预先核对跳板机和目标主机指纹。未直连扫描内网地址。") from error
+            raise profiles.InvalidProfile("跳板连接需让工作台运行环境的 OpenSSH 预先信任跳板机和目标主机的公钥。未直连扫描内网地址。") from error
         if "_trustedKey" in row or lib is None:
-            raise profiles.InvalidProfile("主机与已确认的指纹不匹配，连接已停止。请联系管理员核对。") from error
+            raise profiles.InvalidProfile("主机公钥与已确认的记录不匹配，连接已停止。请联系管理员核对。") from error
         program = local_ssh_transport.client(password)[0]
         key = trust.read_public_key(program, row, error.kind)
         with lib.remote_terminals.lock:

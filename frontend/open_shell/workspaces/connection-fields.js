@@ -174,5 +174,5 @@ export function SshHostForm(props) {
       h("summary",{className:"cursor-pointer"},"跳板机与登录密钥（选填）"),
       optional("proxyJump","SSH 跳板机","user@gateway.example.org:22"),
       optional("identityName","SSH 密钥文件名","cloud.pem"),
-      h("p",{className:"text-muted-foreground"},"请使用工作台运行环境中 ~/.ssh/ 下的文件名。经跳板连接前，两台主机均需已核对指纹，跳板需免密。Docker 仅可使用容器内可见的配置。")));
+      h("p",{className:"text-muted-foreground"},"请使用工作台运行环境中 ~/.ssh/ 下的登录密钥文件名。经跳板连接前，OpenSSH 须已信任两台主机的公钥，跳板需免密。Docker 仅可使用容器内可见的配置。")));
 }
