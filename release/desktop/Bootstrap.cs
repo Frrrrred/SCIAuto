@@ -586,6 +586,14 @@ internal static partial class Setup {
         }
     }
 
+    internal static Action VerifyBeforeCommit(string installedExe, Action afterRegistration) {
+        if (afterRegistration==null) return null;
+        return () => {
+            VerifyDesktop(installedExe);
+            afterRegistration();
+        };
+    }
+
     internal static bool PayloadMatches(string root, IEnumerable<string> index, bool keepEnvironment=false) {
         bool desktop = false;
         foreach (string row in index) {
@@ -915,7 +923,9 @@ internal static partial class Setup {
 
     static int Deploy(string[] args, bool extract, bool quiet, string desktopName, Action<string> report,
                       string portableFolder, string expectedSource=null, InstallRepair reviewed=null, bool reviewedLinks=false,
-                      string priorCommit=null) {
+                      string priorCommit=null, Action afterRegistration=null) {
+        if (afterRegistration!=null && priorCommit==null)
+            throw new InvalidOperationException("仅允许已确认的更新在安装提交前验证。");
         string expectedEnv=EnvironmentApproval(args);
         var forwardArgs = args.Where(a => a != "--extract-msi" && a != "--msi" && a != "--repair" && a!="--migrate"
             && !a.StartsWith(KeepEnvironment+"=",StringComparison.Ordinal)
@@ -1051,10 +1061,13 @@ internal static partial class Setup {
                     if (priorCommit!=UpdateIdentity.Check(InstallDirectory,DesktopStateDirectory))
                         throw new IOException("原安装已变化，保留现有文件。");
                 };
-                UserInstall.Install(target,report,migrate ? source : null,retained,review);
+                UserInstall.Install(target,report,migrate ? source : null,retained,review,
+                    VerifyBeforeCommit(installedExe,afterRegistration));
             }
-            report("正在核对已安装的桌面程序…");
-            VerifyDesktop(installedExe);
+            if (afterRegistration==null) {
+                report("正在核对已安装的桌面程序…");
+                VerifyDesktop(installedExe);
+            }
             // A normal launch owns first-run setup, honors "save only", then opens the
             // workbench. Explicit configuration and unattended deployments keep their CLI.
             if (OpenAfterInstall(quiet,forwardArgs)) {

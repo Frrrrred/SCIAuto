@@ -662,6 +662,7 @@ class DesktopServer(ThreadingHTTPServer):
     request_queue_size = socket.SOMAXCONN
     daemon_threads = False
     allow_reuse_address = False
+    _docker_gate = None
 
     def server_bind(self):
         self._close_lock = Lock()
@@ -681,10 +682,22 @@ class DesktopServer(ThreadingHTTPServer):
             # without allowing a second listener to share the running service.
             self.allow_reuse_address = True
         super().server_bind()
+        if sys.platform == "linux" and os.getpid() == 1 and os.environ.get("SCIAUTO_CONTAINER_MODE") == "1":
+            self._docker_gate = _mod("local_update_idle").docker_listener()
+
+    def service_actions(self):
+        # Cooperate with the existing serve_forever loop. Do not start a worker.
+        if self._docker_gate is not None:
+            with self.active_lock:
+                if self._docker_gate is not None:
+                    self._docker_gate.poll(self)
+
+    def _admission_closed(self):
+        return self._shutting_down or (self._docker_gate is not None and self._docker_gate.lease is not None)
 
     def process_request(self, request, client_address):
         with self.active_lock:
-            admitted = not self._shutting_down and self.handlers.acquire(blocking=False)
+            admitted = not self._admission_closed() and self.handlers.acquire(blocking=False)
             if admitted:
                 self.active_requests.add(request)
         if not admitted:
@@ -705,7 +718,7 @@ class DesktopServer(ThreadingHTTPServer):
 
     def keepalive(self, request, idle):
         with self.active_lock:
-            if self._shutting_down or request not in self.active_requests:
+            if self._admission_closed() or request not in self.active_requests:
                 return False
             if idle:
                 self.idle_connections.add(request)
@@ -726,8 +739,8 @@ class DesktopServer(ThreadingHTTPServer):
             with self.active_lock:
                 self.event_waiters.discard(request)
 
-    def _only_update_connection(self):
-        if len(self.active_requests - self.idle_connections - self.event_waiters) != 1:
+    def _only_update_connection(self, expected=1):
+        if len(self.active_requests - self.idle_connections - self.event_waiters) != expected:
             return False
         idle = list(self.idle_connections)
         return not idle or not any(select.select(idle, [], idle, 0))
@@ -742,8 +755,11 @@ class DesktopServer(ThreadingHTTPServer):
         with self.active_lock:
             self._shutting_down = True
             active = tuple(self.active_requests - self.event_waiters)
-        if hasattr(self, "closing"):
-            self.closing.set()
+            if hasattr(self, "closing"):
+                self.closing.set()
+            if self._docker_gate is not None:
+                self._docker_gate.close()
+                self._docker_gate = None
         bus = getattr(getattr(self, "library", None), "event_bus", None)
         if bus is not None:
             bus.wake()

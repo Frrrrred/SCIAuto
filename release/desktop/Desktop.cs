@@ -22,7 +22,7 @@ using Microsoft.Web.WebView2.WinForms;
 
 internal static partial class Desktop {
     internal const bool DefaultOpensExternalBrowser = false;
-    static string root, stateDir, project, desktopName, currentTrayKey;
+    static string desktopName, currentTrayKey;
     static string Setup { get { return Path.Combine(root, "local_setup.py"); } }
 
     [DllImport("dwmapi.dll", PreserveSig = true)]
@@ -266,27 +266,10 @@ internal static partial class Desktop {
         { "ustc", new[] { "https://mirrors.ustc.edu.cn", "https://pypi.mirrors.ustc.edu.cn/simple", "中国科大 USTC 开源镜像站" } }
     };
 
-    internal static string Quote(string s) {
-        var b = new StringBuilder("\"");
-        int slashes = 0;
-        foreach (char c in s) {
-            if (c == '\\') { slashes++; continue; }
-            b.Append('\\', c == '"' ? 2 * slashes + 1 : slashes);
-            slashes = 0;
-            b.Append(c);
-        }
-        return b.Append('\\', 2 * slashes).Append('"').ToString();
-    }
-
     static string Digest(string path) {
         using (var h = SHA256.Create())
         using (var f = File.OpenRead(path))
             return BitConverter.ToString(h.ComputeHash(f)).Replace("-", "").ToLowerInvariant();
-    }
-
-    static Dictionary<string, object> ReadJson(string path) {
-        var ser = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
-        return ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8));
     }
 
     static void WriteJson(string path, object obj) {
@@ -535,101 +518,6 @@ internal static partial class Desktop {
         }
     }
 
-    static string FindDocker(bool required) {
-        string known = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Docker", "Docker", "resources", "bin", "docker.exe");
-        if (File.Exists(known)) return known;
-        known = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Programs", "DockerDesktop", "resources", "bin", "docker.exe");
-        if (File.Exists(known)) return known;
-        foreach (string folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';')) {
-            string d = folder.Trim('"');
-            if (!Path.IsPathRooted(d)) continue;
-            string exe = Path.Combine(d, "docker.exe");
-            if (File.Exists(exe)) return exe;
-        }
-        if (required) throw new IOException("请先安装并启动使用 Linux 容器的 Docker Desktop，或在配置向导中切换为「本机原生 Python 模式」。");
-        return null;
-    }
-
-    static bool DockerProbe(string[] args) {
-        if (args[0] == "compose") return args.Contains("version") || args.Contains("ps") || args.Contains("exec");
-        return args[0] == "info" || (args.Length > 1 && args[1] == "inspect");
-    }
-
-    static string RunDocker(string dockerBin, string localEndpoint, Dictionary<string, string> volumes, string port, bool optional, Action<string> log, params string[] args) {
-        var command = localEndpoint == null ? args : new[] { "--host", localEndpoint }.Concat(args).ToArray();
-        var info = new ProcessStartInfo(dockerBin, String.Join(" ", command.Select(Quote))) {
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
-            RedirectStandardError = true, WorkingDirectory = root
-        };
-        foreach (string key in new[] { "COMPOSE_PROFILES", "SCIAUTO_PROJECTS_VOLUME", "SCIAUTO_VAULT_VOLUME", "SCIAUTO_CREDENTIALS_VOLUME", "SCIAUTO_IPC_VOLUME" })
-            info.EnvironmentVariables.Remove(key);
-        if (localEndpoint != null)
-            foreach (string k in new[] { "DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
-                                          "BUILDX_BUILDER", "BUILDKIT_HOST" })
-                info.EnvironmentVariables.Remove(k);
-        if (volumes != null) foreach (var pair in volumes) info.EnvironmentVariables[pair.Key] = pair.Value;
-        if (!String.IsNullOrEmpty(port)) info.EnvironmentVariables["SCIAUTO_WEB_PORT"] = port;
-
-        using (var p = Process.Start(info)) {
-            var outBuilder = new StringBuilder();
-            var errBuilder = new StringBuilder();
-            p.OutputDataReceived += (s, e) => { if (e.Data != null) { outBuilder.AppendLine(e.Data); if (log != null) log(e.Data); } };
-            p.ErrorDataReceived += (s, e) => { if (e.Data != null) { errBuilder.AppendLine(e.Data); if (log != null) log(e.Data); } };
-            p.BeginOutputReadLine();
-            p.BeginErrorReadLine();
-            // A stalled inspect is not a missing image. Never start a rebuild on a timeout.
-            if (DockerProbe(args) && !p.WaitForExit(10000)) {
-                try { p.Kill(); } catch (InvalidOperationException) { }
-                throw new IOException("Docker 检查超时。请打开 Docker Desktop，检查 WSL 2 状态，等引擎启动后重试。");
-            }
-            p.WaitForExit();
-            if (p.ExitCode != 0) {
-                if (optional) return "";
-                throw new IOException("Docker " + args[0] + " 失败: " + errBuilder.ToString().Trim());
-            }
-            return outBuilder.ToString().Trim();
-        }
-    }
-
-    static string VerifyLocalDockerEngine(string dockerBin) {
-        string endpoint = Environment.GetEnvironmentVariable("DOCKER_HOST");
-        string context = Environment.GetEnvironmentVariable("DOCKER_CONTEXT");
-        if (!String.IsNullOrEmpty(context))
-            endpoint = RunDocker(dockerBin, null, null, null, false, null, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", "--", context);
-        else if (String.IsNullOrEmpty(endpoint))
-            endpoint = RunDocker(dockerBin, null, null, null, false, null, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}");
-        if (!Regex.IsMatch(endpoint, @"\Anpipe:////\./pipe/[A-Za-z0-9_.-]+\z", RegexOptions.IgnoreCase))
-            throw new IOException("SCIAuto 需要本机 Docker 引擎 (Named Pipe)。");
-        string engine = RunDocker(dockerBin, endpoint, null, null, false, null, "info", "--format", "{{.OSType}}/{{.Architecture}}");
-        if (engine != "linux/x86_64" && engine != "linux/amd64")
-            throw new IOException("请切换到本机 x64 Linux 容器引擎。");
-        RunDocker(dockerBin, endpoint, null, null, false, null, "compose", "version");
-        return endpoint;
-    }
-
-    static Dictionary<string, string> ReadVolumeBindings(string dockerBin, string localEndpoint) {
-        var volumes = new Dictionary<string, string>();
-        string bindings = Path.Combine(stateDir, "restored.env");
-        if (!File.Exists(bindings)) return volumes;
-        var lines = File.ReadAllLines(bindings).Where(l => l.Length != 0).Select(l => l.Split(new[] { '=' }, 2)).ToDictionary(parts => parts[0], parts => parts[1]);
-        if (lines.Count != 5 || lines["COMPOSE_PROJECT_NAME"] != project)
-            throw new IOException("恢复记录与本用户实例不匹配。");
-        string group = null;
-        foreach (string role in new[] { "projects", "vault", "credentials", "ipc" }) {
-            string key = "SCIAUTO_" + role.ToUpperInvariant() + "_VOLUME", name = lines[key];
-            var match = Regex.Match(name, "^" + Regex.Escape(project) + "_restore_([a-f0-9]{32})_" + role + "$");
-            if (!match.Success || (group != null && group != match.Groups[1].Value))
-                throw new IOException("恢复卷不属于同一组。");
-            group = match.Groups[1].Value;
-            string label = RunDocker(dockerBin, localEndpoint, null, null, false, null, "volume", "inspect", "--format", "{{index .Labels \"com.docker.compose.project\"}}/{{index .Labels \"com.docker.compose.volume\"}}", name);
-            if (label != project + "/sciauto_" + role)
-                throw new IOException("恢复卷的实例或角色标记不符。");
-            volumes.Add(key, name);
-        }
-        return volumes;
-    }
-
     static string ResolveStaticDist() {
         string mode = (Environment.GetEnvironmentVariable("SCIAUTO_UI_MODE") ?? "").Trim();
         if (String.Equals(mode, "open", StringComparison.OrdinalIgnoreCase)) return null;
@@ -719,7 +607,8 @@ internal static partial class Desktop {
         if (!File.Exists(record)) return true;
         try {
             string profile = Path.Combine(stateDir, "setup-profile.json");
-            string python = HostPython(File.Exists(profile) ? SelectedHostPython(ReadJson(profile)) : "");
+            string python = HostPython(File.Exists(profile) ? SelectedHostPython(ReadJson(profile)) : "",
+                                       allowBundled:UpdateChild!=null);
             if (python == null) return false;
             VerifyHelper(ReadJson(Path.Combine(root, "components.json")), Setup, "localSetupSHA256");
             RunPythonSetup(python, "stop-host-pair", "无法停止宿主配对服务");
@@ -1149,7 +1038,8 @@ internal static partial class Desktop {
         Action save = () => {
             Directory.CreateDirectory(stateDir);
             string localDistDir = buildNow ? ResolveStaticDist() : null;
-            string hostPairDir = buildNow ? TryEnsureHostPairMount(options.Python, log) : null;
+            string hostPairDir = buildNow && (UpdateChild==null || RequiresHostPair(previous))
+                ? TryEnsureHostPairMount(options.Python, log) : null;
             if (buildNow) GuardHostPair(previous, options.FromSource, hostPairDir);
             string composePath = Path.Combine(stateDir, "compose.active.json");
             var composeObj = BuildLocalComposeObject(roles, version, port, localDistDir, hostPairDir);
@@ -2674,6 +2564,7 @@ internal static partial class Desktop {
 
             webView = new WebView2 {
                 Dock = DockStyle.Fill,
+                Enabled = UpdateChild==null,
                 DefaultBackgroundColor = Color.FromArgb(255, 23, 23, 23)
             };
 
@@ -3445,6 +3336,9 @@ internal static partial class Desktop {
                 };
 
                 core.NavigationCompleted += async (s, e) => {
+                    if (IsDisposed) return;
+                    if (UpdateChild!=null && e.IsSuccess && currentBaseUrl!=null)
+                        await ConfirmUpdateWindow(currentBaseUrl,documentGeneration);
                     if (IsDisposed) return;
                     if (!selfTestMode) {
                         statusOverlay.Visible = false;
@@ -4517,7 +4411,8 @@ internal static partial class Desktop {
         bool distChanged;
         profile = ReconcileProfileAfterDockerEnsure(profilePath, profile, needBuild, latestDist, out distChanged);
         string recordedPair = profile.ContainsKey("hostPairDir") ? Convert.ToString(profile["hostPairDir"]) : "";
-        string latestPair = needBuild ? recordedPair : TryEnsureHostPairMount(SelectedHostPython(profile), null);
+        string latestPair = needBuild || (UpdateChild!=null && !RequiresHostPair(profile))
+            ? recordedPair : TryEnsureHostPairMount(SelectedHostPython(profile), null);
         if (String.IsNullOrWhiteSpace(latestPair)) latestPair = null;
         GuardHostPair(profile, false, latestPair);
         bool pairChanged = !String.Equals(recordedPair ?? "", latestPair ?? "", StringComparison.OrdinalIgnoreCase);
@@ -4529,7 +4424,7 @@ internal static partial class Desktop {
         if (phase != null) phase("正在连接工作台与科研服务…");
         Uri existing = ApplyPendingCompose(profilePath, profile,
             () => DockerEntry(dockerBin,endpoint,volumes,port,roles,compose, String.IsNullOrWhiteSpace(latestDist)),
-            () => RunDocker(dockerBin, endpoint, volumes, port.ToString(), false, null, up.ToArray()));
+            () => UpdateComposeUp(dockerBin,endpoint,volumes,port,up));
         var wait = Stopwatch.StartNew();
         while (existing == null && wait.Elapsed.TotalSeconds < 90) {
             existing = DockerEntry(dockerBin,endpoint,volumes,port,roles,compose);
@@ -4553,22 +4448,24 @@ internal static partial class Desktop {
                 return;
             }
         }
-        using (AcquireLocalServiceLock()) {
+        using (AcquireLocalServiceLock(UpdateChild==null ? 45000 : 0)) {
             if (File.Exists(profilePath)) ReadDockerProfile(profilePath);
             StopDockerLocked();
         }
     }
 
     static void StopDockerLocked() {
-        bool pairStopped = TryStopHostPairDaemon();
+        bool pairStopped = UpdateChild!=null || TryStopHostPairDaemon();
         string composeFile = Path.Combine(stateDir, "compose.active.json");
         if (File.Exists(composeFile)) {
             string dockerBin = FindDocker(true);
             string endpoint = VerifyLocalDockerEngine(dockerBin);
             var volumes = ReadVolumeBindings(dockerBin, endpoint);
+            CheckStopWindow();
             RunDocker(dockerBin, endpoint, volumes, null, false, null,
                 "compose", "--env-file", Path.Combine(root, "desktop.env"), "-f", composeFile, "-p", project, "down");
         }
+        if (UpdateChild!=null) pairStopped=TryStopHostPairDaemon();
         if (!pairStopped) throw new IOException("未确认宿主模型配对已停止。请检查宿主 Python 和配对服务状态后重试。");
     }
 
@@ -4602,13 +4499,14 @@ internal static partial class Desktop {
                 ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SCIAuto", "state");
             desktopName = GetCurrentDesktopName();
             string sid = WindowsIdentity.GetCurrent().User.Value;
+            project = LocalProject();
             string trayKey;
             using (var hash = SHA256.Create()) {
-                project = "sciauto-desktop-" + BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(sid)), 0, 6).Replace("-", "").ToLowerInvariant();
                 string stateToken = sid + "|" + Path.GetFullPath(stateDir).ToLowerInvariant() + "|" + desktopName.ToLowerInvariant();
                 trayKey = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(stateToken)), 0, 6).Replace("-", "").ToLowerInvariant();
             }
             currentTrayKey = trayKey;
+            if (!AdmitDesktop()) return 1618;
 
             if (args.Contains("--download-memory")) return DownloadMemoryCommand(args, quiet);
             if (traySelfTest) return RunTraySelfTest(trayKey);

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from release.desktop import local_setup as setup
 
 SOURCE = Path(__file__).resolve().parents[1] / "desktop/UpdateIdentity.cs"
 VERSION = "1.8.3"
@@ -38,6 +39,10 @@ class Fixture {
         if (mode=="wrong-start") registration["UninstallString"]="SCIAuto.exe";
         uint msi=mode=="msi" ? 0U : mode=="msi-error" ? 5U : 259U;
         try {
+            if (mode=="detect") {
+                Console.Write(UpdateIdentity.IsDocker(state) ? "docker" : "python");
+                return;
+            }
             if (mode=="cycle") {
                 Func<string> verify=()=>UpdateIdentity.Verify(root,state,local,registration,msi);
                 Console.WriteLine(verify());
@@ -103,6 +108,20 @@ class Stub { static void Main(){ System.IO.File.WriteAllText("executed", "unexpe
             "docker-recipe/Dockerfile": b"recipe", "third_party/hacl/CPython-LICENSE": b"license",
             "SCIAuto.exe": (cls.app/"SCIAuto.exe").read_bytes(),
         }
+        artifacts.update({".dockerignore": b"pinned inputs", "installation_check.py": b"installation checker",
+                          "LICENSE": b"license", "THIRD_PARTY_NOTICES.md": b"notices"})
+        cls.manifest.update(platform="linux/amd64", cloudRegistryDependency=False,
+                            dockerignoreSHA256=digest(artifacts[".dockerignore"]),
+                            installationCheckSHA256=digest(artifacts["installation_check.py"]),
+                            installRuntimeSHA256=digest(artifacts["install_runtime.py"]), roles={})
+        for role, name in setup.ROLE_DOCKERFILE.items():
+            artifacts[name] = ("synthetic recipe "+role).encode()
+            cls.manifest["roles"][role] = {
+                "required": role=="workbench", "defaultSelected": True,
+                "localTag": setup.local_image_tag(role, VERSION), "dockerfile": name,
+                "dockerfileSHA256": digest(artifacts[name]), "inputSHA256": digest(role.encode()),
+            }
+        artifacts["components.json"] = json.dumps(cls.manifest).encode()
         for name, data in artifacts.items():
             write(cls.app/name, data)
         cls.index = "".join(f"{digest(data)}  {name}\n" for name, data in artifacts.items()).encode()
@@ -133,12 +152,13 @@ class Stub { static void Main(){ System.IO.File.WriteAllText("executed", "unexpe
     def save_profile(self):
         self.settings = write(self.state/"setup-profile.json", json.dumps(self.profile, ensure_ascii=False).encode())
 
-    def check(self, mode="normal", valid=False):
+    def check(self, mode="normal", valid=False, **overrides):
+        env={k: v for k,v in os.environ.items() if not k.startswith(("SCIAUTO_", "COMPOSE_", "DOCKER_"))}
         child = subprocess.run([self.exe, self.local, mode], cwd=self.local, capture_output=True,
-                               text=True, encoding="utf8", timeout=30, check=True)
+                               text=True, encoding="utf8", timeout=30, check=True, env=dict(env, **overrides))
         self.assertFalse((self.local/"executed").exists())
         if valid:
-            self.assertEqual(COMMIT, child.stdout)
+            self.assertEqual(valid if isinstance(valid,str) else COMMIT, child.stdout)
         else:
             self.assertTrue(child.stdout.startswith("拒绝 "), child.stdout)
 
@@ -148,6 +168,132 @@ class Stub { static void Main(){ System.IO.File.WriteAllText("executed", "unexpe
         before = {p: p.read_bytes() for p in self.local.rglob("*") if p.is_file()}
         self.check(valid=True)
         self.assertEqual(before, {p: p.read_bytes() for p in self.local.rglob("*") if p.is_file()})
+
+    def docker(self, roles=None, pair=False, port=56543):
+        roles=setup.normalize_roles(roles)
+        paired=self.state/"host-pair" if pair else None
+        if paired:
+            write(paired/"pair.json", b"opaque")
+            write(paired/"host.pem", b"opaque")
+        self.compose=setup.generate_local_compose(roles,version=VERSION,port=port,host_pair_dir=paired)
+        self.compose_path=self.state/"compose.active.json"
+        self.profile=dict(schemaVersion=1,mode="local-docker",version=VERSION,applicationCommit=COMMIT,
+                          wheelSHA256=self.manifest["wheelSHA256"],roles=roles,mirror="official",
+                          port=port,composeFile=str(self.compose_path),projectsDir=str(self.local/"未打开的项目目录"),
+                          imagesBuilt=True,imageTags={r:setup.local_image_tag(r,VERSION) for r in roles},
+                          localDistDir="",hostPairDir=str(paired or ""),hostPython="",configuredAt="2026-01-01T12:00:00Z")
+        self.save_compose()
+
+    def save_compose(self, raw=None):
+        data=raw or json.dumps(self.compose,ensure_ascii=False).encode()
+        write(self.compose_path,data)
+        self.profile["composeSHA256"]=digest(data)
+        self.save_profile()
+
+    def test_docker_roles_paired_and_default_are_read_only(self):
+        self.check("detect",valid="python")
+        for roles,pair,port in ((None,True,65535),(["workbench"],False,1024),(["science","typesetter"],False,56543)):
+            self.docker(roles,pair,port)
+            before={p:p.read_bytes() for p in self.local.rglob("*") if p.is_file()}
+            self.check("detect",valid="docker")
+            self.check(valid=True)
+            self.assertEqual(before,{p:p.read_bytes() for p in self.local.rglob("*") if p.is_file()})
+
+    def test_docker_rejects_incomplete_ambiguous_or_pending_profiles(self):
+        self.docker()
+        good=dict(self.profile)
+        for key,value in (("imagesBuilt",False),("imagesBuilt",1),("pendingCompose",True),("pendingAcceptance",True),
+                          ("roles",[]),("roles",["workbench","workbench"]),("roles",["paper"]),
+                          ("roles",["workbench","unknown"]),("imageTags",{}),("mirror","custom"),
+                          ("hostPairDir",str(self.local)),("requireHostPair",True),("localDistDir",str(self.local)),
+                          ("composeFile",str(self.local/"copy")),("composeSHA256","f"*64),
+                          ("port",1023),("port",65536),("port",56544),("venvPython",str(self.local/"python.exe")),
+                          ("applicationCommit","5"*40),("wheelSHA256","a"*64)):
+            with self.subTest(key=key,value=value):
+                self.profile={**good,key:value}
+                self.save_profile()
+                self.check()
+        self.profile=good
+        self.save_profile()
+        for name in ("local-server.json","compose.active.json.lock","reinstall-python.json"):
+            with self.subTest(name=name):
+                write(self.state/name,b"{}")
+                self.check()
+                (self.state/name).unlink()
+        self.check(SCIAUTO_WEB_PORT="56544")
+        self.check(SCIAUTO_DIST_DIR=str(self.local))
+        write(self.root/"desktop.env",b"SCIAUTO_WEB_PORT=56544\n")
+        self.check()
+
+    def test_docker_rejects_compose_drift_even_with_new_digest(self):
+        self.docker()
+        self.compose_path.write_bytes(self.compose_path.read_bytes()+b"\n")
+        self.check()
+        for key,value in (("image","foreign:1"),("ports",["0.0.0.0:56543:56543"]),("privileged",True),
+                          ("command",["other"]),("volumes",["other:/data/projects"])):
+            with self.subTest(key=key):
+                self.docker()
+                self.compose["services"]["sciauto-web"][key]=value
+                self.save_compose()
+                self.check()
+        self.docker()
+        self.compose["services"]["extra"]={"image":"unapproved"}
+        self.save_compose()
+        self.check()
+        self.docker()
+        self.save_compose(self.compose_path.read_bytes().replace(b'"image":',b'"\\u0069mage":"other","image":',1))
+        self.check()
+
+    def test_docker_tag_and_port_require_independent_validation(self):
+        self.docker(["workbench"])
+        self.profile["imageTags"]["workbench"]="foreign:1"
+        self.save_profile()
+        self.check()
+        self.docker(["workbench"])
+        self.profile["port"]=1023
+        self.save_compose(self.compose_path.read_bytes().replace(b"56543",b"1023"))
+        self.check()
+
+    def test_docker_rejects_links_and_ambiguous_detection(self):
+        import _winapi
+        self.docker(pair=True)
+        link=self.local/"linked"
+        python=write(self.local/"选择的环境/python.exe", b"not executable")
+        self.profile["hostPython"]=str(python)
+        self.save_profile()
+        self.check(valid=True)
+        os.link(python,link)
+        self.check()
+        link.unlink()
+        os.link(self.compose_path,link)
+        self.check()
+        link.unlink()
+        os.link(self.settings,link)
+        self.check("detect")
+        link.unlink()
+        original=self.settings.read_bytes()
+        for data in (b'{"mode":"local-docker",'+original[1:],b'{"mode":"unknown"}',b"bad"):
+            self.settings.write_bytes(data)
+            self.check("detect")
+        self.settings.write_bytes(original)
+        pair=self.state/"host-pair"
+        pair.rename(self.local/"external")
+        _winapi.CreateJunction(str(self.local/"external"),str(pair))
+        self.check()
+
+    def test_docker_manifest_must_match_pinned_packages_and_local_tags(self):
+        self.docker()
+        original=(self.root/"components.json").read_bytes()
+        for key,value in (("localTag","other/worker:1"),("dockerfileSHA256","1"*64),("inputSHA256","0"*64)):
+            with self.subTest(key=key):
+                meta=json.loads(original)
+                meta["roles"]["workbench"][key]=value
+                data=json.dumps(meta).encode()
+                write(self.root/"components.json",data)
+                self.index_path.write_bytes(self.index.replace(digest(original).encode(),digest(data).encode()))
+                self.compile(self.root/"SCIAutoMaintenance.exe",self.stub,
+                             f"/resource:{self.index_path},SCIAuto.installed.sha256")
+                self.check()
 
     def test_repeat_and_replace_same_named_maintenance_in_one_process(self):
         # Revisions retain the same EXE name and assembly version, including

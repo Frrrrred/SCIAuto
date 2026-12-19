@@ -11,7 +11,7 @@ from release.tests.test_local_setup_installer import _InstallerTempDir
 from release.tests.webview_probe import compile_probe
 
 
-def serve_fixture(root):
+def serve_fixture(root, *, update=False):
     from frontend.tests._paths import ensure_test_paths
     ensure_test_paths()
     from local_assets import open_shell_files
@@ -40,6 +40,19 @@ def serve_fixture(root):
     }
     createRoot(document.getElementById("fixture")).render(n().createElement(OpenWorkbenchApp,{customRequest:request}));
     """.replace("PROJECT_JSON", json.dumps(project).replace("<", "\\u003c"))
+    if update:
+        script = script.replace('    async function request(op,p,signal) {', """
+        window.phases=[];
+        window.addEventListener('sciauto-update-progress',e=>window.phases.push(e.detail));
+        async function request(op,p,signal) {
+          if (op==="release-info") {
+            if (p.op!=="snapshot") throw Error("disabled");
+            return {ok:true,releases:[{tag:"v1.0.0-r19"}],update:{status:"unchecked",currentTag:""}};
+          }
+        """).replace('    createRoot(document', """
+        import {preloadReleaseInfo} from "/assets/sciauto-release-center.js";
+        await preloadReleaseInfo(request);
+        createRoot(document""")
     page += '<body><div id="fixture"></div><script type="module">' + script + '</script></body></html>'
     files["index.html"] = page.encode()
     site = root / "site"

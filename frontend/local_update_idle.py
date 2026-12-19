@@ -3,8 +3,12 @@
 Admission is locked by the caller. Keep the scheduler and relevant activity
 registries locked until shutdown has been signalled. Never run project recovery.
 """
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
+import os
+from pathlib import Path
+import socket
 import sqlite3
+import struct
 import sys
 import time
 
@@ -34,6 +38,10 @@ def _devices(lib, hold):
     hold(devices.lock, "devices")
     _reject(views.stopped or views.items or devices.closed or devices.server or devices.thread
             or any(grant.expires > time.time() for grant in devices.grants.values()), "devices")
+    _terminals(lib, hold)
+
+
+def _terminals(lib, hold):
     remote = lib.remote_terminals
     hold(remote.lock, "terminal")
     _reject(remote.closed or remote.closing, "terminal")
@@ -65,6 +73,10 @@ def _tasks(lib, hold):
     hold(copies.lock)
     _reject(live.scopes or live.tool_steps or live.pending or lib.cancel_signals or lib.uncertain)
     _reject(copies.active or any(end > time.monotonic() for end in copies.pending.values()))
+    _agents(lib, hold)
+
+
+def _agents(lib, hold):
     for group in lib.mental_operations.values():
         for job in group.values():
             _reject(job.busy or job.status in ("pending", "running", "uncertain"))
@@ -128,14 +140,14 @@ def _projects(lib, stack, deadline):
 
 
 @contextmanager
-def idle(server, deadline):
+def idle(server, deadline, *, scheduler_guard=None):
     with ExitStack() as stack:
-        def hold(lock, reason="tasks"):
+        def hold(lock, reason="tasks", owner=stack):
             _reject(not lock.acquire(False), reason)
-            stack.callback(lock.release)
+            owner.callback(lock.release)
 
         scheduler = server._automation_scheduler
-        hold(scheduler.update_lock)
+        hold(scheduler.update_lock, owner=scheduler_guard if scheduler_guard is not None else stack)
         _reject(not scheduler.is_alive() or scheduler._closing_set(), "unknown")
         lib = server.library
         _devices(lib, hold)
@@ -144,3 +156,101 @@ def idle(server, deadline):
         _optional_tasks(hold)
         _projects(lib, stack, deadline)
         yield
+
+
+def _docker_exec(pid):
+    # docker exec comes from outside this PID namespace. Even a same-user
+    # terminal launched by the workbench has a visible parent here.
+    status = Path(f"/proc/{pid}/status").read_bytes()
+    return [line.split() for line in status.splitlines() if line.startswith(b"PPid:")] == [[b"PPid:", b"0"]]
+
+
+def _authorized(peer):
+    creds = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    pid, uid, _ = struct.unpack("iII", creds)
+    return pid > 1 and uid == os.geteuid() and _docker_exec(pid)
+
+
+def docker_listener():
+    """No new thread, network port or filesystem entry. Fail closed for updates."""
+    try:
+        with ExitStack() as cleanup:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            cleanup.callback(sock.close)
+            sock.setblocking(False)
+            sock.bind(b"\0sciauto.update.v1")
+            sock.listen(2)
+            cleanup.pop_all()
+            return DockerGate(sock)
+    except (AttributeError, OSError):
+        return None
+
+
+class DockerGate:
+    """Serialised under DesktopServer.active_lock. Only poll in service_actions."""
+    def __init__(self, listener):
+        self.listener = listener
+        self.peer = None
+        self.lease = None
+
+    def _release(self):
+        if self.lease is not None:
+            self.lease.close()
+            self.lease = None
+
+    def _disconnect(self):
+        if self.peer is not None:
+            with suppress(OSError):
+                self.peer.close()
+            self.peer = None
+
+    def close(self):
+        self._release()
+        self._disconnect()
+        with suppress(OSError):
+            self.listener.close()
+
+    def _reserve(self, server):
+        if self.lease is not None or server._closed or server._shutting_down or server.closing.is_set():
+            return False
+        deadline = time.monotonic() + 4
+        try:
+            with ExitStack() as scheduler:
+                _reject(not server._only_update_connection(expected=0))
+                with idle(server, deadline, scheduler_guard=scheduler):
+                    _reject(time.monotonic() >= deadline or not server._only_update_connection(expected=0))
+                self.until = time.monotonic() + 45
+                self.lease = scheduler.pop_all()
+                return True
+        except Exception:
+            return False
+
+    def _command(self):
+        if self.peer is None:
+            self.peer, _ = self.listener.accept()
+            self.peer.setblocking(False)
+            self.expires = time.monotonic() + 2
+        if time.monotonic() >= self.expires or not _authorized(self.peer):
+            return False
+        # A packet preserves the boundary. One extra byte rejects longer frames.
+        return self.peer.recv(8) == b"hold-v1"
+
+    def poll(self, server):
+        if self.lease is not None and time.monotonic() >= self.until:
+            self._release()
+        try:
+            valid = self._command()
+        except BlockingIOError:
+            return
+        except Exception:
+            valid = False
+        try:
+            if valid:
+                reserved = self._reserve(server)
+                try:
+                    self.peer.sendall(b"held-v1" if reserved else b"busy")
+                except OSError:
+                    if reserved:
+                        self._release()
+        finally:
+            self._disconnect()

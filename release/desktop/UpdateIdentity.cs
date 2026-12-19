@@ -12,6 +12,7 @@ using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
+using Map = System.Collections.Generic.Dictionary<string,object>;
 
 internal static class UpdateIdentity {
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\SCIAuto.Desktop";
@@ -20,7 +21,8 @@ internal static class UpdateIdentity {
     const string Index = "SCIAuto.installed.sha256";
     const string RegistrationError = "未确认当前用户的完整 EXE 安装登记，请用同版安装包修复。";
     const string FileError = "安装文件缺失、已更改或存在链接，请保留原件并用同版安装包核对。";
-    const string ProfileError = "本地 Python 配置、应用版本或运行记录不一致，请在桌面重新配置环境。";
+    const string ProfileError = "本地配置、应用版本或运行记录不一致，请在桌面重新配置环境。";
+    const string DockerError = "Docker 环境尚未验收，或与正式安装的配置不一致。请先在桌面核对环境。";
     const StringComparison Same = StringComparison.OrdinalIgnoreCase;
 
     [DllImport("msi.dll", CharSet=CharSet.Unicode)]
@@ -42,11 +44,31 @@ internal static class UpdateIdentity {
     internal static string Interpreter(string stateDir) {
         using (var files=new Pinned()) {
             var profile=Json(files.Open(Path.Combine(stateDir,"setup-profile.json")));
+            Require(Mode(profile)=="local-python",ProfileError);
             string exe=profile["venvPython"] as string;
             Require(LocalPath(exe) && LocalPath(profile["venvDir"] as string) &&
                 String.Equals(Path.Combine((string)profile["venvDir"],"Scripts","python.exe"),exe,Same),ProfileError);
             return exe;
         }
+    }
+
+    static string Mode(Map profile) {
+        string mode=profile["mode"] as string;
+        Require(Equals(profile["schemaVersion"],1) && (mode=="local-python" || mode=="local-docker"),ProfileError);
+        var foreign=mode=="local-docker" ? new[]{"basePython","venvDir","venvPython","installedRecordSHA256"} :
+            new[]{"roles","imageTags","imagesBuilt","composeSHA256","composeFile"};
+        Require(!foreign.Any(profile.ContainsKey),ProfileError);
+        return mode;
+    }
+
+    // Only dispatch after Check. An unreadable or ambiguous profile cannot select the Python path.
+    internal static bool IsDocker(string stateDir) {
+        return Guard(()=>{
+            Require(LocalPath(stateDir) && new DriveInfo(Path.GetPathRoot(stateDir)).DriveType==DriveType.Fixed,
+                ProfileError);
+            using (var files=new Pinned())
+                return Mode(Json(files.Open(Path.Combine(stateDir,"setup-profile.json"))));
+        })=="local-docker";
     }
 
     internal static string Check(string root,string stateDir) {
@@ -188,7 +210,8 @@ internal static class UpdateIdentity {
         string version,Dictionary<string,object> meta,Dictionary<string,object> profile) {
         string commit=meta["applicationCommit"] as string, wheel="sciauto-"+version+"-py3-none-any.whl";
         var modes=meta["supportedModes"] as object[];
-        Require(modes!=null && modes.Contains("local-python"),ProfileError);
+        var mode=Mode(profile);
+        Require(modes!=null && modes.Contains(mode),ProfileError);
         Require(Regex.IsMatch(commit??"", @"\A[0-9a-f]{40}\z") && commit.Trim('0').Length>0 &&
             version.Equals(meta["version"]) && wheel.Equals(meta["wheel"]) &&
             hashes.ContainsKey(wheel) && hashes[wheel].Equals(meta["wheelSHA256"]) &&
@@ -196,9 +219,12 @@ internal static class UpdateIdentity {
             files.Open(Path.Combine(app,wheel)).Length==(int)meta["wheelBytes"] &&
             hashes["local_setup.py"].Equals(meta["localSetupSHA256"]) && Equals(meta["schemaVersion"],2) &&
             "local-self-configuring".Equals(meta["installerMode"]),FileError);
-        Require(Equals(profile["schemaVersion"],1) && "local-python".Equals(profile["mode"]) &&
-            new[]{"version","applicationCommit","wheelSHA256"}.All(k=>meta[k].Equals(profile[k])) &&
+        Require(new[]{"version","applicationCommit","wheelSHA256"}.All(k=>meta[k].Equals(profile[k])) &&
             profile["port"] is int && (int)profile["port"]>0 && (int)profile["port"]<=65535,ProfileError);
+        if (mode=="local-docker") {
+            Docker(files,app,state,hashes,version,meta,profile);
+            return commit;
+        }
         var env=profile["venvDir"] as string;
         Require(LocalPath(env) && LocalPath(profile["basePython"] as string) &&
             String.Equals(Path.Combine(env,"Scripts","python.exe"),profile["venvPython"] as string,Same) &&
@@ -214,28 +240,137 @@ internal static class UpdateIdentity {
         return commit;
     }
 
+    static readonly string[] Roles={"workbench","paper","science","typesetter"};
+    static string Suffix(string role) {
+        return role=="science" ? "science-runner" : role=="paper" ? "paper-mcp" : role;
+    }
+
+    static string[] SelectedRoles(Map meta,Map profile,Dictionary<string,string> hashes,string version) {
+        var roles=profile["roles"] as object[];
+        var specs=meta["roles"] as Map;
+        var tags=profile["imageTags"] as Map;
+        Require(roles!=null && roles.Contains("workbench") && roles.SequenceEqual(Roles.Where(roles.Contains)) &&
+            tags!=null && tags.Count==roles.Length && specs!=null && specs.Count==Roles.Length,DockerError);
+        foreach (var role in Roles) {
+            string name="docker-recipe/Dockerfile."+role, tag="local/sciauto-"+Suffix(role)+":"+version;
+            var spec=specs[role] as Map;
+            Require(spec!=null && name.Equals(spec["dockerfile"]) && tag.Equals(spec["localTag"]) &&
+                Equals(spec["required"],role=="workbench") && hashes[name].Equals(spec["dockerfileSHA256"]) &&
+                Regex.IsMatch(spec["inputSHA256"] as string??"",@"\A(?!0{64}\z)[a-f0-9]{64}\z"),DockerError);
+            if (roles.Contains(role)) Require(tag.Equals(tags[role]),DockerError);
+        }
+        return roles.Cast<string>().ToArray();
+    }
+
+    static void Docker(Pinned files,string app,string state,Dictionary<string,string> hashes,
+                       string version,Map meta,Map profile) {
+        Require("linux/amd64".Equals(meta["platform"]) && Equals(false,meta["cloudRegistryDependency"]) &&
+            hashes["install_runtime.py"].Equals(meta["installRuntimeSHA256"]) &&
+            hashes["installation_check.py"].Equals(meta["installationCheckSHA256"]) &&
+            hashes[".dockerignore"].Equals(meta["dockerignoreSHA256"]),DockerError);
+        string path=Path.Combine(state,"compose.active.json");
+        int port=(int)profile["port"];
+        Require(port>=1024 && LocalPath(profile["projectsDir"] as string) && Equals(profile["imagesBuilt"],true) &&
+            new[]{"official","tuna","ustc"}.Contains(profile["mirror"] as string) &&
+            String.Equals(path,profile["composeFile"] as string,Same) && "".Equals(profile["localDistDir"]) &&
+            !profile.ContainsKey("pendingCompose") && !profile.ContainsKey("pendingAcceptance") &&
+            files.Open(path+".lock",true)==null && files.Open(Path.Combine(state,"local-server.json"),true)==null,
+            DockerError);
+        string supplied=Environment.GetEnvironmentVariable("SCIAUTO_WEB_PORT");
+        Require((String.IsNullOrEmpty(supplied) || supplied==port.ToString()) &&
+            new[]{"SCIAUTO_DIST_DIR","SCIAUTO_GATEWAY_URL","SCIAUTO_PYTHON","COMPOSE_FILE","COMPOSE_ENV_FILES"}
+                .All(k=>String.IsNullOrEmpty(Environment.GetEnvironmentVariable(k))),DockerError);
+        var roles=SelectedRoles(meta,profile,hashes,version);
+        var compose=files.Open(path);
+        var env=files.Open(Path.Combine(app,"desktop.env"));
+        Require(compose.Length>0 && compose.Length<=1024*1024 && env.Length<=4096,DockerError);
+        using (var sha=SHA256.Create()) {
+            Func<FileStream,string> hash=f=>BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant();
+            Require(hash(compose).Equals(profile["composeSHA256"]) && hash(env)==hashes["desktop.env"],DockerError);
+        }
+        string pair=profile["hostPairDir"] as string;
+        Require(pair!=null && (pair=="" || String.Equals(pair,Path.Combine(state,"host-pair"),Same)),DockerError);
+        if (profile.ContainsKey("requireHostPair"))
+            Require(profile["requireHostPair"] is bool && (!(bool)profile["requireHostPair"] || pair!=""),DockerError);
+        if (pair!="") {
+            // Verify link and sharing properties only. Never parse or copy pairing material.
+            files.Open(Path.Combine(pair,"pair.json"));
+            files.Open(Path.Combine(pair,"host.pem"));
+        }
+        string host=profile["hostPython"] as string;
+        if (host!="") {
+            Require(LocalPath(host) && new DriveInfo(Path.GetPathRoot(host)).DriveType==DriveType.Fixed &&
+                    String.Equals(Path.GetFileName(host),"python.exe",Same),DockerError);
+            files.Open(host);
+        }
+        ComposeIdentity(Json(compose),roles,version,port,pair);
+    }
+
+    static void ListMatches(Map entry,string key,params string[] expected) {
+        var actual=entry[key] as object[];
+        Require(actual!=null && actual.SequenceEqual(expected),DockerError);
+    }
+
+    // Bind the installer to the saved project shape. The running desktop additionally
+    // compares the full generated template and inspects the active Docker resources.
+    static void ComposeIdentity(Map compose,string[] roles,string version,int port,string pair) {
+        var services=compose["services"] as Map;
+        Require(compose.Count==3 && compose["networks"] is Map && compose["volumes"] is Map &&
+            services!=null && services.Count==roles.Length+1,DockerError);
+        foreach (string role in roles.Concat(new[]{"ipc-init"})) {
+            string service=role=="workbench" ? "sciauto-web" : "sciauto-"+Suffix(role);
+            var item=services[service] as Map;
+            string image="local/sciauto-"+Suffix(role=="ipc-init" ? "workbench" : role)+":"+version;
+            Require(item!=null && image.Equals(item["image"]) && !item.ContainsKey("privileged") &&
+                !item.ContainsKey("network_mode") && (role=="workbench" || !item.ContainsKey("ports")),DockerError);
+        }
+        var web=(Map)services["sciauto-web"];
+        string value="${SCIAUTO_WEB_PORT:-"+port+"}";
+        ListMatches(web,"ports","127.0.0.1:"+value+":"+value);
+        ListMatches(web,"command","sciauto-workbench","--no-browser","--port",value,"--library","/data/projects");
+        var env=web["environment"] as Map;
+        Require(env!=null && "1".Equals(env["SCIAUTO_CONTAINER_MODE"]) && !env.ContainsKey("SCIAUTO_DIST_DIR") &&
+            (pair=="" ? !env.ContainsKey("SCIAUTO_HOST_PAIR") : "/run/sciauto-host-pair".Equals(env["SCIAUTO_HOST_PAIR"])),
+            DockerError);
+        var mounts=new List<string>{"sciauto_projects:/data/projects",
+            "sciauto_vault:/home/sciauto/.sciauto_blind_vault",
+            "sciauto_credentials:/home/sciauto/.config/sciauto/credentials","sciauto_ipc:/run/sciauto-ipc"};
+        if (pair!="") mounts.Add(pair.Replace('\\','/')+":/run/sciauto-host-pair:ro");
+        ListMatches(web,"volumes",mounts.ToArray());
+    }
+
     static Dictionary<string,object> Json(FileStream file) {
         Require(file.Length>0 && file.Length<=1024*1024,ProfileError);
         file.Position=0;
         string text=new UTF8Encoding(false,true).GetString(new BinaryReader(file).ReadBytes((int)file.Length));
         var json=new JavaScriptSerializer { RecursionLimit=32 };
-        var data=json.DeserializeObject(text) as Dictionary<string,object>;
-        Require(data!=null,ProfileError);
-        // JavaScriptSerializer silently accepts duplicate object keys. Reject
-        // ambiguous top-level fields, including escaped spellings of a key.
-        int depth=0;
-        var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (Match token in Regex.Matches(text, @"""(?:[^""\\]|\\.)*""|[{}\[\]:]")) {
+        // JavaScriptSerializer silently accepts duplicate keys. Include nested
+        // roles, services and image maps, including escaped spellings of a key.
+        var objects=new Stack<HashSet<string>>();
+        int keyEnd=-1;
+        foreach (Match token in Regex.Matches(text, @"""(?:[^""\\]|\\.)*""|[{}:]",
+                                              RegexOptions.CultureInvariant,TimeSpan.FromSeconds(2))) {
             char c=token.Value[0];
-            if (c=='{' || c=='[') ++depth;
-            if (c=='}' || c==']') --depth;
-            if (depth!=1 || c!='"') continue;
+            if (c=='{') {
+                Require(objects.Count<32,ProfileError);
+                objects.Push(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            }
+            if (c=='}') {
+                Require(objects.Count>0,ProfileError);
+                objects.Pop();
+            }
+            if (c==':') Require(token.Index==keyEnd,ProfileError);
+            if (c!='"') continue;
             int next=token.Index+token.Length;
             while (next<text.Length && Char.IsWhiteSpace(text[next])) ++next;
-            if (next<text.Length && text[next]==':')
-                Require(seen.Add(json.Deserialize<string>(token.Value)),ProfileError);
+            if (next<text.Length && text[next]==':') {
+                string key=json.Deserialize<string>(token.Value);
+                Require(objects.Count>0 && key!="__type" && objects.Peek().Add(key),ProfileError);
+                keyEnd=next;
+            }
         }
-        Require(seen.Count==data.Count,ProfileError);
+        var data=json.DeserializeObject(text) as Map;
+        Require(objects.Count==0 && data!=null,ProfileError);
         return data;
     }
 

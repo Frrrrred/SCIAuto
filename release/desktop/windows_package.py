@@ -37,9 +37,18 @@ def loopback_dependencies() -> list[str]:
     ]
 
 
+def docker_update_dependencies() -> list[str]:
+    return [
+        "/resource:" + str(HERE / "DockerActivity.py") + ",SCIAuto.DockerActivity.py",
+        *(str(HERE / f"{name}.cs") for name in (
+            "DockerEngine", "DockerUpdate", "DockerInventory", "DockerUpdateSnapshot")),
+    ]
+
+
 def desktop_dependencies() -> list[str]:
     return [
         *loopback_dependencies(),
+        *docker_update_dependencies(),
         "/reference:System.IO.Compression.dll",
         "/reference:System.IO.Compression.FileSystem.dll",
         str(HERE / "ManagedPython.cs"),
@@ -58,7 +67,7 @@ def desktop_dependencies() -> list[str]:
 
 
 def bootstrap_dependencies() -> list[str]:
-    return loopback_dependencies() + [
+    return loopback_dependencies() + docker_update_dependencies() + [
         "/reference:System.IO.Compression.dll",
         "/reference:System.IO.Compression.FileSystem.dll",
     ] + [
@@ -68,6 +77,7 @@ def bootstrap_dependencies() -> list[str]:
                                       "MaintenanceReport.cs", "RetiredEnvironment.cs", "RetiredPackages.cs",
                                       "InstallRepair.cs", "RepairDialog.cs", "LegacyInventory.cs",
                                       "DesktopRevision.cs", "UpdateIdentity.cs", "UpdateHandoff.cs", "InstallerUpdate.cs",
+                                      "InstallerDockerUpdate.cs",
                                       "ProvisionPins.cs", "ManagedPython.cs", "MigrationBridge.cs", "MaintenanceCenter.cs")
     ]
 

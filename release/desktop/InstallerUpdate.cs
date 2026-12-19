@@ -8,6 +8,11 @@ internal static partial class Setup {
     // Check the extracted candidate against the previous files and environment
     // while the old registration and every installed byte are still intact.
     static void CheckStagedUpgrade(string stage) {
+        if (UpdateIdentity.IsDocker(DesktopStateDirectory)) {
+            if (dockerTransaction==null) throw new IOException("未确认 Docker 更新交接。");
+            dockerTransaction.Stage(stage);
+            return;
+        }
         string python=UpdateIdentity.Interpreter(DesktopStateDirectory);
         string[] args={"-IB","-X","utf8",Path.Combine(stage,"local_setup.py"),"preflight-upgrade",
             "--runtime",stage,"--state",DesktopStateDirectory,"--current-runtime",InstallDirectory};
@@ -24,7 +29,7 @@ internal static partial class Setup {
             typeof(Setup).Assembly.GetManifestResourceInfo("SCIAuto.maintenance")==null) return 1;
         string installed=Path.Combine(InstallDirectory,"SCIAuto.exe");
         string prior=args[3];
-        bool accepted=false;
+        bool accepted=false,docker=false;
         try {
             string desktop=GetCurrentDesktopName();
             Action verify=()=>{
@@ -34,6 +39,8 @@ internal static partial class Setup {
             };
             if (!UpdateHandoff.Receive(args,DesktopRevision.Tag,installed,verify)) return 1;
             accepted=true;
+            docker=UpdateIdentity.IsDocker(DesktopStateDirectory);
+            if (docker) return InstallDockerUpdate(prior,desktop,verify);
             int result=Locked(()=>{
                 verify();
                 var guard=UninstallPlan.ForMaintenance(InstallDirectory,DesktopStateDirectory,true);
@@ -62,6 +69,11 @@ internal static partial class Setup {
             if (result!=0) throw new IOException("另一个安装正在进行。");
             return 0;
         } catch (Exception ex) {
+            if (docker) {
+                MessageBox.Show("Docker 更新未完成。请保留现有安装和数据卷，并检查 Docker Desktop 状态。","SCIAuto",
+                    MessageBoxButtons.OK,MessageBoxIcon.Warning);
+                return 1;
+            }
             if (accepted || ex is TimeoutException)
                 MessageBox.Show("更新未完成。请从开始菜单重新打开 SCIAuto，核对安装和运行环境。\n"+ex.Message,
                     "SCIAuto",MessageBoxButtons.OK,MessageBoxIcon.Warning);

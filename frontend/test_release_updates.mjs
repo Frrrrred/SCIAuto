@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {getEventListeners} from "node:events";
 import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
 
 const [{SidebarUpdateButton:Badge,ReleaseCenterPanel:Center,preloadReleaseInfo}]=await loadShell("../ui/release-center.js");
@@ -45,6 +46,93 @@ async function setup(t,update=unchecked,{trial=false,legacy=false,desktop=true,h
     dot:()=>v.find("data-update-indicator","true"),status:()=>v.find("data-update-status","true"),
     links:()=>v.box.all().filter(node=>node.tagName==="A").map(node=>node.attrs.href)};
 }
+
+function progressWindow(t,target=new EventTarget()) {
+  const saved=Object.getOwnPropertyDescriptor(globalThis,"window");
+  const name="sciauto-update-progress";
+  Object.defineProperty(globalThis,"window",{configurable:true,value:target});
+  t.after(()=>{if(saved) Object.defineProperty(globalThis,"window",saved);else delete globalThis.window;});
+  return {emit:detail=>target.dispatchEvent(new CustomEvent(name,{detail})),
+    count:()=>getEventListeners(target,name).length};
+}
+
+test("desktop progress is display-only during a trusted update and cannot override the receipt",async t=>{
+  const v=await setup(t,unchecked,{hostCheck:true}),progress=progressWindow(t);
+  const button=v.badge(),pending=Promise.withResolvers();
+  t.after(()=>pending.resolve("cancelled"));
+  progress.emit("download");
+  button.fire("click",{isTrusted:false});
+  assert.equal(progress.count(),0);
+  assert.equal(button.textContent,"更新");
+  assert.deepEqual(v.native,[]);
+  v.results.push(()=>{progress.emit("download");return pending.promise;});
+  await v.click(button);
+  assert.equal(progress.count(),1);
+  assert.equal(button.textContent,"下载中");
+  for(const detail of ["updated","manual","__proto__","constructor",["restart"],{status:"prepare"}]) progress.emit(detail);
+  await tick();
+  assert.equal(button.textContent,"下载中");
+  for(const [detail,label,hint] of [["download","下载中",/下载/],["prepare","准备中",/准备更新/],["restart","准备重启",/重启/]]) {
+    progress.emit(detail);
+    await v.click(button);
+    assert.equal(v.badge(),button);
+    assert.equal(button.textContent,label);
+    assert.match(button.attrs["aria-label"],hint);
+    assert.equal(button.attrs["aria-busy"],"true");
+    assert.equal(button.attrs["aria-disabled"],"true");
+    assert.equal(v.dot(),undefined);
+  }
+  pending.resolve("busy");
+  await tick();await tick();
+  assert.equal(progress.count(),0);
+  progress.emit("restart");
+  await tick();
+  assert.match(button.attrs["data-sciauto-tip"],/任务.*终端/);
+  assert.equal(button.attrs["aria-busy"],"false");
+  assert.equal(button.textContent,"稍后重试");
+  assert.deepEqual(v.native,[["desktop-update"]]);
+  assert.equal(v.calls.length,1);
+});
+
+test("progress detaches on exceptions, timeouts and retries without completing an update",async t=>{
+  const v=await setup(t,unchecked,{hostCheck:true}),progress=progressWindow(t);
+  const button=v.badge(),pending=Promise.withResolvers();
+  v.results.push(()=>{progress.emit("prepare");throw Error("private");},()=>pending.promise,()=>"unavailable");
+  await v.click(button);
+  assert.equal(progress.count(),0);
+  assert.equal(button.textContent,"重试");
+  t.mock.timers.enable({apis:["setTimeout"]});
+  button.fire("click",{isTrusted:true});
+  assert.equal(progress.count(),1);
+  progress.emit("prepare");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(button.textContent,"准备中");
+  t.mock.timers.tick(30*60*1000+1);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(progress.count(),0);
+  pending.resolve("updated");
+  progress.emit("restart");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(button.textContent,"重试");
+  button.fire("click",{isTrusted:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(progress.count(),0);
+  assert.match(button.attrs["data-sciauto-tip"],/无法.*一键更新/);
+  assert.equal(v.native.length,3);
+});
+
+test("desktop updates still work without a complete progress event API",async t=>{
+  const v=await setup(t,unchecked,{hostCheck:true});
+  for (const [name,target] of [["no window",null],["no detach",{addEventListener:assert.fail}],["no attach",{removeEventListener:assert.fail}]]) {
+    await t.test(name,async inner=>{
+      progressWindow(inner,target);
+      v.results.push(()=>"current");
+      await v.click(v.badge());
+      assert.equal(v.badge().textContent,"暂无更新");
+    });
+  }
+  assert.equal(v.native.length,3);
+});
 
 test("host-aware Docker updates use a single trusted native call even without a container version",async t=>{
   const v=await setup(t,{...unchecked,currentTag:""},{hostCheck:true});
@@ -167,6 +255,7 @@ test("rate-limit hints show bounded local retry times and never reflect raw resp
 
 test("sidebar is one button, checks once and passes only a fixed action to the native updater",async t=>{
   const v=await setup(t,confirmed({cached:true}));
+  const progress=progressWindow(t);
   const button=v.badge();
   assert.equal(button.tagName,"BUTTON");
   assert.equal(button.attrs.type,"button");
@@ -184,6 +273,9 @@ test("sidebar is one button, checks once and passes only a fixed action to the n
   await tick();
   assert.equal(v.calls.length,1);
   button.fire("click",{isTrusted:true});button.fire("click",{isTrusted:true});await tick();
+  assert.equal(progress.count(),0);
+  progress.emit("restart");
+  await tick();
   assert.equal(v.badge(),button);
   assert.equal(button.attrs["aria-busy"],"true");
   assert.equal(button.attrs["aria-disabled"],"true");
@@ -192,6 +284,7 @@ test("sidebar is one button, checks once and passes only a fixed action to the n
   assert.deepEqual(v.native,[]);
   pending.resolve({ok:true,update:confirmed()});
   await tick();await tick();
+  assert.equal(progress.count(),1);
   assert.equal(v.badge(),button);
   assert.match(button.textContent,/更新中/);
   await v.click(button);
@@ -199,6 +292,7 @@ test("sidebar is one button, checks once and passes only a fixed action to the n
   assert.deepEqual(v.native,[["desktop-update"]]);
   receipt.resolve("updated");
   await tick();await tick();
+  assert.equal(progress.count(),0);
   assert.equal(button.attrs["aria-busy"],"false");
   assert.equal(button.attrs["data-update-available"],"false");
   assert.match(button.textContent,/已启动/);
@@ -226,6 +320,7 @@ test("unverified, unavailable or stale responses never dispatch the native updat
 
 test("settings and rail serialize checks and ignore clicks without a trusted event",async t=>{
   const v=await setup(t);
+  const progress=progressWindow(t);
   await v.open();
   const slow=Promise.withResolvers();
   v.badge().fire("click");
@@ -233,6 +328,7 @@ test("settings and rail serialize checks and ignore clicks without a trusted eve
   v.checks.push(()=>slow.promise);
   await v.click(v.check());
   await v.click(v.badge());
+  assert.equal(progress.count(),0);
   slow.resolve({ok:true,update:confirmed()});
   await tick();await tick();
   assert.equal(v.calls.length,2);

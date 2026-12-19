@@ -490,6 +490,8 @@ def populate_slim_runtime_dir(
         "schemaVersion": 2,
         "installerMode": "local-self-configuring",
         "cloudRegistryDependency": False,
+        # Bump when a release requires irreversible changes to persisted Docker data.
+        "dockerDataCompatibility": 1,
         "version": version,
         "applicationCommit": application_commit,
         "distributionCommit": distribution_commit,

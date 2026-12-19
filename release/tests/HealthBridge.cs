@@ -11,12 +11,13 @@ using System.IO;
 internal static class HealthBridgeTest {
     [STAThread]
     public static int Main(string[] args) {
-        foreach (var mode in new[]{false,true}) {
+        foreach (var mode in new[]{"local-python","local-docker","external","",null}) {
             foreach (var error in new[]{"limited","offline","invalid"})
                 if (OfficialUpdate.CheckAction(error, mode)!=error) throw new Exception("Update error lost");
             if (OfficialUpdate.CheckAction(DesktopRevision.Tag,mode)!="current" ||
                 OfficialUpdate.CheckAction("v1.0.0-r1",mode)!="current" ||
-                OfficialUpdate.CheckAction("v1.0.0-r999999",mode)!=(mode?"available":"manual"))
+                OfficialUpdate.CheckAction("v1.0.0-r999999",mode)!=
+                    (mode=="local-python" || mode=="local-docker" ? "available" : "manual"))
                 throw new Exception("Unexpected native update route");
         }
         if (args.Length == 1 && args[0] == "--live") return Desktop.LiveHealth(new Uri(Console.ReadLine()));

@@ -72,11 +72,13 @@ internal static class UserRegistration {
         }
     }
 
-    static void Register(Action commit,string sourceCode) {
+    static void Register(Action commit,string sourceCode,Action afterRegistration) {
         var expected = Values();
         expected["Files"] = PortablePayload.Index("SCIAuto.installed.sha256");
         var original = new Dictionary<string,object>();
         using (var existing = Registry.CurrentUser.OpenSubKey(Key,true)) {
+            if (afterRegistration!=null && (existing==null || commit!=null || sourceCode!=null))
+                throw new IOException("原应用登记已变化，未执行更新。");
             if (commit!=null && (existing==null || !Pending(sourceCode)))
                 throw new IOException("迁移记录已更改，请重新打开安装程序。");
             if (commit==null && existing != null && !Owned(k => Read(existing,k)))
@@ -90,6 +92,8 @@ internal static class UserRegistration {
                         key.SetValue(pair.Key,pair.Value);
                     }
                     if (!Owned(k=>Read(key,k))) throw new IOException("未能确认卸载入口。");
+                    // Files, shortcuts and HKCU values are still reversible here.
+                    if (afterRegistration!=null) afterRegistration();
                     if (commit!=null) commit();
                 } catch {
                     foreach (var pair in original) {
@@ -136,7 +140,9 @@ internal static class UserRegistration {
             if (!links.Match()) throw new IOException("快捷方式未通过复核。");
         });
     }
-    internal static void Apply(Action commit, string sourceCode) { Links().Apply(()=>Register(commit,sourceCode)); }
+    internal static void Apply(Action commit, string sourceCode, Action afterRegistration=null) {
+        Links().Apply(()=>Register(commit,sourceCode,afterRegistration));
+    }
     internal static void Remove(List<string> leftovers) {
         if (!Registered) throw new IOException("卸载信息已更改，请重新打开安装程序。");
         Links().Remove(Unregister, leftovers);

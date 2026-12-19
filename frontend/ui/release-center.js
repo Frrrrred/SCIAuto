@@ -330,10 +330,10 @@ function desktopUpdater() {
 
 const updateReceipts = {
   updated:["已启动","安装程序已启动，请在重新打开后核对更新结果。"],
-  busy:["稍后重试","请检查运行中的任务、终端与其他桌面操作，保存工作后再重试。"],
-  unsaved:["请保存","请先保存草稿，再重试更新。"],
+  busy:["稍后重试","暂时无法开始更新。请保存工作，确认任务、终端和其他维护操作已结束后重试。"],
+  unsaved:["请保存","请先保存草稿和其他更改，再重试更新。"],
   cancelled:["已取消","已取消本次更新。"],
-  unavailable:["重试","无法启动桌面更新，请检查当前安装。"],
+  unavailable:["重试","当前安装无法一键更新，请核对安装来源和完整性。"],
   error:["重试","未能确认更新结果，请检查安装状态后重试。"],
   current:["暂无更新","没有更新的正式版。"],
   limited:["已限流",UI_COPY.zh.updateText.limited],
@@ -342,14 +342,34 @@ const updateReceipts = {
   invalid:["重试","更新信息或安装包未通过核验，请稍后重试。"],
 };
 
-async function installDesktop(host) {
+const progressLabels = new Map([
+  ["download",["下载中","正在下载更新包。"]],
+  ["prepare",["准备中","正在准备更新，请勿退出。"]],
+  ["restart",["准备重启","正在准备重启，请勿退出。"]],
+]);
+
+function watchDesktopProgress(publish) {
+  const source = globalThis.window, name = "sciauto-update-progress";
+  if (!source?.addEventListener || !source.removeEventListener) return () => {};
+  function onProgress({detail}) {
+    // A page event may change the label only. Only the bridge can issue a receipt.
+    const progress = progressLabels.get(detail);
+    if (progress) publish({progress});
+  }
+  source.addEventListener(name,onProgress);
+  return () => source.removeEventListener(name,onProgress);
+}
+
+async function installDesktop(host, publish) {
   if (host !== desktopUpdater()) return "unavailable";
+  const unwatch = watchDesktopProgress(publish);
   try {
     // The native host independently selects, validates and applies the package.
     const result = await withDeadline(host.configureEnvironment("desktop-update"), 30 * 60 * 1000);
     if (host !== desktopUpdater()) return "unavailable";
     if (typeof result === "string" && Object.hasOwn(updateReceipts, result)) return result;
   } catch { /* Never display raw bridge errors. */ }
+  finally { unwatch(); }
   return "error";
 }
 
@@ -380,8 +400,8 @@ async function startUpdate(host, update, present, publish) {
   if (!present)
     return publish({update:{status:"invalid",currentTag:update.currentTag},receipt:{status:"invalid"}});
   publish({update,installing:true});
-  const status = await installDesktop(host);
-  publish({installing:false,update:afterDesktopCheck(status,update),receipt:{status}});
+  const status = await installDesktop(host,publish);
+  publish({installing:false,progress:null,update:afterDesktopCheck(status,update),receipt:{status}});
 }
 
 // One local snapshot per host. Settings and the rail share checks, never project data.
@@ -960,7 +980,8 @@ function updateHint({payload,loading,update}) {
   if (!payload || loading) return ["更新","正在读取本机安装信息。"];
 }
 
-function buttonState({installing,update,receipt}) {
+function buttonState({installing,progress,update,receipt}) {
+  if (progress) return progress;
   if (update.status === "checking") return ["检查中","正在检查正式版。"];
   if (installing) return ["更新中","正在核对更新条件，请勿重复操作。"];
   if (update.status === "limited") return [receipt ? "已限流" : "更新",limitMessage(update)];

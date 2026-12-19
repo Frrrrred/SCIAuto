@@ -187,11 +187,13 @@ internal static class UserInstall {
     }
 
     internal static void Install(string package, Action<string> report, string migrateCode=null, FileStream retained=null,
-                                 Action<string> beforePublish=null) {
+                                 Action<string> beforePublish=null, Action afterRegistration=null) {
         string parent = Path.GetDirectoryName(Root);
         RejectLink(parent);
         RejectLink(Root);
         bool upgrade = migrateCode==null && UserRegistration.Registered;
+        if (afterRegistration!=null && !upgrade)
+            throw new IOException("原应用登记已变化，未执行更新。");
         Directory.CreateDirectory(parent);
         string stage = Path.Combine(parent,"SCIAuto-" + Guid.NewGuid().ToString("N"));
         PortablePayload.Extract(package,stage,report,false);
@@ -207,7 +209,7 @@ internal static class UserInstall {
                     if (!Setup.PayloadMatches(Root,PortablePayload.Index("SCIAuto.installed.sha256"),preserve))
                         throw new InvalidDataException("安装后的文件校验失败。");
                     report("正在登记应用并创建快捷方式…");
-                    UserRegistration.Apply(commit,migrateCode);
+                    UserRegistration.Apply(commit,migrateCode,afterRegistration);
                 },upgrade,prior,retry,retained);
             };
             if (migrateCode==null) publish(null,false);

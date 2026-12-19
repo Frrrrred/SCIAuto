@@ -209,6 +209,10 @@ internal sealed class UninstallPlan {
     }
 
     internal string RunWhileIdle(Action requireIdle, Func<string> work) {
+        return RunUntilStartup(requireIdle,release=>work());
+    }
+
+    internal string RunUntilStartup(Action requireIdle, Func<Action,string> work) {
         CheckDirectory(Root);
         CheckDirectory(State);
         using (var gate = ServiceLock()) {
@@ -217,7 +221,8 @@ internal sealed class UninstallPlan {
             if (Profile != null) Profile.Check();
             else if (File.Exists(UserInstall.SafePath(State,"setup-profile.json")))
                 throw new IOException("无法确认本地配置或配置已变化，请重新查看。");
-            return work();
+            // The verified desktop child owns this same lock during --check.
+            return work(()=>{ if (gate!=null) gate.Dispose(); });
         }
     }
 
