@@ -58,6 +58,7 @@ internal static class MaintenanceReport {
 
     internal static void Save(IWin32Window owner, UninstallPlan plan,string[] selected) {
         using (var dialog=new SaveFileDialog { Filter="文本报告 (*.txt)|*.txt", RestoreDirectory=true,
+                InitialDirectory=MaintenanceCenter.UserFolder(),
                 FileName="SCIAuto-"+(selected==null ? "空间预览-" : "卸载结果-")+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".txt",
                 Title="保存报告（不含文件路径或会话内容）" }) {
             if (dialog.ShowDialog(owner)!=DialogResult.OK) return;

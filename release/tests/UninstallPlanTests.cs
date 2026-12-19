@@ -74,6 +74,7 @@ internal static class PlanTests {
         original.Intact();
         Block(()=>MaintenanceCenter.GuardDestination(p,Path.Combine(original.state,"snapshot")));
         Block(()=>MaintenanceCenter.GuardDestination(p,Path.Combine(original.root,"new")));
+        Block(()=>MaintenanceCenter.GuardDestination(p,Path.Combine(Environment.SystemDirectory,"report.txt")));
         MaintenanceCenter.GuardDestination(p,Path.Combine(args[0],"new project"));
         string snapshot=Directory.CreateDirectory(Path.Combine(args[0],"snapshot")).FullName;
         var payload=Directory.CreateDirectory(Path.Combine(snapshot,"payload")).FullName;

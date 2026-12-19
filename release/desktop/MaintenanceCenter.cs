@@ -38,6 +38,13 @@ internal static class MaintenanceCenter {
         }
     }
 
+    internal static string UserFolder() {
+        // Apps & Features may start the maintenance process in System32.
+        string docs=Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        return !String.IsNullOrEmpty(docs) && !docs.StartsWith(@"\\") && Directory.Exists(docs)
+            ? docs : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    }
+
     internal static void GuardDestination(UninstallPlan plan,string path) {
         if (String.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path) || path.StartsWith(@"\\"))
             throw new IOException("请选择本机完整路径。");
@@ -50,11 +57,12 @@ internal static class MaintenanceCenter {
                 throw new IOException("请勿写入已有工程、快照或 Python 环境。");
         }
         string storage=Path.GetDirectoryName(plan.State);
-        foreach (string protectedRoot in new[]{plan.State,plan.Root,Path.Combine(storage,"packages"),
+        foreach (string protectedRoot in new[]{Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    plan.State,plan.Root,Path.Combine(storage,"packages"),
                     Path.Combine(storage,"tools"), Path.Combine(storage,"venv"),plan.ActiveEnvironment}) {
             if (String.IsNullOrWhiteSpace(protectedRoot)) continue;
             if ((full.TrimEnd('\\')+"\\").StartsWith(protectedRoot.TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase))
-                throw new IOException("请选择程序、环境和维护目录之外的新位置。");
+                throw new IOException("请选择 Windows、程序、环境和维护目录之外的新位置。");
         }
     }
 
@@ -183,6 +191,7 @@ internal static class MaintenanceCenter {
         void Browse(int index) {
             if (index==2) {
                 using (FileDialog dialog=mode==2 ? (FileDialog)new SaveFileDialog {FileName="SCIAuto-receipt.json"} : new OpenFileDialog()) {
+                    dialog.InitialDirectory=UserFolder();
                     dialog.Title="选择独立保管的回执文件"; dialog.Filter="独立回执 (*.json)|*.json"; dialog.RestoreDirectory=true;
                     if (dialog.ShowDialog(this)==DialogResult.OK) boxes[index].Text=dialog.FileName;
                 }
