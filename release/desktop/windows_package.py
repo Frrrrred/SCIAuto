@@ -59,6 +59,7 @@ def bootstrap_dependencies() -> list[str]:
                                       "UninstallPlan.cs", "UninstallTransaction.cs", "UninstallInventory.cs",
                                       "UninstallDialog.cs", "MaintenanceGroup.cs", "MaintenanceScan.cs",
                                       "MaintenanceReport.cs", "RetiredEnvironment.cs", "RetiredPackages.cs",
+                                      "InstallRepair.cs", "RepairDialog.cs", "LegacyInventory.cs",
                                       "ProvisionPins.cs", "ManagedPython.cs", "MigrationBridge.cs", "MaintenanceCenter.cs")
     ]
 

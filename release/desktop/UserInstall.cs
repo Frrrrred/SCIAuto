@@ -43,7 +43,7 @@ internal static class UserInstall {
         return PortablePayload.Index("SCIAuto.maintenance.sha256").Single();
     }
 
-    static void WriteMaintenance(string stage) {
+    internal static void WriteMaintenance(string stage) {
         using (var src = typeof(UserInstall).Assembly.GetManifestResourceStream("SCIAuto.maintenance"))
         using (var dest = new FileStream(Path.Combine(stage,Maintenance), FileMode.CreateNew, FileAccess.ReadWrite)) {
             src.CopyTo(dest);

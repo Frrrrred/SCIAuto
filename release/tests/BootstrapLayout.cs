@@ -24,6 +24,9 @@ internal static class BootstrapLayout {
         Check(!LegacyMigration.CanOffer(new string[0],true,true), "mixed ownership");
         Check(!LegacyMigration.ValidRequest(new[]{"--quiet","--migrate","--msi"}), "conflicting deploy methods");
         Check(!LegacyMigration.ValidRequest(new[]{"--migrate","--repair"}), "do not migrate on repair");
+        Check(!LegacyMigration.ValidRequest(new[]{"--quiet","--msi","--repair"}), "no MSI update on repair");
+        Check(!LegacyMigration.ValidRequest(new[]{"--configure","--repair"}), "no setup side effects on repair");
+        Check(LegacyMigration.ValidRequest(new[]{"--repair","--quiet"}), "standalone quiet repair");
         string current="{3A51F60E-BA8F-577E-B32F-3495B2B9F9D4}";
         string older="{2D9ED275-9364-5B39-AEBE-10F5A530914B}";
         Check(LegacyMigration.ProductCode("1.0.0")==current,"packager product namespace");

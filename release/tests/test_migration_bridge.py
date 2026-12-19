@@ -1,9 +1,11 @@
 """Offline recovery through the actual C# bridge. SCIAUTO_TEST_BUNDLE points to the pinned Python ZIP."""
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -68,7 +70,23 @@ class MigrationBridge(unittest.TestCase):
         self.invoke("inspect", "relative")
         self.invoke("inspect", r"\\unavailable\blocked")
 
-    def prepare(self):
+    def test_transfer_requires_distinct_local_paths_receipt_and_offline_runtime(self):
+        self.project.mkdir()
+        self.wheel.write_bytes(b"test")
+        self.assertIn("新目标", self.invoke("export", self.project, self.library, self.receipt))
+        self.assertIn("回执", self.invoke("export", self.project, self.snapshot, self.snapshot.parent / "proof"))
+        self.assertIn("回执", self.invoke("check-transfer", self.project))
+        self.assertIn("回执", self.invoke("check-transfer", self.project, "", self.receipt))
+        self.assertIn("本机", self.invoke("import", self.project, r"\\blocked\share", self.receipt))
+        self.assertIn("离线", self.invoke("export", self.project, self.snapshot, self.receipt))
+        self.receipt.write_bytes(b"exists")
+        self.assertIn("新", self.invoke("export", self.project, self.snapshot, self.receipt))
+        self.assertIn("离线", self.invoke("check-transfer", self.project, self.target, self.receipt))
+        self.assertIn("离线", self.invoke("import", self.project, self.target, self.receipt))
+        self.assertIn("变化", self.invoke("import", self.project, self.target, self.receipt, mode="changed"))
+        self.assertFalse(self.target.exists())
+
+    def prepare(self, *, deny_publication=False):
         pin = json.loads((HERE / "python-windows-x64.json").read_bytes())
         archive = Path(os.environ["SCIAUTO_TEST_BUNDLE"])
         self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), pin["sha256"])
@@ -81,7 +99,18 @@ class MigrationBridge(unittest.TestCase):
             for name in ("sciauto", "workbench", "frontend"):
                 for file in (HERE.parents[1] / name).rglob("*.py"):
                     local = file.relative_to(HERE.parents[1])
-                    if "tests" not in local.parts:
+                    if deny_publication and local.as_posix() == "workbench/project_transfer.py":
+                        # Fault injection only in the disposable wheel. The independent
+                        # receipt is already published when the final directory move fails.
+                        z.writestr(local.as_posix(), file.read_bytes() + b"""
+original_publish = files._publish
+def fail_folder(stage, dest, parent):
+    if stage.is_dir():
+        raise PermissionError('fixture')
+    original_publish(stage, dest, parent)
+files._publish = fail_folder
+""")
+                    elif "tests" not in local.parts:
                         z.write(file, local.as_posix())
         python = self.runtime / "python.exe"
         script = ("import sys,pathlib;sys.path.insert(0,sys.argv[1]);from workbench.project import Project;"
@@ -99,6 +128,7 @@ class MigrationBridge(unittest.TestCase):
         self.assertFalse(self.snapshot.exists())
         self.assertIn("已复核", self.invoke("backup", self.project, self.snapshot, self.receipt, ok=True))
         self.invoke("verify", self.snapshot, "", self.receipt, ok=True)
+        self.assertIn("交接包", self.invoke("check-transfer", self.snapshot, "", self.receipt))
         self.invoke("restore", self.snapshot, self.project, self.receipt)
         self.assertIn("新工程", self.invoke("restore", self.snapshot, self.target, self.receipt, ok=True))
         self.assertEqual((self.target / "record.txt").read_text(), "data")
@@ -113,6 +143,76 @@ class MigrationBridge(unittest.TestCase):
         self.invoke("restore", self.snapshot, self.library / "tampered", self.receipt)
         self.assertFalse((self.library / "tampered").exists())
         self.invoke("inspect", self.project, mode="changed")
+
+    @unittest.skipUnless(os.environ.get("SCIAUTO_TEST_BUNDLE"), "requires verified offline Python ZIP")
+    def test_transfer_roundtrip_and_format_separation(self):
+        self.prepare()
+        database = self.project / ".sciauto/project.sqlite3"
+        chat, turn = "c" * 32, "d" * 32
+        with closing(sqlite3.connect(database)) as db:
+            original_id, owner = db.execute("SELECT id, owner FROM project").fetchone()
+            db.execute("INSERT INTO chats VALUES(?,?,NULL,NULL)", (chat, owner))
+            db.execute("INSERT INTO jobs(id,chat,actor,generation,model,label,status) "
+                       "VALUES(?,?,?,1,'synthetic','演示','done')", (turn, chat, owner))
+            db.executemany("INSERT INTO messages(job,role,text) VALUES(?,?,?)",
+                           [(turn, "user", "秘密值"), (turn, "assistant", "仅供测试")])
+            db.commit()
+        original = database.read_bytes()
+        package = self.work.parent / "受控 交接"
+
+        def check(op, source, target):
+            result = self.invoke(op, source, target, self.receipt, ok=True)
+            for label in ("1 个用户文件", "1 个会话", "2 条消息"):
+                self.assertIn(label, result)
+            self.assertNotIn(original_id, result)
+
+        check("export", self.project, package)
+        check("check-transfer", package, "")
+        self.assertIn("未通过", self.invoke("verify", package, "", self.receipt))
+        self.assertIn("新目标", self.invoke("import", package, self.project, self.receipt))
+        check("import", package, self.target)
+        self.assertEqual((self.target / "record.txt").read_text(), "data")
+        with closing(sqlite3.connect(self.target / ".sciauto/project.sqlite3")) as db:
+            imported_id, new_owner = db.execute("SELECT id,owner FROM project").fetchone()
+            self.assertNotEqual(imported_id, original_id)
+            self.assertEqual(new_owner, owner)  # Same Windows user in this disposable test.
+            self.assertEqual(db.execute("SELECT role,text FROM messages ORDER BY n").fetchall(),
+                             [("user", "秘密值"), ("assistant", "仅供测试")])
+        self.receipt.write_text("秘密值", encoding="utf8")
+        refused = self.library / "不应生成"
+        self.assertIn("交接包", self.invoke("import", package, refused, self.receipt))
+        self.assertFalse(refused.exists())
+        self.assertEqual(database.read_bytes(), original)
+        (self.project / "record.txt").unlink()
+        chat_only = self.invoke("export", self.project, self.snapshot,
+                                self.receipt.parent / "会话.json", ok=True)
+        self.assertIn("0 个用户文件、1 个会话、2 条消息", chat_only)
+
+    @unittest.skipUnless(os.environ.get("SCIAUTO_TEST_BUNDLE"), "requires verified offline Python ZIP")
+    def test_export_reports_receipt_when_final_directory_move_fails(self):
+        self.prepare(deny_publication=True)
+        status = self.invoke("export", self.project, self.snapshot, self.receipt)
+        self.assertFalse(self.snapshot.exists())
+        self.assertTrue(self.receipt.is_file())
+        self.assertEqual((self.project / "record.txt").read_bytes(), b"data")
+        for advice in ("回执可能已写入", "核对", "新路径", "核验", "勿单独使用回执"):
+            self.assertIn(advice, status)
+
+    @unittest.skipUnless(os.environ.get("SCIAUTO_TEST_BUNDLE"), "requires verified offline Python ZIP")
+    def test_unsupported_transfer_inputs_never_publish_or_expose_details(self):
+        self.prepare()
+        for name, data, reason in (("binary.bin", b"\x00\xff", "UTF-8"),
+                                   ("AGENTS.md", b"test only", "指令"),
+                                   ("note.txt", b"password=synthetic-test-only", "凭据")):
+            with self.subTest(name=name):
+                file = self.project / name
+                file.write_bytes(data)
+                message = self.invoke("export", self.project, self.snapshot, self.receipt)
+                self.assertIn(reason, message)
+                self.assertNotIn("synthetic-test-only", message)
+                self.assertFalse(self.snapshot.exists())
+                self.assertFalse(self.receipt.exists())
+                file.unlink()
 
     @unittest.skipUnless(os.environ.get("SCIAUTO_TEST_BUNDLE"), "requires verified offline Python ZIP")
     def test_runtime_and_code_integrity(self):

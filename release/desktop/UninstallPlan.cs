@@ -34,6 +34,7 @@ internal sealed class UninstallPlan {
     internal string Marker { get { return UserInstall.SafePath(State, "reinstall-python.json"); } }
     int port;
     bool python, standardState;
+    internal bool StandardState { get { return standardState; } }
 
     internal static void CheckDirectory(string path) {
         if (String.IsNullOrWhiteSpace(path) || path.StartsWith(@"\\") || !Path.IsPathRooted(path) ||
@@ -51,7 +52,7 @@ internal sealed class UninstallPlan {
         }
     }
 
-    internal static UninstallPlan Inspect(string root, string state, string[] index, bool standard) {
+    internal static UninstallPlan ForMaintenance(string root, string state, bool standard) {
         CheckDirectory(root);
         CheckDirectory(state);
         var plan = new UninstallPlan {
@@ -61,6 +62,11 @@ internal sealed class UninstallPlan {
         };
         plan.ReadProfile();
         plan.CheckPort();
+        return plan;
+    }
+
+    internal static UninstallPlan Inspect(string root, string state, string[] index, bool standard) {
+        var plan=ForMaintenance(root,state,standard);
         plan.ScanApplication(index);
         plan.ScanOptions(standard);
         return plan;
@@ -128,7 +134,7 @@ internal sealed class UninstallPlan {
         if (port == 0 && alternate == 0) return;
         if (IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
                 .Any(endpoint => endpoint.Port == port || endpoint.Port == alternate))
-            throw new IOException("工作台配置的端口仍在监听。请核对本机服务和任务，停止服务并退出后再卸载。");
+            throw new IOException("工作台配置的端口仍在监听。请核对本机服务和任务，停止服务并退出后再试。");
     }
 
     void ScanApplication(string[] index) {

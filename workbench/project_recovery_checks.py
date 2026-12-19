@@ -122,7 +122,7 @@ def database(path, *, lock=False):
         yield db
 
 
-def inspect(root, files, key, project_id):
+def inspect(root, files, key, project_id, *, plain_handoff=False):
     require(file_owner(root)==file_owner(root/".sciauto")==file_owner(root/DATABASE)==current_sid(),
             "工程文件所有者不一致。")
     if MEMORY in files:
@@ -137,7 +137,12 @@ def inspect(root, files, key, project_id):
             require(not db.execute("SELECT 1 FROM path_ownership WHERE class='blinded_holdout' LIMIT 1").fetchone(),
                     "存在盲法数据，不能离线复制。")
     with database(root/DATABASE) as db:
-        tables = _tables(db, CORE | OPTIONAL)
+        if plain_handoff:
+            # This branch projects validated text only. A cold copy must not retain these tables.
+            from .project_transfer_history import source_schema
+            tables = source_schema(db)
+        else:
+            tables = _tables(db, CORE | OPTIONAL)
         require(CORE <= tables, "工程核心表不完整。")
         lease = _lease(db,key,project_id)
         _history(db,root,files,lease,tables)

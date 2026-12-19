@@ -35,6 +35,8 @@ internal static class LegacyMigration {
     }
 
     internal static bool ValidRequest(string[] args) {
+        if (args.Contains("--repair"))
+            return args.Length==1 || (args.Length==2 && args.Contains("--quiet"));
         return !args.Contains("--migrate") || (args.Length==2 && args.Contains("--quiet"));
     }
 

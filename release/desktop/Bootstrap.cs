@@ -27,6 +27,7 @@ internal sealed class InstallWindow : Form {
     internal Button Quick { get; private set; }
     Func<Action<string>, int> quickAction;
     Func<Action<string>, int> retryAction;
+    Action reviewRepair;
     bool migrationChoice;
     bool portable, updating;
     internal readonly Label Stage;
@@ -142,11 +143,13 @@ internal sealed class InstallWindow : Form {
         CancelButton = Dismiss;
         Dismiss.Click += delegate {
             if (busy) return;
+            if (!finished && resume!=null && reviewRepair!=null) { reviewRepair(); return; }
             if (finished || resume != null) BeginInstall(retryAction ?? install);
             else Close();
         };
         Primary.Click += delegate {
             if (finished) Close();
+            else if (!busy && resume==null && reviewRepair!=null) reviewRepair();
             else if (!busy) BeginInstall(resume ?? install);
         };
         // Assign fonts and bounds before enabling DPI scaling. Otherwise WinForms can scale a
@@ -209,6 +212,19 @@ internal sealed class InstallWindow : Form {
         Primary.Text = "更新";
         Stage.Text = "检测到已安装的 SCIAuto，将更新应用文件。";
         hint.Text = "保留项目与工作台配置。请先保存工作并关闭旧窗口。";
+    }
+
+    internal void OfferRepair(Action review) {
+        reviewRepair=review;
+        if (resume!=null) return;
+        Primary.Text="检查并修复";
+        Stage.Text="已登记同一发行包，可核对应用文件和快捷方式。";
+        hint.Text="先预览差异。仅补回缺失的应用文件，不覆盖现有内容。";
+    }
+
+    internal void Repaired() {
+        Result=0;
+        Close();
     }
 
     internal void OfferResume(Func<Action<string>, int> configure) {
@@ -343,6 +359,7 @@ internal sealed class InstallWindow : Form {
     }
 
     void BeginInstall(Func<Action<string>, int> install) {
+        reviewRepair=null;
         bool continuing = install == resume;
         portable = !migrationChoice && quickAction != null && install == quickAction;
         retryAction = continuing ? null : install;
@@ -776,6 +793,33 @@ internal static class Setup {
         }
     }
 
+    internal static bool RepairComplete(InstallRepair plan) {
+        return !plan.EnvironmentMissing && !plan.CanRepair && plan.Changed.Length==0 &&
+            !plan.Preserved.Any(name=>name!="desktop.env") && CanResume() && UserRegistration.ShortcutsMatch();
+    }
+
+    static void ReviewRepair(InstallWindow owner,string desktopName) {
+        InstallRepair plan=null;
+        try {
+            plan=MaintenanceCenter.Wait("正在核对同版安装记录和应用文件…",InstallRepair.Inspect);
+            bool links=UserRegistration.ShortcutsMatch();
+            bool allow=plan.CanRepair || (!links && CanResume() && UserRegistration.SafeToMigrate());
+            if (!RepairDialog.Show(owner,"核对本机安装",RepairDialog.Details(plan,links),allow)) return;
+            int result=MaintenanceCenter.Wait("正在复核安装记录并补回缺失项…",()=>
+                Locked(()=>Deploy(new[]{"--repair"},false,true,desktopName,delegate {},null,null,plan,links)));
+            if (result==1618) throw new IOException("安装或维护正在运行，请稍后重新检查。");
+            if (result!=0) throw new IOException("修复未完成。请保留已有文件并核对安装包。");
+            var after=MaintenanceCenter.Wait("正在重新核对应用…",InstallRepair.Inspect);
+            bool complete=RepairComplete(after);
+            RepairDialog.Show(owner,complete ? "修复完成" : "仍有项目需要核对",
+                RepairDialog.Details(after,UserRegistration.ShortcutsMatch())+"\n"+plan.CleanupNotice);
+            if (complete) owner.Repaired();
+        } catch (Exception error) {
+            RepairDialog.Show(owner,"安装修复未完成",error.Message+"\n请保存工作并退出应用，用最初安装的同一份安装包重新检查。\n"+
+                (plan==null ? "" : plan.CleanupNotice));
+        }
+    }
+
     [STAThread] static int Main(string[] args) {
         if (!ValidExtraction(args) || !LegacyMigration.ValidRequest(args)) return 1;
         if (args.Contains("--uninstall") || args.Contains("--maintenance"))
@@ -810,11 +854,17 @@ internal static class Setup {
         var primary = offerMigration ? new[]{"--migrate"} : args;
         using (var window = new InstallWindow(report => Run(primary, false, false, desktopName, report, null, offerMigration ? source : null))) {
             if (blocked!=null) window.BlockMigration(blocked);
+            else if (source!=null && args.Contains("--repair")) window.BlockMigration("MSI 安装请通过 Windows Installer 修复。");
             else if (dual) window.BlockMigration("发现两份安装记录。若迁移中断，请使用上次的安装包。");
             else if (previous!=null && !offerMigration) window.BlockMigration("旧版 MSI 需要单独迁移。请直接打开安装包并确认迁移。");
             else if (retryMigration) window.OfferMigration(null);
             else if (previous!=null) window.OfferMigration(null,previous);
             else if (offerMigration) window.OfferMigration(report => Run(args,false,false,desktopName,report));
+            else if (source==null && InstallRepair.SameRelease()) {
+                if (CanResume() && !args.Contains("--repair")) window.OfferResume(report => ResumeSetup(args,report));
+                window.OfferRepair(()=>ReviewRepair(window,desktopName));
+            }
+            else if (source==null && args.Contains("--repair")) window.BlockMigration("没有匹配的同版安装记录。");
             else if (CanResume()) window.OfferResume(report => ResumeSetup(args, report));
             else if (MsiInstalled() || UserRegistration.Registered) window.OfferUpgrade();
             else if (args.Length == 0 && !Directory.Exists(InstallDirectory)) {
@@ -856,7 +906,8 @@ internal static class Setup {
         return Locked(() => Deploy(args,false,quiet,desktopName,report,null,expectedSource));
     }
 
-    static int Deploy(string[] args, bool extract, bool quiet, string desktopName, Action<string> report, string portableFolder, string expectedSource=null) {
+    static int Deploy(string[] args, bool extract, bool quiet, string desktopName, Action<string> report,
+                      string portableFolder, string expectedSource=null, InstallRepair reviewed=null, bool reviewedLinks=false) {
         string expectedEnv=EnvironmentApproval(args);
         var forwardArgs = args.Where(a => a != "--extract-msi" && a != "--msi" && a != "--repair" && a!="--migrate"
             && !a.StartsWith(KeepEnvironment+"=",StringComparison.Ordinal)
@@ -880,6 +931,11 @@ internal static class Setup {
             throw new IOException("找不到可安全迁移的当前用户 MSI 安装。");
         bool msi = standard && UseMsi(user,args.Contains("--msi"),update) && !migrate;
         bool fresh = standard && !user && !msi && !migrate;
+        bool repair=args.Contains("--repair");
+        if (repair && (!user || update || msi || migrate || !InstallRepair.SameRelease()))
+            throw new IOException("没有匹配的同版安装记录。请使用最初安装的同一份安装包。");
+        if (reviewed!=null && (!user || update || msi || migrate))
+            throw new IOException("安装登记已变化，请重新检查。");
         if (expectedEnv!=null && !fresh) throw new IOException("仅在重新安装时可确认已有的 desktop.env。");
         bool configure = !quiet || forwardArgs.Any(a => a.StartsWith("--mode=", StringComparison.OrdinalIgnoreCase) ||
                 a == "--configure" || a == "--setup");
@@ -947,6 +1003,29 @@ internal static class Setup {
                 quiet ? null : new Func<string,bool>(ConfirmEnvironment));
             report("正在检查已运行的 SCIAuto…");
             CheckDesktopIdle(desktopName);
+            if (repair || (user && InstallRepair.SameRelease())) {
+                var plan=reviewed ?? InstallRepair.Inspect();
+                Action idle=()=>CheckDesktopIdle(desktopName);
+                string standardState=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "SCIAuto","state");
+                var guard=UninstallPlan.ForMaintenance(InstallDirectory,DesktopStateDirectory,
+                    String.Equals(DesktopStateDirectory,standardState,StringComparison.OrdinalIgnoreCase));
+                try {
+                    guard.RunWhileIdle(idle,()=>{
+                        if (reviewed!=null && reviewedLinks!=UserRegistration.ShortcutsMatch())
+                            throw new IOException("快捷方式已变化，请重新检查。");
+                        if (plan.CanRepair) plan.Apply(target,report,idle);
+                        if (!reviewedLinks && CanResume() && !UserRegistration.ShortcutsMatch()) UserRegistration.RestoreShortcuts();
+                        return "";
+                    });
+                } finally {
+                    if (reviewed==null && !String.IsNullOrEmpty(plan.CleanupNotice)) Console.Error.WriteLine(plan.CleanupNotice);
+                }
+                if (reviewed!=null) return 0; // The review window always performs a fresh inspection.
+                if (!RepairComplete(InstallRepair.Inspect()))
+                    throw new IOException("已保留不匹配的现有文件，请打开同版安装包核对。");
+                return configure ? Configure(installedExe,forwardArgs,quiet,report) : 0;
+            }
             if (msi) {
                 string msiExe = Path.Combine(Environment.SystemDirectory, "msiexec.exe");
                 report(update ? "正在等待 Windows 校验并更新 SCIAuto…" : "正在等待 Windows 校验并安装 SCIAuto…");

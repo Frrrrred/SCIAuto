@@ -129,6 +129,13 @@ internal static class UserRegistration {
     }
 
     internal static bool SafeToMigrate() { return Links().SafeToMigrate(); }
+    internal static void RestoreShortcuts() {
+        var links=Links();
+        if (!links.SafeToMigrate()) throw new IOException("快捷方式存在冲突，已保留。请核对同名文件。");
+        links.Apply(()=>{
+            if (!links.Match()) throw new IOException("快捷方式未通过复核。");
+        });
+    }
     internal static void Apply(Action commit, string sourceCode) { Links().Apply(()=>Register(commit,sourceCode)); }
     internal static void Remove(List<string> leftovers) {
         if (!Registered) throw new IOException("卸载信息已更改，请重新打开安装程序。");

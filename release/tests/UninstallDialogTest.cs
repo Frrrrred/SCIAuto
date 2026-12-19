@@ -257,12 +257,65 @@ internal static class UninstallDialogTest {
         }
     }
 
+    static void CheckTransfer() {
+        using (var form=new MaintenanceCenter.Window(Plan(),delegate {})) {
+            Show(form);
+            Click(form,"handoff");
+            Require(Find(form,"run").Text=="生成交接包","separate transfer mode");
+            foreach (string id in new[]{"source","target","receipt"}) Find(form,id).Text="fixture";
+            Require(!Find(form,"run").Enabled,"export needs explicit consent");
+            ((CheckBox)Find(form,"consent")).Checked=true;
+            Require(Find(form,"run").Enabled,"export can start");
+            Find(form,"target").Text="another";
+            Require(!Find(form,"run").Enabled,"path change forgets consent");
+            Click(form,"check-transfer");
+            Require(Find(form,"source").Text=="" && Find(form,"receipt").Text=="","no cross-mode paths");
+            Find(form,"source").Text="package";
+            Find(form,"receipt").Text="independent";
+            Require(Find(form,"run").Enabled,"read-only verify");
+            Click(form,"import");
+            Require(Find(form,"source").Text=="package" && !Find(form,"run").Enabled,"new target required");
+            Find(form,"target").Text="new";
+            Require(!Find(form,"run").Enabled,"explicit import consent");
+            Capture(form,"handoff");
+            Click(form,"handoff");
+            Click(form,"restore");
+            Require(Find(form,"source").Text=="" && Find(form,"receipt").Text=="" &&
+                    !Find(form,"run").Enabled,"old restore does not reuse handoff references");
+        }
+    }
+
+    static void CheckRepair() {
+        using (var form=RepairDialog.Window("样例",new string('长',1000),true)) {
+            Show(form);
+            Require(form.AcceptButton==null && !Find(form,"repair").Focused,"requires deliberate action");
+            Require(((TextBox)Find(form,"details")).ReadOnly,"read-only review");
+            Capture(form,"repair");
+            Key(form,Keys.Escape);
+            Require(form.DialogResult!=DialogResult.OK,"Escape must not repair");
+        }
+        using (var form=RepairDialog.Window("保留现有文件","没有可补回的文件。",false)) {
+            Show(form);
+            Require(!form.Controls.Find("repair",true).Any(),"read-only report offers no repair");
+            Click(form,"close");
+        }
+        using (var form=new InstallWindow(report=>{throw new Exception("wrong full installer");})) {
+            int reviews=0;
+            form.OfferRepair(()=>reviews++);
+            Show(form);
+            form.Primary.PerformClick();
+            Require(reviews==1 && form.Visible,"inspection must not start full install");
+        }
+    }
+
     [STAThread] static int Main(string[] args) {
         Console.OutputEncoding = new UTF8Encoding(false);
         Application.EnableVisualStyles();
         output=args[0];
         try {
             CheckDefault();
+            CheckTransfer();
+            CheckRepair();
             CheckWrappedTitles();
             CheckSpaceAndProtection();
             CheckCustom();

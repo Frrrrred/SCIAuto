@@ -34,6 +34,10 @@ internal static class UninstallInventory {
 
     static bool Ordinary(SafeFileHandle handle) {
         Info info;
+        return Ordinary(handle, out info);
+    }
+
+    static bool Ordinary(SafeFileHandle handle, out Info info) {
         if (!GetFileInformationByHandle(handle, out info) || info.Links != 1 ||
             (info.Attributes & (DirectoryBit | Redirected | Offline)) != 0) return false;
         // FileStreamInfo describes all NTFS streams. Fail closed on unsupported
@@ -57,8 +61,8 @@ internal static class UninstallInventory {
 
     // OPEN_REPARSE_POINT applies to the final component. Keep every directory
     // below the caller-checked state root open without delete sharing while in use.
-    static SafeFileHandle Open(string path, bool directory) {
-        var handle = CreateFile(path, directory ? 0x80U : 0x80000000U,
+    static SafeFileHandle Open(string path, bool directory, bool metadataOnly = false) {
+        var handle = CreateFile(path, directory || metadataOnly ? 0x80U : 0x80000000U,
             directory ? FileShare.ReadWrite : FileShare.Read, IntPtr.Zero,
             3, directory ? 0x02200000U : 0x00200000U, IntPtr.Zero);
         if (!handle.IsInvalid) return handle;
@@ -66,6 +70,19 @@ internal static class UninstallInventory {
         handle.Dispose();
         if (code == 2 || code == 3) return null;
         throw new IOException("无法安全读取清理候选项。");
+    }
+
+    // Only for known filenames below a directory held by Visit. Request
+    // FILE_READ_ATTRIBUTES alone, even when the path is a configuration file.
+    internal static long? MetadataLength(string path) {
+        Require(Path.IsPathRooted(path) && !path.StartsWith(@"\\", StringComparison.Ordinal) &&
+            path.IndexOf(':', 2) < 0);
+        using (var handle = Open(path, false, true)) {
+            if (handle == null) return null;
+            Info info;
+            Require(Ordinary(handle, out info) && info.SizeHigh <= Int32.MaxValue);
+            return ((long)info.SizeHigh << 32) | info.SizeLow;
+        }
     }
 
     internal static void Visit(string path, Action<string> action) {
