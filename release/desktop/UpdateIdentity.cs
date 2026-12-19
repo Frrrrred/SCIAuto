@@ -72,6 +72,16 @@ internal static class UpdateIdentity {
     }
 
     internal static string Check(string root,string stateDir) {
+        return Registered(root,stateDir,null);
+    }
+
+    // Called only after the rejected candidate has stopped and the original
+    // Docker configuration, volumes and image references have been verified.
+    internal static void CheckDockerRollback(string root,string stateDir,string prior) {
+        Require(!String.IsNullOrEmpty(prior) && Registered(root,stateDir,prior)==prior,RegistrationError);
+    }
+
+    static string Registered(string root,string stateDir,string rollbackCommit) {
         return Guard(() => {
             var local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var registration=new Dictionary<string,object>();
@@ -87,7 +97,8 @@ internal static class UpdateIdentity {
                 Require(!key.GetValueNames().Any(n=>n.Equals("PendingMigration",Same) ||
                     n.Equals("WindowsInstaller",Same)),RegistrationError);
             }
-            return Verify(root,stateDir,local,registration,MsiEnumRelatedProducts(Family,0,0,new StringBuilder(39)));
+            return Verify(root,stateDir,local,registration,MsiEnumRelatedProducts(Family,0,0,new StringBuilder(39)),
+                          rollbackCommit);
         });
     }
 
@@ -99,7 +110,7 @@ internal static class UpdateIdentity {
     // Tests supply a disposable registration snapshot. The production entry point
     // always obtains the known folder, current user and MSI state from Windows.
     internal static string Verify(string root,string stateDir,string local,
-                                   Dictionary<string,object> registration,uint msiResult) {
+                                   Dictionary<string,object> registration,uint msiResult,string rollbackCommit=null) {
         return Guard(() => {
             Require(msiResult==259,"检测到 MSI 安装或无法确认旧版登记，请在 Windows 已安装的应用中核对。");
             string app=Path.Combine(local,"Programs","SCIAuto");
@@ -118,7 +129,9 @@ internal static class UpdateIdentity {
                 var profile=Json(files.Open(Path.Combine(state,"setup-profile.json")));
                 Require(files.Open(Path.Combine(state,"reinstall-python.json"),true)==null,
                     "请先处理待确认的运行环境重建请求。");
-                return Validate(files,app,state,hashes,version,meta,profile);
+                if (rollbackCommit!=null)
+                    Require(rollbackCommit.Equals(meta["applicationCommit"]) && Mode(profile)=="local-docker",ProfileError);
+                return Validate(files,app,state,hashes,version,meta,profile,rollbackCommit!=null);
             }
         });
     }
@@ -207,7 +220,7 @@ internal static class UpdateIdentity {
     }
 
     static string Validate(Pinned files,string app,string state,Dictionary<string,string> hashes,
-        string version,Dictionary<string,object> meta,Dictionary<string,object> profile) {
+        string version,Dictionary<string,object> meta,Dictionary<string,object> profile,bool rollback) {
         string commit=meta["applicationCommit"] as string, wheel="sciauto-"+version+"-py3-none-any.whl";
         var modes=meta["supportedModes"] as object[];
         var mode=Mode(profile);
@@ -222,7 +235,7 @@ internal static class UpdateIdentity {
         Require(new[]{"version","applicationCommit","wheelSHA256"}.All(k=>meta[k].Equals(profile[k])) &&
             profile["port"] is int && (int)profile["port"]>0 && (int)profile["port"]<=65535,ProfileError);
         if (mode=="local-docker") {
-            Docker(files,app,state,hashes,version,meta,profile);
+            Docker(files,app,state,hashes,version,meta,profile,rollback);
             return commit;
         }
         var env=profile["venvDir"] as string;
@@ -263,7 +276,7 @@ internal static class UpdateIdentity {
     }
 
     static void Docker(Pinned files,string app,string state,Dictionary<string,string> hashes,
-                       string version,Map meta,Map profile) {
+                       string version,Map meta,Map profile,bool rollback) {
         Require("linux/amd64".Equals(meta["platform"]) && Equals(false,meta["cloudRegistryDependency"]) &&
             hashes["install_runtime.py"].Equals(meta["installRuntimeSHA256"]) &&
             hashes["installation_check.py"].Equals(meta["installationCheckSHA256"]) &&
@@ -294,7 +307,9 @@ internal static class UpdateIdentity {
             Require(profile["requireHostPair"] is bool && (!(bool)profile["requireHostPair"] || pair!=""),DockerError);
         if (pair!="") {
             // Verify link and sharing properties only. Never parse or copy pairing material.
-            files.Open(Path.Combine(pair,"pair.json"));
+            // A failed bridge renewal may already have removed the transient file.
+            // Pinned.Open permits only ERROR_FILE_NOT_FOUND, never an unsafe path.
+            files.Open(Path.Combine(pair,"pair.json"),optional:rollback);
             files.Open(Path.Combine(pair,"host.pem"));
         }
         string host=profile["hostPython"] as string;

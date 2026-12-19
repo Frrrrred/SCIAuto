@@ -138,14 +138,16 @@ internal static partial class Setup {
             try {
                 if (runtime==null) throw new IOException("Docker 未就绪。");
                 runtime.CheckEngine();
+                if (!pinned) throw new IOException("未确认原有数据卷。");
                 if (checking) {
-                    if (!stoppedCandidate) throw new IOException("未能确认新版已经停止。");
+                    if (!stopRequested || !stoppedCandidate) throw new IOException("未能确认新版已经停止。");
                     snapshot.Restore();
-                }
-                if (!UpdateIdentity.IsDocker(DesktopStateDirectory) ||
+                    // Restore verifies the original settings, images and volumes. Allow
+                    // only this old --check to renew its missing pair before VerifyReady.
+                    UpdateIdentity.CheckDockerRollback(InstallDirectory,DesktopStateDirectory,prior);
+                } else if (!UpdateIdentity.IsDocker(DesktopStateDirectory) ||
                     UpdateIdentity.Check(InstallDirectory,DesktopStateDirectory)!=prior)
                     throw new IOException("无法确认原安装。");
-                if (!pinned) throw new IOException("未确认原有数据卷。");
                 snapshot.CheckOriginal();
                 if (stopRequested) {
                     Child("--check");

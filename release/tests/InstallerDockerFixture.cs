@@ -59,6 +59,17 @@ internal static class UpdateIdentity {
     internal static string Interpreter(string state) { throw new IOException("Unexpected Python mode"); }
     internal static bool IsDocker(string state) { Lab.Need(state==Lab.State); return true; }
     internal static string Check(string app,string state) {
+        if (Lab.Mode.StartsWith("pair-"))
+            Lab.Need(File.Exists(Path.Combine(state,"host-pair","pair.json")));
+        return Registered(app,state);
+    }
+    internal static void CheckDockerRollback(string app,string state,string prior) {
+        Lab.Need(prior==Lab.Old && Registered(app,state)==prior);
+        if (Lab.Mode.StartsWith("pair-"))
+            Lab.Need(!File.Exists(Path.Combine(state,"host-pair","pair.json")) &&
+                     File.Exists(Path.Combine(state,"host-pair","host.pem")));
+    }
+    static string Registered(string app,string state) {
         Lab.Need(app==Lab.App && state==Lab.State);
         var saved=Desktop.ReadJson(Path.Combine(state,"setup-profile.json"));
         Lab.Need(Equals(saved["applicationCommit"],Lab.Commit));
@@ -81,7 +92,8 @@ internal sealed class UninstallPlan {
 internal sealed class DockerInventory {
     internal DockerInventory(Func<string[],string> run,string project,Dictionary<string,string> images,
                              Dictionary<string,string> volumes,int port,string pair) {
-        Lab.Need(port==56543 && pair=="" && images["workbench"]==Lab.Tag);
+        Lab.Need(port==56543 && pair==(Lab.Mode.StartsWith("pair-") ? Path.Combine(Lab.State,"host-pair") : "")
+                 && images["workbench"]==Lab.Tag);
     }
     internal string VolumeIdentity() {
         return File.Exists(Lab.FileAt("volume-changed")) ? "other-volume" : Lab.Read("volume");
@@ -114,6 +126,8 @@ internal static partial class Desktop {
             bool reserve=args.Last().Contains("hold-v1");
             File.AppendAllText(Lab.FileAt("admission"),reserve?"hold ":"probe ");
             if (reserve) return Lab.Mode=="hold-unavailable"?"unknown":"held";
+            if (Lab.Mode=="post-hold-health" && Lab.Read("admission")=="probe hold probe ")
+                throw new IOException("synthetic transient failure");
             // A nonzero exec exit becomes IOException in Desktop.RunDocker.
             if (Lab.Mode=="busy" || (Lab.Mode=="raced" && Lab.Read("admission").Contains("hold ")))
                 throw new IOException("synthetic busy");
@@ -209,7 +223,7 @@ internal static partial class Setup {
         string command=args.Length==0?"window":args.Single().Substring(2);
         Lab.Log(who+command);
         if (command=="stop") {
-            Lab.Need(Lab.Read("admission")=="probe hold probe ");
+            Lab.Need(Lab.Read("admission")==(Lab.Mode=="post-hold-health"?"probe hold probe probe ":"probe hold probe "));
             if (old && Lab.Mode=="drift") {
                 Lab.Write("state/compose.active.json","concurrent");
                 return 1;
@@ -218,6 +232,12 @@ internal static partial class Setup {
         }
         if (command=="check") {
             using (File.Open(Lab.FileAt("service.lock"),FileMode.Open,FileAccess.ReadWrite,FileShare.None)) {}
+            if (Lab.Mode.StartsWith("pair-")) {
+                string file=Lab.FileAt("state/host-pair/pair.json");
+                if (!old) { File.Delete(file); return 1; }
+                Lab.Need(!File.Exists(file));
+                if (Lab.Mode=="pair-rebuild") File.WriteAllText(file,"regenerated");
+            }
             if (!old) {
                 Lab.Write("tag",Lab.Image(commit));
                 foreach (string file in new[]{"setup-profile.json","compose.active.json"})

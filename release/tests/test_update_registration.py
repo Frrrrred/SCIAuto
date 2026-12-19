@@ -152,7 +152,10 @@ class UpdateRegistration(unittest.TestCase):
     def test_failed_check_restores_files_registration_and_shortcuts_then_allows_retry(self):
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            # A shortcut must survive rollback and reinstall even when the shell's
+            # active ANSI code page cannot represent the account or link name.
+            root = Path(tmp) / "安装 проверка 한글"
+            root.mkdir()
             (root / "maintenance").write_bytes(b"replacement")
             (root / "Fixture.cs").write_text(HARNESS, encoding="utf8")
             sources = ["UserInstall.cs", "UserRegistration.cs"]

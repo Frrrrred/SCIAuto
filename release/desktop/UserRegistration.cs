@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
 using Microsoft.Win32;
 
 internal static class UserRegistration {
@@ -175,30 +177,62 @@ internal static class UserRegistration {
             return args=="--maintenance" ? Path.Combine(root,"SCIAutoMaintenance.exe") : target;
         }
 
-        bool IsOurs(string path, string args) {
-            if (!File.Exists(path) || Redirected(path)) return false;
-            dynamic shortcut = Shortcut(path);
-            try {
-                return TargetFor(args).Equals((string)shortcut.TargetPath,StringComparison.OrdinalIgnoreCase)
-                    && args == (string)shortcut.Arguments;
-            } finally { Marshal.FinalReleaseComObject(shortcut); }
+        // WScript.Shell can lose non-ANSI characters when reopening a saved
+        // shortcut. Use the Unicode shell interface for both names and targets.
+        [ComImport, Guid("000214F9-0000-0000-C000-000000000046"),
+         InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellLinkW {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, IntPtr data, uint flags);
+            void GetIDList(out IntPtr list);
+            void SetIDList(IntPtr list);
+            void GetDescription(IntPtr text, int size);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
+            void GetWorkingDirectory(IntPtr path, int size);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string path);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int size);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+            void GetHotkey(out short key);
+            void SetHotkey(short key);
+            void GetShowCmd(out int show);
+            void SetShowCmd(int show);
+            void GetIconLocation(IntPtr path, int size, out int index);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+            void Resolve(IntPtr window, uint flags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
         }
 
-        static object Shortcut(string path) {
-            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
-            try { return shell.CreateShortcut(path); }
-            finally { Marshal.FinalReleaseComObject(shell); }
+        static IShellLinkW Shortcut() {
+            var clsid = new Guid("00021401-0000-0000-C000-000000000046");
+            return (IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(clsid,true));
+        }
+
+        bool IsOurs(string path, string args) {
+            if (!File.Exists(path) || Redirected(path)) return false;
+            var shortcut = Shortcut();
+            try {
+                ((IPersistFile)shortcut).Load(path,0);
+                var actual = new StringBuilder(260);
+                var arguments = new StringBuilder(32768);
+                shortcut.GetPath(actual,actual.Capacity,IntPtr.Zero,4); // SLGP_RAWPATH, never resolve
+                shortcut.GetArguments(arguments,arguments.Capacity);
+                return actual.Length < actual.Capacity-1 &&
+                    TargetFor(args).Equals(actual.ToString(),StringComparison.OrdinalIgnoreCase)
+                    && args == arguments.ToString();
+            } catch (COMException) {
+                return false; // Invalid or unreadable links remain user-owned.
+            } finally { Marshal.FinalReleaseComObject(shortcut); }
         }
 
         void Create(string path, string args) {
             string staged = Path.Combine(Path.GetDirectoryName(path),Guid.NewGuid().ToString("N") + ".lnk");
             try {
-                dynamic link = Shortcut(staged);
+                var link = Shortcut();
                 try {
-                    link.TargetPath = TargetFor(args);
-                    link.WorkingDirectory = root;
-                    link.Arguments = args;
-                    link.Save();
+                    link.SetPath(TargetFor(args));
+                    link.SetWorkingDirectory(root);
+                    link.SetArguments(args);
+                    ((IPersistFile)link).Save(staged,true);
                 } finally { Marshal.FinalReleaseComObject(link); }
                 if (!IsOurs(staged,args)) throw new IOException("无法验证快捷方式。");
                 File.Move(staged,path); // No replacement, including a simultaneous shell edit.

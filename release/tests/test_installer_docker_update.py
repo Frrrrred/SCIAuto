@@ -81,6 +81,12 @@ class DockerInstaller(unittest.TestCase):
         profile = dict(applicationCommit=OLD, mode="local-docker", version="1.0.0", port=56543,
                        projectsDir="synthetic", mirror="official", hostPairDir="", localDistDir="", hostPython="",
                        composeFile=str(state/"compose.active.json"), imageTags={"workbench": TAG}, roles=["workbench"])
+        if mode.startswith("pair-"):
+            pair=state/"host-pair"
+            pair.mkdir()
+            (pair/"pair.json").write_bytes(b"opaque")
+            (pair/"host.pem").write_bytes(b"synthetic")
+            profile["hostPairDir"]=str(pair)
         initial = json.dumps(profile).encode()
         (state/"setup-profile.json").write_bytes(initial)
         (state/"compose.active.json").write_text(compose(OLD), encoding="ascii")
@@ -107,7 +113,8 @@ class DockerInstaller(unittest.TestCase):
                     self.assertEqual(_winapi.WaitForSingleObject(handle, 10000), 0)
                 finally:
                     _winapi.CloseHandle(handle)
-        self.assertEqual(result, "0" if mode=="success" else "1", trace)
+        success=mode in ("success","post-hold-health")
+        self.assertEqual(result, "0" if success else "1", trace)
         self.assertEqual(child.read_bytes(),self.program+expected.encode())
         self.assertEqual(json.loads((root/"app/components.json").read_bytes())["applicationCommit"],expected)
         live = NEW if changed else expected
@@ -128,7 +135,13 @@ class DockerInstaller(unittest.TestCase):
         backups = list(state.glob("docker-update-*"))
         self.assertEqual(len(backups),int(kept),trace)
         self.assertEqual((root/"pinned").exists(),kept,trace)
-        self.assertEqual((root/"notice").exists(),mode!="success")
+        self.assertEqual((root/"notice").exists(),not success)
+        if mode.startswith("pair-"):
+            self.assertEqual((pair/"host.pem").read_bytes(),b"synthetic")
+            if mode=="pair-rebuild":
+                self.assertEqual((pair/"pair.json").read_bytes(),b"regenerated")
+            else:
+                self.assertFalse((pair/"pair.json").exists())
         if kept:
             backup = backups[0]
             self.assertEqual((backup/"setup-profile.json").read_bytes(),initial)
@@ -137,7 +150,8 @@ class DockerInstaller(unittest.TestCase):
             self.assertIn(str(backup),(root/"notice").read_text(encoding="utf8"))
             self.assertEqual((root/"pinned").read_text(),image(OLD))
         self.assertEqual(trace[:3],["handoff","pin","inspect-idle"])
-        expected_probes={"busy":"probe probe", "raced":"probe hold probe", "hold-unavailable":"probe hold"}
+        expected_probes={"busy":"probe probe", "raced":"probe hold probe probe", "hold-unavailable":"probe hold",
+                         "post-hold-health":"probe hold probe probe"}
         self.assertEqual((root/"admission").read_text().strip(), expected_probes.get(mode,"probe hold probe"))
         self.assertEqual("cleanup" in trace,not kept)
         if window:
@@ -153,6 +167,16 @@ class DockerInstaller(unittest.TestCase):
         self.assertEqual(self.exercise("health",OLD),[
             "handoff","pin","inspect-idle","old-stop","stage","deploy","release","new-check",
             "new-stop","unwind","restore","old-check","inspect-running","old-window","window-ready","cleanup"])
+
+    def test_rollback_regenerates_missing_pair_then_rechecks_it(self):
+        trace=self.exercise("pair-rebuild",OLD)
+        self.assertEqual(trace[-6:],["restore","old-check","inspect-running","old-window","window-ready","cleanup"])
+        trace=self.exercise("pair-still-missing",OLD,kept=True,window=False)
+        self.assertEqual(trace[-2:],["restore","old-check"])
+
+    def test_post_hold_transient_failure_rechecks_before_stopping(self):
+        trace=self.exercise("post-hold-health",NEW)
+        self.assertEqual(trace[2:5],["inspect-idle","inspect-idle","old-stop"])
 
     def test_zero_exit_without_window_signal_is_not_success(self):
         trace=self.exercise("window",OLD)
@@ -171,8 +195,9 @@ class DockerInstaller(unittest.TestCase):
     def test_admission_failure_or_new_activity_prevents_stop(self):
         for mode in ("raced","hold-unavailable"):
             with self.subTest(mode=mode):
+                retries=["inspect-idle"] if mode=="raced" else []
                 self.assertEqual(self.exercise(mode,OLD),[
-                    "handoff","pin","inspect-idle","inspect-running","old-window","window-ready","cleanup"])
+                    "handoff","pin","inspect-idle",*retries,"inspect-running","old-window","window-ready","cleanup"])
 
     def test_failed_candidate_stop_does_not_restore_live_configuration(self):
         trace=self.exercise("stop-fails",OLD,kept=True,window=False,changed=True)

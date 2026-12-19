@@ -43,6 +43,10 @@ class Fixture {
                 Console.Write(UpdateIdentity.IsDocker(state) ? "docker" : "python");
                 return;
             }
+            if (mode.StartsWith("rollback:")) {
+                Console.Write(UpdateIdentity.Verify(root,state,local,registration,msi,mode.Substring(9)));
+                return;
+            }
             if (mode=="cycle") {
                 Func<string> verify=()=>UpdateIdentity.Verify(root,state,local,registration,msi);
                 Console.WriteLine(verify());
@@ -198,6 +202,22 @@ class Stub { static void Main(){ System.IO.File.WriteAllText("executed", "unexpe
             self.check("detect",valid="docker")
             self.check(valid=True)
             self.assertEqual(before,{p:p.read_bytes() for p in self.local.rglob("*") if p.is_file()})
+
+    def test_rollback_allows_only_absent_pair_json_for_the_verified_docker_release(self):
+        rollback="rollback:"+COMMIT
+        self.check(rollback)  # Python cannot enter the Docker recovery path.
+        self.docker(pair=True)
+        pair=self.state/"host-pair/pair.json"
+        pair.unlink()
+        self.check()
+        self.check("rollback:"+"9"*40)
+        self.check(rollback,valid=True)
+        self.assertFalse(pair.exists())
+        os.link(self.state/"host-pair/host.pem",pair)
+        self.check(rollback)
+        pair.unlink()
+        (self.state/"host-pair/host.pem").unlink()
+        self.check(rollback)
 
     def test_docker_rejects_incomplete_ambiguous_or_pending_profiles(self):
         self.docker()

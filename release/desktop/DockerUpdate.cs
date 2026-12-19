@@ -162,16 +162,17 @@ internal static partial class Desktop {
             using (var data=new MemoryStream()) {
                 source.CopyTo(data);
                 string script="import base64;exec(base64.b64decode('"+Convert.ToBase64String(data.ToArray())+"'))";
-                Func<string> probe=()=>Run("exec","--user","sciauto",id,"python3","-IB","-c",script);
-                string result;
-                try { result=probe(); }
-                catch (IOException) {
-                    Thread.Sleep(400);
-                    if (inventory.Inspect(true)!=id) throw;
-                    result=probe();
-                }
-                if (result!="idle")
-                    throw new IOException("未确认工作台空闲。");
+                Func<string> probe=()=>{
+                    try { return Run("exec","--user","sciauto",id,"python3","-IB","-c",script); }
+                    catch (IOException) {
+                        // A health check may overlap either sample. Require the
+                        // same service, clean processes and a new complete probe.
+                        Thread.Sleep(400);
+                        if (inventory.Inspect(true)!=id) throw;
+                        return Run("exec","--user","sciauto",id,"python3","-IB","-c",script);
+                    }
+                };
+                if (probe()!="idle") throw new IOException("未确认工作台空闲。");
                 if (hold) {
                     // A private, bounded admission hold closes the gap between
                     // the disk/process snapshot and Compose stopping the old web service.
