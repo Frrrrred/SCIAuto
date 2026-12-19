@@ -1261,11 +1261,13 @@ def _format_asset_size(num_bytes: int) -> str:
 
 
 def _windows_verify_command(version: str) -> str:
-    return (f"$file = Get-Item -LiteralPath '.\\SCIAuto-{version}-windows-x64.exe' -ErrorAction Stop\n"
+    return ("& {\n"
+            f"$file = Get-Item -LiteralPath '.\\SCIAuto-{version}-windows-x64.exe' -ErrorAction Stop\n"
             "$actual = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash\n"
             "$checks = Get-Content -LiteralPath .\\SHA256SUMS -ErrorAction Stop\n"
-            "if (\"$actual  $($file.Name)\" -notin $checks) { throw 'Verification failed' }\n"
-            "'Verified'")
+            "$entries = @($checks | Where-Object { $_.EndsWith('  ' + $file.Name) })\n"
+            "if ($entries.Count -ne 1 -or $entries[0] -ne ($actual + '  ' + $file.Name)) { throw 'Verification failed' }\n"
+            "'Verified'\n}")
 
 
 def _render_single_lang_release(

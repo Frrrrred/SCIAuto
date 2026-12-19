@@ -972,6 +972,30 @@ def _reuse_custom_venv(profile: dict, root: Path, chosen: Path) -> tuple[Path, P
     raise ValueError(f"无法验证已保存的自定义虚拟环境，已保留原配置。请恢复原环境或在 local_setup.py configure 中指定新的 --venv-dir。目录为 {root}")
 
 
+def _prepare_configured_python(runtime, state, prior, base, venv_dir):
+    saved = prior if prior and _saved_mode(prior) == "local-python" else {}
+    custom = _custom_venv(saved, state)
+    chosen = _choose_base_python(runtime, base, saved, custom)
+    if venv_dir is None and custom and (base is None or chosen == Path(saved.get("basePython") or "")):
+        return chosen, False, _reuse_custom_venv(saved, custom, chosen)
+    if venv_dir is None and prior and "pythonRecoveryRoot" in prior:
+        venv_dir = _recovery_target(state, prior["pythonRecoveryRoot"], chosen)
+    return chosen, venv_dir is None, _prepare_venv(chosen, state, venv_dir)
+
+
+def _prepare_replacement(state, prior, base, venv_dir):
+    # Run under the selected base interpreter, never a saved launcher from the conflicting environment.
+    chosen = Path(sys.executable)
+    if venv_dir is not None or (base and Path(base).absolute() != chosen):
+        raise RuntimeError("恢复时请选择独立的基础 Python，使用自动创建的新目录。")
+    port = int(prior.get("port", 56543))
+    if not 1 <= port <= 65535:
+        raise RuntimeError("原配置的端口无效，已保留原配置。")
+    home = _fresh_recovery_directory(state, prior, chosen)
+    target = _recovery_target(state, home.name, chosen)
+    return port, Path(prior["projectsDir"]), home.name, _prepare_venv(chosen, state, target)
+
+
 def provision_local_python_env(
     *,
     runtime_dir: Path,
@@ -997,39 +1021,20 @@ def provision_local_python_env(
     if actual_sha != manifest["wheelSHA256"]:
         raise ValueError(f"Bundled wheel SHA-256 mismatch for {wheel_name}")
 
-    saved = prior if prior and _saved_mode(prior) == "local-python" else {}
-    recovery_root = (prior or {}).get("pythonRecoveryRoot")
     if recovering:
-        # The wizard runs configure with the selected base interpreter. Never
-        # start a saved interpreter or merge files into a supplied directory.
-        chosen_py = Path(sys.executable)
-        if venv_dir is not None or (base_python and Path(base_python).absolute() != chosen_py):
-            raise RuntimeError("恢复时请选择独立的基础 Python，使用自动创建的新目录。")
-        port = int(saved.get("port", 56543))
-        if not 1 <= port <= 65535:
-            raise RuntimeError("原配置的端口无效，已保留原配置。")
-        projects_dir = Path(saved["projectsDir"])
-        recovery_root = _fresh_recovery_directory(state_dir, saved, chosen_py).name
-        custom = None
+        chosen_py, managed = Path(sys.executable), False
+        port, target_projects, recovery_root, layout = _prepare_replacement(state_dir, prior, base_python, venv_dir)
     else:
-        custom = _custom_venv(saved, state_dir)
-        chosen_py = _choose_base_python(runtime_dir, base_python, saved, custom)
-    if venv_dir is None and custom and (base_python is None or chosen_py == Path(saved.get("basePython") or "")):
-        venv_dir = custom
-        target_venv, purelib, scripts_dir = _reuse_custom_venv(saved, custom, chosen_py)
-    else:
-        if venv_dir is None and recovery_root is not None:
-            venv_dir = _recovery_target(state_dir, recovery_root, chosen_py)
-        target_venv, purelib, scripts_dir = _prepare_venv(chosen_py, state_dir, venv_dir)
-    target_projects = (projects_dir or default_projects_dir(state_dir)).resolve()
-    if not recovering:
+        chosen_py, managed, layout = _prepare_configured_python(runtime_dir, state_dir, prior, base_python, venv_dir)
+        target_projects = (projects_dir or default_projects_dir(state_dir)).resolve()
         target_projects.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
+    target_venv, purelib, scripts_dir = layout
     venv_py = _venv_python_path(target_venv)
     profile = _configured_profile(
         prior, "local-python", manifest, port, target_projects, basePython=str(chosen_py),
-        managedVenv=venv_dir is None, venvDir=str(target_venv), venvPython=str(venv_py),
+        managedVenv=managed, venvDir=str(target_venv), venvPython=str(venv_py),
     )
     path = state_dir / "setup-profile.json"
     expected_profile = _single_file(path) if recovering else ...
@@ -1041,7 +1046,7 @@ def provision_local_python_env(
             profile["installedRecordSHA256"] = record_hash
         if recovering:
             profile["pythonRecoveryRoot"] = recovery_root
-            profile["previousVenvDir"] = saved["venvDir"]
+            profile["previousVenvDir"] = prior["venvDir"]
             _guard_python_upgrade(runtime_dir, state_dir, prior, manifest, recovery_id, profile)
         data = (json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode()
         _check_python_owner(path, prior, rollback)
@@ -2185,14 +2190,19 @@ class EnvironmentConflict(RuntimeError):
                          "（environment_conflict）")
 
 
-def _fresh_recovery_directory(state, saved, python):
+def _recovery_paths(state, saved):
     old = Path(saved.get("venvDir") or "")
     if not old.is_absolute() or old.drive.startswith("\\\\") or ".." in old.parts:
         raise RuntimeError("无法确认原环境路径，已保留原配置。")
     for parent in (old, Path(saved["projectsDir"])):
         if state == parent or parent in state.parents:
             raise RuntimeError("新环境存储区与原目录重叠，请检查本机配置。")
-    if old in python.parents or old in python.resolve().parents or old in Path(sys.prefix).parents or old == Path(sys.prefix):
+    return old
+
+
+def _fresh_recovery_directory(state, saved, python):
+    old = _recovery_paths(state, saved)
+    if any(path.is_relative_to(old) for path in (python, python.resolve(), Path(sys.prefix))):
         raise RuntimeError("请选择原环境之外的独立基础 Python。")
     return Path(tempfile.mkdtemp(prefix="python-recovered-", dir=state))
 
@@ -2210,16 +2220,16 @@ def _recovery_target(state, name, python):
     return target
 
 
-def _guard_python_upgrade(runtime_dir, state_dir, prior, manifest, recovery_id=None, replacement=None):
-    """A challenge is valid only while the same isolated conflict is present."""
-    stale = "升级条件已变化，已保留原配置。请重新打开向导并检查环境。"
-    keys = ("version", "applicationCommit", "wheelSHA256")
-    if (os.name != "nt" or not prior or _saved_mode(prior) != "local-python"
-            or "upgradePreflightSHA256" not in manifest
-            or all(prior.get(key) == manifest.get(key) for key in keys)):
-        if recovery_id is not None:
-            raise RuntimeError(stale)
-        return False
+_RELEASE_KEYS = ("version", "applicationCommit", "wheelSHA256")
+
+
+def _is_python_upgrade(prior, manifest):
+    return (os.name == "nt" and prior and _saved_mode(prior) == "local-python"
+            and "upgradePreflightSHA256" in manifest
+            and any(prior.get(key) != manifest.get(key) for key in _RELEASE_KEYS))
+
+
+def _upgrade_issue(runtime_dir, state_dir, prior, manifest, replacement):
     args = argparse.Namespace(runtime=runtime_dir, state=state_dir, current_runtime=None,
                               projects_dir=None, replacement=replacement)
     report = _run_preflight(args)
@@ -2228,11 +2238,19 @@ def _guard_python_upgrade(runtime_dir, state_dir, prior, manifest, recovery_id=N
     if not report["ok"] and not isolated:
         reasons = ", ".join(report["blockers"])
         raise RuntimeError(f"本地升级预检未通过（{reasons}）。请保留原环境，关闭实例并核查任务、安装包和磁盘空间。")
-    if report["candidate"] != {key: manifest.get(key) for key in keys}:
+    if report["candidate"] != {key: manifest.get(key) for key in _RELEASE_KEYS}:
         raise RuntimeError("预检期间安装包已更改，请重新检查。")
     _require_same_profile(_profile_snapshot(state_dir / "setup-profile.json"), prior)
-    if isolated:
-        issue = report["checks"]["environmentIssue"]
+    return report["checks"]["environmentIssue"] if isolated else None
+
+
+def _guard_python_upgrade(runtime_dir, state_dir, prior, manifest, recovery_id=None, replacement=None):
+    """A challenge is valid only while the same isolated conflict is present."""
+    issue = None
+    if _is_python_upgrade(prior, manifest):
+        issue = _upgrade_issue(runtime_dir, state_dir, prior, manifest, replacement)
+    if issue:
+        _recovery_paths(state_dir, prior)
         binding = [str(state_dir), str(runtime_dir), sys.executable, prior, manifest, issue]
         token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
         if recovery_id is None:
@@ -2240,7 +2258,7 @@ def _guard_python_upgrade(runtime_dir, state_dir, prior, manifest, recovery_id=N
         if token == recovery_id:
             return True
     if recovery_id is not None:
-        raise RuntimeError(stale)
+        raise RuntimeError("升级条件已变化，已保留原配置。请重新打开向导并检查环境。")
     return False
 
 

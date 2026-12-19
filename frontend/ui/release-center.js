@@ -61,11 +61,14 @@ const OFFLINE_FALLBACK_PAYLOAD = {
   verificationCommands: {
     desktopSelfCheck: "SCIAuto.exe --check",
     powershellVerify: [
+      "& {",
       "$file = Get-Item -LiteralPath '.\\SCIAuto-1.0.0-windows-x64.exe' -ErrorAction Stop",
       "$actual = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash",
       "$checks = Get-Content -LiteralPath .\\SHA256SUMS -ErrorAction Stop",
-      "if (\"$actual  $($file.Name)\" -notin $checks) { throw 'Verification failed' }",
+      "$entries = @($checks | Where-Object { $_.EndsWith('  ' + $file.Name) })",
+      "if ($entries.Count -ne 1 -or $entries[0] -ne ($actual + '  ' + $file.Name)) { throw 'Verification failed' }",
       "'Verified'",
+      "}",
     ].join("\n"),
     posixVerify: "sha256sum -c SHA256SUMS",
   },

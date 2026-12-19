@@ -639,7 +639,8 @@ internal static partial class Desktop {
     }
 
     sealed class DockerOptions {
-        internal string Python, Bundle, Expected, VerificationFile, VerificationFileHash;
+        internal string Python, Bundle, VerificationFile, VerificationFileHash;
+        internal string Expected = null; // Compatibility with callers supplying an existing pin.
         internal bool FromSource, Hindsight;
         internal Action<string> Phase;
         internal bool Importing { get { return !String.IsNullOrEmpty(Bundle); } }
