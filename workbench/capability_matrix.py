@@ -143,6 +143,7 @@ def python_report(science=None):
     sample = _sample(raw)
     ok = bool(valid and tuple(map(int,version.split("."))) >= (3,11,0) and sample)
     return dict(ok=ok, version=version if valid else None, path=python, sample=sample, moduleChecks=_module_checks(raw),
+                scienceSelection=runtime_paths.science_selection(python),
                 executionTarget="workbench" if _workbench_python(python) else "external",
                 modules={m:raw.get(m) is True for m in _MODULES})
 

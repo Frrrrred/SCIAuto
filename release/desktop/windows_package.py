@@ -43,6 +43,7 @@ def desktop_dependencies() -> list[str]:
         "/reference:System.IO.Compression.dll",
         "/reference:System.IO.Compression.FileSystem.dll",
         str(HERE / "ManagedPython.cs"),
+        str(HERE / "ScienceComponents.cs"),
         str(HERE / "Provision.cs"),
         str(HERE / "Trial.cs"),
     ]
@@ -172,15 +173,18 @@ def compile_exe(
     sp.run(cmd, check=True)
 
 
-def verify_windows_tools(manifest: dict, wheel: bytes) -> None:
-    """Require both pinned wheels in the exact payload used to build the EXE and ZIP."""
+def verify_windows_tools(manifest: dict, wheel: bytes, science: bytes | None) -> None:
+    """Require pinned desktop tools and one consistent native/workbench science helper."""
     pins = build_slim_runtime.DESKTOP_TOOLS
     if not pins or manifest.get("desktopTools") != pins:
         raise ValueError("Missing or unpinned Windows desktop tools. Build the runtime with --desktop-tools.")
     try:
-        local_setup._wheel_files(io.BytesIO(wheel), desktop_tools=pins)
+        contents = local_setup._wheel_files(io.BytesIO(wheel), desktop_tools=pins)
     except (ValueError, zipfile.BadZipFile) as exc:
         raise ValueError("Invalid Windows desktop tools or application wheel") from exc
+    if (not science or hashlib.sha256(science).hexdigest() != manifest.get("scienceBundleSHA256")
+            or contents.get(Path("release/desktop/science_bundle.py")) != science):
+        raise ValueError("Missing or inconsistent science_bundle.py in Windows runtime and application wheel")
 
 
 def build(args) -> None:
@@ -188,7 +192,7 @@ def build(args) -> None:
     if raw["platform"] != "linux/amd64":
         raise ValueError("Required Linux x64 runtime")
     files = runtime_payload.slim_payload(args.runtime, raw, windows=True)
-    verify_windows_tools(raw, files[raw["wheel"]])
+    verify_windows_tools(raw, files[raw["wheel"]], files.get("science_bundle.py"))
     with tempfile.TemporaryDirectory(prefix="sciauto-payload-") as folder:
         runtime = Path(folder)
         runtime_payload.materialize(runtime, files)

@@ -32,6 +32,7 @@ _SCHEDULE_QUERIES = {
     "automations":"enabled=1 AND schedule_kind!='manual'",
 }
 _ARTIFACTS = {
+    "scienceBundleSHA256":"science_bundle.py",
     "localSetupSHA256":"local_setup.py",
     "upgradePreflightSHA256":"upgrade_preflight.py",
     "trialServerSHA256":"trial_server.py",

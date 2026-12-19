@@ -1,0 +1,178 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Windows.Forms;
+
+internal static class ScienceComponentsDialogTest {
+    [STAThread] static int Main(string[] args) {
+        Console.OutputEncoding = new UTF8Encoding(false);
+        Control.CheckForIllegalCrossThreadCalls = true;
+        try {
+            Desktop.TestScienceComponents(args[0], args[1]);
+            Console.WriteLine("PASS");
+            return 0;
+        } catch (Exception ex) {
+            Console.Error.WriteLine(ex);
+            return 1;
+        }
+    }
+}
+
+internal static partial class Desktop {
+    static void AssertScience(bool condition, string failure) {
+        if (!condition) throw new Exception(failure);
+    }
+
+    static bool ReadableDisabledAction(Control button) {
+        using (var bitmap = new System.Drawing.Bitmap(button.Width, button.Height)) {
+            button.DrawToBitmap(bitmap, button.ClientRectangle);
+            for (int x = 5; x < bitmap.Width - 5; ++x)
+                for (int y = 4; y < bitmap.Height - 4; ++y)
+                    if (bitmap.GetPixel(x, y).GetBrightness() > .48) return true;
+        }
+        return false;
+    }
+
+    internal static void TestScienceComponents(string python, string productionHelper) {
+        string id;
+        var msg = new Dictionary<string, object> {
+            { "type", "configure-environment" }, { "reqId", "1" }, { "id", "science-components" }
+        };
+        AssertScience(TryEnvironmentTarget(msg, out id) && id == "science-components", "Cannot open the native dialog");
+        foreach (string key in new[] { "bundle", "sha256", "python", "path", "action", "trusted" }) {
+            msg[key] = "web";
+            AssertScience(!TryEnvironmentTarget(msg, out id), "Web supplied native option " + key);
+            msg.Remove(key);
+        }
+        msg["type"] = "install-dependency";
+        AssertScience(!TryEnvironmentTarget(msg, out id), "Web requested unattended setup");
+
+        root = AppDomain.CurrentDomain.BaseDirectory;
+        stateDir = Path.Combine(root, "独立 state");
+        string source = Path.Combine(root, "科研 & 组件");
+        Directory.CreateDirectory(source);
+        WriteJson(Path.Combine(stateDir, "setup-profile.json"), new { mode = "local-python", basePython = python });
+        string script = Path.Combine(root, "science_bundle.py");
+        string historical = ManagedPython.Executable(stateDir);
+        string marker = Path.Combine(Path.GetDirectoryName(historical), "Lib", "venv", "__init__.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(marker));
+        File.WriteAllText(marker, "");
+        File.WriteAllText(historical, "historical runtime");
+        AssertScience(SciencePython() == Path.GetFullPath(python), "Historical managed Python shadowed saved base");
+        File.Copy(productionHelper, script);
+        WriteJson(Path.Combine(root, "components.json"), new { scienceBundleSHA256 = Digest(script) });
+        var empty = RunScience("status", null, null, new Progress<string>());
+        AssertScience(empty.status == "missing" && !empty.installed && !empty.active, "Unexpected fresh status");
+        File.WriteAllText(Path.Combine(stateDir,"previous"), "older");
+        File.WriteAllText(script, @"import json, pathlib, sys
+assert sys.flags.isolated and sys.flags.utf8_mode and sys.argv[1]=='desktop'
+action = sys.argv[2]
+def option(k): return sys.argv[sys.argv.index(k)+1]
+state = pathlib.Path(option('--state'))
+installed, active = state/'installed', state/'selected'
+previous = state/'previous'
+if action in ('verify','import'):
+    assert pathlib.Path(option('--bundle')).name=='科研 & 组件'
+if action in ('verify','import','check','activate'):
+    assert option('--sha256')=='a'*64
+assert ('--trusted-wheels' in sys.argv)==(action=='import')
+if action=='import': installed.touch()
+if action=='activate':
+    previous.unlink()
+    active.touch()
+if action=='reset': active.unlink()
+if action=='check':
+    if (state/'fail-check').exists():
+        print(json.dumps(dict(ok=False,action=action,status='broken',message='测试复核失败')))
+        sys.exit(1)
+    (state/'checked').touch()
+print('PROGRESS 测试中',file=sys.stderr)
+print(json.dumps(dict(ok=True,action=action,status='active' if active.exists() else 'ready' if installed.exists() else 'missing',
+    installed=installed.exists(),active=active.exists() or previous.exists(),selected=active.exists(),overridden=False,sha256='a'*64,
+    candidateSha256='a'*64 if installed.exists() else '',activeSha256='a'*64 if active.exists() else 'b'*64 if previous.exists() else '',
+    packages=45,notebook=True,message='')))");
+        WriteJson(Path.Combine(root, "components.json"), new { scienceBundleSHA256 = Digest(script) });
+        string chosen = source;
+        bool confirm = false;
+        var confirmations = new List<string>();
+        using (var form = new ScienceDialog(() => chosen, text => { confirmations.Add(text); return confirm; })) {
+            form.ShowInTaskbar = false;
+            form.Opacity = 0;
+            form.Show();
+            Func<string, Control> control = key => form.Controls.Find(key, true).Single();
+            Action wait = () => {
+                DateTime deadline = DateTime.UtcNow.AddSeconds(12);
+                do {
+                    Application.DoEvents();
+                    if (control("finish").Enabled) return;
+                    System.Threading.Thread.Sleep(10);
+                } while (DateTime.UtcNow < deadline);
+                throw new Exception("Stuck at " + control("feedback").Text);
+            };
+            Action<string> click = key => {
+                AssertScience(control(key).Enabled, key + " disabled. " + control("feedback").Text);
+                ((Button)control(key)).PerformClick();
+                wait();
+            };
+            wait();
+            AssertScience(!control("import").Enabled && !control("activate").Enabled, "Unverified actions available");
+            if (!SystemInformation.HighContrast)
+                AssertScience(ReadableDisabledAction(control("activate")), "Unreadable disabled action in dark theme");
+            chosen = @"\\invalid\share";
+            click("pick");
+            AssertScience(control("bundle").Text == "", "Network path accepted");
+            chosen = source;
+            click("pick");
+            control("sha").Text = new string('a', 65);
+            AssertScience(!control("verify").Enabled, "Truncated hash accepted");
+            control("sha").Text = new string('A', 64);
+            click("verify");
+            AssertScience(control("import").Enabled && form.Result == SetupResult.Opened,
+                          "No validation receipt. " + control("feedback").Text);
+            control("sha").Text = new string('b', 64);
+            AssertScience(!control("import").Enabled, "Verification was not bound to the digest");
+            control("sha").Text = new string('a', 64);
+            click("verify");
+            click("import");
+            AssertScience(confirmations.Count == 1 && confirmations[0].Contains("45") &&
+                          !File.Exists(Path.Combine(stateDir, "installed")), "Import without informed consent");
+            confirm = true;
+            click("import");
+            AssertScience(form.Result == SetupResult.Installed && !File.Exists(Path.Combine(stateDir,"selected")),
+                          "Import changed current selection");
+            AssertScience(control("feedback").Text.Contains("导入"), "Missing import receipt");
+            click("check");
+            AssertScience(File.Exists(Path.Combine(stateDir,"checked")), "No recheck");
+            AssertScience(control("check").Text.Contains("候选") && control("selection").Text.Contains("bbbbbbbb") &&
+                          control("contents").Text.Contains("aaaaaaaa") && control("feedback").Text.Contains("候选"),
+                          "Review did not separate the selected and candidate environments");
+            foreach (string key in new[] { "selection", "contents", "hint", "check", "activate", "reset" }) {
+                var item = control(key);
+                AssertScience(TextRenderer.MeasureText(item.Text, item.Font).Width <= item.Width, "Truncated " + key);
+            }
+            click("activate");
+            AssertScience(form.Result == SetupResult.Saved && File.Exists(Path.Combine(stateDir,"selected")),
+                          "Selection not persisted");
+            using (var image = new System.Drawing.Bitmap(form.ClientSize.Width, form.ClientSize.Height)) {
+                form.DrawToBitmap(image, form.ClientRectangle);
+                image.Save(Path.Combine(root,"science-dialog.png"), System.Drawing.Imaging.ImageFormat.Png);
+            }
+            File.WriteAllText(Path.Combine(stateDir,"fail-check"), "fixture");
+            click("check");
+            AssertScience(control("feedback").Text.Contains("测试复核失败") && control("reset").Enabled &&
+                          control("check").Enabled && !control("selection").Text.Contains("已启用"),
+                          "Failed check left a stale active badge or blocked recovery");
+            click("reset");
+            AssertScience(!File.Exists(Path.Combine(stateDir,"selected")) && File.Exists(Path.Combine(stateDir,"installed")),
+                          "Switching back changed installed environment");
+            File.AppendAllText(script, "\nraise Exception('stale helper')");
+            click("activate");
+            AssertScience(control("feedback").Text.Contains("校验失败") && !File.Exists(Path.Combine(stateDir,"selected")),
+                          "Tampered helper not blocked");
+            ((Button)control("finish")).PerformClick();
+            AssertScience(form.IsDisposed, "Close did not finish the native operation");
+        }
+    }
+}

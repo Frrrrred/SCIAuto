@@ -87,6 +87,7 @@ class LocalSetupInstallerTest(unittest.TestCase):
             "release/images.json": b"{}\n",
             "release/SCIAutoTray.ico": b"\x00\x00\x01\x00",
             "release/desktop/windows_package.py": b"# build-only script\n",
+            "release/desktop/science_bundle.py": (_REPO / "release/desktop/science_bundle.py").read_bytes(),
             f"sciauto-{version}.dist-info/METADATA": (
                 f"Metadata-Version: 2.1\nName: sciauto\nVersion: {version}\n"
             ).encode("utf-8"),
@@ -137,6 +138,31 @@ class LocalSetupInstallerTest(unittest.TestCase):
                     manifest["desktopTools"] = declaration
                     (rt / "components.json").write_text(json.dumps(manifest), "utf8")
                     with self.assertRaisesRegex(ValueError, "desktop tools"):
+                        windows_package.build(SimpleNamespace(runtime=rt))
+                    stage.assert_not_called()
+
+    def test_new_windows_build_requires_the_same_science_helper_in_both_locations(self):
+        from types import SimpleNamespace
+        from release.desktop import build_slim_runtime, windows_package
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = root / "runtime"
+            self._synthetic_tools(root)
+            manifest = build_slim_runtime.populate_slim_runtime_dir(
+                repo_root=_REPO, raw_wheel=self._make_synthetic_wheel(root), out_dir=rt, desktop_tools=root,
+                version="1.0.0", application_commit="a"*40, distribution_commit="b"*40, platform="linux/amd64")
+            for failure in ("missing-key", "different-helper"):
+                with self.subTest(failure=failure), mock.patch.object(windows_package, "_build_snapshot") as stage:
+                    modified = dict(manifest)
+                    if failure == "missing-key":
+                        del modified["scienceBundleSHA256"]
+                    else:
+                        helper = rt / "science_bundle.py"
+                        helper.write_bytes(b"# another build\n")
+                        modified["scienceBundleSHA256"] = hashlib.sha256(helper.read_bytes()).hexdigest()
+                    (rt / "components.json").write_text(json.dumps(modified), "utf-8")
+                    with self.assertRaisesRegex(ValueError, "science_bundle.py"):
                         windows_package.build(SimpleNamespace(runtime=rt))
                     stage.assert_not_called()
 

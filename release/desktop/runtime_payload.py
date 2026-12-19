@@ -12,6 +12,7 @@ else:
 # Current releases ship these at the runtime root. Older manifests predate
 # individual helpers, so never copy a loose file without a declared digest.
 ROOT_HELPERS = (
+    ("scienceBundleSHA256", "science_bundle.py"),
     ("environmentBundleSHA256", "environment_bundle.py"),
     ("installationCheckSHA256", "installation_check.py"),
     ("upgradePreflightSHA256", "upgrade_preflight.py"),

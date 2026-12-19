@@ -424,6 +424,7 @@ def doctor_check(library=None, *, refresh=False, runtime=None) -> dict:
             "label": "Python 环境",
             "status": "ok" if python["ok"] else "error",
             "executionTarget": python["executionTarget"],
+            **({"scienceSelection": python["scienceSelection"]} if "scienceSelection" in python else {}),
             "detail": py_detail,
             **({"sample":python["sample"]} if python["ok"] and python["sample"] else {}),
         },

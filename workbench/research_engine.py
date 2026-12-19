@@ -225,7 +225,16 @@ def probe_active_ocr_identity(*, force_refresh: bool = False) -> dict:
         manifest_stamp = (str(manifest_p), mst.st_size, mst.st_mtime_ns)
     except OSError:
         manifest_stamp = (str(manifest_p), None)
+    # The desktop can select or reject a venv without changing this process's environment.
+    py_exe = runtime_paths.locate_science_python()
+    try:
+        py_st = Path(py_exe).stat() if py_exe else None
+        py_stamp = (py_st.st_size, py_st.st_mtime_ns) if py_st else None
+    except OSError:
+        py_stamp = None
     fast_env_key = (
+        py_exe,
+        py_stamp,
         os.environ.get("SCIAUTO_CONTAINER_CLI", ""),
         os.environ.get("SCIAUTO_CONTAINER_RUNTIME", ""),
         os.environ.get("DOCKER_HOST", ""),
@@ -255,19 +264,11 @@ def probe_active_ocr_identity(*, force_refresh: bool = False) -> dict:
     except DataError as exc:
         return {"backend": "invalid", "error": str(exc)}
 
-    py_exe = runtime_paths.locate_science_python()
-    try:
-        py_st = Path(py_exe).stat() if py_exe and Path(py_exe).exists() else None
-        py_stamp = (py_st.st_size, py_st.st_mtime_ns) if py_st else None
-    except OSError:
-        py_stamp = None
     cache_key = (
         fast_env_key,
         tuple(rt["cli"]),
         rt["image"],
         bool(rt["hostFallbackAllowed"]),
-        py_exe,
-        py_stamp,
     )
     if not force_refresh:
         hit = _OCR_PROBE_CACHE.get(cache_key)
@@ -309,6 +310,8 @@ def probe_active_ocr_identity(*, force_refresh: bool = False) -> dict:
         _OCR_PROBE_CACHE[cache_key] = (now, res, ())
         return dict(res)
 
+    if not py_stamp:
+        return {"backend": "invalid", "error": "本机科研 Python 不可用，请复核组件或切回原有解释器。"}
     tess_ver = scan_driver._first_version_line(["tesseract", "--version"])
     poppler_ver = scan_driver._first_version_line(["pdftoppm", "-v"])
     pillow_ver = _probe_pillow_in_python(py_exe)

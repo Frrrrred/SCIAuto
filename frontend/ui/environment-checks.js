@@ -3,7 +3,8 @@ import { t as Button } from "./sciauto-button-primitive.js";
 import * as icons from "./sciauto-icons.js";
 import { desktopVenvName, macTypstCommand, typstVersion } from "./mac-typst.js";
 import { createPackageShelf, SciencePackages } from "./science-packages.js";
-import { EnvironmentActivity, LocalImageBuild, LoopbackDiagnostics, imageBuildTarget } from "./environment-build.js";
+import { EnvironmentActivity, LocalImageBuild, LoopbackDiagnostics, imageBuildTarget,
+  ScienceComponentCenter, scienceTarget, scienceReceipt, scienceSelection } from "./environment-build.js";
 import { PROXY_NAME } from "./local-proxy.js";
 
 const React = react(), h = React.createElement;
@@ -280,6 +281,7 @@ function installProgress(action) {
 async function desktopResult(bridge,id,tool) {
   try {
     const result=tool ? await bridge.installDependency(tool) : await bridge.configureEnvironment(id);
+    if (id===scienceTarget) return scienceReceipt(result);
     if (result==="restart" && bridge.platform!=="win32") return "error";
     if (typeof result==="string" && Object.hasOwn(tool ? installOutcomes : outcomes,result)) return result;
   } catch {
@@ -443,7 +445,8 @@ export function createEnvironmentView() {
       publish({image:keep ? state.image : null,recheck:null,probe:null,action:{...action,result:"pending"}});
       const result=await desktopResult(bridge,id,tool);
       const reset=["saved","configured"].includes(result) ? {image:null} : {};
-      publish({...reset,action:{...action,project,result,verify:tool ? "needed" : null}});
+      const recheck=tool || (id===scienceTarget && ["saved","configured","installed","error"].includes(result));
+      publish({...reset,action:{...action,project,result,verify:recheck ? "needed" : null}});
     },
   };
 }
@@ -873,7 +876,7 @@ function WorkbenchGuidance({doctor,check}) {
   return h(React.Fragment,null,
     h("p",null,"PDF 正文与时区在工作台中检测。更改项目包不会修改工作台的 pypdf 和时区数据。"),
     (pdfText!=="verified" || timeZones!=="verified") && h("p",null,repair),
-    check.executionTarget==="external" && h("p",null,"当前科研任务使用上方的外部解释器。请在该环境中核对科研包。"));
+    scienceSelection(check).external && h("p",null,"当前科研任务使用上方的外部解释器。请在该环境中核对科研包。"));
 }
 
 function EnvironmentDetails({check, environment, onManageModels, writable}) {
@@ -1016,7 +1019,7 @@ function ScienceCapabilities({doctor,select}) {
   const scope=doctor.scienceScope;
   const python=doctor.checks.find(c=>c.id==="python");
   const status=sampleStatus(python,data.sample,scope);
-  const source=python?.executionTarget==="external" ? "外部科研 Python" : "工作台 Python";
+  const source=scienceSelection(python).source || "Python 来源未核验";
   return h("section",{"aria-label":"科研能力",className:"space-y-1 rounded-lg border p-2 break-words"},
     h(WorkbenchSummary,{doctor,python,select}),
     h("div",{className:"flex flex-wrap items-center gap-x-3 gap-y-1"},
@@ -1044,6 +1047,8 @@ export function EnvironmentChecks({environment, writable, onManageModels, taskRe
     h(EnvironmentHeader,{...environment,taskReturn}),
     h(ScienceScopeNotice,{doctor}),
     !problem && !pending && h(ScienceCapabilities,{doctor,select:view.select}),
+    doctor && windowsHost(doctor) && h(ScienceComponentCenter,{environment,writable,action,
+      disabled:pending || !!problem || actionBusy(action)}),
     problem && h("div", {role:"alert", className:"sciauto-env-alert"},
       doctor && "保留上次检测结果。", problem),
     !doctor && pending && h("span", {role:"status"}, "正在检测运行环境…"),

@@ -90,15 +90,31 @@ def locate_science_python() -> str:
     if override:
         # A venv launcher may be a symlink. Resolving it selects the base environment.
         return str(Path(override).absolute())
+    marker = Path(os.environ.get("SCIAUTO_BROWSER_URL_FILE", ""))
+    state = marker.parent if marker.name == "browser-url" else os.environ.get("SCIAUTO_DESKTOP_STATE", "")
+    if state and Path(state).is_absolute() and os.environ.get("SCIAUTO_CONTAINER_MODE") != "1":
+        from release.desktop.science_bundle import desktop_python
+
+        selected = desktop_python(Path(state))
+        if selected is not None:
+            return selected
     # An inherited shell or a similarly named environment can belong to a
     # different project. Run within the interpreter that started the app.
     return sys.executable
 
 
+def science_selection(python: str) -> str:
+    if os.environ.get("SCIAUTO_PYTHON", "").strip():
+        return "external"
+    if not python:
+        return "invalid"
+    return "workbench" if python == sys.executable else "managed"
+
+
 def execution_python() -> str:
     selected = locate_science_python()
     if not selected or not Path(selected).is_file():
-        raise FileNotFoundError("未找到所选科研 Python，请检查 SCIAUTO_PYTHON 或重新配置环境。")
+        raise FileNotFoundError("未找到所选科研 Python，请检查 SCIAUTO_PYTHON 或在科研组件中重新导入或切回默认。")
     return selected
 
 

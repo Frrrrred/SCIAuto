@@ -8,6 +8,69 @@ export function EnvironmentActivity() {
   return h("span",{className:"sciauto-env-wave","data-environment-loading":"true","aria-hidden":true},h("span"));
 }
 
+export const scienceTarget="science-components";
+
+const scienceMessages={
+  opened:"离线包校验通过。导入与选用需分别确认。",
+  installed:"已导入科研组件。请在管理窗口复核并选用所需环境。",
+  configured:"科研环境复核通过。请以上方检测的实际选择为准。",
+  saved:"已保存环境选择。新建的本地 Python 任务按当前设置运行，已有会话和内核保持原状。需要切换时请先保存工作，再重启对应内核。",
+  cancelled:"已取消本次操作。",
+  busy:"另一项桌面操作正在进行，请稍后重试。",
+  unavailable:"无法打开科研组件管理，请在本机 Windows 桌面端重试。",
+  error:"未能确认操作结果。请重新打开管理窗口复核科研环境，必要时切回工作台 Python。",
+};
+
+export function scienceReceipt(result) {
+  return typeof result==="string" && Object.hasOwn(scienceMessages,result) ? result : "error";
+}
+
+export function scienceSelection(python) {
+  if (!python) return {};
+  switch (python.scienceSelection) {
+    case "managed": return {source:"科研组件 Python",current:python.status==="ok"
+      ? "已选用科研组件" : "科研组件未通过检测，请复核或切回工作台 Python。"};
+    case "invalid": return {source:"科研环境异常",current:"环境选择异常，请复核科研组件或切回工作台 Python。"};
+    case "external": return {external:true,source:"外部科研 Python",current:"外部科研 Python · SCIAUTO_PYTHON 优先生效。"};
+    case "workbench": return {source:"工作台 Python",current:"工作台 Python"};
+    // Older hosts identify the job interpreter but cannot report a managed selection.
+    case undefined: return python.executionTarget==="external" ? {external:true,source:"外部科研 Python"} : {source:"工作台 Python"};
+    default: return {};
+  }
+}
+
+function selectionStatus({doctor,pending,problem}) {
+  if (problem) return "未能核对当前选择，请重新检测。";
+  if (pending) return "正在核对当前选择…";
+  const python=doctor.checks.find(c=>c.id==="python");
+  return scienceSelection(python).current || "当前选择未核验";
+}
+
+function scienceAccess(bridge,writable,doctor) {
+  if (!writable) return "当前为只读模式。";
+  if (doctor.safeMode!==false) return "当前无法修改科研环境。";
+  if (bridge?.platform!=="win32") return "请在 Windows 桌面端管理本机科研组件。";
+  if (bridge.supportsScienceComponents!==true || typeof bridge.configureEnvironment!=="function")
+    return "请更新 Windows 桌面端后管理科研组件。";
+}
+
+// The native window owns the file picker, trust checks, progress and all writes.
+export function ScienceComponentCenter({environment,writable,action,disabled}) {
+  const {doctor,view}=environment;
+  const bridge=globalThis.sciautoDesktop;
+  const hint=scienceAccess(bridge,writable,doctor);
+  const result=action.id===scienceTarget ? action.result : null;
+  const waiting=result==="pending";
+  return h("section",{className:"sciauto-env-build","aria-label":"科研组件"},
+    h("div",null,h("strong",null,"科研组件"),h("span",{className:"ml-2"},selectionStatus(environment)),
+      h("p",{className:"text-muted-foreground"},hint || "在桌面窗口校验并导入离线包，复核后可选用或切回。")),
+    !hint && h(Button,{type:"button",variant:"outline",size:"sm",disabled,
+      "aria-busy":waiting,"data-configure-environment":scienceTarget,
+      onClick:()=>{if (!disabled) void view.configure(bridge,scienceTarget);}},
+      waiting && h(EnvironmentActivity),waiting ? "等待桌面窗口…" : "管理科研组件…"),
+    result && !waiting && h("p",{role:"status"},scienceMessages[result]));
+}
+
 export function supportsLoopback(bridge) {
   return bridge?.platform==="win32" && bridge.supportsLoopbackDiagnostics===true &&
     typeof bridge.configureEnvironment==="function";

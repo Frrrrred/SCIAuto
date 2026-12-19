@@ -1412,6 +1412,7 @@ internal static partial class Desktop {
     };
 
     const string LoopbackTarget = "loopback";
+    const string ScienceTarget = "science-components";
 
     // The page may request a native dialog. It cannot supply a path, port, rule or repair action.
     static bool TryEnvironmentTarget(Dictionary<string, object> message, out string id) {
@@ -1423,7 +1424,7 @@ internal static partial class Desktop {
         id = (string)target;
         if ((type as string) == "install-dependency") return Packages.ContainsKey(id);
         return (type as string) == "configure-environment" &&
-            (id == LoopbackTarget || EnvironmentTargets.ContainsKey(id));
+            (id == LoopbackTarget || id == ScienceTarget || EnvironmentTargets.ContainsKey(id));
     }
 
     static Form CreateStudioWizardForm(Action<SetupResult> onConfigured, string target = null) {
@@ -2078,6 +2079,12 @@ internal static partial class Desktop {
     static SetupResult ShowSetupWizardDialog(string target = null, IWin32Window owner = null) {
         if (target == LoopbackTarget)
             return LoopbackDialog.Open(owner, stateDir, null) ? SetupResult.Configured : SetupResult.Cancelled;
+        if (target == ScienceTarget) {
+            using (var form = new ScienceDialog()) {
+                form.ShowDialog(owner);
+                return form.Result;
+            }
+        }
         var result = SetupResult.Cancelled;
         using (var form = CreateStudioWizardForm(value => result = value, target)) {
             form.ShowDialog(owner);
@@ -2765,6 +2772,7 @@ internal static partial class Desktop {
     isDesktopApp: true,
     supportsLocalImageBuild: true,
     supportsLoopbackDiagnostics: true,
+    supportsScienceComponents: true,
     version: " + versionLit + @",
     build: " + buildLit + @",
     platform: 'win32',
@@ -3542,7 +3550,7 @@ internal static partial class Desktop {
             try {
                 var result = ShowSetupWizardDialog(target, target == null ? null : mainWindow);
                 if (closing) return SetupResult.Unavailable;
-                if (target != LoopbackTarget && result != SetupResult.Cancelled) {
+                if (target != LoopbackTarget && target != ScienceTarget && result != SetupResult.Cancelled) {
                     cachedUrl = null;
                     trayIcon.Text = FormatTrayTooltip();
                 }
@@ -3695,10 +3703,11 @@ internal static partial class Desktop {
                 if (typeof configure !== 'function' || typeof install !== 'function') return false;
                 const desktop = window.sciautoDesktop;
                 if (!desktop.dockerFirstRun || !desktop.openDockerDesktop || !desktop.supportsLocalImageBuild ||
-                    !desktop.supportsLoopbackDiagnostics) return false;
+                    !desktop.supportsLoopbackDiagnostics || !desktop.supportsScienceComponents) return false;
                 Promise.all([configure('unknown'), configure('r', true), configure('r')])
                   .then(async results => results.concat(await configure('docker-build')))
                   .then(async results => results.concat(await configure('loopback', true), await configure('loopback')))
+                  .then(async results => results.concat(await configure('science-components', 'path'), await configure('science-components')))
                   .then(async results => results.concat(await install('r', 'other'), await install('../r'), await install('typst')))
                   .then(async results => results.concat(await desktop.openDockerDesktop('other'),
                       (await desktop.dockerFirstRun('other'))===null,typeof (await desktop.dockerFirstRun())?.desktop))
@@ -3707,8 +3716,8 @@ internal static partial class Desktop {
             })()");
             if (ready != "true") return false;
             for (int i = 0; i < 40; ++i) {
-                if (await core.ExecuteScriptAsync("window.bridgeChecked === 'unavailable,unavailable,cancelled,cancelled,unavailable,cancelled,unavailable,unavailable,installed,unavailable,true,boolean'") == "true")
-                    return opened.SequenceEqual(new[] {"r", "docker-build", "loopback", "install-typst"});
+                if (await core.ExecuteScriptAsync("window.bridgeChecked === 'unavailable,unavailable,cancelled,cancelled,unavailable,cancelled,unavailable,cancelled,unavailable,unavailable,installed,unavailable,true,boolean'") == "true")
+                    return opened.SequenceEqual(new[] {"r", "docker-build", "loopback", "science-components", "install-typst"});
                 await Task.Delay(25);
             }
             return false;

@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from contextvars import ContextVar
 from email.parser import BytesParser
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -29,6 +31,16 @@ NOTEBOOK = {"nbformat", "jupyter-client", "ipykernel"}
 INTERPRETER = "Scripts/python.exe" if os.name == "nt" else "bin/python"
 MAX_BYTES = 2 * 1024 ** 3
 MAX_WHEELS = 256
+_DESKTOP = ContextVar("desktop", default=False)
+_CANDIDATE = "science-candidate.json"
+_ACTIVE = "science-selection.json"
+_ERRORS = (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, subprocess.SubprocessError,
+           RecursionError, OverflowError)
+
+
+def _progress(message):
+    if _DESKTOP.get():
+        print("PROGRESS " + message, file=sys.stderr, flush=True)
 
 
 def _require(valid, message):
@@ -132,6 +144,7 @@ def _snapshot(source, folder, notebook, importing):
 
 def _run(folder, command, phase):
     # No caller's PIP_*, PYTHON*, package registry, shell or model credentials.
+    _progress(phase)
     env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE")
            if k in os.environ}
     with TemporaryDirectory() as tmp:
@@ -165,7 +178,7 @@ def _resolve(folder, lock):
 
 
 def _install(directory, venv, lock):
-    _run(directory, [sys.executable, "-IB", "-m", "venv", "--without-pip", str(venv)], "创建独立环境")
+    _run(directory, [sys.executable, "-IB", "-m", "venv", "--without-pip", "--copies", str(venv)], "创建独立环境")
     pip = _pip(venv)
     _run(directory, [*pip, *_requirements(directory, lock), "--no-deps", "--no-compile"], "离线安装")
     _run(directory, [*pip, "check"], "依赖检查")
@@ -230,6 +243,7 @@ def export_bundle(wheels, directory, *, notebook=False, trusted=False):
 
 @contextmanager
 def _verified(directory, digest):
+    _progress("核对平台、组件清单及逐文件 SHA-256")
     source = _local(directory)
     data = _read(source / LOCK)
     _require(_sha(data) == digest, "组件清单摘要不匹配。")
@@ -249,7 +263,7 @@ def verify_bundle(directory, digest):
         return _result("verify", digest, lock)
 
 
-def import_bundle(directory, digest, venv, *, trusted=False):
+def import_bundle(directory, digest, venv, *, trusted=False, retain_lock=False):
     _require(trusted, "导入会执行所选组件，请先确认来源可信。")
     target = _local(venv, new=True)
     _require(not target.is_relative_to(_local(directory)), "请在组件包之外创建项目环境。")
@@ -260,6 +274,9 @@ def import_bundle(directory, digest, venv, *, trusted=False):
         _install(folder, target, lock)
         probe = _probe(folder, target, lock)
         result = _result("import", digest, lock, python=INTERPRETER, checks=probe)
+        if retain_lock:
+            with (target / LOCK).open("xb") as handle:
+                handle.write(_encoded(lock))
         with (target / READY).open("xb") as handle:
             handle.write(_encoded(result))
     return result
@@ -273,9 +290,217 @@ def check_bundle(directory, digest, venv):
         return _result("check", digest, lock, python=INTERPRETER, checks=probe)
 
 
+@contextmanager
+def _desktop_writer(state):
+    """A kernel lock is released on process exit, including interrupted imports."""
+    path = state / "science-writer.lock"
+    if os.path.lexists(path):
+        _plain(path)
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError("另一个窗口正在管理组件，完成后请刷新重试。") from exc
+        yield
+
+
+def _save_pointer(state, name, entry):
+    # Only replace a pointer we own. Never rename, overwrite, or delete a venv.
+    path = state / name
+    if os.path.lexists(path):
+        _plain(path)
+    with TemporaryDirectory(dir=state) as tmp:
+        pending = Path(tmp) / name
+        with pending.open("xb") as handle:
+            handle.write(_encoded(entry))
+            handle.flush()
+            os.fsync(handle.fileno())
+        pending.replace(path)
+
+
+def _pointer(state, name):
+    path = state / name
+    try:
+        raw = _read(path)
+    except FileNotFoundError:
+        return None
+    record = json.loads(raw)
+    if record is None and name == _ACTIVE:
+        return None
+    _require(re.fullmatch("env-[a-f0-9]{16}", record["id"]), "环境标识异常，请重新导入。")
+    _require(re.fullmatch("[0-9a-f]{64}", record["sha256"]), "组件摘要异常，请重新导入。")
+    return record
+
+
+def _stamp(target):
+    launcher = target / INTERPRETER
+    _plain(launcher.parent, directory=True)
+    _require(_plain(launcher) < 32 << 20, "解释器文件异常，请重新导入。")
+    return dict(launcher=_sha(launcher.read_bytes()), config=_sha(_read(target / "pyvenv.cfg")),
+                receipt=_sha(_read(target / READY)))
+
+
+def _bound(state, entry):
+    target = _local(state / "science" / entry["id"])
+    data = _read(target / LOCK)
+    _require(_sha(data) == entry["sha256"] and _stamp(target) == entry["stamp"],
+             "组件清单、解释器或回执已变化，请重新导入。")
+    # The workbench may itself use a different Python minor version. Import
+    # already checked the wheel tags against the interpreter that made this venv.
+    return target, json.loads(data)
+
+
+def _health_name(entry):
+    return entry["id"] + ".check.json"
+
+
+def _require_healthy(state, entry):
+    try:
+        raw = _read(state / "science" / _health_name(entry))
+    except FileNotFoundError:
+        return  # The original import receipt is still authoritative.
+    _require(json.loads(raw) is True, "上次复核失败，请再次复核或切回原有解释器。")
+
+
+def desktop_python(state):
+    """Read the active pointer only. An invalid selection must never silently change runtimes."""
+    try:
+        try:
+            current = _pointer(_local(state), _ACTIVE)
+        except FileNotFoundError:
+            return None
+        if current is None:
+            return None
+        target, _ = _bound(state, current)
+        _require_healthy(state, current)
+        return str(target / INTERPRETER)
+    except _ERRORS:
+        return ""
+
+
+def _desktop_item(state, name):
+    entry = lock = None
+    broken = False
+    try:
+        entry = _pointer(state, name)
+        if entry:
+            _, lock = _bound(state, entry)
+            _require_healthy(state, entry)
+    except _ERRORS:
+        broken = True
+    return entry or {}, lock or {}, broken
+
+
+def _desktop_status(state):
+    # A failed check of candidate B does not revoke the still-running selection A.
+    candidate, lock, broken = _desktop_item(state, _CANDIDATE)
+    current, _, invalid = _desktop_item(state, _ACTIVE)
+    overridden = bool(os.environ.get("SCIAUTO_PYTHON", "").strip())
+    active = bool(current and not invalid and not overridden)
+    selected = bool(candidate and candidate == current)
+    status = "ready" if lock else "missing"
+    if selected and active:
+        status = "active"
+    if broken or invalid:
+        status = "broken"
+    digest = candidate.get("sha256", "")
+    return dict(status=status, installed=bool(lock), selected=selected, active=active, overridden=overridden,
+                sha256=digest, candidateSha256=digest, activeSha256=current.get("sha256", ""),
+                packages=len(lock.get("wheels", ())), notebook=lock.get("notebook", False))
+
+
+def _import_candidate(args):
+    _require(args.trusted_wheels, "请确认离线组件来源可信后再导入。")
+    root = args.state / "science"
+    root.mkdir(exist_ok=True)
+    target = _local(root) / ("env-" + secrets.token_hex(8))
+    result = import_bundle(args.bundle, args.sha256, target, trusted=True, retain_lock=True)
+    entry = dict(id=target.name, sha256=result["sha256"], stamp=_stamp(target))
+    _bound(args.state, entry)
+    _save_pointer(args.state, _CANDIDATE, entry)
+
+
+def _review_candidate(args):
+    candidate = _pointer(args.state, _CANDIDATE)
+    _require(candidate and candidate["sha256"] == args.sha256, "待选组件已变化，请刷新并重新核对。")
+    target, lock = _bound(args.state, candidate)
+    try:
+        with TemporaryDirectory() as tmp:
+            _run(tmp, [*_pip(target), "check"], "依赖检查")
+            _probe(tmp, target, lock)
+        _bound(args.state, candidate)
+    except _ERRORS:
+        _save_pointer(target.parent, _health_name(candidate), False)
+        raise
+    _save_pointer(target.parent, _health_name(candidate), True)
+    if args.operation == "activate":
+        _save_pointer(args.state, _ACTIVE, candidate)
+
+
+def _desktop_action(args):
+    args.state = _local(args.state)
+    if args.operation == "status":
+        return _desktop_status(args.state)
+    if args.operation == "verify":
+        result = verify_bundle(args.bundle, args.sha256)
+        return {**_desktop_status(args.state), **result}
+    with _desktop_writer(args.state):
+        if args.operation == "import":
+            _import_candidate(args)
+        elif args.operation == "reset":
+            _save_pointer(args.state, _ACTIVE, None)
+        else:
+            _review_candidate(args)
+        return _desktop_status(args.state)
+
+
+def _desktop_cli(args):
+    token = _DESKTOP.set(True)
+    try:
+        result = _desktop_action(args)
+    except _ERRORS as exc:
+        message = str(exc) if type(exc) is ValueError else "请检查本地路径、磁盘空间与读写权限后重试。"
+        print(json.dumps(dict(ok=False, action=args.operation, status="broken", message=message)))
+        raise SystemExit(1) from exc
+    finally:
+        _DESKTOP.reset(token)
+    message = {
+        "status": "导入后请复核并选用。现有内核不会重启。",
+        "verify": "清单与依赖核验通过。",
+        "import": "导入与计算复核通过。选用后对新建本地 Python 任务生效。",
+        "check": "依赖、计算、绘图与包清单复核通过。",
+        "activate": "已保存选择。已运行的任务与内核不变。",
+        "reset": "已切回原有解释器，保留已导入环境。",
+    }[args.operation]
+    if result["status"] == "broken":
+        message = "组件状态异常，请再次复核、重新导入或切回原有解释器。"
+    print(json.dumps(dict(result, ok=True, action=args.operation, message=message)))
+
+
+def _desktop_args(actions):
+    desktop = actions.add_parser("desktop")
+    operations = desktop.add_subparsers(dest="operation", required=True)
+    for action in ("status", "verify", "import", "check", "activate", "reset"):
+        sub = operations.add_parser(action)
+        sub.add_argument("--state", type=Path, required=True)
+        if action in ("verify", "import"):
+            sub.add_argument("--bundle", type=Path, required=True)
+        if action not in ("status", "reset"):
+            sub.add_argument("--sha256", type=str.lower, required=True)
+        if action == "import":
+            sub.add_argument("--trusted-wheels", action="store_true")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="转移可信的本机科研 Python 组件，不包含项目、凭据或已安装环境。")
     actions = parser.add_subparsers(dest="action", required=True)
+    _desktop_args(actions)
     for action in ("export", "verify", "import", "check"):
         sub = actions.add_parser(action)
         sub.add_argument("directory", type=Path)
@@ -290,6 +515,8 @@ def main(argv=None):
             sub.add_argument("--trusted-wheels", required=True, action="store_true",
                              help="仅使用经确认可信且无私密数据的 wheel。导入时执行本机代码。")
     args = parser.parse_args(argv)
+    if args.action == "desktop":
+        return _desktop_cli(args)
     if args.action == "export":
         result = export_bundle(args.wheels, args.directory, notebook=args.notebook, trusted=args.trusted_wheels)
     elif args.action == "verify":
