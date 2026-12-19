@@ -138,6 +138,24 @@ class RetiredVenv(SyntheticEnvironment):
             self.replace_env()
         self.assertFalse(list(other.iterdir()))
 
+    def test_fish_requires_the_interpreters_rendered_template(self):
+        import venv
+        root = self.home / "sample venv"
+        scripts = root / "Scripts"
+        scripts.mkdir(parents=True)
+        template = self.home / "stdlib/scripts/common/activate.fish"
+        template.parent.mkdir(parents=True)
+        template.write_bytes(b"set name __VENV_DIR__\r\n")
+        name = Path("Scripts/activate.fish")
+        script = root / name
+        import shlex
+        value = "set name " + shlex.quote(str(root)) + "\r\n"
+        script.write_bytes(value.encode())
+        with mock.patch.object(venv, "__file__", str(self.home / "stdlib/__init__.py")):
+            self.assertEqual(setup._venv_scaffold(root).get(name), setup.sha256_file(script))
+            script.write_bytes(b"manually changed")
+            self.assertNotIn(name, setup._venv_scaffold(root))
+
     def test_unknown_shell_script_injected_during_creation_is_not_claimed(self):
         original = setup._prepare_venv
 

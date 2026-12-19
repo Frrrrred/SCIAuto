@@ -2264,6 +2264,20 @@ def _owned_file(root, rel):
     return dict(path=rel.as_posix(), size=info.st_size, sha256=digest)
 
 
+def _fish_template_digest(root):
+    # Some Windows builds include the common fish script. Only accept bytes
+    # rendered by this interpreter's own venv template for this exact path.
+    from types import SimpleNamespace
+    import venv
+    template = Path(venv.__file__).parent / "scripts/common/activate.fish"
+    context = SimpleNamespace(env_dir=str(root), env_name=root.name, prompt=root.name,
+                              bin_name="Scripts", env_exe=str(_venv_python_path(root)),
+                              script_path=str(template))
+    text = template.read_bytes().decode("utf-8")
+    expected = venv.EnvBuilder(with_pip=False).replace_variables(text, context).encode("utf-8")
+    return hashlib.sha256(expected).hexdigest()
+
+
 def _venv_scaffold(root):
     # Only the standard Windows files from the just-created --without-pip venv.
     # Do not infer ownership from arbitrary files discovered by a recursive walk.
@@ -2275,8 +2289,14 @@ def _venv_scaffold(root):
     try:
         _owned_directory(root)
         _owned_directory(root / "Scripts")
-        return {rel: _owned_file(root, rel)["sha256"] for rel in possible if _local_entry(root / rel)}
-    except (ValueError, OSError):
+        inventory = {rel: _owned_file(root, rel)["sha256"] for rel in possible if _local_entry(root / rel)}
+        fish = Path("Scripts/activate.fish")
+        if _local_entry(root / fish):
+            inventory[fish] = _fish_template_digest(root)
+            if _owned_file(root, fish)["sha256"] != inventory[fish]:
+                return {}
+        return inventory
+    except (ValueError, OSError, AttributeError, ImportError, TypeError):
         return {}
 
 
