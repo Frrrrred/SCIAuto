@@ -1260,6 +1260,14 @@ def _format_asset_size(num_bytes: int) -> str:
     return f"{num_bytes:,} B"
 
 
+def _windows_verify_command(version: str) -> str:
+    return (f"$file = Get-Item -LiteralPath '.\\SCIAuto-{version}-windows-x64.exe' -ErrorAction Stop\n"
+            "$actual = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash\n"
+            "$checks = Get-Content -LiteralPath .\\SHA256SUMS -ErrorAction Stop\n"
+            "if (\"$actual  $($file.Name)\" -notin $checks) { throw 'Verification failed' }\n"
+            "'Verified'")
+
+
 def _render_single_lang_release(
     entry: dict[str, Any],
     *,
@@ -1339,16 +1347,16 @@ def _render_single_lang_release(
         lines.extend([_windows_links(lang, entry), ""])
     if is_zh:
         lines.append(
-            "保存工作，等待任务结束，从托盘停止服务并正常退出，再备份工程和配置。将下方示例中的文件名换成实际下载的安装包，核对同一版本 SHA256SUMS 中对应的摘要。免安装包请解压到新目录。"
+            "保存工作，等待任务结束，从托盘停止服务并正常退出，再备份工程和配置。请从可信发布渠道取得同版 SHA256SUMS，在下载目录执行下方命令自动校验。示例中的文件名应换成实际下载的安装包名。免安装包请解压到新目录。"
         )
     else:
         lines.append(
-            "Save your work and wait for jobs to finish. Stop the service from the tray and exit normally before backing up projects and settings. Use the downloaded filename in the example and compare its digest with the matching SHA256SUMS entry. Extract portable ZIPs into a new directory."
+            "Save your work and wait for jobs to finish. Stop the service from the tray and exit normally before backing up projects and settings. Obtain SHA256SUMS from the trusted release, then run the automatic check below with the downloaded filename. Extract portable ZIPs into a new directory."
         )
     lines.append("")
     lines.append("```powershell")
     lines.append("# Windows PowerShell")
-    lines.append(f"Get-FileHash .\\SCIAuto-{ver}-windows-x64.exe -Algorithm SHA256")
+    lines.append(_windows_verify_command(ver))
     lines.append("```")
     lines.append("")
     lines.append("```bash")
@@ -1581,7 +1589,7 @@ def build_release_center_payload(*, runtime_meta: dict[str, Any] | None = None) 
         },
         "verificationCommands": {
             "desktopSelfCheck": "SCIAuto.exe --check",
-            "powershellVerify": f"Get-FileHash .\\SCIAuto-{ver}-windows-x64.exe -Algorithm SHA256",
+            "powershellVerify": _windows_verify_command(ver),
             "posixVerify": "sha256sum -c SHA256SUMS",
         },
         "releases": list_releases(),

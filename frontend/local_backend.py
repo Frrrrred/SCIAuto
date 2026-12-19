@@ -160,8 +160,11 @@ def _release_setup_profile():
     import json
 
     state = os.environ.get("SCIAUTO_DESKTOP_STATE")
+    marker = Path(os.environ.get("SCIAUTO_BROWSER_URL_FILE", ""))
     if state:
         root = Path(state)
+    elif marker.name == "browser-url" and marker.is_absolute():
+        root = marker.parent
     elif os.name == "nt":
         root = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "SCIAuto/state"
     else:
@@ -604,28 +607,39 @@ class Library(DesktopApi):
     def release_info_rpc(self, project="", op="snapshot", args=None):
         from workbench import release_catalog
 
-        _ = (project, op, args)
+        check = op == "check-update"
+        if check and (args not in (None, {}) or hasattr(self, "_trial_build")):
+            raise ValueError("请从正式工作台使用内置更新检查。")
         # The isolated process binds its verified pair before serving requests.
         # An incomplete binding must never fall through to another installation.
         if hasattr(self, "_trial_build"):
             build = self._trial_build if isinstance(self._trial_build, dict) else {}
-            return release_catalog.build_release_center_payload(runtime_meta={
+            payload = release_catalog.build_release_center_payload(runtime_meta={
                 "isolatedTrial": True,
                 "applicationCommit": build.get("applicationCommit"),
                 "wheelSha256": build.get("wheelSHA256"),
             })
+            payload["update"] = _mod("local_update").UpdateCheck().read({})
+            return payload
+
+        profile = _release_setup_profile()
+        updates = vars(self).setdefault("_desktop_updates", _mod("local_update").UpdateCheck())
+        update = updates.read(profile, refresh=check)
+        if check:
+            return {"ok": True, "update": update}
 
         from sciauto import route_policy
         reg_srv = route_policy.registered_server(self.endpoint) if self.endpoint is not None else None
         pair = getattr(self, "_host_pair", None) or getattr(reg_srv, "host_pair", None)
-        profile = _release_setup_profile()
-        return release_catalog.build_release_center_payload(runtime_meta={
+        payload = release_catalog.build_release_center_payload(runtime_meta={
             "hostPairBridged": pair is not None,
             "hasSetupProfile": bool(profile),
             "engineMode": profile.get("mode"),
             "applicationCommit": profile.get("applicationCommit"),
             "wheelSha256": profile.get("wheelSHA256"),
         })
+        payload["update"] = update
+        return payload
 
     def model_providers_rpc(self, project="", op="status", args=None):
         from sciauto import route_policy

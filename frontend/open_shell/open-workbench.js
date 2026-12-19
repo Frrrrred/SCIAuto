@@ -40,6 +40,7 @@ import { MissionAutomationsWorkspace } from "./workspaces/mission-automations-wo
 import { OpenContextFourCardRail } from "../ui/live-execution-hud.js";
 import { extractTurnArtifacts, ClaudeArtifactStudio } from "../ui/generative-artifacts.js";
 import { mountStudioTooltipSystem } from "../ui/studio-primitives.js";
+import { preloadReleaseInfo } from "../ui/release-center.js";
 
 const React = react(), h = React.createElement;
 const subscribeEvents = eventStreamMod.subscribeEvents || (() => () => {});
@@ -503,5 +504,8 @@ export function renderOpenWorkbenchSnapshot(snapshot) {
 if (typeof window !== "undefined" && typeof document !== "undefined") {
   bootstrapWindowAuth();
   const mountNode = document.getElementById("root");
-  if (mountNode) createRoot(mountNode).render(h(OpenWorkbenchApp));
+  if (mountNode) {
+    createRoot(mountNode).render(h(OpenWorkbenchApp));
+    void preloadReleaseInfo(rpcRequest);
+  }
 }

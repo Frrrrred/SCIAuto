@@ -1,0 +1,194 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
+
+const [{ReleaseBadgeModalTrigger:Badge,ReleaseCenterPanel:Center,preloadReleaseInfo}]=await loadShell("../ui/release-center.js");
+const releases="https://github.com/Frrrrred/SCIAuto/releases";
+const tags={currentTag:"v1.0.0-r16",latestTag:"v1.0.0-r17"};
+const assets=[".exe","-offline.exe","-quick.zip","-offline-quick.zip"].map(s=>"SCIAuto-1.0.0-windows-x64"+s).concat("SHA256SUMS");
+function confirmed(patch={}) {
+  const time=Math.floor(Date.now()/1000);
+  return {status:"available",...tags,checkedAt:time,lastSuccessAt:time,cached:false,assets,
+    releaseUrl:releases+"/tag/"+tags.latestTag,...patch};
+}
+const unchecked={status:"unchecked",currentTag:tags.currentTag,assets:[],checkedAt:0};
+
+async function setup(t,update=unchecked,{trial=false,legacy=false}={}) {
+  const calls=[],checks=[],v=mount(t);
+  const snapshot={ok:true,productVersion:"1.0.0",runtime:{isolatedTrial:trial},
+    releases:[{tag:"v99.0.0",version:"99.0.0",zh:{title:"历史说明"}}],update:legacy ? undefined : update};
+  async function request(action,args) {
+    calls.push([action,args]);
+    if (args.op==="snapshot") return structuredClone(snapshot);
+    return checks.shift()?.();
+  }
+  async function click(node) {
+    assert.equal(node?.tagName,"BUTTON");
+    node.fire("click");
+    await tick();await tick();
+  }
+  v.root.render(h(Badge,{request,project:{id:"private-project"}}));
+  await tick();
+  await preloadReleaseInfo(request);
+  await tick();await tick();
+  const badge=()=>v.find("data-release-badge-trigger","true");
+  return {...v,request,calls,checks,click,badge,snapshot,
+    open:()=>click(badge()),check:()=>v.find("data-release-check","true"),
+    dot:()=>v.find("data-update-indicator","true"),status:()=>v.find("data-update-status","true"),
+    links:()=>v.box.all().filter(node=>node.tagName==="A").map(node=>node.attrs.href)};
+}
+
+test("sidebar stays neutral with local notes, then only an explicit check can offer a newer package",async t=>{
+  const v=await setup(t);
+  assert.match(v.badge().textContent,/更新/);
+  assert.doesNotMatch(v.badge().textContent,/更新日志/);
+  assert.equal(v.dot(),undefined);
+  assert.equal(v.badge().attrs["data-update-available"],"false");
+  await v.open();
+  assert.match(v.box.textContent,/更新日志/);
+  assert.match(v.box.textContent,/GitHub/);
+  assert.ok(v.links().includes(releases));
+  assert.ok(!v.links().some(url=>url.includes("/download/")));
+  assert.deepEqual(v.calls,[["release-info",{op:"snapshot",project:"",args:{}}]]);
+  const pending=Promise.withResolvers();
+  v.checks.push(()=>pending.promise);
+  const check=v.check();
+  check.fire("click");check.fire("click");await tick();
+  assert.equal(v.check().disabled,true);
+  assert.match(v.status().textContent,/检查中|正在检查/);
+  assert.equal(v.calls.length,2);
+  assert.deepEqual(v.calls[1],["release-info",{op:"check-update",project:"",args:{}}]);
+  pending.resolve({ok:true,update:confirmed()});
+  await tick();await tick();
+  assert.match(v.status().textContent,/v1\.0\.0-r17/);
+  assert.ok(v.dot());
+  assert.equal(v.badge().attrs["data-update-available"],"true");
+  for (const name of assets) assert.ok(v.links().includes(releases+"/download/"+tags.latestTag+"/"+name));
+  assert.match(v.box.textContent,/保存.*草稿.*退出/);
+  assert.match(v.box.textContent,/发布信息.*下载.*文件/);
+  assert.match(v.box.textContent,/可选.*SHA-256/);
+  await v.click(v.find("data-release-modal-close","true"));
+  assert.ok(v.dot());
+  await v.open();
+  assert.equal(v.calls.length,2);
+  assert.ok(v.dot());
+});
+
+test("a fresh cached update is shared between settings and the sidebar, then a failed check clears it",async t=>{
+  const v=await setup(t,confirmed({cached:true}));
+  assert.ok(v.dot());
+  const settings=mount(t);
+  settings.root.render(h(Center,{request:v.request}));
+  await tick();await tick();
+  assert.match(settings.find("data-update-status","true").textContent,/v1\.0\.0-r17/);
+  v.checks.push(()=>{throw Error("private-host");});
+  await v.click(settings.find("data-release-check","true"));
+  assert.equal(v.dot(),undefined);
+  assert.match(settings.find("data-update-status","true").textContent,/重试/);
+  assert.doesNotMatch(settings.box.textContent,/private-host/);
+  assert.equal(v.calls.length,2);
+});
+
+test("no notification for a downgrade, malformed or stale evidence, missing assets or a failed response",async t=>{
+  const v=await setup(t);
+  await v.open();
+  const now=Math.floor(Date.now()/1000);
+  for (const patch of [{latestTag:tags.currentTag,releaseUrl:releases+"/tag/"+tags.currentTag},
+    {currentTag:"v1.0.0-r23"},{currentTag:""},{latestTag:"sciautomemory-v1.1.0-r2"},
+    {assets:[...assets,"unknown"]},{assets:assets.slice(1)},{assets:[...assets.slice(1),assets[1]]},
+    {releaseUrl:"https://private.invalid/release"},{latestTag:"v1.0.0-r17/../other"},
+    {currentTag:"v1.0.0-r1"},{checkedAt:now,lastSuccessAt:now-1},
+    {lastSuccessAt:"not-a-time",checkedAt:"not-a-time"},
+    {checkedAt:now-3602,lastSuccessAt:now-3602},{checkedAt:now+3600,lastSuccessAt:now+3600},
+    {status:"offline"},{status:"invalid"},{status:"unknown"}]) {
+    v.checks.push(()=>({ok:true,update:confirmed(patch)}));
+    await v.click(v.check());
+    assert.equal(v.dot(),undefined);
+    assert.ok(!v.links().some(url=>url.includes("/download/") || url.includes("private.invalid")));
+    assert.doesNotMatch(v.status().textContent,/已是最新|可更新至|private.invalid/);
+  }
+  v.checks.push(()=>({ok:false,update:confirmed()}));
+  await v.click(v.check());
+  assert.equal(v.dot(),undefined);
+});
+
+test("a newer development build does not suggest a downgrade and a recheck is available",async t=>{
+  const v=await setup(t,confirmed({status:"current",currentTag:"v1.0.0-r19",assets:[],releaseUrl:""}));
+  await v.open();
+  assert.match(v.status().textContent,/没有更新的正式版/);
+  assert.equal(v.dot(),undefined);
+  assert.equal(v.check().disabled,false);
+  assert.ok(!v.links().some(url=>url.includes("/download/")));
+});
+
+test("expiry clears update links and indicator without an online timer request",async t=>{
+  const v=await setup(t);
+  await v.open();
+  const now=Math.floor(Date.now()/1000);
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:now*1000});
+  v.checks.push(()=>({ok:true,update:confirmed({checkedAt:now-3599,lastSuccessAt:now-3599})}));
+  v.check().fire("click");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(v.dot());
+  t.mock.timers.tick(1100);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(!v.dot());
+  assert.match(v.status().textContent,/过期/);
+  assert.ok(!v.links().some(url=>url.includes("/download/")));
+  assert.equal(v.calls.length,2);
+});
+
+test("a clipboard denial never displays a false success",async t=>{
+  const nav=Object.getOwnPropertyDescriptor(globalThis,"navigator");
+  Object.defineProperty(globalThis,"navigator",{configurable:true,value:{clipboard:{writeText(){throw Error("blocked");}}}});
+  t.after(()=>{ if(nav) Object.defineProperty(globalThis,"navigator",nav); else delete globalThis.navigator; });
+  const v=await setup(t);
+  await v.open();
+  const copy=v.find("data-release-copy-cmd","powershellVerify");
+  await v.click(copy);
+  assert.match(copy.textContent,/复制失败/);
+  assert.doesNotMatch(copy.textContent,/已复制/);
+});
+
+test("an unresponsive local preview remains recoverable without fetching a package",async t=>{
+  const v=mount(t),calls=[],waiting=Promise.withResolvers();
+  const request=async(action,data)=>{calls.push([action,data.op]);return waiting.promise;};
+  t.mock.timers.enable({apis:["setTimeout"]});
+  v.root.render(h(Center,{request}));
+  await new Promise(resolve=>setImmediate(resolve));
+  t.mock.timers.tick(46000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(v.find("data-release-refresh","true").disabled,false);
+  assert.doesNotMatch(v.box.textContent,/有更新|可更新至/);
+  assert.deepEqual(calls,[["release-info","snapshot"]]);
+  assert.ok(!v.box.all().some(node=>node.attrs.href?.includes("/download/")));
+});
+
+test("manual timeout allows retry and ignores a stale late success",async t=>{
+  const v=await setup(t);
+  await v.open();
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const waiting=Promise.withResolvers();
+  v.checks.push(()=>waiting.promise);
+  v.check().fire("click");
+  await new Promise(resolve=>setImmediate(resolve));
+  t.mock.timers.tick(46000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(v.status().textContent,/重试/);
+  assert.equal(v.check().disabled,false);
+  waiting.resolve({ok:true,update:confirmed()});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(v.dot(),undefined);
+  assert.equal(v.calls.length,2);
+});
+
+test("trial and legacy snapshots keep offline notes without attempting an online check",async t=>{
+  for (const options of [{trial:true},{legacy:true}]) {
+    const v=await setup(t,confirmed(),options);
+    await v.open();
+    assert.equal(v.dot(),undefined);
+    assert.ok(!v.check() || v.check().disabled);
+    assert.match(v.box.textContent,/历史说明/);
+    assert.equal(v.calls.length,1);
+  }
+});

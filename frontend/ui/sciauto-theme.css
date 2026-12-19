@@ -4254,6 +4254,16 @@ form.bg-chat-input .sciauto-studio-model-trigger {
   border-color: color-mix(in oklab, var(--foreground) 22%, var(--border));
 }
 
+.sciauto-release-rail-pill[data-update-available="true"] {
+  color: var(--foreground);
+  border-color: color-mix(in oklab, #10b981 45%, var(--border));
+}
+
+.sciauto-release-rail-pill:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
 .sciauto-release-rail-dot {
   width: 0.38rem;
   height: 0.38rem;

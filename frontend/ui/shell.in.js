@@ -92,6 +92,7 @@ function MissionSidebarEntry(){
 function SidebarReleasePill({shell}){
   return h("div",{className:"px-2.5 pt-1 pb-1.5"},
     h(ReleaseBadgeModalTrigger,{
+      preload:true,
       project:shell.project?.personal?null:shell.project,
       request:shell.request,
       onNavigateWorkspace:route=>{

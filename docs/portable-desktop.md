@@ -1,6 +1,6 @@
 # Windows 候选版的安装与迁移
 
-本页适用于 r15 开发分支的 Windows x64 构建。不同构建可能使用同名文件，请先比对可信渠道的 `SHA256SUMS`，安装后用 `components.json` 的 `applicationCommit` 和 `distributionCommit` 确认来源。开发包的更新中心保留公开版本信息。
+本页适用于 R16 Windows x64 候选版。请从可信的发布渠道取得安装程序。左下角「更新」可查看历史记录和主动检查 GitHub 正式版。仅在能确认当前安装身份，且最近一次有效检查发现同系列更高版本和完整发布文件时亮起。离线、来源不明或结果过期时不亮。检查不会替你安装或中断正在运行的任务。
 
 ## 第一次使用
 
@@ -12,7 +12,7 @@
 
 基础工作台可在没有 Codex、CC Switch、Conda 和 Docker 的情况下配置。联网检索、账号推理、GPU、OCR、远程作业与大部分科研库有各自的前提。打开「环境管理」分项复查。模型目录只说明发现了可选模型，真实发送仍取决于网络、授权和额度。
 
-下面的 PowerShell 命令仅适用于全新用户。请在已核对安装包摘要的目录执行。`--check` 会启动本机服务，完成自检后可用 `--stop` 关闭。已有用户请先保存工作和处理终端，在工作台退出后升级。保留原有项目路径、端口与显式环境，避免删除状态目录来排障。
+下面的 PowerShell 命令仅适用于全新用户。请在可信安装包所在目录执行。`--check` 会启动本机服务，完成自检后可用 `--stop` 关闭。已有用户请先保存工作和处理终端，在工作台退出后升级。保留原有项目路径、端口与显式环境，避免删除状态目录来排障。
 
 ```powershell
 $setup = '.\SCIAuto-1.0.0-windows-x64-offline.exe'
@@ -28,6 +28,12 @@ Invoke-SCIAutoSetup $app @('--check')
 Invoke-SCIAutoSetup $app @('--stop')
 ```
 
+## 从旧环境冲突恢复
+
+同一 Windows 用户下，卸载程序后保留的本机配置仍可能被新安装包识别。旧版若提示 `environment_conflict`，先保留原项目、状态目录和虚拟环境。安装包含此修复的版本后，打开「重新配置环境」或运行 `SCIAuto.exe --configure`，选择独立的基础 Python 或随附的专用版。
+
+当旧环境是唯一阻碍时，向导会提示异常发生在哪一类文件。取消会保留原配置。确认后，程序在本机状态目录创建独立环境，再检查组件、任务及原配置。全部通过才会切换，保留原项目目录、端口配置和旧环境。旧环境里的额外依赖不会复制进新环境。静默安装不会代替用户同意。若还有运行实例、任务状态不明、空间不足或安装文件异常，先解决相应问题再试。
+
 ## 用自己的账号接入模型
 
 1. 在运行宿主桥或工作台的 Windows 用户下安装 [Codex CLI](https://developers.openai.com/codex/cli/)，按[官方登录说明](https://developers.openai.com/codex/auth/)执行 `codex login` 并选择 ChatGPT 登录。无需导出令牌、复制其他用户目录或将登录文件放入项目。
@@ -42,9 +48,9 @@ Invoke-SCIAutoSetup $app @('--stop')
 
 打开「设置 → 环境管理 → 科研组件 → 管理科研组件…」。此入口供具备写权限的 Windows 本机 Python 工作台使用。仅导入来源可信且与基础解释器兼容的离线包。
 
-1. 选择含 `science-lock.json` 的本地普通目录，粘贴经独立渠道核实的清单 SHA-256，点「校验组件包」。校验通过只说明文件与给定摘要一致。
+1. 选择含 `science-lock.json` 的本地普通目录。匹配内置可信清单的标准包可直接校验。自定义包需另选来源方通过独立可信渠道交付的校验文件。程序不会自动信任组件目录旁的文件。
 2. 选择「导入新环境…」并确认。应用在独立目录安装。导入新候选不会更换当前解释器。
-3. 点「复核候选」，核对候选环境的摘要，再选「选用候选…」。如需恢复，选择「切回原环境…」。两项操作均保留已导入目录。已有内核需先保存工作再自行重启。
+3. 点「复核候选」，查看组件和运行检查结果，再选「选用候选…」。如需恢复，选择「切回原环境…」。两项操作均保留已导入目录。已有内核需先保存工作再自行重启。
 4. 若选用没有生效，检查环境管理中当前解释器与 `SCIAUTO_PYTHON`。显式路径优先。选中的环境校验失败时请复核、重新导入或切回。
 
 ## 准备可选科研组件
@@ -62,15 +68,15 @@ $tool = Join-Path $setup.venvDir 'Lib\site-packages\release\desktop\science_bund
 & $python -IB -X utf8 $tool export C:\Lab\kit --wheels C:\Lab\wheels --notebook --trusted-wheels
 ```
 
-只需基础组时省略 `--notebook`。保存输出中的完整 `sha256`，经独立可信渠道交给接收者。复制整个 kit 目录，在目标机按上段重新确定本机的 `$python`、`$tool`，然后逐步执行。任一步失败应先排查，不要继续导入。工具不访问包索引。
+只需基础组时省略 `--notebook`。导出时会在组件包外生成 `kit.science-trust.json`。请通过独立可信渠道将该文件交给接收者。复制整个 kit 目录，在目标机按上段重新确定本机的 `$python`、`$tool`，然后逐步执行。任一步失败应先排查，不要继续导入。工具不访问包索引。
 
 ```powershell
-$digest = Read-Host '输入来源方提供的 science-lock.json SHA-256'
-& $python -IB -X utf8 $tool verify C:\Lab\kit --sha256 $digest
+$proof = 'C:\Trusted\kit.science-trust.json'
+& $python -IB -X utf8 $tool verify C:\Lab\kit --verification-file $proof
 if ($LASTEXITCODE -ne 0) { throw 'verify failed' }
-& $python -IB -X utf8 $tool import C:\Lab\kit --sha256 $digest --venv C:\Lab\project-env --trusted-wheels
+& $python -IB -X utf8 $tool import C:\Lab\kit --verification-file $proof --venv C:\Lab\project-env --trusted-wheels
 if ($LASTEXITCODE -ne 0) { throw 'import failed' }
-& $python -IB -X utf8 $tool check C:\Lab\kit --sha256 $digest --venv C:\Lab\project-env
+& $python -IB -X utf8 $tool check C:\Lab\kit --verification-file $proof --venv C:\Lab\project-env
 ```
 
 成功导入后，目标目录中有 `sciauto-science-ready.json`。以 `C:\Lab\project-env\Scripts\python.exe` 运行项目脚本。校验覆盖包版本清单、小型线性求解、PNG 输出及所选的 Notebook 文档往返。没有执行 Notebook 内核，也不能据此认定用户实验已经复现。失败可能留下没有成功回执的目录，先保留现场排查，重试请另选新目录。
@@ -89,8 +95,8 @@ python -IB -X utf8 release/desktop_gate.py --commit $commit --artifact-id $artif
 
 ## English
 
-Use the Windows x64 offline candidate for a fresh local Python setup. Verify the distribution checksums and both commit IDs in `components.json`. Public r13 downloads do not include these changes. The desktop requires WebView2. The offline candidate includes private CPython, PDF text extraction and time zone data. Network access, model accounts, GPU runtimes, Docker and scientific libraries have separate prerequisites.
+Use the Windows x64 offline candidate from a trusted distributor for a fresh local Python setup. Public R13 downloads do not include these changes. The desktop requires WebView2. The offline candidate includes private CPython, PDF text extraction and time zone data. Network access, model accounts, GPU runtimes, Docker and scientific libraries have separate prerequisites.
 
 To use Codex directly, install the CLI and run `codex login` with ChatGPT under the host user. Enable the dedicated Codex option in model settings, check the catalog and select a model explicitly. No account files need to be transferred. Existing gateway settings can stay in place.
 
-The PowerShell examples above use a clean user account and trusted local wheels. Export a complete wheel set, convey the lock digest independently, then verify, import into a new environment and check on a matching system. Use CPython 3.11+ with pip 22.3+ and the same Python minor version and ABI on both machines. Import executes code with your user permissions. The optional Notebook check validates document serialization without starting a kernel. The project environment is never activated automatically.
+The PowerShell examples above use a clean user account and trusted local wheels. Export a complete wheel set, convey the verification file independently, then verify, import into a new environment and check on a matching system. Use CPython 3.11+ with pip 22.3+ and the same Python minor version and ABI on both machines. Import executes code with your user permissions. The optional Notebook check validates document serialization without starting a kernel. The project environment is never activated automatically.
