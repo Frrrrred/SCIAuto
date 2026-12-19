@@ -62,7 +62,8 @@ internal static class UserRegistrationTests {
             links.Apply(() => {});
             Check(links.Match(), "repair missing shortcut");
             var configure = Path.Combine(menu, "配置 SCIAuto 环境.lnk");
-            Check(File.Exists(configure) && Directory.GetFiles(menu).Length == 3, "menu layout");
+            Check(File.Exists(configure) && Directory.GetFiles(menu).Length == 4, "menu layout");
+            Check(File.Exists(Path.Combine(menu,"SCIAuto 迁移与空间.lnk")), "independent maintenance link");
             File.Copy(configure, link, true);
             Check(!links.Match(), "wrong shortcut arguments");
             Check(!links.SafeToMigrate(), "never remove a repurposed shortcut");

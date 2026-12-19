@@ -754,7 +754,7 @@ internal static class Setup {
         }
     }
 
-    static int Maintain(string desktopName) {
+    static int Maintain(string desktopName, bool toolsOnly) {
         try {
             SetProcessDPIAware();
             Application.EnableVisualStyles();
@@ -768,17 +768,18 @@ internal static class Setup {
                     catch (IOException ex) {
                         throw new IOException("无法确认工作台已停止。请保存工作、核对运行任务，从托盘停止服务并退出安装版和便携版后重试。", ex);
                     }
-                });
+                }, toolsOnly);
             });
         } catch (Exception ex) {
-            MessageBox.Show(ex.Message, "卸载未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(ex.Message, toolsOnly ? "迁移与空间" : "卸载未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return 1;
         }
     }
 
     [STAThread] static int Main(string[] args) {
         if (!ValidExtraction(args) || !LegacyMigration.ValidRequest(args)) return 1;
-        if (args.Contains("--uninstall")) return args.Length == 1 ? Maintain(GetCurrentDesktopName()) : 1;
+        if (args.Contains("--uninstall") || args.Contains("--maintenance"))
+            return args.Length == 1 ? Maintain(GetCurrentDesktopName(),args[0]=="--maintenance") : 1;
         if (typeof(Setup).Assembly.GetManifestResourceInfo("SCIAuto.maintenance") == null) return 1;
         if (args.Any(a=>a.StartsWith("--export-desktop-env",StringComparison.OrdinalIgnoreCase)))
             return ExportApprovalOnly(args);

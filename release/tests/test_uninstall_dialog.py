@@ -27,5 +27,5 @@ class UninstallDialogTests(unittest.TestCase):
                                  creationflags=subprocess.CREATE_NO_WINDOW, timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", "replace"))
             self.assertIn(b"PASS", run.stdout)
-            for page in ("app", "custom", "review", "narrow", "warning"):
+            for page in ("app", "custom", "review", "narrow", "warning", "protected", "deep", "saved", "wrapped"):
                 self.assertTrue((folder / (page + ".png")).read_bytes().startswith(b"\x89PNG"))

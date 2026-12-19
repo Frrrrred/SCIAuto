@@ -12,17 +12,23 @@ using System.Web.Script.Serialization;
 internal sealed class UninstallOption {
     internal string Id, Title, Description, Unavailable, Path;
     internal long Bytes;
+    internal bool Deep;
+    internal long RetainedBytes;
     internal int Count;
 }
 
 internal sealed class UninstallPlan {
     internal string Root, State, Projects, Summary, Protection;
+    internal string ActiveEnvironment;
     internal long ApplicationBytes;
     internal int ApplicationCount, PreservedCount;
     internal int RemovedCount;
+    internal long RemovedBytes;
+    internal Action<System.Windows.Forms.IWin32Window> Tools;
     internal UninstallOption[] Options;
     internal string[] Preserved;
     internal readonly List<string> Leftovers = new List<string>();
+    internal readonly List<string> RetiredFolders = new List<string>();
     internal readonly List<RemovalFile> Files = new List<RemovalFile>();
     internal RemovalFile Profile, Maintenance;
     internal string Marker { get { return UserInstall.SafePath(State, "reinstall-python.json"); } }
@@ -51,7 +57,7 @@ internal sealed class UninstallPlan {
         var plan = new UninstallPlan {
             Root=root, State=state, standardState=standard, Projects="未读取到工程库路径，所有工程均保留",
             Summary="移除当前用户的应用、安装登记及匹配的快捷方式。",
-            Protection="保留科研项目、会话、配置、凭据、备份、Python 与科研环境、Docker 镜像和数据卷。"
+            Protection="保留科研项目、会话、配置、凭据、备份、当前环境、Docker 镜像和数据卷。"
         };
         plan.ReadProfile();
         plan.CheckPort();
@@ -79,6 +85,7 @@ internal sealed class UninstallPlan {
     void ReadSettings(Dictionary<string,object> settings) {
         object value;
         if (settings == null) return;
+        if (settings.TryGetValue("venvDir",out value)) ActiveEnvironment=value as string;
         if (settings.TryGetValue("port",out value) && value is int) port = (int)value;
         if (!settings.TryGetValue("projectsDir",out value) || !(value is string)) return;
         string folder = (string)value;
@@ -166,6 +173,7 @@ internal sealed class UninstallPlan {
         else if (File.Exists(Marker) || Directory.Exists(Marker)) rebuild.Unavailable="已有待处理的重建请求。";
         ScanOptional(cache);
         ScanOptional(logs);
+        MaintenanceScan.Append(this);
     }
 
     void ScanOptional(UninstallOption option) {
@@ -186,16 +194,24 @@ internal sealed class UninstallPlan {
         var permitted = Options.Where(o=>String.IsNullOrEmpty(o.Unavailable)).Select(o=>o.Id);
         if (selected.Except(permitted).Any() || selected.Distinct().Count()!=selected.Length)
             throw new IOException("卸载选择无效，请重新查看。");
+        RunWhileIdle(requireIdle, () => {
+            MaintenanceScan.Verify(this,selected);
+            var transaction = new UninstallTransaction(this, selected);
+            transaction.Run(() => { requireIdle(); CheckPort(); unregister(); });
+            return "";
+        });
+    }
+
+    internal string RunWhileIdle(Action requireIdle, Func<string> work) {
         CheckDirectory(Root);
         CheckDirectory(State);
         using (var gate = ServiceLock()) {
             requireIdle();
             CheckPort();
             if (Profile != null) Profile.Check();
-            else if (selected.Length != 0 && File.Exists(UserInstall.SafePath(State,"setup-profile.json")))
-                throw new IOException("本地配置已变化，请重新查看。");
-            var transaction = new UninstallTransaction(this, selected);
-            transaction.Run(() => { requireIdle(); CheckPort(); unregister(); });
+            else if (File.Exists(UserInstall.SafePath(State,"setup-profile.json")))
+                throw new IOException("无法确认本地配置或配置已变化，请重新查看。");
+            return work();
         }
     }
 
@@ -215,13 +231,14 @@ internal sealed class UninstallPlan {
     }
 
     internal string ResultMessage(string[] selected, List<string> leftovers) {
-        string message = "已移除应用登记，已清理 " + RemovedCount + " 个文件。科研项目、用户配置和原有环境已保留。";
+        string message = "已移除应用登记，已清理 " + RemovedCount + " 个文件（" + MaintenanceReport.Size(RemovedBytes) +
+            "）。科研项目、用户配置和当前环境已保留。";
         var extra = Options.Where(o=>selected.Contains(o.Id) && o.Count>0).Select(o=>o.Title).ToArray();
         if (extra.Length>0) message += "\n所选清理项　" + String.Join("、",extra);
         if (selected.Contains("rebuild"))
             message += "\n下次配置本机 Python 时，请按提示确认新建独立环境。";
         if (PreservedCount > 0) message += "\n已保留 " + PreservedCount + " 个修改过的文件，重装前请核对 " + Root;
-        if (leftovers.Count > 0) message += "\n以下临时文件或目录未能清理，请在退出后检查。\n" +
+        if (leftovers.Count > 0) message += "\n以下位置仍有文件或未能完成复核，请在退出后检查。\n" +
             String.Join("\n",leftovers.Distinct().Take(5));
         return message;
     }

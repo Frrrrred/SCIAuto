@@ -21,9 +21,9 @@ internal static class PlanTests {
     sealed class Fixture {
         internal string root, state, app, self, settings, profile, marker, data, unknown;
         internal string[] index;
-        internal Fixture(string folder) {
+        internal Fixture(string folder, string chosenRoot=null) {
             string path = Path.Combine(folder, "测试 " + Guid.NewGuid().ToString("N"));
-            root = Directory.CreateDirectory(Path.Combine(path,"Programs","SCIAuto")).FullName;
+            root = chosenRoot ?? Directory.CreateDirectory(Path.Combine(path,"Programs","SCIAuto")).FullName;
             state = Directory.CreateDirectory(Path.Combine(path,"SCIAuto","state")).FullName;
             app = Path.Combine(root,"SCIAuto.exe");
             self = Path.Combine(root,"SCIAutoMaintenance.exe");
@@ -61,7 +61,31 @@ internal static class PlanTests {
     static void Exercise(string[] args) {
         var original = new Fixture(args[0]);
         var p = original.Scan();
+        Assert(p.Options.All(o=>!o.Deep || o.Count==0 || o.Bytes>0),"safe deep previews");
+        string report=MaintenanceReport.Text(p,null);
+        Assert(report.Contains("预览") && !report.Contains(args[0]) && !report.Contains(original.root),"redacted preview");
+        Assert(!report.Contains("article.tex") && !report.Contains(Path.GetDirectoryName(original.data)),"private file names protected");
+        var userReport=Path.Combine(args[0],"报告.txt");
+        MaintenanceReport.SaveNew(p,null,userReport);
+        Block(()=>MaintenanceReport.SaveNew(p,null,userReport));
+        Block(()=>MaintenanceReport.SaveNew(p,null,Path.Combine(p.State,"bad.txt")));
+        Assert(File.ReadAllText(userReport).Contains("预览") && !File.Exists(Path.Combine(p.State,"bad.txt")),"immutable report");
+        Block(()=>p.RunWhileIdle(()=>{throw new IOException("busy");},()=>{throw new Exception("must not execute");}));
         original.Intact();
+        Block(()=>MaintenanceCenter.GuardDestination(p,Path.Combine(original.state,"snapshot")));
+        Block(()=>MaintenanceCenter.GuardDestination(p,Path.Combine(original.root,"new")));
+        MaintenanceCenter.GuardDestination(p,Path.Combine(args[0],"new project"));
+        string snapshot=Directory.CreateDirectory(Path.Combine(args[0],"snapshot")).FullName;
+        var payload=Directory.CreateDirectory(Path.Combine(snapshot,"payload")).FullName;
+        File.WriteAllText(Path.Combine(snapshot,"manifest.json"),"{}");
+        Block(()=>MaintenanceCenter.GuardDestination(p,Path.Combine(snapshot,"other")));
+        Block(()=>MaintenanceReport.SaveNew(p,null,Path.Combine(payload,"report.txt")));
+        Assert(!File.Exists(Path.Combine(payload,"report.txt")),"no extra files in snapshots");
+        var stream = new Fixture(args[0],args[1]);
+        File.Delete(stream.unknown);
+        stream.Scan().Apply(new string[0],()=>{},()=>{});
+        Assert(Directory.Exists(stream.root) && !File.Exists(stream.app),"preserve directory with stream");
+        Assert(MaintenanceCenter.Summary(p).Contains("当前环境"),"space inventory");
         Assert(!File.Exists(original.marker) && p.ApplicationCount == 2 && p.ApplicationBytes > 0,"preview only");
         Block(()=>p.Apply(new[]{"unexpected"},()=>{},()=>{}));
         Block(()=>p.Apply(new[]{"rebuild"},()=>{ throw new IOException("busy"); },()=>{}));
@@ -129,7 +153,15 @@ internal static class PlanTests {
         choice.Apply(new[]{"logs"},()=>{},()=>{});
         Assert(!File.Exists(log) && File.Exists(diagnostics.data) && !File.Exists(diagnostics.marker),"logs only");
         Assert(choice.ResultMessage(new[]{"logs"},choice.Leftovers).Contains("桌面启动日志"),"report choices");
+        string receipt=MaintenanceReport.Text(choice,new[]{"logs"});
+        Assert(receipt.Contains("桌面启动日志") && receipt.Contains("已清理") && !receipt.Contains(args[0]),"report after commit");
         var invalid = new Fixture(args[0]);
+        var late = new Fixture(args[0]);
+        var last = late.Scan();
+        last.Apply(new string[0],()=>{},()=>File.WriteAllText(late.app,"new content"));
+        Assert(File.ReadAllText(late.app)=="new content" && last.Leftovers.Contains(late.app),"residual inspection");
+        Assert(last.RemovedBytes>0 && last.RemovedCount==2,"committed byte count");
+        Assert(!MaintenanceReport.Text(last,new string[0]).Contains(late.app),"residual path redacted");
         var json = File.ReadAllText(invalid.profile);
         File.WriteAllText(invalid.profile,json.Replace(new string('d',40),new string('0',40)));
         Block(()=>invalid.Scan().Apply(new[]{"rebuild"},()=>{},()=>{}));

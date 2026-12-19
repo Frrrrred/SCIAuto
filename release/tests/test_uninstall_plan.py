@@ -20,7 +20,14 @@ class TestUninstallPlan(unittest.TestCase):
                             "/reference:System.Windows.Forms.dll", "/reference:System.Web.Extensions.dll",
                             "/out:" + str(exe), *bootstrap_dependencies(), HERE / "Bootstrap.cs",
                             Path(__file__).with_name("UninstallPlanTests.cs")], check=True, timeout=60)
-            result = subprocess.run([exe, tmp], cwd=tmp, timeout=60, capture_output=True,
+            # .NET Framework rejects colons in paths. Prepare a real directory
+            # stream here and verify it independently after the transaction.
+            root = Path(tmp) / "with-stream"
+            root.mkdir()
+            attached = Path(str(root) + ":user")
+            attached.write_bytes(b"protected")
+            result = subprocess.run([exe, tmp, root], cwd=tmp, timeout=60, capture_output=True,
                                     env=dict(os.environ, TEMP=tmp, TMP=tmp))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn(b"all maintenance assertions passed", result.stdout)
+            self.assertEqual(attached.read_bytes(), b"protected")

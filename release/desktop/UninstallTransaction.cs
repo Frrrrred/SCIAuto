@@ -83,6 +83,7 @@ internal sealed class UninstallTransaction {
                 entry.Value.CheckAt(entry.Key);
                 File.Delete(entry.Key);
                 plan.RemovedCount++;
+                plan.RemovedBytes+=entry.Value.Bytes;
             } catch (IOException) { plan.Leftovers.Add(entry.Key); }
               catch (UnauthorizedAccessException) { plan.Leftovers.Add(entry.Key); }
         }
@@ -92,12 +93,27 @@ internal sealed class UninstallTransaction {
         foreach (var folder in parents.OrderByDescending(p=>p.Length))
             for (string p=folder;p.Length>plan.Root.Length;p=Path.GetDirectoryName(p)) RemoveEmpty(p);
         RemoveEmpty(plan.Root);
+        foreach (var file in candidates) {
+            try {
+                if (File.Exists(file.FullName) || Directory.Exists(file.FullName)) plan.Leftovers.Add(file.FullName);
+            } catch (IOException) { plan.Leftovers.Add(file.Root); }
+              catch (UnauthorizedAccessException) { plan.Leftovers.Add(file.Root); }
+        }
+        // Only empty parents of selected, verified historical files qualify.
+        // Never walk over the contents of a user folder to delete a directory.
+        var temporary=candidates.Where(f=>f.Group=="pkg-temporary")
+            .Select(f=>Path.GetDirectoryName(Path.Combine(f.Root,f.Name)));
+        foreach (string folder in plan.RetiredFolders.Concat(temporary).Distinct().OrderByDescending(p=>p.Length))
+            if (!RemoveEmpty(folder)) plan.Leftovers.Add(folder);
     }
 
     static bool RemoveEmpty(string path) {
         try {
             UninstallPlan.CheckDirectory(path);
-            if (Directory.Exists(path)) Directory.Delete(path,false);
+            if (Directory.Exists(path)) {
+                RetiredEnvironment.CheckDirectoryStreams(path);
+                Directory.Delete(path,false);
+            }
             return true;
         } catch (IOException) { return false; }
           catch (UnauthorizedAccessException) { return false; }

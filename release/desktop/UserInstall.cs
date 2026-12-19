@@ -232,7 +232,7 @@ internal static class UserInstall {
             throw new IOException("卸载入口或安装记录不匹配，请通过 Windows 已安装的应用打开，必要时用同版安装包修复。");
     }
 
-    internal static int Uninstall(Action requireIdle) {
+    internal static int Uninstall(Action requireIdle, bool toolsOnly=false) {
         var index = PortablePayload.Index("SCIAuto.installed.sha256");
         string state = Setup.DesktopStateDirectory;
         string standard = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -240,14 +240,19 @@ internal static class UserInstall {
         UninstallPlan.CheckDirectory(state);
         VerifyRegistration(index);
         requireIdle();
-        var plan = UninstallPlan.Inspect(Root,state,index,String.Equals(state,standard,StringComparison.OrdinalIgnoreCase));
+        var plan = MaintenanceCenter.Wait("正在核对安装文件、历史环境和占用空间…",
+            () => UninstallPlan.Inspect(Root,state,index,String.Equals(state,standard,StringComparison.OrdinalIgnoreCase)));
+        Action ready=()=>{ VerifyRegistration(index); requireIdle(); };
+        plan.Tools=owner=>MaintenanceCenter.Open(owner,plan,ready);
+        if (toolsOnly) { plan.Tools(null); return 0; }
         var selected = UninstallDialog.Choose(plan);
         if (selected == null) return 1602;
-        var leftovers = new List<string>();
-        plan.Apply(selected, () => { VerifyRegistration(index); requireIdle(); },
-                   () => UserRegistration.Remove(leftovers));
-        leftovers.AddRange(plan.Leftovers);
-        UninstallDialog.Completed(plan.ResultMessage(selected, leftovers), leftovers.Count != 0);
+        MaintenanceCenter.Wait("正在复核所选文件并卸载应用，请勿启动工作台…", () => {
+            plan.Apply(selected,ready,() => UserRegistration.Remove(plan.Leftovers));
+            return true;
+        });
+        UninstallDialog.Completed(plan.ResultMessage(selected, plan.Leftovers), plan.Leftovers.Count != 0,
+                                  owner=>MaintenanceReport.Save(owner,plan,selected));
         return 0;
     }
 }

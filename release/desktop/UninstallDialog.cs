@@ -17,11 +17,11 @@ internal static class UninstallDialog {
     static readonly Color Paper = Color.FromArgb(250,250,250);
     static readonly Color Surface = Color.FromArgb(33,33,33);
 
-    static float Dpi() {
+    internal static float Dpi() {
         using (var screen = Graphics.FromHwnd(IntPtr.Zero)) return screen.DpiX;
     }
 
-    static void Style(Form form, int fontSize) {
+    internal static void Style(Form form, int fontSize) {
         form.Text = "卸载 SCIAuto";
         form.AutoScaleMode = AutoScaleMode.None;
         form.Font = new Font("Microsoft YaHei UI", fontSize, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -40,13 +40,13 @@ internal static class UninstallDialog {
         };
     }
 
-    static Button Action(Form form, string name, string text, bool primary, Rectangle bounds) {
+    internal static Button Action(Form form, string name, string text, bool primary, Rectangle bounds) {
         var button = new InstallWindow.ActionButton(primary) { Name=name, Text=text, Bounds=bounds };
         form.Controls.Add(button);
         return button;
     }
 
-    static TextBox Readout(string name, string value, Rectangle bounds, bool scroll) {
+    internal static TextBox Readout(string name, string value, Rectangle bounds, bool scroll) {
         return new TextBox { Name=name, Multiline=true, Text=value.Replace("\r\n","\n").Replace("\n",Environment.NewLine),
             Bounds=bounds, ReadOnly=true,
             WordWrap=true, BorderStyle=BorderStyle.None, BackColor=Surface, ForeColor=Paper,
@@ -56,9 +56,11 @@ internal static class UninstallDialog {
     // WinForms draws disabled captions in a dark system color even on a dark window.
     static void UnavailableLabel(ButtonBase button, Graphics graphics, int glyphWidth) {
         int left = glyphWidth+5;
+        var flags = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
+        int width = button.Width-left;
+        int height = TextRenderer.MeasureText(graphics,button.Text,button.Font,new Size(width,Int32.MaxValue),flags).Height;
         TextRenderer.DrawText(graphics,button.Text,button.Font,
-            new Rectangle(left,0,button.Width-left,button.Height),Muted,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            new Rectangle(left,Math.Max(0,(button.Height-height)/2),width,button.Height),Muted,flags);
     }
 
     sealed class ModeButton : RadioButton {
@@ -86,11 +88,11 @@ internal static class UninstallDialog {
         }
     }
 
-    internal static void Completed(string message, bool warning) {
-        using (var window = ResultWindow(message,warning)) window.ShowDialog();
+    internal static void Completed(string message, bool warning, Action<IWin32Window> save=null) {
+        using (var window = ResultWindow(message,warning,save)) window.ShowDialog();
     }
 
-    internal static Form ResultWindow(string message, bool warning) {
+    internal static Form ResultWindow(string message, bool warning, Action<IWin32Window> save=null) {
         Size room = Screen.FromPoint(Cursor.Position).WorkingArea.Size;
         float scale = Math.Max(1,Math.Min(Dpi()/96f,Math.Min((room.Width-32)/510f,(room.Height-72)/252f)));
         Func<int,int> px = value => (int)Math.Round(value * scale);
@@ -101,6 +103,10 @@ internal static class UninstallDialog {
             Font=new Font(form.Font.FontFamily,px(19),FontStyle.Bold,GraphicsUnit.Pixel),
             Bounds=new Rectangle(px(22),px(18),px(460),px(32)) });
         form.Controls.Add(Readout("message",message,new Rectangle(px(22),px(60),px(466),px(120)),true));
+        if (save!=null) {
+            var report = Action(form,"save","保存报告",false,new Rectangle(px(276),px(198),px(108),px(34)));
+            report.Click += delegate { save(form); };
+        }
         var close = Action(form,"close","关闭",true,new Rectangle(px(394),px(198),px(94),px(34)));
         close.Click += delegate { form.Close(); };
         form.AcceptButton = form.CancelButton = close;
@@ -114,7 +120,7 @@ internal static class UninstallDialog {
         readonly UninstallOption rebuild;
         readonly HashSet<string> custom = new HashSet<string>();
         readonly Panel body, modes, details;
-        readonly Button next, back, cancel, confirm;
+        readonly Button tools, next, back, cancel, confirm;
         readonly CheckBox acknowledge;
         readonly RadioButton app, reinstall, other;
         readonly Label heading, estimate;
@@ -136,7 +142,7 @@ internal static class UninstallDialog {
             margin = Px(22);
             contentWidth = ClientSize.Width-2*margin-SystemInformation.VerticalScrollBarWidth;
             heading = new Label { Font=new Font(Font.FontFamily,Px(20),FontStyle.Bold,GraphicsUnit.Pixel),
-                Bounds=new Rectangle(margin,Px(15),contentWidth,Px(34)) };
+                Bounds=new Rectangle(margin,Px(15),contentWidth-Px(124),Px(34)) };
             body = new Panel { Name="body", AutoScroll=true, Left=margin, Top=Px(58), Width=ClientSize.Width-2*margin };
             modes = new Panel { Width=contentWidth, Height=Px(40) };
             details = new Panel { Width=contentWidth };
@@ -152,6 +158,9 @@ internal static class UninstallDialog {
                 Bounds=new Rectangle(margin,estimate.Top-Px(38),contentWidth,Px(30)) };
             Controls.AddRange(new Control[] { heading, body, estimate, acknowledge });
             int right = ClientSize.Width-margin;
+            tools = Action(this,"tools","迁移与空间",false,new Rectangle(right-Px(116),Px(14),Px(116),Px(34)));
+            tools.Enabled = plan.Tools!=null;
+            tools.Click += delegate { if (reviewed==null && plan.Tools!=null) plan.Tools(this); };
             back = Action(this,"back","返回",false,new Rectangle(right-Px(288),estimate.Top,Px(80),Px(36)));
             cancel = Action(this,"cancel","取消",false,new Rectangle(right-Px(198),estimate.Top,Px(80),Px(36)));
             next = Action(this,"next","下一步",true,new Rectangle(right-Px(108),estimate.Top,Px(108),Px(36)));
@@ -200,8 +209,10 @@ internal static class UninstallDialog {
 
         void Review(bool review) {
             reviewed = review ? Chosen() : null;
+            // Move focus out of the scrolling panel before hiding or replacing its controls.
+            ActiveControl = cancel;
             heading.Text = review ? "复核卸载范围" : "卸载 SCIAuto";
-            modes.Visible = next.Visible = !review;
+            tools.Visible = modes.Visible = next.Visible = !review;
             back.Visible = confirm.Visible = review;
             acknowledge.Checked = false;
             acknowledge.Visible = NeedsConsent();
@@ -212,19 +223,11 @@ internal static class UninstallDialog {
             body.AutoScrollPosition = Point.Empty;
         }
 
-        static string SizeText(long bytes) {
-            string[] units = { "B", "KiB", "MiB", "GiB", "TiB" };
-            double value = bytes;
-            int unit = 0;
-            while (unit<units.Length-1 && value>=1024) { unit++; value/=1024; }
-            return value.ToString("0.##")+" "+units[unit];
-        }
-
         void Estimate() {
             var items = reviewed ?? Chosen();
             long bytes = plan.ApplicationBytes+items.Sum(o => o.Bytes);
             long count = plan.ApplicationCount+items.Sum(o => (long)o.Count);
-            estimate.Text = "预计释放  "+SizeText(bytes)+"   ·   "+count+" 个文件";
+            estimate.Text = "预计释放  "+MaintenanceReport.Size(bytes)+"   ·   "+count+" 个文件";
         }
 
         int Measure(string text, int width) {
@@ -232,10 +235,10 @@ internal static class UninstallDialog {
                 TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
         }
 
-        void Note(string text, bool bright=false) {
+        void Note(string text, bool bright=false, string name="") {
             if (String.IsNullOrEmpty(text)) return;
             int height = Math.Max(Font.Height,Measure(text,contentWidth-Px(4)))+Px(3);
-            details.Controls.Add(new Label { Text=text, ForeColor=bright ? Paper : Muted, UseMnemonic=false,
+            details.Controls.Add(new Label { Name=name, Text=text, ForeColor=bright ? Paper : Muted, UseMnemonic=false,
                 Bounds=new Rectangle(0,line,contentWidth,height) });
             line += height+Px(5);
         }
@@ -257,27 +260,72 @@ internal static class UninstallDialog {
         }
 
         void Option(UninstallOption option, bool editable) {
-            string title = option.Title+"   ·   "+SizeText(option.Bytes);
+            string title = option.Title+"   ·   "+MaintenanceReport.Size(option.Bytes);
             if (option.Count>0) title += "（"+option.Count+" 个文件）";
             if (editable) {
+                int height = Math.Max(Px(26),Measure(title,contentWidth-Px(40))+Px(6));
                 var check = new OptionButton { Name="option-"+option.Id, Text=title, UseMnemonic=false,
                     Enabled=Available(option), Checked=Available(option) && custom.Contains(option.Id),
-                    Bounds=new Rectangle(0,line,contentWidth,Px(26)) };
+                    Bounds=new Rectangle(0,line,contentWidth,height) };
                 check.CheckedChanged += delegate {
                     if (check.Checked && check.Enabled) custom.Add(option.Id);
                     else custom.Remove(option.Id);
                     Estimate();
                 };
                 details.Controls.Add(check);
-                line += Px(28);
+                line += height+Px(2);
             } else Note(title,true);
             Note(Available(option) ? option.Description : "不可选　"+option.Unavailable);
             PathLine("path-"+option.Id,"相关路径",option.Path);
             line += Px(6);
         }
 
+        void Jump(string name, string title, int count, int left) {
+            var jump = new InstallWindow.ActionButton(false) {
+                Name="jump-"+name, Text=title+"（"+count+"）",
+                Bounds=new Rectangle(left,line,Px(166),Px(30)) };
+            jump.Click += delegate {
+                var section = details.Controls[name];
+                details.SelectNextControl(section,true,true,true,false);
+                var path = ActiveControl as TextBox;
+                if (path!=null) path.Select(0,0);
+                body.AutoScrollPosition = new Point(0,details.Top-body.AutoScrollPosition.Y+section.Top);
+            };
+            details.Controls.Add(jump);
+        }
+
+        void Choices(UninstallOption[] retained) {
+            bool editable = reviewed==null;
+            var items = reviewed ?? options;
+            var deep = items.Where(o => o.Deep && Available(o)).ToArray();
+            if (deep.Length>0) Jump("deep","查看深度清理",deep.Length,0);
+            if (retained.Length>0) Jump("retained","查看保护项",retained.Length,deep.Length>0 ? Px(176) : 0);
+            if (deep.Length+retained.Length>0) line += Px(40);
+            foreach (var item in items.Where(o => !o.Deep)) Option(item,editable);
+            if (deep.Length==0) return;
+            Note("深度清理　·　"+deep.Length+" 项",true,"deep");
+            foreach (var item in deep) Option(item,editable);
+        }
+
+        void ProtectedItems(UninstallOption[] retained) {
+            if (retained.Length==0) return;
+            line += Px(8);
+            Note("只读保护　·　以下内容将保留，不计入预计释放空间",true,"retained");
+            foreach (var item in retained) {
+                string size = item.RetainedBytes<0 ? "大小未知" : "保留 "+MaintenanceReport.Size(item.RetainedBytes);
+                Note(item.Title+"   ·   "+size,true,"retained-"+item.Id);
+                string reason = item.Unavailable;
+                if (!String.IsNullOrEmpty(item.Description) && item.Description!=reason)
+                    reason += " "+item.Description;
+                Note(reason,false,"reason-"+item.Id);
+                PathLine("path-"+item.Id,"保留路径",item.Path);
+                line += Px(6);
+            }
+        }
+
         void Render() {
             bool review = reviewed!=null;
+            var retained = options.Where(o => other.Checked && o.Deep && !Available(o)).ToArray();
             body.AutoScrollPosition = Point.Empty;
             body.SuspendLayout();
             details.SuspendLayout();
@@ -289,16 +337,14 @@ internal static class UninstallDialog {
             Note(plan.Protection);
             if (NeedsConsent() || (!review && other.Checked)) Note("额外清理的文件将永久删除，无法撤销。",true);
             line += Px(6);
-            if (review) {
-                foreach (var item in reviewed) Option(item,false);
-            } else if (other.Checked) {
-                foreach (var item in options) Option(item,true);
+            if (review || other.Checked) {
+                Choices(retained);
             } else if (reinstall.Checked) {
                 Option(rebuild,false);
             } else if (!reinstall.Enabled) {
                 Note("无法为重新安装做准备　"+(rebuild==null ? "当前安装不支持重建环境。" : rebuild.Unavailable));
             }
-            Note("应用文件   ·   "+plan.ApplicationCount+" 个   ·   "+SizeText(plan.ApplicationBytes),true);
+            Note("应用文件   ·   "+plan.ApplicationCount+" 个   ·   "+MaintenanceReport.Size(plan.ApplicationBytes),true);
             PathLine("root","安装目录",plan.Root);
             PathLine("state","本机状态",plan.State);
             PathLine("projects","项目目录",plan.Projects);
@@ -307,6 +353,7 @@ internal static class UninstallDialog {
                 if (review) PathLine("preserved","保留清单",String.Join(Environment.NewLine,plan.Preserved ?? new string[0]),true);
             }
             Note("Windows 会暂存维护工具，不计入空间估算。");
+            ProtectedItems(retained);
             details.Height = line;
             body.AutoScrollMinSize = new Size(0,details.Bottom);
             details.ResumeLayout();

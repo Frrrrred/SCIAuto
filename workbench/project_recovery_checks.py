@@ -12,13 +12,24 @@ DATABASE = ".sciauto/project.sqlite3"
 PROVENANCE = ".sciauto/provenance.sqlite3"
 MEMORY = ".sciauto/memory_fabric.sqlite3"
 CORE = frozenset({"project", "handoff_project_defaults", "grants", "changes", "chats", "jobs", "messages"})
-OPTIONAL = frozenset({"dag_operations", "dag_attempts", "experiment_versions", "experiment_variants"})
+# Only the two owner-local sidebar formats written by frontend.local_navigation.
+# A future format may carry bindings or private state that require separate handling.
+_SIDEBAR = {
+    "chat_seen": "chat TEXT PRIMARY KEY REFERENCES chats(id),n INTEGER NOT NULL",
+    "chat_metadata": ("chat TEXT PRIMARY KEY REFERENCES chats(id),title TEXT NOT NULL,"
+                      "pinned INTEGER NOT NULL CHECK(pinned IN (0,1))"),
+}
+OPTIONAL = frozenset({"dag_operations", "dag_attempts", "experiment_versions", "experiment_variants", *_SIDEBAR})
 _LEDGER = frozenset({"path_ownership", "blind_locks", "unblind_audit", "sqlite_sequence"})
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def _ddl(sql):
+    return re.sub(r"\s*([(),])\s*", r"\1", " ".join(sql.lower().split()))
 
 
 def _tables(db, allowed):
@@ -28,6 +39,8 @@ def _tables(db, allowed):
             continue
         require(kind == "table" and name in allowed and sql.upper().startswith("CREATE TABLE "),
                 "不支持的表、视图或触发器，请使用原版本专用迁移工具。")
+        if name in _SIDEBAR:
+            require(_ddl(sql) == _ddl(f"CREATE TABLE {name}({_SIDEBAR[name]})"), "不支持的会话表结构。")
         tables.add(name)
     require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "数据库完整性检查失败。")
     require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "数据库外键检查失败。")
@@ -50,12 +63,27 @@ def _lease(db, key, project_id):
     return Lease(project_id, info["owner"], "owner", generation)
 
 
+def _sidebar(db, tables):
+    # The owner check covers all chats and jobs. Seen also needs a message in this chat.
+    if "chat_seen" in tables:
+        bad = db.execute("""SELECT 1 FROM chat_seen s
+                            LEFT JOIN messages m ON m.n=s.n AND m.role='assistant'
+                            LEFT JOIN jobs j ON j.id=m.job AND j.chat=s.chat
+                            WHERE typeof(s.n)!='integer' OR j.id IS NULL LIMIT 1""")
+        require(not bad.fetchone(), "会话已读位置与回复不匹配。")
+    if "chat_metadata" in tables:
+        for chat, title in db.execute("SELECT chat,title FROM chat_metadata"):
+            require(isinstance(chat, str) and isinstance(title, str) and title == title.strip()
+                    and 1 <= len(title) <= 160, "会话元数据与标题格式不符。")
+
+
 def _history(db, root, paths, lease, tables):
     from .project_recovery_workflows import workflow
     bad = db.execute("""SELECT 1 FROM jobs WHERE status NOT IN ('done','stopped','failed') OR actor IS NOT ?
                         OR generation < 1 OR generation > ? LIMIT 1""", (lease.sid,lease.generation))
     require(not bad.fetchone(), "含活动、未知状态或所有者不同的会话作业。")
     require(not db.execute("SELECT 1 FROM chats WHERE actor IS NOT ?",(lease.sid,)).fetchone(), "会话所有者不同。")
+    _sidebar(db, tables)
     receipts = set()
     for path in paths:
         if path.startswith(".sciauto/workflows/") and path.endswith(".json"):

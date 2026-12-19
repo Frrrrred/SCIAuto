@@ -69,6 +69,7 @@ internal static class UninstallDialogTest {
         using (var form = new UninstallDialog.Window(plan,144,new Size(1514,730))) {
             Show(form);
             Require(((RadioButton)Find(form,"modeApp")).Checked,"Default must preserve everything else");
+            Require(!Find(form,"tools").Enabled,"Tools must stay visible but disabled without a callback");
             Require(form.Height<=730 && form.Width<=1514,"Window exceeds the 150% work area");
             Capture(form,"app");
             Click(form,"next");
@@ -174,12 +175,96 @@ internal static class UninstallDialogTest {
         }
     }
 
+    static void CheckWrappedTitles() {
+        var plan=Plan();
+        plan.Options[1].Title = "清理可重建缓存并保留已经修改的本地项目文件 " + new string('测',55);
+        plan.Options[2].Title = "当前正在使用的历史诊断记录 " + new string('长',64);
+        using (var form = new UninstallDialog.Window(plan,192,new Size(610,430))) {
+            Show(form);
+            ((RadioButton)Find(form,"modeCustom")).Checked = true;
+            foreach (var option in plan.Options.Skip(1)) {
+                var choice=Find(form,"option-"+option.Id);
+                Require(choice.Text.Contains(option.Title) && choice.Height>=2*choice.Font.Height,
+                        "Long option caption clipped");
+            }
+            ((Panel)Find(form,"body")).ScrollControlIntoView(Find(form,"option-logs"));
+            Capture(form,"wrapped");
+        }
+    }
+
+    static void CheckSpaceAndProtection() {
+        var plan=Plan();
+        var cleanup=new UninstallOption { Id="offline", Deep=true, Title="已验证的离线安装缓存",
+            Bytes=4194304, Count=6, Description="原始项目保留。", Path=plan.State+@"\setup\cache" };
+        var protectedRows=Enumerable.Range(1,8).Select(i=>new UninstallOption {
+            Id="history"+i, Deep=true, Title="受保护目录 "+i, Description="现有数据保持原样。",
+            Path=plan.State+@"\history\"+i+@"\"+new string('长',35), Unavailable="包含用户修改过的文件。",
+            RetainedBytes=i==1 ? -1 : 2097152L*i
+        }).ToArray();
+        protectedRows.Last().RetainedBytes=2L*1024*1024*1024;
+        plan.Options=plan.Options.Concat(new[]{cleanup}).Concat(protectedRows).ToArray();
+        IWin32Window toolsOwner=null;
+        plan.Tools=owner=>toolsOwner=owner;
+        using (var form = new UninstallDialog.Window(plan,144,new Size(1514,730))) {
+            Show(form);
+            Click(form,"tools");
+            Require(toolsOwner==form && form.Visible && form.Selection==null,"Tools opened outside the modal host");
+            ((RadioButton)Find(form,"modeCustom")).Checked=true;
+            var choice=(CheckBox)Find(form,"option-offline");
+            Require(!choice.Checked && Find(form,"estimate").Text.Contains("10 MiB"),"Retained bytes counted as reclaimable");
+            Require(Find(form,"deep").Text.Contains("深度清理"),"Deep cleanup lacks a heading");
+            Require(Find(form,"retained-history1").Text.Contains("未知") &&
+                    Find(form,"retained-history2").Text.Contains("4 MiB"),"Unknown or protected size missing");
+            Require(Find(form,"retained-history8").Text.Contains(MaintenanceReport.Size(protectedRows.Last().RetainedBytes)),
+                    "Report and UI use different units for the same protected group");
+            foreach (var row in protectedRows)
+                Require(form.Controls.Find("option-"+row.Id,true).Length==0,"Protected content has a cleanup checkbox");
+            var body=(Panel)Find(form,"body");
+            ((IButtonControl)Find(form,"jump-deep")).PerformClick();
+            Application.DoEvents();
+            Require(body.ClientRectangle.Contains(body.PointToClient(choice.PointToScreen(Point.Empty))),
+                    "Jump did not reveal a deep option");
+            body.AutoScrollPosition=Point.Empty;
+            ((IButtonControl)Find(form,"jump-retained")).PerformClick();
+            Application.DoEvents();
+            Require(body.ClientRectangle.Contains(body.PointToClient(Find(form,"retained-history1").PointToScreen(Point.Empty))),
+                    "Jump did not reveal protected content");
+            Require(((TextBox)Find(form,"path-history1")).SelectionLength==0,"Jump selected path text unexpectedly");
+            Capture(form,"protected");
+            choice.Checked=true;
+            Require(Find(form,"estimate").Text.Contains("14 MiB"),"Wrong deep cleanup estimate");
+            Click(form,"next");
+            Require(!Find(form,"confirm").Enabled && !form.Controls.Find("tools",true).Any(c=>c.Visible),
+                    "Review exposed conflicting actions or skipped consent");
+            Require(body.Controls.OfType<Panel>().Single(p=>p.Visible).Top==0,"Review kept a stale scroll offset");
+            foreach (var row in protectedRows.Concat(new[]{cleanup}))
+                Require(Find(form,"path-"+row.Id).Text==row.Path,"Review path missing or altered");
+            Require(Find(form,"retained-history2").Text.Contains("4 MiB") &&
+                    Find(form,"reason-history2").Text.Contains(protectedRows[1].Unavailable),
+                    "Review omitted the retained amount or reason");
+            Capture(form,"deep");
+            ((CheckBox)Find(form,"acknowledge")).Checked=true;
+            Click(form,"confirm");
+            Require(form.Selection.SequenceEqual(new[]{cleanup.Id}),"Unexpected protected item or missing selection");
+        }
+        IWin32Window saveOwner=null;
+        using (var result=UninstallDialog.ResultWindow("已保留原有项目。",false,owner=>saveOwner=owner)) {
+            Show(result);
+            Click(result,"save");
+            Require(saveOwner==result && result.Visible,"Saving the report closed the result window");
+            Capture(result,"saved");
+            Click(result,"close");
+        }
+    }
+
     [STAThread] static int Main(string[] args) {
         Console.OutputEncoding = new UTF8Encoding(false);
         Application.EnableVisualStyles();
         output=args[0];
         try {
             CheckDefault();
+            CheckWrappedTitles();
+            CheckSpaceAndProtection();
             CheckCustom();
             CheckSmallFileAndScope();
             CheckReinstallAndCancel();

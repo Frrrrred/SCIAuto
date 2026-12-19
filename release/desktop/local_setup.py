@@ -997,7 +997,11 @@ def _prepare_replacement(state, prior, base, venv_dir):
         raise RuntimeError("原配置的端口无效，已保留原配置。")
     home = _fresh_recovery_directory(state, prior, chosen)
     target = _recovery_target(state, home.name, chosen)
-    return port, Path(prior["projectsDir"]), home.name, _prepare_venv(chosen, state, target)
+    target.mkdir(mode=0o700)  # Never adopt a matching or empty directory supplied by another writer.
+    identity = _local_entry(target)
+    layout = _prepare_venv(chosen, state, target)
+    fresh = _FreshVenv(target, identity, _venv_scaffold(target))
+    return port, Path(prior["projectsDir"]), fresh, layout
 
 
 def provision_local_python_env(
@@ -1025,9 +1029,10 @@ def provision_local_python_env(
     if actual_sha != manifest["wheelSHA256"]:
         raise ValueError(f"Bundled wheel SHA-256 mismatch for {wheel_name}")
 
+    fresh = None
     if recovering:
         chosen_py, managed = Path(sys.executable), False
-        port, target_projects, recovery_root, layout = _prepare_replacement(state_dir, prior, base_python, venv_dir)
+        port, target_projects, fresh, layout = _prepare_replacement(state_dir, prior, base_python, venv_dir)
     else:
         chosen_py, managed, layout = _prepare_configured_python(runtime_dir, state_dir, prior, base_python, venv_dir)
         target_projects = (projects_dir or default_projects_dir(state_dir)).resolve()
@@ -1049,13 +1054,14 @@ def provision_local_python_env(
         if isinstance(record_hash, str):
             profile["installedRecordSHA256"] = record_hash
         if recovering:
-            profile["pythonRecoveryRoot"] = recovery_root
+            profile["pythonRecoveryRoot"] = fresh.root.parent.name
             profile["previousVenvDir"] = prior["venvDir"]
             _guard_python_upgrade(runtime_dir, state_dir, prior, manifest, recovery_id, profile)
         data = (json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode()
         _check_python_owner(path, prior, rollback)
         _write_if_changed(path, data, expected=expected_profile)
         rollback.pop_all()
+    _publish_ownership(state_dir, fresh, profile)
     _complete_reinstall(state_dir, recovering)
     return profile
 
@@ -2228,6 +2234,122 @@ def _recovery_target(state, name, python):
     target = home / ("venv-" + key)
     _local_entry(target)
     return target
+
+
+class _FreshVenv(NamedTuple):
+    root: Path
+    identity: os.stat_result
+    scaffold: dict
+
+
+def _ownership_bytes(state, root, directories, files):
+    body = dict(schemaVersion=1, kind="sciauto-recovered-python", state=str(state.absolute()),
+                root=root.parent.name, venv=root.name, createdAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                directories=sorted(directories), files=sorted(files, key=lambda item: item["path"]))
+    return (json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def _owned_directory(path):
+    info = _local_entry(path)
+    if not info or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(_CONFLICT)
+    return info
+
+
+def _owned_file(root, rel):
+    path = root / rel
+    info = _single_file(path)
+    digest = sha256_file(path)
+    _file_unchanged(path, info)
+    return dict(path=rel.as_posix(), size=info.st_size, sha256=digest)
+
+
+def _venv_scaffold(root):
+    # Only the standard Windows files from the just-created --without-pip venv.
+    # Do not infer ownership from arbitrary files discovered by a recursive walk.
+    names = ("python.exe", "pythonw.exe", "activate", "Activate.ps1", "activate.bat", "deactivate.bat")
+    possible = [Path("pyvenv.cfg"), *(Path("Scripts") / name for name in names)]
+    # Unlike EnvBuilder, the 3.13+ command-line venv also requests a Git ignore file.
+    if sys.version_info >= (3, 13) and not _current_interpreter(Path(sys.executable)):
+        possible.append(Path(".gitignore"))
+    try:
+        _owned_directory(root)
+        _owned_directory(root / "Scripts")
+        return {rel: _owned_file(root, rel)["sha256"] for rel in possible if _local_entry(root / rel)}
+    except (ValueError, OSError):
+        return {}
+
+
+def _published_venv_files(fresh, profile):
+    root = fresh.root
+    if root != Path(profile["venvDir"]) or not os.path.samestat(_owned_directory(root), fresh.identity):
+        raise ValueError(_CONFLICT)
+    if list(root.parent.iterdir()) != [root]:
+        raise ValueError(_CONFLICT)
+    _owned_directory(root / "Lib")
+    packages = Path("Lib/site-packages")
+    library = root / packages
+    _owned_directory(library)
+    record = _record_path(Path(p.name) / "RECORD" for p in library.iterdir())
+    if not record:
+        raise ValueError(_CONFLICT)
+    _owned_directory(library / record.parent)
+    _single_file(library / record)
+    raw = (library / record).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != profile["installedRecordSHA256"]:
+        raise ValueError(_CONFLICT)
+    expected = dict(fresh.scaffold)
+    expected.update({packages / rel: digest for rel, digest in _record_entries(raw, record).items()})
+    for path, data in _entry_points(_venv_python_path(root), root / "Scripts"):
+        expected[path.relative_to(root)] = hashlib.sha256(data).hexdigest()
+    return expected
+
+
+def _ownership_inventory(root, expected):
+    dirs = {Path("Include")} | {parent for rel in expected for parent in rel.parents if parent.parts}
+    entries = set()
+    for rel in (Path(), *sorted(dirs)):
+        folder = root / rel
+        _owned_directory(folder)
+        entries.update(p.relative_to(root).as_posix() for p in folder.iterdir())
+    if entries != {rel.as_posix() for rel in dirs.union(expected)}:
+        raise ValueError(_CONFLICT)
+    files = []
+    for rel, digest in expected.items():
+        row = _owned_file(root, rel)
+        if row["sha256"] != digest:
+            raise ValueError(_CONFLICT)
+        files.append(row)
+    return [rel.as_posix() for rel in dirs], files
+
+
+def _ownership_location(state, root):
+    if (not state.is_absolute() or state.drive.startswith("\\\\") or ".." in state.parts
+            or root.parent.parent != state or not re.fullmatch(r"venv-[a-f0-9]{16}", root.name)
+            or not re.fullmatch(r"python-recovered-[a-z0-9_]{8}", root.parent.name)):
+        raise ValueError(_CONFLICT)
+    for parent in reversed(root.parents):
+        _owned_directory(parent)
+
+
+def _publish_ownership(state, fresh, profile):
+    """Optional uninstall metadata. Never modify or bless an older environment."""
+    if not fresh or not fresh.scaffold:
+        return
+    try:
+        _ownership_location(state, fresh.root)
+        expected = _published_venv_files(fresh, profile)
+        raw = _ownership_bytes(state, fresh.root, *_ownership_inventory(fresh.root, expected))
+        if len(raw) > 4 * 1024**2:
+            return
+        index = state / "python-ownership"
+        if _local_entry(index) is None:
+            index.mkdir(mode=0o700)
+        _owned_directory(index)
+        _write_if_changed(index / (fresh.root.parent.name + ".json"), raw, expected=None)
+    except (OSError, ValueError, KeyError, TypeError):
+        # Missing or unverifiable receipts make the directory ineligible for removal.
+        return
 
 
 _RELEASE_KEYS = ("version", "applicationCommit", "wheelSHA256")

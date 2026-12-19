@@ -147,6 +147,7 @@ internal static class UserRegistration {
                 {Path.Combine(menu,"SCIAuto.lnk"), ""},
                 {Path.Combine(menu,"配置 SCIAuto 环境.lnk"), "--configure"},
                 {Path.Combine(menu,"停止 SCIAuto.lnk"), "--stop"},
+                {Path.Combine(menu,"SCIAuto 迁移与空间.lnk"), "--maintenance"},
                 {Path.Combine(desktop,"SCIAuto.lnk"), ""}
             };
         }
@@ -157,11 +158,15 @@ internal static class UserRegistration {
             catch (DirectoryNotFoundException) { return false; }
         }
 
+        string TargetFor(string args) {
+            return args=="--maintenance" ? Path.Combine(root,"SCIAutoMaintenance.exe") : target;
+        }
+
         bool IsOurs(string path, string args) {
             if (!File.Exists(path) || Redirected(path)) return false;
             dynamic shortcut = Shortcut(path);
             try {
-                return target.Equals((string)shortcut.TargetPath,StringComparison.OrdinalIgnoreCase)
+                return TargetFor(args).Equals((string)shortcut.TargetPath,StringComparison.OrdinalIgnoreCase)
                     && args == (string)shortcut.Arguments;
             } finally { Marshal.FinalReleaseComObject(shortcut); }
         }
@@ -177,7 +182,7 @@ internal static class UserRegistration {
             try {
                 dynamic link = Shortcut(staged);
                 try {
-                    link.TargetPath = target;
+                    link.TargetPath = TargetFor(args);
                     link.WorkingDirectory = root;
                     link.Arguments = args;
                     link.Save();

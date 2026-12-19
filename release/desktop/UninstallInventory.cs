@@ -68,7 +68,7 @@ internal static class UninstallInventory {
         throw new IOException("无法安全读取清理候选项。");
     }
 
-    static void Visit(string path, Action<string> action) {
+    internal static void Visit(string path, Action<string> action) {
         using (var dir = Open(path, true)) {
             if (dir == null) return;
             Info info;

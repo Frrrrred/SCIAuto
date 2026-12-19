@@ -112,6 +112,8 @@ def _publish(stage, dest, parent_fd):
 def _validate_target(source, dest):
     require(not os.path.lexists(dest), "目标已存在，保留原件，请选择新目录。")
     require(not dest.is_relative_to(source), "目标不可放在原目录内。")
+    require(not any(os.path.lexists(p / "manifest.json") and os.path.lexists(p / "payload") for p in dest.parents),
+            "目标不能放在已有冷备快照内。")
     require(not any(os.path.lexists(p/".sciauto") for p in dest.parents),"目标不能放在已有工程内。")
 
 

@@ -44,6 +44,7 @@ def desktop_dependencies() -> list[str]:
         "/reference:System.IO.Compression.FileSystem.dll",
         str(HERE / "ManagedPython.cs"),
         str(HERE / "ScienceComponents.cs"),
+        str(HERE / "ProvisionPins.cs"),
         str(HERE / "Provision.cs"),
         str(HERE / "Trial.cs"),
     ]
@@ -51,9 +52,14 @@ def desktop_dependencies() -> list[str]:
 
 def bootstrap_dependencies() -> list[str]:
     return loopback_dependencies() + [
+        "/reference:System.IO.Compression.dll",
+        "/reference:System.IO.Compression.FileSystem.dll",
+    ] + [
         str(HERE / name) for name in ("PortablePayload.cs", "UserInstall.cs", "UserRegistration.cs", "LegacyMigration.cs",
                                       "UninstallPlan.cs", "UninstallTransaction.cs", "UninstallInventory.cs",
-                                      "UninstallDialog.cs")
+                                      "UninstallDialog.cs", "MaintenanceGroup.cs", "MaintenanceScan.cs",
+                                      "MaintenanceReport.cs", "RetiredEnvironment.cs", "RetiredPackages.cs",
+                                      "ProvisionPins.cs", "ManagedPython.cs", "MigrationBridge.cs", "MaintenanceCenter.cs")
     ]
 
 
