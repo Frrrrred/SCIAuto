@@ -3,7 +3,16 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+
+// No real gh executable, account or network in the test assembly.
+internal static class GitHubReleaseCli {
+    internal static byte[] Data;
+    internal static int Calls;
+    internal static byte[] ReadLatest() { Interlocked.Increment(ref Calls); return Data; }
+}
 
 // Only this offline test assembly has a fake transport. Never invoke Fetch().
 internal static partial class OfficialUpdate {
@@ -91,6 +100,104 @@ internal static partial class OfficialUpdate {
             Assert(!Directory.EnumerateFiles(home,"*",SearchOption.AllDirectories).Any(),"partial package left");
     }
 
+    static byte[] Json(Dictionary<string,object> sample) {
+        return Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(sample["meta"]));
+    }
+
+    static void Quota(byte[] valid,string tag,int code,string remaining,string retry,string reset,
+                      string result,int seconds) {
+        var now=new DateTime(2026,1,1,0,0,0,DateTimeKind.Utc);
+        var checks=new ReleaseChecks(()=>now);
+        int calls=0;
+        Func<string,Reply> send=url=>{
+            if (++calls>1) return Fixture(200,valid,"application/json");
+            return new Reply(code,new MustNotRead(),0,"") {Remaining=remaining,RetryAfter=retry,Reset=reset};
+        };
+        GitHubReleaseCli.Data=null;
+        GitHubReleaseCli.Calls=0;
+        Assert(checks.Check(send)==result && calls==1,"wrong quota status "+code);
+        if (result=="limited") {
+            try { FetchFrom(send,"",checks); throw new Exception("rate limit ignored"); }
+            catch (IOException) { }
+        }
+        now=now.AddSeconds(seconds-1);
+        Assert(checks.Check(send)==result && calls==1 && GitHubReleaseCli.Calls==1,"early retry "+code);
+        now=now.AddSeconds(1);
+        Assert(checks.Check(send)==tag && calls==2,"did not retry "+code);
+    }
+
+    static void CheckProtocol(Dictionary<string,object>[] cases,string home) {
+        Func<string> entry=CheckLatest;
+        Assert(entry!=null,"missing entry");
+        var first=cases.Single(row=>Object.Equals(row["mode"],"direct"));
+        var current=Json(cases.Single(row=>Object.Equals(row["tag"],DesktopRevision.Tag) &&
+                                          Object.Equals(row["outcome"],"current")));
+        var valid=Json(first);
+        string tag=(string)first["tag"];
+        var now=DateTime.UtcNow;
+        int http=0;
+        Func<string,Reply> send=url=>{
+            Assert(url==Api+"/latest","unexpected endpoint");
+            Interlocked.Increment(ref http);
+            Thread.Sleep(20);
+            return Fixture(200,valid,"application/json");
+        };
+        GitHubReleaseCli.Data=null;
+        GitHubReleaseCli.Calls=0;
+        var checks=new ReleaseChecks(()=>now);
+        Parallel.For(0,12,i=>Assert(checks.Check(send)==tag,"concurrent status"));
+        now=now.AddSeconds(59);
+        Assert(checks.Check(send)==tag && http==1 && GitHubReleaseCli.Calls==1,"not coalesced");
+        now=now.AddSeconds(1);
+        GitHubReleaseCli.Data=current;
+        Assert(checks.Check(send)==DesktopRevision.Tag && http==1 && GitHubReleaseCli.Calls==2,"CLI priority");
+
+        GitHubReleaseCli.Data=valid;
+        Func<string,Reply> assets=url=>{
+            string prefix=Web+"/download/"+tag+"/";
+            Assert(url==prefix+Sums || url==prefix+Installer,"unexpected API fallback");
+            return Fixture(200,Convert.FromBase64String((string)first[url==prefix+Sums?"sums":"installer"]),
+                           "application/octet-stream");
+        };
+        using (var media=FetchFrom(assets,home,checks)) {
+            Assert(media!=null && media.Tag==tag && GitHubReleaseCli.Calls==3,"used stale current version");
+        }
+        GitHubReleaseCli.Data=current;
+        Assert(FetchFrom(assets,home,checks)==null && GitHubReleaseCli.Calls==4,"used stale upgrade");
+        var oversized=valid.Concat(Enumerable.Repeat((byte)' ',524289-valid.Length)).ToArray();
+        var draft=Json(cases.Single(row=>Object.Equals(((Dictionary<string,object>)row["meta"])["draft"],true)));
+        foreach (var bad in new[]{new byte[0],new byte[]{255},oversized,draft,
+                                 Encoding.UTF8.GetBytes("{\"id\":200,"+Encoding.UTF8.GetString(valid).Substring(1))}) {
+            GitHubReleaseCli.Data=bad;
+            now=now.AddMinutes(2);
+            int count=GitHubReleaseCli.Calls;
+            Assert(checks.Check(send)=="invalid" && checks.Check(send)=="invalid","untrusted CLI metadata");
+            Assert(GitHubReleaseCli.Calls==count+1 && http==1,"invalid CLI fallback/retry");
+            try { FetchFrom(send,home,checks); throw new Exception("installed invalid CLI metadata"); }
+            catch (IOException) { }
+            Assert(http==1 && GitHubReleaseCli.Calls==count+2,"fetch did not revalidate");
+        }
+        GitHubReleaseCli.Data=null;
+        Quota(valid,tag,429,null,"90","1767225710","limited",110);
+        Quota(valid,tag,403,"0",null,"1767225680","limited",80);
+        Quota(valid,tag,403,"1","120",null,"limited",120);
+        Quota(valid,tag,403,null,"Thu, 01 Jan 2026 00:02:00 GMT",null,"limited",120);
+        Quota(valid,tag,403,"1","invalid",null,"offline",15);
+        Quota(valid,tag,403,null,null,null,"offline",15);
+        Quota(valid,tag,503,null,null,null,"offline",15);
+        Quota(valid,tag,302,null,null,null,"invalid",15);
+        Quota(valid,tag,429,null,"garbage",null,"limited",60);
+        Quota(valid,tag,429,null,"888888",null,"limited",3600);
+        Quota(valid,tag,429,null,"0","1767225601","limited",15);
+        Quota(valid,tag,429,null,"Thu, 01 Jan 2026 00:02:00 GMT",null,"limited",120);
+        var failure=new ReleaseChecks(()=>now);
+        Assert(failure.Check(u=>{throw new TimeoutException("fixture-private");})=="offline","timeout status");
+        Assert(failure.Check(send)=="offline" && http==1,"failure not cached");
+        now=now.AddSeconds(15);
+        Assert(failure.Check(send)==tag && http==2,"offline status stuck");
+        Console.WriteLine("quota protocol validated");
+    }
+
     static int Main(string[] args) {
         int index=0;
         try {
@@ -99,6 +206,7 @@ internal static partial class OfficialUpdate {
                 Run(test,Path.Combine(Path.GetDirectoryName(args[0]),"合成 测试 "+index));
                 index++;
             }
+            CheckProtocol(cases,Path.Combine(Path.GetDirectoryName(args[0]),"metadata"));
             Console.WriteLine("validated "+index);
             return 0;
         } catch (Exception e) {

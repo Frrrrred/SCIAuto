@@ -3,10 +3,12 @@ import base64
 from contextlib import closing
 import csv
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import HTTPException
 import io
 import json
+from math import ceil
 from pathlib import Path
 import re
 import sys
@@ -29,6 +31,8 @@ API = f"https://{HOST}{PATH}"
 PUBLIC = "https://github.com/Frrrrred/SCIAuto/releases"
 LIMIT = 512 * 1024
 TTL = 3600
+DEFAULT_BACKOFF = 60
+MAX_BACKOFF = 3600
 
 
 def _hash(value, length):
@@ -96,6 +100,36 @@ def _unique(pairs):
     return dict(pairs)
 
 
+class _Limited(Exception):
+    """Carry only a bounded retry deadline, never a response or raw headers."""
+
+
+def _retry_after(value, now):
+    if not value or len(value) > 64:
+        return None
+    if re.fullmatch("[0-9]+", value):
+        return now + int(value)
+    try:
+        date = parsedate_to_datetime(value)
+        return date.timestamp() if date.tzinfo is not None else None
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None
+
+
+def _reject_or_backoff(reply):
+    now = time.time()
+    fields = {"retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"}
+    headers = {key.lower(): str(value).strip() for key, value in reply.headers.items() if key.lower() in fields}
+    until = _retry_after(headers.get("retry-after"), now)
+    if reply.status == 403 and headers.get("x-ratelimit-remaining") != "0" and until is None:
+        raise OSError("GitHub unavailable")
+    if until is None or until <= now:
+        reset = headers.get("x-ratelimit-reset", "")
+        until = int(reset) if re.fullmatch("[0-9]{1,12}", reset) else 0
+    deadline = until if until > now else now + DEFAULT_BACKOFF
+    raise _Limited(min(deadline, now + MAX_BACKOFF))
+
+
 def _latest():
     # One fixed request. No redirects, cookie jar, local identifiers or installed version.
     addresses = public_http.public_addresses(HOST, 443)
@@ -105,7 +139,9 @@ def _latest():
             "Accept-Encoding": "identity", "Cache-Control": "no-cache",
         })
         with closing(conn.getresponse()) as reply:
-            if reply.status in (403, 429) or reply.status >= 500:
+            if reply.status in (403, 429):
+                _reject_or_backoff(reply)
+            if reply.status >= 500:
                 raise OSError("GitHub unavailable")
             _require(reply.status == 200 and reply.headers.get("Content-Type", "").split(";")[0] == "application/json")
             data = reply.read(LIMIT+1)
@@ -118,11 +154,17 @@ class Result(NamedTuple):
     tag: str = ""
     checked: int = 0
     success: int = 0
+    retry_at: float = 0
+
+    def remaining(self, now):
+        return ceil(self.retry_at - now) if self.checked <= now < self.retry_at else 0
 
 
 def _refresh(previous):
     try:
         tag = _latest()
+    except _Limited as exc:
+        return Result("limited", "", int(time.time()), previous.success, exc.args[0])
     except (OSError, HTTPException, public_http.DestinationError):
         status = "offline"
     except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
@@ -141,14 +183,19 @@ def _compare(current, latest):
 
 
 def _summary(record, current, cached):
-    if not 0 <= time.time()-record.checked < TTL:
+    now = time.time()
+    wait = record.remaining(now)
+    if not wait and (record.status == "limited" or not 0 <= now-record.checked < TTL):
         record = Result(success=record.success)
     status = _compare(current, record.tag) if record.tag else record.status
     available = status == "available"
-    return dict(status=status, currentTag=current, latestTag=record.tag, checkedAt=record.checked,
-                lastSuccessAt=record.success, cached=cached and bool(record.checked),
-                assets=list(ASSETS) if available else [],
-                releaseUrl=f"{PUBLIC}/tag/{record.tag}" if available else "")
+    result = dict(status=status, currentTag=current, latestTag=record.tag, checkedAt=record.checked,
+                  lastSuccessAt=record.success, cached=cached and bool(record.checked),
+                  assets=list(ASSETS) if available else [],
+                  releaseUrl=f"{PUBLIC}/tag/{record.tag}" if available else "")
+    if wait:
+        result.update(retryAt=ceil(record.retry_at), retryAfterSeconds=wait)
+    return result
 
 
 class UpdateCheck:
@@ -159,8 +206,11 @@ class UpdateCheck:
 
     def read(self, profile, *, refresh=False):
         observed = self.record
+        cached = not refresh
         if refresh:
             with self.lock:
-                if self.record is observed:
+                if self.record.remaining(time.time()):
+                    cached = True
+                elif self.record is observed:
                     self.record = _refresh(observed)
-        return _summary(self.record, current_tag(profile), not refresh)
+        return _summary(self.record, current_tag(profile), cached)

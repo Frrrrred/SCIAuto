@@ -3007,6 +3007,7 @@ internal static partial class Desktop {
     supportsLoopbackDiagnostics: true,
     supportsScienceComponents: true,
     supportsDesktopUpdate: true,
+    supportsHostReleaseCheck: true,
     version: " + versionLit + @",
     build: " + buildLit + @",
     platform: 'win32',

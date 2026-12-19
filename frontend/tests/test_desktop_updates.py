@@ -1,6 +1,7 @@
 """Desktop updates stay offline until explicitly requested. Never contact a real service."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from email.utils import formatdate
 import hashlib
 import json
 import os
@@ -142,8 +143,8 @@ class UpdateTests(TestCase):
             with self.subTest(changes=changes):
                 self.assertEqual(self.request()["status"], "invalid")
 
-    def test_redirect_rate_limit_truncated_json_and_bad_response_do_not_leak(self):
-        for status, data in ((302, b""), (429, b"private"), (200,b"["), (200,b"null"),
+    def test_redirect_access_denied_truncated_json_and_bad_response_do_not_leak(self):
+        for status, data in ((302, b""), (403, b"private"), (200,b"["), (200,b"null"),
                              (200,b'{"name": "private"}'), (200,b"X"*600000)):
             self.reply.status = status
             self.reply.read.return_value = data
@@ -152,6 +153,84 @@ class UpdateTests(TestCase):
             self.assertFalse(result["assets"])
             self.assertNotIn("private", json.dumps(result))
         self.assertEqual(self.conn.request.call_count, 6)
+
+    def test_rate_limits_back_off_until_deadline_then_allow_one_explicit_refresh(self):
+        cases = [(429, {}, 60),
+                 (403, {"Retry-After": "17"}, 17),
+                 (403, {"Retry-After": "19", "X-RateLimit-Reset": str(NOW + 400)}, 19),
+                 (403, {"X-RateLimit-Remaining": "0"}, 60),
+                 (403, {"x-ratelimit-remaining": " 0 ", "X-RateLimit-Reset": str(NOW + 31)}, 31),
+                 (429, {"Retry-After": formatdate(NOW + 78, usegmt=True)}, 78),
+                 (429, {"Retry-After": "private", "x-ratelimit-reset": str(NOW + 25)}, 25),
+                 (429, {"Retry-After": None, "X-RateLimit-Reset": "unknown"}, 60),
+                 (429, {"Retry-After": "0", "X-RateLimit-Reset": str(NOW - 4)}, 60),
+                 (429, {"Retry-After": "999999"}, 3600)]
+        with mock.patch("local_update.time.time", return_value=NOW) as clock, \
+                mock.patch("local_update.current_tag", return_value="v1.0.0-r16"):
+            for status, headers, seconds in cases:
+                with self.subTest(status=status, headers=headers):
+                    self.library = SimpleNamespace(endpoint=None)
+                    self.conn.request.reset_mock()
+                    self.reply.read.reset_mock()
+                    self.dns.reset_mock()
+                    clock.return_value = NOW
+                    self.reply.status = status
+                    self.reply.headers = headers
+                    self.reply.read.return_value = b"private"
+                    result = self.request()
+                    self.assertEqual(result["status"], "limited")
+                    self.assertFalse(result["cached"] or result["assets"] or result["releaseUrl"])
+                    self.assertEqual(result["retryAfterSeconds"], seconds)
+                    self.assertEqual(result["retryAt"], NOW + seconds)
+                    self.assertNotIn("private", json.dumps(result))
+                    clock.return_value = NOW + seconds - 0.01
+                    for op in ("check-update", "snapshot", "check-update"):
+                        blocked = self.request(op)
+                        self.assertEqual((blocked["status"], blocked["retryAfterSeconds"]), ("limited", 1))
+                        self.assertTrue(blocked["cached"])
+                        self.assertEqual(blocked["checkedAt"], NOW)
+                    clock.return_value = NOW + seconds
+                    self.assertEqual(self.request("snapshot")["status"], "unchecked")
+                    self.assertEqual(self.dns.call_count, 1)
+                    self.assertEqual(self.conn.request.call_count, 1)
+                    self.reply.read.assert_not_called()
+                    self.reply.headers = {"Content-Type": "application/json"}
+                    self.reply.status = 200
+                    self.send(release())
+                    refreshed = self.request()
+                    self.assertEqual(refreshed["status"], "available")
+                    self.assertNotIn("retryAt", refreshed)
+                    self.assertEqual(self.conn.request.call_count, 2)
+
+    def test_forbidden_without_rate_limit_evidence_allows_manual_retry(self):
+        for headers in ({}, {"X-RateLimit-Remaining": "4"}, {"X-RateLimit-Reset": str(NOW + 77)},
+                        {"Retry-After": "private"}, {"X-RateLimit-Remaining": "private"}):
+            self.reply.status = 403
+            self.reply.headers = headers
+            self.reply.read.return_value = b"private"
+            result = self.request()
+            self.assertEqual(result["status"], "offline")
+            self.assertNotIn("retryAfterSeconds", result)
+            self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(self.conn.request.call_count, 5)
+        self.reply.read.assert_not_called()
+
+    def test_rate_limit_keeps_only_last_success_and_still_validates_after_expiry(self):
+        with mock.patch("local_update.time.time", return_value=NOW) as clock, \
+                mock.patch("local_update.current_tag", return_value="v1.0.0-r16"):
+            self.assertEqual(self.request()["status"], "available")
+            clock.return_value = NOW + 5
+            self.reply.status = 403
+            self.reply.headers["Retry-After"] = "7"
+            limited = self.request()
+            self.assertEqual((limited["status"], limited["lastSuccessAt"]), ("limited", NOW))
+            self.assertFalse(limited["latestTag"] or limited["assets"] or limited["releaseUrl"])
+            clock.return_value = NOW + 12
+            self.reply.status = 200
+            self.send(release() | {"prerelease": True})
+            failed = self.request()
+            self.assertEqual((failed["status"], failed["lastSuccessAt"]), ("invalid", NOW))
+            self.assertEqual(self.conn.request.call_count, 3)
 
     def test_no_stale_success_after_expiry_clock_reversal_or_offline_retry(self):
         with mock.patch("local_update.current_tag", return_value="v1.0.0-r16"), \

@@ -47,6 +47,8 @@ def desktop_dependencies() -> list[str]:
         str(HERE / "DesktopRevision.cs"),
         str(HERE / "UpdateIdentity.cs"),
         str(HERE / "OfficialUpdate.cs"),
+        str(HERE / "SignedProgram.cs"),
+        str(HERE / "GitHubReleaseCli.cs"),
         str(HERE / "UpdateHandoff.cs"),
         str(HERE / "DesktopUpdate.cs"),
         str(HERE / "ProvisionPins.cs"),

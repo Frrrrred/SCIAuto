@@ -135,6 +135,14 @@ if ($LASTEXITCODE -ne 0) { throw 'import failed' }
 
 成功导入后，目标目录中有 `sciauto-science-ready.json`。以 `C:\Lab\project-env\Scripts\python.exe` 运行项目脚本。校验覆盖包版本清单、小型线性求解、PNG 输出及所选的 Notebook 文档往返。没有执行 Notebook 内核，也不能据此认定用户实验已经复现。失败可能留下没有成功回执的目录，先保留现场排查，重试请另选新目录。
 
+## Windows 更新检查的本地修订
+
+此节描述 R19 发布后的源码改动。已经发布的 R19 安装包仍使用原检查方式。
+
+在支持宿主机检查的 Windows 版本中，手动点击侧栏「更新」时，桌面会优先调用标准安装目录下签名经核验的 GitHub CLI。它使用当前用户已有的 GitHub 登录，仅请求 `Frrrrred/SCIAuto` 的最新正式发布信息。SCIAuto 不索取令牌，也不向容器传递 GitHub 登录信息。没有可用 CLI 时，桌面会尝试公开接口。限流时请稍后手动重试，无需反复点击。安装前仍会重新获取并校验正式发布及安装包。
+
+Docker 模式可以检查版本，升级仍需手动运行正式安装程序。工具 `ReleaseCheck.cs` 可单独编译进行只读检查，不能作为正式发布的额外附件。运行 `--cli-only` 可验证宿主机登录查询，这种检查不使用公开接口回退。
+
 ## 发布前复核
 
 正式 Windows 发布使用 `release/desktop_gate.py`。需要可信 main 提交、同一轮 Windows 和 Linux 验收通过的 GitHub 制品、与该制品相同的本地四件套和 SHA256SUMS。重新构建同一提交可能产生不同安装器。若一端失败，请重跑全部作业。

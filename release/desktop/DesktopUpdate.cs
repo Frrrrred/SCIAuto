@@ -2,6 +2,14 @@ using System;
 using System.IO;
 using System.Threading.Tasks;
 
+internal static partial class OfficialUpdate {
+    internal static string CheckAction(string latest,bool localPython) {
+        if (latest=="limited" || latest=="offline" || latest=="invalid") return latest;
+        if (Revision(latest)<=Revision(DesktopRevision.Tag)) return "current";
+        return localPython ? "available" : "manual";
+    }
+}
+
 internal static partial class Desktop {
     sealed partial class StudioDesktopWindow {
         internal Func<bool> ReserveUpdate;
@@ -78,6 +86,12 @@ internal static partial class Desktop {
         }
 
         async Task<string> UpdateDesktop(Uri origin,int page) {
+            var status=await Task.Run(()=>{
+                var profile=ReadJson(Path.Combine(stateDir,"setup-profile.json"));
+                return OfficialUpdate.CheckAction(OfficialUpdate.CheckLatest(),SavedMode(profile)=="local-python");
+            });
+            if (!CanUpdate(origin,page)) return "cancelled";
+            if (status!="available") return status;
             if (!await DraftsClear(origin,page)) return "unsaved";
             string previous;
             try { previous=await Task.Run(()=>UpdateIdentity.Check(root,stateDir)); }

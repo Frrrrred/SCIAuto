@@ -145,6 +145,8 @@ const UI_COPY = {
       checking:"正在检查 GitHub 正式版…",
       available:"可更新至",
       current:"没有更新的正式版。",
+      limited:"GitHub 请求已限流，请稍后重试。",
+      manual:"检测到新版，当前安装方式需要手动升级。",
       unknown:"无法核对本机版本，请在发布页手动比对。",
       offline:"未能连接发布服务。请检查网络后重试。",
       invalid:"发布信息未通过核验。请稍后重试。",
@@ -207,6 +209,8 @@ const UI_COPY = {
       checking:"Checking stable releases on GitHub…",
       available:"Update available",
       current:"No newer stable release found.",
+      limited:"GitHub rate limit reached. Try again later.",
+      manual:"A newer release is available. This installation requires a manual upgrade.",
       unknown:"Could not verify this build. Compare versions on the releases page.",
       offline:"Release service unavailable. Check the connection and retry.",
       invalid:"Could not verify release details. Please retry later.",
@@ -276,10 +280,25 @@ function checkedRelease(update, currentTag) {
   return {status:update.status, currentTag, latestTag:update.latestTag, expires:(update.checkedAt + 3600) * 1000};
 }
 
+function retryDeadline({retryAt,retryAfterSeconds}) {
+  const now = Date.now();
+  const wait = Number.isSafeInteger(retryAfterSeconds) ? retryAfterSeconds : 0;
+  const until = Number.isSafeInteger(retryAt) ? retryAt * 1000 : now + wait * 1000;
+  return until > now && until - now <= 3601000 ? until : undefined;
+}
+
+function limitMessage(update, lang="zh") {
+  if (!update.expires) return UI_COPY[lang].updateText.limited;
+  const time = new Date(update.expires).toLocaleTimeString(lang === "en" ? "en-US" : "zh-CN");
+  return lang === "en" ? "GitHub rate limit reached. Try again after "+time+"." :
+    "GitHub 请求已限流，请在本机时间 "+time+" 后重试。";
+}
+
 function releaseSummary(data, previousTag) {
   const currentTag = revision(data.currentTag) ? data.currentTag : "";
   if (previousTag && currentTag && previousTag !== currentTag) return {status:"invalid", currentTag:previousTag};
   if (["available","current"].includes(data.status)) return checkedRelease(data, currentTag);
+  if (data.status === "limited") return {status:"limited",currentTag:currentTag || previousTag,expires:retryDeadline(data)};
   const status = ["unchecked","unknown","offline"].includes(data.status) ? data.status : "invalid";
   return {status, currentTag:currentTag || previousTag};
 }
@@ -317,6 +336,8 @@ const updateReceipts = {
   unavailable:["重试","无法启动桌面更新，请检查当前安装。"],
   error:["重试","未能确认更新结果，请检查安装状态后重试。"],
   current:["暂无更新","没有更新的正式版。"],
+  limited:["已限流",UI_COPY.zh.updateText.limited],
+  manual:["手动更新",UI_COPY.zh.updateText.manual],
   offline:["重试","未能连接发布服务，请检查网络后重试。"],
   invalid:["重试","更新信息或安装包未通过核验，请稍后重试。"],
 };
@@ -326,6 +347,7 @@ async function installDesktop(host) {
   try {
     // The native host independently selects, validates and applies the package.
     const result = await withDeadline(host.configureEnvironment("desktop-update"), 30 * 60 * 1000);
+    if (host !== desktopUpdater()) return "unavailable";
     if (typeof result === "string" && Object.hasOwn(updateReceipts, result)) return result;
   } catch { /* Never display raw bridge errors. */ }
   return "error";
@@ -344,15 +366,22 @@ function trustedUpdater(event) {
   return desktopUpdater();
 }
 
-async function startUpdate(host, update, currentTag, present, publish) {
-  if (update.status !== "available") return publish({update,receipt:{status:update.status}});
-  if (!currentTag || !present)
-    return publish({update:{status:"invalid",currentTag},receipt:{status:"invalid"}});
+function afterDesktopCheck(status, update) {
+  const {currentTag} = update;
+  // A manual-upgrade receipt confirms availability only. It grants no download URL.
+  if (status === "manual") return {status,currentTag,expires:Date.now()+3600000};
+  if (["busy","unsaved","cancelled"].includes(status) && update.expires > Date.now()) return update;
+  const next = ["offline","invalid","current","limited"].includes(status) ? status : "unchecked";
+  return {status:next,currentTag};
+}
+
+async function startUpdate(host, update, present, publish) {
+  if (!["checking","available"].includes(update.status)) return publish({update,receipt:{status:update.status}});
+  if (!present)
+    return publish({update:{status:"invalid",currentTag:update.currentTag},receipt:{status:"invalid"}});
   publish({update,installing:true});
   const status = await installDesktop(host);
-  const retain = ["busy","unsaved","cancelled"].includes(status) && update.expires > Date.now();
-  const next = ["offline","invalid","current"].includes(status) ? status : "unchecked";
-  publish({installing:false,update:retain ? update : {status:next,currentTag},receipt:{status}});
+  publish({installing:false,update:afterDesktopCheck(status,update),receipt:{status}});
 }
 
 // One local snapshot per host. Settings and the rail share checks, never project data.
@@ -373,10 +402,14 @@ function createReleaseStore(request) {
   async function check(host) {
     if (checkingBlocked(state)) return;
     const {currentTag} = state.update;
-    publish({update:{status:"checking", currentTag}, receipt:null});
-    const update = await manualCheck(request, currentTag);
+    const pending = {status:"checking",currentTag};
+    publish({update:pending, receipt:null});
+    // A Windows host can verify its own build even when a Linux container cannot identify it.
+    const direct = host?.supportsHostReleaseCheck === true;
+    const update = direct ? pending : await manualCheck(request, currentTag);
     if (!host) return publish({update}); // Settings checks never start the installer.
-    return startUpdate(host, update, currentTag, state.payload.ok === true && listeners.size > 0, publish);
+    const present = (direct || currentTag) && state.payload.ok === true && listeners.size > 0;
+    return startUpdate(host, update, present, publish);
   }
   function install(event) {
     const host = trustedUpdater(event);
@@ -386,7 +419,7 @@ function createReleaseStore(request) {
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     snapshot:() => state,
     expire(update) {
-      if (update === state.update) publish({update:{status:"expired", currentTag:update.currentTag}});
+      if (update === state.update) publish({update:{status:"expired", currentTag:update.currentTag},receipt:null});
     },
     refresh, check:() => check(null), install,
   };
@@ -434,7 +467,8 @@ function UpdateActions({release,copy,lang}) {
       "aria-busy":checking, disabled:checkingBlocked(release),
       className:"sciauto-release-refresh-btn", onClick:check},
       h(RefreshSvg, {className:"sciauto-release-icon-sm"}), copy.check),
-    h("span",{role:"status","data-update-status":"true"},copy.updateText[status], live && " "+latestTag),
+    h("span",{role:"status","data-update-status":"true"},
+      status === "limited" ? limitMessage(update,lang) : copy.updateText[status], live && " "+latestTag),
     status !== "trial" && h("a",{href:RELEASES, target:"_blank",rel:"noopener noreferrer",className:"underline"},copy.browse),
     live && h("div",{className:"space-y-1","data-release-downloads":latestTag},
       h("strong",null,copy.downloads),
@@ -927,11 +961,12 @@ function updateHint({payload,loading,update}) {
 }
 
 function buttonState({installing,update,receipt}) {
-  if (installing) return ["更新中","正在下载、校验并更新，请勿重复操作。"];
   if (update.status === "checking") return ["检查中","正在检查正式版。"];
+  if (installing) return ["更新中","正在核对更新条件，请勿重复操作。"];
+  if (update.status === "limited") return [receipt ? "已限流" : "更新",limitMessage(update)];
   if (receipt) return updateReceipts[receipt.status] || ["重试","未能核对正式版，请稍后重试。"];
   if (update.status === "available") return ["更新","有新版。点击后将重新检查、下载并更新，请先保存工作。"];
-  return ["更新","检查正式版，有新版时下载并更新。请先保存工作。"];
+  return ["更新","检查正式版。支持自动升级的安装会在发现新版时更新，请先保存工作。"];
 }
 
 export function SidebarUpdateButton({request,preload=false}) {
@@ -944,7 +979,7 @@ export function SidebarUpdateButton({request,preload=false}) {
     return () => clearTimeout(timer);
   }, [receipt]);
   const active = Boolean(desktopUpdater()) && !checkingBlocked(release);
-  const live = active && update.status === "available";
+  const live = active && ["available","manual"].includes(update.status);
   const [label,tip] = updateHint(release) || buttonState(release);
   return h("button", {
     type:"button",

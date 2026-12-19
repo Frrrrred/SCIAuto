@@ -13,14 +13,14 @@ function confirmed(patch={}) {
 }
 const unchecked={status:"unchecked",currentTag:tags.currentTag,assets:[],checkedAt:0};
 
-async function setup(t,update=unchecked,{trial=false,legacy=false,desktop=true}={}) {
+async function setup(t,update=unchecked,{trial=false,legacy=false,desktop=true,hostCheck=false,ok=true}={}) {
   const calls=[],checks=[],native=[],results=[],v=mount(t);
   const saved=Object.getOwnPropertyDescriptor(globalThis,"sciautoDesktop");
-  const bridge={isDesktopApp:true,platform:"win32",supportsDesktopUpdate:true,
+  const bridge={isDesktopApp:true,platform:"win32",supportsDesktopUpdate:true,supportsHostReleaseCheck:hostCheck,
     configureEnvironment(...args){native.push(args);return results.shift()?.();}};
   Object.defineProperty(globalThis,"sciautoDesktop",{configurable:true,value:desktop ? bridge : undefined});
   t.after(()=>{if(saved) Object.defineProperty(globalThis,"sciautoDesktop",saved); else delete globalThis.sciautoDesktop;});
-  const snapshot={ok:true,productVersion:"1.0.0",runtime:{isolatedTrial:trial},
+  const snapshot={ok,productVersion:"1.0.0",runtime:{isolatedTrial:trial},
     releases:[{tag:"v99.0.0",version:"99.0.0",zh:{title:"历史说明"}}],update:legacy ? undefined : update};
   async function request(action,args) {
     calls.push([action,args]);
@@ -45,6 +45,125 @@ async function setup(t,update=unchecked,{trial=false,legacy=false,desktop=true}=
     dot:()=>v.find("data-update-indicator","true"),status:()=>v.find("data-update-status","true"),
     links:()=>v.box.all().filter(node=>node.tagName==="A").map(node=>node.attrs.href)};
 }
+
+test("host-aware Docker updates use a single trusted native call even without a container version",async t=>{
+  const v=await setup(t,{...unchecked,currentTag:""},{hostCheck:true});
+  const button=v.badge(),pending=Promise.withResolvers();
+  assert.equal(v.box.textContent,"更新");
+  assert.deepEqual(v.native,[]);
+  v.results.push(()=>pending.promise);
+  button.fire("click");
+  button.fire("click",{isTrusted:false});
+  button.fire("click",{isTrusted:true,nativeEvent:{isTrusted:false}});
+  assert.deepEqual(v.native,[]);
+  button.fire("click",{isTrusted:true});
+  button.fire("click",{isTrusted:true});
+  assert.deepEqual(v.native,[["desktop-update"]]);
+  await tick();
+  assert.equal(v.badge(),button);
+  assert.equal(button.attrs["aria-busy"],"true");
+  assert.equal(button.attrs["aria-disabled"],"true");
+  assert.doesNotMatch(button.attrs["data-sciauto-tip"],/正在下载/);
+  await v.open();
+  assert.equal(v.check().disabled,true);
+  await v.click(v.check());
+  pending.resolve("manual");
+  await tick();await tick();
+  assert.equal(button.attrs["aria-busy"],"false");
+  assert.match(button.textContent,/手动/);
+  assert.match(button.attrs["data-sciauto-tip"],/新版.*手动/);
+  assert.match(v.status().textContent,/新版.*手动/);
+  assert.ok(v.dot());
+  assert.ok(!v.links().some(url=>url.includes("/download/")));
+  assert.deepEqual(v.native,[["desktop-update"]]);
+  assert.deepEqual(v.calls,[["release-info",{project:"",op:"snapshot",args:{}}]]);
+});
+
+test("the native release check distinguishes quota, current version, drafts and install handoff with no fallback",async t=>{
+  const v=await setup(t,confirmed({cached:true}),{hostCheck:true});
+  await v.open();
+  for (const [receipt,tip] of [["limited",/GitHub.*限流/],["current",/没有更新|最新/],["unsaved",/保存草稿/],
+    ["busy",/终端/],["invalid",/核验/],["unavailable",/无法/],["updated",/启动/],[{status:"current",url:"private-data"},/未能/]]) {
+    v.results.push(()=>receipt);
+    const count=v.native.length;
+    await v.click(v.badge());
+    assert.equal(v.native.length,count+1);
+    assert.deepEqual(v.native.at(-1),["desktop-update"]);
+    assert.match(v.badge().attrs["data-sciauto-tip"],tip);
+    assert.equal(v.dot(),undefined);
+    assert.equal(v.badge().attrs["aria-busy"],"false");
+    assert.doesNotMatch(v.box.textContent+v.badge().attrs["data-sciauto-tip"],/private-data/);
+  }
+  assert.equal(v.calls.length,1);
+  v.checks.push(()=>({ok:true,update:confirmed()}));
+  const before=v.native.length;
+  await v.click(v.check());
+  assert.equal(v.native.length,before);
+  assert.equal(v.calls.at(-1)[1].op,"check-update");
+  assert.ok(v.dot());
+});
+
+test("trial, malformed snapshots and legacy servers never launch the new bridge",async t=>{
+  for (const options of [{trial:true},{legacy:true},{ok:false},{desktop:false}]) {
+    const v=await setup(t,unchecked,{hostCheck:true,...options});
+    await v.click(v.badge());
+    assert.deepEqual(v.native,[]);
+    assert.equal(v.calls.length,1);
+  }
+});
+
+test("legacy checks and settings distinguish GitHub rate limiting from connectivity failure",async t=>{
+  const v=await setup(t,unchecked,{hostCheck:"true"});
+  await v.open();
+  for(const button of [v.badge(),v.check()]) {
+    v.checks.push(()=>({ok:true,update:{...unchecked,status:"limited"}}));
+    await v.click(button);
+    assert.match(v.status().textContent,/GitHub.*限流/);
+    if(button===v.badge()) assert.match(button.attrs["data-sciauto-tip"],/GitHub.*限流/);
+    assert.deepEqual(v.native,[]);
+    assert.equal(v.dot(),undefined);
+  }
+  assert.equal(v.calls.length,3);
+});
+
+test("manual availability expires without a timer query or a stale native receipt",async t=>{
+  const v=await setup(t,unchecked,{hostCheck:true});
+  await v.open();
+  t.mock.timers.enable({apis:["Date","setTimeout"]});
+  v.results.push(()=>"manual");
+  v.badge().fire("click",{isTrusted:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(v.dot());
+  t.mock.timers.tick(3600100);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(v.dot(),undefined);
+  assert.doesNotMatch(v.badge().attrs["data-sciauto-tip"],/检测到新版/);
+  assert.equal(v.calls.length,1);
+  const pending=Promise.withResolvers();
+  v.results.push(()=>pending.promise);
+  v.badge().fire("click",{isTrusted:true});
+  delete v.bridge.supportsDesktopUpdate;
+  pending.resolve("manual");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.doesNotMatch(v.status().textContent,/检测到新版/);
+  assert.equal(v.calls.length,1);
+});
+
+test("rate-limit hints show bounded local retry times and never reflect raw response fields",async t=>{
+  const v=await setup(t);
+  await v.open();
+  for (const retry of [{retryAt:Math.ceil(Date.now()/1000)+65},{retryAfterSeconds:65}]) {
+    v.checks.push(()=>({ok:true,update:{...unchecked,status:"limited",...retry}}));
+    await v.click(v.badge());
+    assert.match(v.status().textContent,/GitHub.*限流.*\d+:\d\d/);
+    assert.match(v.badge().attrs["data-sciauto-tip"],/GitHub.*限流.*\d+:\d\d/);
+  }
+  v.checks.push(()=>({ok:true,update:{...unchecked,status:"limited",retryAt:"private-host",retryAfterSeconds:9000000}}));
+  await v.click(v.check());
+  assert.match(v.status().textContent,/GitHub.*限流.*稍后/);
+  assert.doesNotMatch(v.box.textContent+v.badge().attrs["data-sciauto-tip"],/private-host|9000000/);
+  assert.deepEqual(v.native,[]);
+});
 
 test("sidebar is one button, checks once and passes only a fixed action to the native updater",async t=>{
   const v=await setup(t,confirmed({cached:true}));

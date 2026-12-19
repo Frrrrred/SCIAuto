@@ -14,7 +14,7 @@ using System.Web.Script.Serialization;
 using Microsoft.Win32.SafeHandles;
 using Map = System.Collections.Generic.Dictionary<string,object>;
 
-// Only the desktop's explicit update action calls Fetch. No fallback URL, cache or browser identity.
+// Only explicit desktop actions check for or download an update. No browser identity.
 internal static partial class OfficialUpdate {
     const string Api = "https://api.github.com/repos/Frrrrred/SCIAuto/releases";
     const string Web = "https://github.com/Frrrrred/SCIAuto/releases";
@@ -24,15 +24,19 @@ internal static partial class OfficialUpdate {
     const int JsonLimit = 512*1024;
     static readonly string[] Packages = {Installer,Prefix+".exe",Prefix+"-quick.zip",Prefix+"-offline-quick.zip"};
 
+    sealed class Rejected : IOException {
+        internal Rejected() : base("官方发布信息、来源或安装包校验未通过，已停止升级。") { }
+    }
+
     static void Require(bool ok) {
-        if (!ok) throw new IOException("官方发布信息、来源或安装包校验未通过，已停止升级。");
+        if (!ok) throw new Rejected();
     }
 
     sealed class Reply : IDisposable {
         internal int Status;
         internal Stream Body;
         internal long Length;
-        internal string Type, Location, Encoding;
+        internal string Type, Location, Encoding, Remaining, RetryAfter, Reset;
         internal IDisposable Owner, Abort;
         internal Reply(int status, Stream body, long length, string type, string location=null) {
             Status=status; Body=body; Length=length; Type=type; Location=location;
@@ -68,9 +72,16 @@ internal static partial class OfficialUpdate {
         var abort=token.Register(request.Abort);
         HttpWebResponse response=null;
         try {
-            response=(HttpWebResponse)request.GetResponse();
+            try { response=(HttpWebResponse)request.GetResponse(); }
+            catch (WebException e) {
+                // Framework reports HTTP 403/429 as exceptions. Preserve the response headers.
+                if (e.Status!=WebExceptionStatus.ProtocolError || !(e.Response is HttpWebResponse)) throw;
+                response=(HttpWebResponse)e.Response;
+            }
             return new Reply((int)response.StatusCode,response.GetResponseStream(),response.ContentLength,
                              response.ContentType,response.Headers["Location"]) {
+                Remaining=response.Headers["X-RateLimit-Remaining"], Reset=response.Headers["X-RateLimit-Reset"],
+                RetryAfter=response.Headers["Retry-After"],
                 Encoding=response.ContentEncoding, Owner=response, Abort=abort
             };
         } catch (Exception e) {
@@ -95,6 +106,10 @@ internal static partial class OfficialUpdate {
     static void Download(Func<string,Reply> send, string url, Stream target, long limit, bool metadata=false) {
         for (int hop=0; hop<2; hop++) {
             using (Reply r=send(url)) {
+                if (metadata && Limited.Matches(r))
+                    throw new Limited(r);
+                if (metadata && (r.Status==403 || r.Status==401 || r.Status==408 || r.Status>=500))
+                    throw new WebException();
                 if (!metadata && hop==0 && (r.Status==301 || r.Status==302 || r.Status==303 ||
                                             r.Status==307 || r.Status==308)) {
                     Require(AllowedCdn(r.Location));
@@ -124,6 +139,7 @@ internal static partial class OfficialUpdate {
         RegexOptions.CultureInvariant,TimeSpan.FromSeconds(2));
 
     static Map Metadata(byte[] json) {
+        Require(json.Length>0 && json.Length<=JsonLimit);
         string text=new UTF8Encoding(false,true).GetString(json);
         var parser=new JavaScriptSerializer {MaxJsonLength=JsonLimit,RecursionLimit=32};
         var objects=new Stack<HashSet<string>>();
@@ -334,18 +350,122 @@ internal static partial class OfficialUpdate {
         }
     }
 
-    // Tests add a partial class only in their own assembly. Production always supplies Get.
-    static Media FetchFrom(Func<string,Reply> send,string home) {
-        try {
-            Map meta;
-            using (var json=new MemoryStream()) {
-                Download(send,Api+"/latest",json,JsonLimit,true);
-                meta=Metadata(json.ToArray());
+    sealed class Limited : IOException {
+        readonly string retry, reset;
+        internal Limited(Reply response) {
+            retry=response.RetryAfter;
+            reset=response.Reset;
+        }
+
+        static double? RetryDelay(string value,DateTime now) {
+            long seconds;
+            DateTime date;
+            if (Int64.TryParse(value,NumberStyles.None,CultureInfo.InvariantCulture,out seconds))
+                return seconds;
+            if (DateTime.TryParseExact(value,"r",CultureInfo.InvariantCulture,
+                     DateTimeStyles.AssumeUniversal|DateTimeStyles.AdjustToUniversal,out date))
+                return (date-now).TotalSeconds;
+            return null;
+        }
+
+        internal static bool Matches(Reply reply) {
+            return reply.Status==429 || (reply.Status==403 && ((reply.Remaining??"").Trim()=="0" ||
+                RetryDelay(reply.RetryAfter,DateTime.UtcNow).HasValue));
+        }
+
+        internal int Seconds(DateTime now) {
+            long epoch;
+            double delay=RetryDelay(retry,now)??-1;
+            if (Int64.TryParse(reset,NumberStyles.None,CultureInfo.InvariantCulture,out epoch)) {
+                var origin=new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc);
+                delay=Math.Max(delay,epoch-(now-origin).TotalSeconds);
             }
-            string tag=(string)meta["tag_name"];
-            int revision=Revision(tag);
-            var assets=Validate(meta,tag);
-            if (revision<=Revision(DesktopRevision.Tag)) return null;
+            return delay<0 ? 60 : (int)Math.Min(3600,Math.Max(15,Math.Ceiling(delay)));
+        }
+    }
+
+    sealed class Release {
+        internal readonly string Tag;
+        internal readonly int Number;
+        internal readonly Dictionary<string,Asset> Assets;
+
+        internal Release(Func<string,Reply> send) {
+            // An unavailable CLI permits the fixed public endpoint. Never retry invalid data elsewhere.
+            byte[] data=GitHubReleaseCli.ReadLatest();
+            if (data==null) {
+                using (var json=new MemoryStream()) {
+                    Download(send,Api+"/latest",json,JsonLimit,true);
+                    data=json.ToArray();
+                }
+            }
+            var meta=Metadata(data);
+            Tag=(string)meta["tag_name"];
+            Number=Revision(Tag);
+            Assets=Validate(meta,Tag);
+        }
+    }
+
+    // Coalesce simultaneous checks. Cache only the validated tag or a fixed status, never a URL or asset.
+    sealed class ReleaseChecks {
+        readonly Func<DateTime> clock;
+        readonly object gate=new object();
+        string result;
+        DateTime expires;
+
+        internal ReleaseChecks(Func<DateTime> utcNow) { clock=utcNow; }
+
+        Release Refresh(Func<string,Reply> send) {
+            try {
+                var release=new Release(send);
+                result=release.Tag;
+                expires=clock().AddSeconds(60);
+                return release;
+            } catch (Limited e) {
+                var now=clock();
+                result="limited";
+                expires=now.AddSeconds(e.Seconds(now));
+            } catch (Exception e) {
+                bool offline=e is WebException || e is OperationCanceledException || e is TimeoutException ||
+                             (e is IOException && !(e is Rejected));
+                result=offline ? "offline" : "invalid";
+                expires=clock().AddSeconds(15);
+            }
+            return null;
+        }
+
+        internal string Check(Func<string,Reply> send) {
+            lock (gate) {
+                if (clock()>=expires) Refresh(send);
+                return result;
+            }
+        }
+
+        internal Release Fresh(Func<string,Reply> send) {
+            lock (gate) {
+                if (result=="limited" && clock()<expires) throw new WebException();
+                var release=Refresh(send);
+                if (release==null && result!="invalid") throw new WebException();
+                Require(release!=null);
+                return release;
+            }
+        }
+    }
+
+    static readonly ReleaseChecks Checks=new ReleaseChecks(()=>DateTime.UtcNow);
+
+    internal static string CheckLatest() {
+        using (var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(45))) {
+            return Checks.Check(url=>Get(url,timeout.Token));
+        }
+    }
+
+    // Tests add a partial class only in their own assembly. Production always supplies Get.
+    static Media FetchFrom(Func<string,Reply> send,string home,ReleaseChecks checks=null) {
+        try {
+            var release=(checks??Checks).Fresh(send);
+            if (release.Number<=Revision(DesktopRevision.Tag)) return null;
+            string tag=release.Tag;
+            var assets=release.Assets;
 
             var manifest=assets[Sums];
             using (var sums=new MemoryStream()) {

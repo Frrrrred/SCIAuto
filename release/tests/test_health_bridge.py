@@ -69,6 +69,7 @@ for (const url of ['https://example.invalid/', 'http://127.0.0.1:4567/']) {
     continue;
   }
   assert.ok(Object.isFrozen(api));
+  assert.equal(api.supportsHostReleaseCheck, true);
   assert.equal(api.version,'2.10.5');
   assert.equal(api.build,'0123456789abcdef'.repeat(4));
   assert.equal(typeof api.configureEnvironment,'function');

@@ -134,4 +134,5 @@ class NativeUpdate(unittest.TestCase):
             result=subprocess.run([exe,fixture],cwd=root,timeout=80,capture_output=True,encoding="utf8",errors="replace")
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertIn(f"validated {len(rows)}", result.stdout)
+            self.assertIn("quota protocol validated", result.stdout)
             self.assertEqual(list(redirected.iterdir()), [])
