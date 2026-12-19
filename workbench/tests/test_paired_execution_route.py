@@ -144,6 +144,18 @@ class PairedRoute(TestCase):
         self.host.send_response.assert_called_once_with(409)
         self.assertNotIn(b"b"*64, self.host.wfile.getvalue())
 
+    def test_native_requires_pair_scoped_selection_even_on_legacy_requests(self):
+        self.mid = "ccs-via-official--~native~gpt-test"
+        self.host.server.allowed.add(self.mid)
+        self.row["id"] = self.mid
+        self.hub.owns_model.return_value = False
+        self.hub.catalog_rows.return_value = []
+        self.pick()
+        self.submit()
+        self.posts[0][1].pop("X-SCIAuto-Provider-Route")
+        self.forward().sendall.assert_not_called()
+        self.host.send_response.assert_called_once_with(409)
+
     def test_host_forwards_its_local_revision_only_to_its_gateway(self):
         chosen = self.pick()
         self.submit()

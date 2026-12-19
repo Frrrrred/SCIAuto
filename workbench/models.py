@@ -114,11 +114,16 @@ def validate_turn_options(model_id, options, model=None, *, pending_catalogue=Fa
     return options
 
 
+def _recommendable(catalogue, *, automatic=False):
+    from .cc_native import PREFIX
+
+    return tuple(item for item in catalogue.items if not item.id.startswith(PREFIX)
+                 and not route_policy.paid(item.id, getattr(item, "display_name", ""),
+                                           allow_ccswitch_managed=not automatic)) if catalogue else ()
+
+
 def recommend_model(catalogue, *, automatic=False):
-    if not catalogue or not catalogue.items:
-        return None
-    pool = tuple(item for item in catalogue.items if not route_policy.paid(
-        item.id, getattr(item, "display_name", ""), allow_ccswitch_managed=not automatic))
+    pool = _recommendable(catalogue, automatic=automatic)
     if not pool:
         return None
     priorities = (
@@ -143,7 +148,7 @@ def recommend_model(catalogue, *, automatic=False):
 
 def recommend_reviewer_model(catalogue, workspace_path=None):
     """Apply the project's final-review quality policy to currently admitted models."""
-    ids = [m.id for m in catalogue.items if not is_paid_relay_model(m.id, getattr(m, "display_name", ""))] if catalogue else []
+    ids = [m.id for m in _recommendable(catalogue)]
     if not ids:
         return None
     try:
@@ -181,7 +186,7 @@ def recommend_balanced_model(catalogue, quota_snapshot=None):
     target = _less_used_pool(snapshot.get("pools", {}))
     if not target:
         return recommend_model(catalogue)
-    ids = [m.id for m in catalogue.items if not is_paid_relay_model(m.id, m.display_name)]
+    ids = [m.id for m in _recommendable(catalogue)]
     eligible = [mid for mid in ids if telemetry.balance_eligible(mid, target)]
     prefer = (
         ("gemini-4-neon", "gemini-4-carbon")
@@ -200,7 +205,7 @@ def recommend_balanced_model(catalogue, quota_snapshot=None):
 def routing_recommendations(catalogue, *, workspace_path=None, quota_snapshot=None):
     """Preview stage-aware routing decisions over currently admitted models."""
     snapshot = quota_snapshot if quota_snapshot is not None else telemetry.quota_ledger_snapshot()
-    ids = [m.id for m in catalogue.items if not is_paid_relay_model(m.id, m.display_name)] if catalogue else []
+    ids = [m.id for m in _recommendable(catalogue)]
     less_used = _less_used_pool(snapshot.get("pools", {}))
     balanced = recommend_balanced_model(catalogue, snapshot)
     reason = "默认优先顺序"
@@ -801,6 +806,8 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
         return cc_switch_client.resolve_cc_switch_connection(cc_home=cc_home, override=override or None)
 
     def _handle_models(self):
+        from . import cc_native
+
         hub = getattr(self.server, "provider_hub", None)
         hub_rows = hub.catalog_rows() if hub is not None else []
 
@@ -928,6 +935,15 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
                     )
             except Exception as _exc:
                 logging.getLogger(__name__).debug("CC Switch live catalog probe skipped: %s", _exc)
+            _, native = cc_native.discover(hub)
+            for mid, route in native.items():
+                if mid not in seen:
+                    seen.add(mid)
+                    rows.append(route.row)
+                    observations.append({"id": mid, "label": route.row["display_name"],
+                                         "description": route.row["description"], "group": "本机 Codex",
+                                         "catalogState": "verified", "source": "Codex · ChatGPT",
+                                         "status": "admitted"})
 
         for entry in unavailable:
             observations.append(
@@ -1036,6 +1052,15 @@ class _GatewayHandler(socketserver.BaseRequestHandler):
             "type":"route_changed", "message":"模型渠道已变化，请刷新并重新选择。"}})
 
     def _current_cc_route(self, model_id, expected):
+        from . import cc_native
+
+        if model_id.startswith(cc_native.PREFIX):
+            _, native = cc_native.discover(getattr(self.server, "provider_hub", None))
+            route = native.get(model_id)
+            if route is None or expected != route.row["sciautoRouteSha256"]:
+                self._reject_provider_route()
+                return
+            return route
         conn_info = self._resolve_cc_switch_conn()
         if conn_info is None:
             self._send_json(503, {"type": "error", "error": {"type": "api_error", "message": "未检测到 CC Switch 聚合模型，请确认聚合模式已生效并重新检测"}})

@@ -12,6 +12,7 @@ import tomllib
 from sciauto.catalog import PublishedModel
 from . import cc_switch_client as cc, codex_locator, codex_stdio, official_context, official_inputs, official_tools, official_session
 from .codex_stdio import Unavailable
+from . import cc_native
 from .model_effort import declared_levels, wire_effort
 
 _ENV = frozenset("LOCALAPPDATA APPDATA PROGRAMDATA USERPROFILE TEMP TMP PATH SYSTEMROOT SYSTEMDRIVE WINDIR "
@@ -67,6 +68,8 @@ def _configuration():
 
 
 def runtime(conn):
+    if isinstance(conn, cc_native.Binding):
+        return cc_native.runtime(conn)
     if conn.official_home != (Path.home()/".cc-switch").resolve() or conn.host != "127.0.0.1":
         raise Unavailable("route_mismatch")
     codex_stdio.checkpoint("cli")
@@ -307,6 +310,8 @@ def _output(client, thread, turn, reply, tools, final_only, capture=None):
 
 
 def _still_current(conn):
+    if isinstance(conn, cc_native.Binding):
+        return conn.active()
     live = cc._discovered_proxy(conn.official_home)
     return any(c.profile == "codex" and c.official_home and c.binding == conn.binding
                and c.stack_revision == conn.stack_revision
@@ -323,9 +328,12 @@ def _check_dispatch(conn, key, deadline, cancelled):
 def _verified_client(stack, conn, slug, images, deadline, cancelled, body):
     settings = runtime(conn)
     command, env, key = settings
-    url = conn.base_url+"/v1"
+    native = isinstance(conn, cc_native.Binding)
+    url = None if native else conn.base_url+"/v1"
     original_stack = stack.enter_context(ExitStack())
     standard = original_stack.enter_context(codex_stdio.session(command,env,url,deadline,cancelled))
+    if native:
+        cc_native.check_account(standard, conn, deadline)
     def selected(client, limit):
         return _select(client, limit, slug, images)
     original = selected(standard,deadline)
@@ -333,6 +341,8 @@ def _verified_client(stack, conn, slug, images, deadline, cancelled, body):
         raise Unavailable("image_unavailable" if images else "no_models")
     wire_effort(body, "official", declared_levels(original))
     _check_dispatch(conn,key,deadline,cancelled)
+    if native:
+        return standard, key
     optional = stack.enter_context(ExitStack())
     client = official_context.choose(optional, standard, settings, original, selected, url, deadline, cancelled)
     if client is standard:
@@ -357,7 +367,7 @@ def _file_identity(path, optional=False):
 
 def _session_stamp(conn):
     # Keep only filesystem metadata. The client exclusively owns credentials and instructions.
-    if (os.getenv("SCIAUTO_OFFICIAL_CONTINUATION","0")!="1" or
+    if (isinstance(conn, cc_native.Binding) or os.getenv("SCIAUTO_OFFICIAL_CONTINUATION","0")!="1" or
             os.getenv("SCIAUTO_OFFICIAL_CONTEXT","auto")!="auto"):
         return None
     try:
@@ -417,6 +427,8 @@ def _dispatch(route, body, reply, cancelled, item, stack, stamp, capture):
     conn = route.connection
     deadline = time.monotonic()+25
     client,key,thread,inputs,count = _acquire(stack,item,route,body,tools,deadline,cancelled)
+    if isinstance(conn, cc_native.Binding):
+        cc_native.check_account(client, conn, deadline)
     _check_dispatch(conn,key,deadline,cancelled)
     if stamp and stamp!=_session_stamp(conn):
         raise Unavailable("route_mismatch")
@@ -426,7 +438,7 @@ def _dispatch(route, body, reply, cancelled, item, stack, stamp, capture):
         "input":inputs,
         **({"effort":effort} if effort else {}),
     }, deadline)
-    telemetry.record_dispatch("cc_switch", route.row["id"])
+    telemetry.record_dispatch("codex" if isinstance(conn, cc_native.Binding) else "cc_switch", route.row["id"])
     if count:
         reply.emit("ping",sciautoContinuation="delta")
     call = _output(client,thread,turn["turn"]["id"],reply,tools,body.get("sciautoFinalOnly") is True,capture)

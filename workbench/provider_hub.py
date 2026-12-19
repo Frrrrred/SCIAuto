@@ -1465,12 +1465,17 @@ class ProviderHub:
 
         return {"today": today_totals, "month": month_totals, "byProvider": by_provider, "byModel": by_model}
 
-    def _load_store(self) -> dict[str, Any]:
+    def _load_store(self, *, for_update=False) -> dict[str, Any]:
         p = self.providers_file
-        if not p.is_file():
-            return {"version": 3, "localProxy": {}, "providers": []}
+        empty = {"version": 3, "localProxy": {}, "providers": []}
         try:
-            doc = json.loads(p.read_text(encoding="utf-8"))
+            try:
+                p.lstat()
+            except FileNotFoundError:
+                return empty
+            if not p.is_file() or (for_update and p.is_symlink()):
+                raise ValueError()
+            doc = strict_loads(p.read_text(encoding="utf-8"))
             if isinstance(doc, dict):
                 raw_provs = doc.get("providers") if isinstance(doc.get("providers"), list) else []
                 clean_provs = [
@@ -1481,17 +1486,25 @@ class ProviderHub:
                 proxy_cfg = doc.get("localProxy") if isinstance(doc.get("localProxy"), dict) else (
                     doc.get("ccSwitch") if isinstance(doc.get("ccSwitch"), dict) else {}
                 )
+                if for_update:
+                    if (not isinstance(doc.get("providers", []), list) or len(raw_provs) != len(clean_provs)
+                            or any(doc.get(k, proxy_cfg) != proxy_cfg for k in ("localProxy", "ccSwitch"))):
+                        raise ValueError()
+                    return {**doc, "localProxy": dict(proxy_cfg), "providers": clean_provs}
                 return {"version": 3, "localProxy": dict(proxy_cfg), "providers": clean_provs}
         except (OSError, ValueError):
             pass
-        return {"version": 3, "localProxy": {}, "providers": []}
+        if for_update:
+            raise DomainError("provider_store_invalid", "现有模型配置无法完整读取，已停止保存。请检查文件格式和访问权限。", http_status=409)
+        return empty
 
     def _save_store(self, providers: list[dict[str, Any]], local_proxy_cfg: dict[str, Any] | None = None) -> None:
-        cur = self._load_store()
+        cur = self._load_store(for_update=True)
         proxy_val = dict(local_proxy_cfg if local_proxy_cfg is not None else cur.get("localProxy") or {})
         _atomic_write_private_json(
             self.providers_file,
             {
+                **cur,
                 "version": 3,
                 "updatedAt": _utc_now_iso(),
                 "localProxy": proxy_val,
@@ -1509,8 +1522,18 @@ class ProviderHub:
         if not isinstance(fields, dict):
             raise DomainError("invalid_payload", "本机聚合网关配置参数无效。", http_status=400)
         with self._lock:
-            store = self._load_store()
-            updated = {} if fields.get("reset") is True else _proxy_settings(store["localProxy"], fields, self._cc_home)
+            store = self._load_store(for_update=True)
+            previous = store["localProxy"]
+            if "nativeCodex" in fields:
+                if len(fields) != 1 or not isinstance(fields["nativeCodex"], bool):
+                    raise DomainError("invalid_payload", "请单独设置本机 Codex 开关。", http_status=400)
+                if fields["nativeCodex"] and os.environ.get("SCIAUTO_CONTAINER_MODE") == "1":
+                    raise DomainError("host_required", "请先配对宿主机，在宿主机 Codex 登录 ChatGPT。", http_status=409)
+                updated = {**previous, "nativeCodex": fields["nativeCodex"]}
+            else:
+                updated = {} if fields.get("reset") is True else _proxy_settings(previous, fields, self._cc_home)
+                if "nativeCodex" in previous:
+                    updated["nativeCodex"] = previous["nativeCodex"]
             self._save_store(store["providers"], updated)
         gw = self.gateway_status(live_probe=True)
         return {"ok": True, "gateway": gw, "ccSwitch": gw}
@@ -1562,8 +1585,13 @@ class ProviderHub:
         return snapshot, [dict(model, description=row["description"]) for model, row in zip(models, rows)]
 
     def gateway_status(self, *, live_probe: bool = False, include_proxy: bool = True) -> dict[str, Any]:
+        from . import cc_native
+
+        native = {}
         if include_proxy:
             proxy_snap, proxy_models = self._proxy_status(self.cc_switch_override(), live_probe=live_probe)
+            native, _ = cc_native.discover(self)
+            proxy_snap["nativeCodex"] = native
         else:
             # A paired desktop can still have independent providers inside the container.
             proxy_snap, proxy_models = {"localProxySource": "none", "listenPort": 0}, []
@@ -1693,26 +1721,26 @@ class ProviderHub:
         proxy_configured = bool(proxy_snap.get("configured") or proxy_snap["localProxySource"] != "none")
         proxy_running = bool(proxy_snap.get("running"))
         has_enabled_direct = any(bool(dp.get("enabled", True)) for dp in direct_provs)
-        all_models = [*proxy_models, *direct_models_out]
-        if proxy_running and has_enabled_direct:
+        all_models = [*proxy_models, *direct_models_out, *native.get("models", ())]
+        if proxy_running and (has_enabled_direct or native.get("models")):
             gw_mode = "hybrid"
         elif proxy_running:
             gw_mode = str(proxy_snap.get("mode") or "proxy")
-        elif has_enabled_direct or native_top:
+        elif has_enabled_direct or native_top or native.get("models"):
             gw_mode = "standalone"
-        elif proxy_configured:
+        elif proxy_configured or native.get("enabled"):
             gw_mode = str(proxy_snap.get("mode") or "offline")
         else:
             gw_mode = "unconfigured"
 
         return {
             **proxy_snap,
-            "configured": bool(proxy_configured or has_enabled_direct or native_top),
+            "configured": bool(proxy_configured or has_enabled_direct or native_top or native.get("enabled")),
             "installed": True,
             "executable": "sciauto-gateway",
             "localProxyDetected": proxy_configured,
             "localProxyRunning": proxy_running,
-            "running": bool(proxy_running or has_enabled_direct),
+            "running": bool(proxy_running or has_enabled_direct or native.get("models")),
             "mode": gw_mode,
             "today": today_merged,
             "month": month_merged,

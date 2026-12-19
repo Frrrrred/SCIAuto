@@ -135,8 +135,15 @@ class Client:
         self.send({"method":"initialized"})
         checkpoint("provider")
         providers = self.call("modelProvider/list", {}, deadline)
-        urls = [row.get("baseUrl") for row in providers["data"] if row.get("id") == "openai"]
-        if providers.get("defaultProviderId") != "openai" or urls != [url]:
+        selected = [row for row in providers["data"] if row.get("id") == "openai"]
+        if providers.get("defaultProviderId") != "openai" or len(selected) != 1:
+            raise Unavailable("route_mismatch")
+        provider = selected[0]
+        # An explicit null URL denotes the built-in ChatGPT provider. Older
+        # schemas omitting the field do not establish the same fact.
+        if ("baseUrl" not in provider or provider["baseUrl"] != url or
+                (url is None and (provider.get("settings") != {"type": "openai"} or
+                                  provider.get("canEdit") is not False))):
             raise Unavailable("route_mismatch")
         checkpoint("auth")
         auth = self.call("getAuthStatus", {"includeToken":False, "refreshToken":False}, deadline)

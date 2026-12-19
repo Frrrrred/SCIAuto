@@ -4,10 +4,14 @@ from hashlib import sha256
 from http.client import HTTPException
 import json
 import time
+from typing import TYPE_CHECKING
 
 from sciauto.catalog import CatalogError, paged_catalog, published_options
 from . import cc_linked, cc_profiles
 from . import cc_switch_client as cc
+
+if TYPE_CHECKING:
+    from . import cc_native
 
 # Five directory probes plus the Official lookup can exceed a single 15s
 # gateway read. Each outer hop needs time to relay the inner response.
@@ -18,7 +22,7 @@ CONTAINER_CATALOG_TIMEOUT = PAIR_CATALOG_TIMEOUT + 5
 
 @dataclass(frozen=True)
 class Route:
-    connection: cc.CCSwitchConnection = field(repr=False)
+    connection: "cc.CCSwitchConnection | cc_native.Binding" = field(repr=False)
     protocol: str
     upstream: str
     row: dict
@@ -268,11 +272,12 @@ def stream_compatible(route, body, handler):
     conn = route.connection
     try:
         if route.protocol == "official":
-            from . import cc_official
+            from . import cc_native, cc_official
             reply = provider_hub._ModelReply(route.row["id"], send)
             pool = getattr(getattr(handler,"server",None),"official_sessions",None)
             cc_official.stream(route, body, reply, handler._socket_closed, pool=pool)
-            telemetry.record_gateway_round(host="cc_switch", model=route.row["id"],
+            telemetry.record_gateway_round(host="codex" if isinstance(conn, cc_native.Binding) else "cc_switch",
+                model=route.row["id"],
                 input_tokens=reply.usage.get("input_tokens"), output_tokens=reply.usage.get("output_tokens"),
                 cache_read_tokens=reply.cache, estimated=reply.usage.get("estimated", False),
                 thinking="", tool_count=reply.tool_count, stream_mode="live")

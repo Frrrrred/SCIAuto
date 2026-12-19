@@ -59,7 +59,9 @@ class OfflineCodex {
                 case "initialize": result = new { userAgent = "fixture" }; break;
                 case "initialized": continue;
                 case "modelProvider/list":
-                    var provider = new { id = "openai", baseUrl = "http://127.0.0.1:15721/v1" };
+                    bool native = Array.IndexOf(args, "stdio://") >= 0;
+                    var provider = new { id = "openai", baseUrl = native ? null : "http://127.0.0.1:15721/v1",
+                                         canEdit = false, settings = new { type = "openai" } };
                     result = new { defaultProviderId = "openai", data = new[] { provider } };
                     break;
                 case "getAuthStatus":
@@ -67,6 +69,11 @@ class OfflineCodex {
                     if ((bool)flags["includeToken"] || (bool)flags["refreshToken"]) return 2;
                     bool loggedIn = File.Exists(Path.Combine(home, "signed-in.fixture"));
                     result = new { authMethod = loggedIn ? "chatgpt" : null };
+                    break;
+                case "account/read":
+                    if ((bool)((Dictionary<string, object>)request["params"])["refreshToken"]) return 2;
+                    result = new { requiresOpenaiAuth = true, account = new {
+                        type = "chatgpt", email = "synthetic@example.test", planType = "plus" } };
                     break;
                 case "model/list":
                     result = new { data = new[] {
@@ -134,6 +141,31 @@ class WindowsOnboarding(unittest.TestCase):
     def test_first_start_without_cli_or_config(self):
         self.check("cli_missing", "cli")
         self.assertFalse(self.config.exists())
+
+    def test_opt_in_native_without_proxy_or_config(self):
+        self.place_cli(self.install)
+        (self.home / ".cc-switch").rmdir()
+        (self.codex / "signed-in.fixture").touch()
+        code = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from workbench.provider_hub import ProviderHub
+hub = ProviderHub(credentials_dir=Path.home() / "sciauto-fixture")
+gw = hub.configure_ccswitch({"nativeCodex": True})["gateway"]
+print(json.dumps(gw["nativeCodex"]))
+"""
+        probe = subprocess.run([sys.executable, "-ISB", "-X", "utf8", "-c", code, str(REPO)],
+                               cwd=self.workspace, env=self.env, capture_output=True, timeout=60)
+        self.assertEqual(probe.returncode, 0, probe.stderr.decode("utf8", "replace"))
+        data = json.loads(probe.stdout)
+        self.assertNotIn(b"@example.test", probe.stdout)
+        self.assertEqual((data["status"], data["source"]), ("ready", "standalone"))
+        self.assertEqual(len(data["models"]), 1)
+        self.assertRegex(data["models"][0]["id"], r"^ccs-via-official--~native~[0-9a-f]{16}~fixture-visible$")
+        self.assertEqual((self.codex / "steps.txt").read_text().splitlines(), CHECKS + ["account/read", "model/list"])
+        self.assertFalse(self.config.exists())
+        self.assertFalse((self.home / ".cc-switch").exists())
 
     def test_first_start_before_configuration(self):
         self.place_cli(self.install)

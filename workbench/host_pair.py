@@ -833,8 +833,10 @@ class _PairHandler(BaseHTTPRequestHandler):
             if not isinstance(body, dict) or not isinstance(body.get("model"), str) or body["model"] not in rows:
                 self.send_error(403)
                 return
+            from .cc_native import PREFIX
             expected = self.headers.get_all("X-SCIAuto-Provider-Route", [])
-            if expected and expected != [rows[body["model"]].get("sciautoRouteSha256")]:
+            if ((expected or body["model"].startswith(PREFIX)) and
+                    expected != [rows[body["model"]].get("sciautoRouteSha256")]):
                 self._send_json_bytes(409, {"type":"error", "error":{"type":"route_changed",
                                            "message":"宿主模型渠道已变化，请刷新并重新选择。"}})
                 return

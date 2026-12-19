@@ -40,6 +40,9 @@ def _classify_quota_pool(host: str, model: str) -> str:
     h = str(host or "").casefold()
     m = str(model or "").casefold()
     if h == "paired_host":
+        from .cc_native import PREFIX
+        if m.startswith(PREFIX):
+            return "codex_oauth"
         h = "antigravity" if m.startswith("agy-") else "codex-oauth" if m.startswith("codex-oauth--") else "cc_switch"
     if h in {"cc_switch","cc-switch"}:
         return "cc_switch"
