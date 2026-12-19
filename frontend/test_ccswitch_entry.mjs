@@ -431,6 +431,60 @@ test("native toggle is explicit, does not submit proxy keys, and syncs even when
   assert.ok(!ui.find("data-native-use","true"));
 });
 
+test("a slow window-focus probe cannot swallow the first native click or overwrite its receipt",async t=>{
+  const focus=activateWindow(t),live=Promise.withResolvers(),save=Promise.withResolvers();
+  const ui=await panel(t,null,{reply:p=>{
+    if (p.op==="status_live") return live.promise;
+    if (p.op==="configure_ccswitch") return save.promise;
+    return status(nativeGateway());
+  }});
+  focus();focus();await tick();
+  assert.equal(ui.find("data-native-toggle","true").disabled,false);
+  await click(ui.find("data-native-toggle","true"));
+  assert.equal(ui.find("data-native-toggle","true").disabled,true);
+  focus();await tick();
+  assert.deepEqual(ui.events,[["model-providers","status",{}],["model-providers","status_live",{}],
+    ["model-providers","configure_ccswitch",{nativeCodex:true}]]);
+  save.resolve(status(nativeGateway("cli_missing")));await tick();await tick();
+  live.resolve(status(nativeGateway("disabled",ready)));await tick();await tick();
+  assert.match(ui.find("data-native-codex","true").textContent,/未找到 Codex CLI/);
+  assert.equal(ui.find("data-native-toggle","false").disabled,false);
+  assert.deepEqual(ui.events.slice(3),[["refresh"]]);
+});
+
+test("manual detection owns the foreground lock and ignores a late failure from window focus",async t=>{
+  const focus=activateWindow(t),live=Promise.withResolvers(),manual=Promise.withResolvers();
+  let probes=0;
+  const ui=await panel(t,null,{reply:p=>p.op!=="status_live"?status(nativeGateway()):
+    ++probes===1?live.promise:manual.promise});
+  focus();await tick();
+  await click(ui.find("data-provider-refresh-live","true"));
+  assert.equal(probes,2);
+  live.reject(Error("expired read"));await tick();await tick();
+  assert.equal(ui.find("data-native-toggle","true").disabled,true);
+  assert.doesNotMatch(ui.box.textContent,/expired read/);
+  manual.resolve(status(nativeGateway("disabled",ready)));await tick();await tick();
+  assert.equal(ui.find("data-native-toggle","true").disabled,false);
+  assert.ok(ui.find("data-ccswitch-use","true"));
+  assert.deepEqual(ui.events.slice(3),[["refresh"]]);
+});
+
+test("a delayed return sync cannot lock native setup or report failure after a newer save",async t=>{
+  const focus=activateWindow(t),sync=Promise.withResolvers();
+  let calls=0;
+  const ui=await panel(t,null,{reply:p=>status(p.op==="status_live"?nativeGateway("disabled",ready):
+    nativeGateway(p.op==="configure_ccswitch"?"cli_missing":"disabled")),
+    onCatalogChanged:()=>++calls===1?sync.promise:true});
+  focus();await tick();await tick();
+  assert.equal(calls,1);
+  assert.equal(ui.find("data-native-toggle","true").disabled,false);
+  await click(ui.find("data-native-toggle","true"));
+  sync.resolve(false);await tick();await tick();
+  assert.equal(calls,2);
+  assert.match(ui.find("data-native-codex","true").textContent,/未找到 Codex CLI/);
+  assert.doesNotMatch(ui.box.textContent,/未同步|重试同步/);
+});
+
 test("native discovery errors use bounded recovery guidance and never re-offer stale rows",async t=>{
   for(const [state,reason] of [["cli_missing",/安装/],["login_required",/登录/],["route_mismatch",/路由/],["unavailable",/重新检测/]]){
     const gateway=nativeGateway(state);

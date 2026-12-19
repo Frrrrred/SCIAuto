@@ -464,6 +464,7 @@ function ProviderSettings({
   const [syncNeeded,setSyncNeeded] = React.useState(false);
   const [removeId, setRemoveId] = React.useState("");
   const statusVersion = React.useRef(0);
+  const returnProbe = React.useRef(null);
   const channelEditor = React.useRef(null);
   const [protocol, setProtocol] = React.useState(defaultProtocol);
   const harness = protocol === "deepseek_harness";
@@ -490,6 +491,11 @@ function ProviderSettings({
   const editorLocked = !writable || writing;
   function beginOperation(key,keepBanner=false) {
     if ((!writable && key !== "refresh") || typeof request !== "function" || operation.current) return false;
+    // Focus can precede the click that brought the window forward. The click wins.
+    if (returnProbe.current) {
+      returnProbe.current=null;
+      ++statusVersion.current;
+    }
     operation.current = key;
     setBusyKey(key);
     if (!keepBanner) setBanner(null);
@@ -501,10 +507,13 @@ function ProviderSettings({
   }
 
   const loadStatus = React.useCallback(
-    async (live = false) => {
+    async (live = false, background = false) => {
       if (typeof request !== "function") return;
       const version = ++statusVersion.current;
-      setLoading(true);
+      if (!background) {
+        returnProbe.current=null;
+        setLoading(true);
+      }
       try {
         const provRes = await request("model-providers", {
           project: projectId || "", op: live ? "status_live" : "status", args: {},
@@ -517,7 +526,7 @@ function ProviderSettings({
       } catch (err) {
         if (version===statusVersion.current) setLoadError(err?.message || "模型服务状态暂不可用");
       } finally {
-        if (version===statusVersion.current) setLoading(false);
+        if (!background && version===statusVersion.current) setLoading(false);
       }
     },
     [request, projectId],
@@ -525,7 +534,7 @@ function ProviderSettings({
 
   React.useLayoutEffect(() => {
     loadStatus(false);
-    return ()=>{ ++statusVersion.current; };
+    return ()=>{ returnProbe.current=null; ++statusVersion.current; };
   }, [loadStatus]);
 
   const cancelProbe = () => {
@@ -622,11 +631,13 @@ function ProviderSettings({
     return onCatalogChanged ? onCatalogChanged() : notifyModelsChanged();
   }
 
-  async function syncProxy() {
+  async function syncProxy(probe) {
     try {
       if (await syncCatalog()===false) throw Error();
+      if (probe && probe!==returnProbe.current) return;
       setSyncNeeded(false);
     } catch {
+      if (probe && probe!==returnProbe.current) return;
       setSyncNeeded(true);
       throw Error();
     }
@@ -640,15 +651,23 @@ function ProviderSettings({
   }
 
   async function refreshProxy({onReturn=false}={}) {
-    if (!beginOperation("refresh",onReturn)) return;
+    let probe;
+    if (onReturn) {
+      if (operation.current || returnProbe.current) return;
+      probe=returnProbe.current={};
+    } else if (!beginOperation("refresh")) return;
     try {
-      const data = await loadStatus(true);
+      const data = await loadStatus(true,onReturn);
+      if (probe && probe!==returnProbe.current) return;
       const snap=proxyView(data);
       if ((aggregationRequired(snap) && !snap.nativeCodex?.enabled) || (onReturn && !proxyReady(snap))) return;
-      if (data && writable && !data.hostPairNotice) await syncProxy();
+      if (data && writable && !data.hostPairNotice) await syncProxy(probe);
     } catch {
       setBanner({tone:"error",text:"当前会话的模型列表未同步。"});
-    } finally { finishOperation(); }
+    } finally {
+      if (!probe) finishOperation();
+      else if (probe===returnProbe.current) returnProbe.current=null;
+    }
   }
 
   async function saveProxy(args) {
