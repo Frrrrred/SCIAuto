@@ -22,30 +22,36 @@ function Get-Asset([string]$url,[string]$save,[string]$sha) {
 $homeDir="$env:LOCALAPPDATA\Programs\SCIAuto"
 $app=Join-Path $homeDir 'SCIAuto.exe'
 $stateDir="$env:LOCALAPPDATA\SCIAuto\state"
-$setup='C:\setup-r13.exe'
+$setup=Join-Path $env:SCIAUTO_TEST_PACKAGES 'SCIAuto-1.0.0-windows-x64-offline.exe'
 function Invoke-NewInstall {
  if((Test-Path $app) -or (Test-Path $stateDir) -or (Test-Path "$env:USERPROFILE\.cc-switch")){throw 'not empty'}
  Write-Proof "SCIAuto and CC Switch initially absent; OS=$([Environment]::OSVersion.Version); webview=$([bool](Test-Path 'C:\Program Files (x86)\Microsoft\EdgeWebView\Application'))"
- Get-Asset 'https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r13/SCIAuto-1.0.0-windows-x64-offline.exe' $setup 'e3670ecb32f8dfd70e13198b54c5e3094a82c14b5c8e52014529611a18bfa3ea'
+ & python -IB "$PSScriptRoot\distribution.py" $env:SCIAUTO_TEST_PACKAGES
+ if($LASTEXITCODE -ne 0){throw 'distribution digest'}
  Assert-Guest $setup @('--quiet')
  if(!(Test-Path $app)){throw 'install missing'}
- $manifest=Get-Content "$homeDir\components.json" -Raw|ConvertFrom-Json
- if($manifest.distributionCommit -ne 'a224062abe514e82703a5abd93b0b8b803fed300'){throw 'identity'}
+ $manifest=Get-Content "$homeDir\components.json" -Encoding UTF8 -Raw|ConvertFrom-Json
+ if($manifest.distributionCommit -ne $env:GITHUB_SHA -or $manifest.applicationCommit -ne $env:GITHUB_SHA){throw 'identity'}
  Write-Proof "installed $($manifest.distributionCommit)"
 }
 function Get-Python {
- $asm=[Reflection.Assembly]::LoadFrom($app)
- $fn=$asm.GetType('ManagedPython',$true).GetMethod('Prepare',[Reflection.BindingFlags]'NonPublic,Static')
- $py=$fn.Invoke($null,@($homeDir,$stateDir,[Action[string]]{param($s)},$true,$null,[Threading.CancellationToken]::None,$null))
+ $py=Join-Path $stateDir 'runtimes\python-3.13.17\python.exe'
  if(!(Test-Path -LiteralPath $py)){throw 'runtime'}
  $version=& $py -IB --version
  Write-Proof "offline runtime $version"
  return $py
 }
 function Test-Desktop {
- $port=58391
+ # Only public options. Never pass a development interpreter to first launch.
+ Assert-Guest $app @('--configure','--quiet','--mode=local-python')
+ $profileFile=Join-Path $stateDir 'setup-profile.json'
+ $profile=Get-Content $profileFile -Encoding UTF8 -Raw|ConvertFrom-Json
+ $port=$profile.port
  $py=Get-Python
- Assert-Guest $app @('--configure','--quiet','--mode=local-python',"--python=$py","--port=$port",'--library=C:\Synthetic')
+ if($profile.mode -ne 'local-python' -or $profile.basePython -ne $py){throw 'unexpected base interpreter'}
+ $venv=Join-Path $env:LOCALAPPDATA 'SCIAuto\venv\Scripts\python.exe'
+ if($profile.venvPython -ne $venv){throw 'unexpected workbench environment'}
+ $firstHash=(Get-FileHash -LiteralPath $profileFile).Hash
  Assert-Guest $app @('--check')
  $client=New-Object Net.WebClient
  $client.Proxy=$null
@@ -63,11 +69,18 @@ function Test-Desktop {
  $tcp=[Net.Sockets.TcpClient]::new()
  try{$t=$tcp.ConnectAsync('127.0.0.1',$port);try{$null=$t.Wait(1800)}catch{};if($tcp.Connected){throw 'still listening'}}finally{$tcp.Dispose()}
  Write-Proof 'desktop stop and port release passed'
- & $py -IB "$PSScriptRoot\offline_suite.py" $homeDir > "$outDir\scientific.txt" 2>&1
+ Assert-Guest $app @('--check')
+ if($client.DownloadString("http://127.0.0.1:$port/") -notmatch 'sciauto-boot' -or
+    (Get-FileHash -LiteralPath $profileFile).Hash -ne $firstHash){throw 'cold restart mismatch'}
+ Assert-Guest $app @('--stop')
+ & $venv -IB -X utf8 "$PSScriptRoot\offline_suite.py" $homeDir > "$outDir\scientific.txt" 2>&1
  if($LASTEXITCODE -ne 0){throw 'MCP check'}
  Write-Proof 'MCP and computation passed'
+ & $py -ISB -X utf8 "$PSScriptRoot\upgrade.py" "$env:RUNNER_TEMP\seed.zip" $homeDir
+ if($LASTEXITCODE -ne 0){throw 'R13 workspace upgrade failed'}
+ Write-Proof 'verified R13 Python workspace upgrade'
  Assert-Guest $app @('--configure','--quiet','--mode=local-docker','--defer-build',"--python=$py","--port=$port",'--library=C:\Synthetic')
- $profile=Get-Content "$stateDir\setup-profile.json" -Raw|ConvertFrom-Json
+ $profile=Get-Content "$stateDir\setup-profile.json" -Encoding UTF8 -Raw|ConvertFrom-Json
  if($profile.roles.Count -ne 4 -or $profile.imagesBuilt -or $profile.port -ne $port){throw 'deferred mode mismatch'}
  Write-Proof 'deferred Docker mode verified'
 }
@@ -99,7 +112,7 @@ function Test-Probe {
  }
 }
 if ($MyInvocation.InvocationName -ne '.') {
- if(!(Test-Path $app)){Invoke-Stage install {Invoke-NewInstall}}
+ Invoke-NewInstall
  if(Test-Path $app){
   Invoke-Stage desktop {Test-Desktop}
   Invoke-Stage loopback {Test-Loop}
@@ -110,6 +123,6 @@ if ($MyInvocation.InvocationName -ne '.') {
  foreach($name in 'steps','loop','real','real-error','scientific'){
   if(Test-Path "$outDir\$name.txt"){Get-Content "$outDir\$name.txt"}
  }
- $results=Get-Content "$outDir\steps.txt" -Raw
+ $results=Get-Content "$outDir\steps.txt" -Encoding UTF8 -Raw
  if($results -match 'FAIL ' -or $results -notmatch 'probe kind=cc .*reachable=True' -or $results -notmatch 'complete cc'){throw 'Windows acceptance incomplete'}
 }

@@ -1,27 +1,86 @@
-name: Verify published Windows r13 on clean hosts
+name: Windows desktop package acceptance
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+  release:
+    types: [published]
 permissions:
   contents: read
 jobs:
   windows:
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v1.0.0-r')
     runs-on: windows-latest
-    timeout-minutes: 16
+    timeout-minutes: 25
+    outputs:
+      zip_sha: ${{ steps.verified.outputs.zip_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Test GitHub installer, loopback and CC Switch with a local upstream
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch the pinned upgrade fixture
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference=$true
+          $seed=Join-Path $env:RUNNER_TEMP 'seed.zip'
+          curl.exe -fsSL --retry 2 --max-filesize 42000000 -o $seed https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r13/SCIAuto-1.0.0-windows-x64-offline-quick.zip
+      - name: Build candidate from the checked out commit and pinned inputs
+        if: github.event_name != 'release'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference=$true
+          $inputs=Join-Path $env:RUNNER_TEMP 'inputs'
+          $seed=Join-Path $env:RUNNER_TEMP 'seed.zip'
+          python -IB release/tests/clean/distribution.py $seed $inputs
+          python -m pip install "setuptools>=68" wheel
+          python -m pip download --no-deps --only-binary=:all: --dest $inputs pypdf==5.9.0 tzdata==2026.6
+          python -IB -X utf8 release/desktop/build_windows_release.py --commit $env:GITHUB_SHA --inputs $inputs --out "$env:RUNNER_TEMP/candidate"
+      - name: Download all public release files without credentials
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference=$true
+          if($env:TAG -cnotmatch '^v1\.0\.0-r[0-9]+$'){throw 'Unexpected Windows tag'}
+          $dir=New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/candidate/packages" -Force
+          foreach($file in 'SHA256SUMS','SCIAuto-1.0.0-windows-x64.exe','SCIAuto-1.0.0-windows-x64-quick.zip','SCIAuto-1.0.0-windows-x64-offline.exe','SCIAuto-1.0.0-windows-x64-offline-quick.zip'){
+            curl.exe -fsSL --retry 2 --max-filesize 42000000 -o "$dir/$file" "https://github.com/Frrrrred/SCIAuto/releases/download/$env:TAG/$file"
+          }
+      - name: Test installer, clean configuration, offline tasks and CC Switch with a local upstream
         shell: powershell
+        env:
+          SCIAUTO_TEST_PACKAGES: ${{ runner.temp }}\candidate\packages
         run: ./release/tests/clean/windows.ps1
+      - id: verified
+        shell: pwsh
+        run: |
+          $zip="$env:RUNNER_TEMP/candidate/packages/SCIAuto-1.0.0-windows-x64-quick.zip"
+          "zip_sha=$((Get-FileHash $zip).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clean-input
+          path: ${{ runner.temp }}/candidate/packages/SCIAuto-1.0.0-windows-x64-quick.zip
+          if-no-files-found: error
+          retention-days: 1
   linux:
+    needs: windows
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Download the public runtime without credentials
-        run: curl -fsSL --retry 2 -o "$RUNNER_TEMP/clean.zip" https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r13/SCIAuto-1.0.0-windows-x64-quick.zip
+      - uses: actions/download-artifact@v4
+        with:
+          name: clean-input
+          path: ${{ runner.temp }}
       - name: Build the four local images and import the optional memory service
-        run: bash release/tests/clean/linux.sh
+        env:
+          SCIAUTO_TEST_ZIP_SHA: ${{ needs.windows.outputs.zip_sha }}
+        run: |
+          cp "$RUNNER_TEMP/SCIAuto-1.0.0-windows-x64-quick.zip" "$RUNNER_TEMP/clean.zip"
+          bash release/tests/clean/linux.sh

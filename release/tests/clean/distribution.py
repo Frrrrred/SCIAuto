@@ -1,0 +1,55 @@
+"""Check all four Windows downloads before starting a clean installation."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import hashlib
+from pathlib import Path
+import re
+import sys
+import zipfile
+
+
+STEM = "SCIAuto-1.0.0-windows-x64"
+FILES = tuple(STEM + suffix for suffix in (".exe", "-quick.zip", "-offline.exe", "-offline-quick.zip"))
+R13_INPUT = "2a094a2c759df9d670fd88067d96e27644a8a143ea75ebf8c000fb13c49c5a52"
+
+
+def verify(root: Path) -> dict[str, str]:
+    found = {}
+    for line in (root / "SHA256SUMS").read_text(encoding="ascii").splitlines():
+        digest, _, name = line.partition("  ")
+        if name not in FILES or name in found or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("Unexpected release manifest entry")
+        with (root / name).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError("Incorrect SHA-256 for " + name)
+        found[name] = digest
+    if found.keys() != set(FILES):
+        raise ValueError("Incomplete release")
+    return found
+
+
+@contextmanager
+def prior_release(archive: Path):
+    with archive.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != R13_INPUT:
+            raise ValueError("Unexpected bootstrap archive")
+        stream.seek(0)
+        with zipfile.ZipFile(stream) as source:
+            yield source
+
+
+def extract_inputs(archive: Path, dest: Path) -> None:
+    # Reuse only the two pinned runtime archives. No application source from R13.
+    with prior_release(archive) as source:
+        dest.mkdir()
+        for name in ("python-3.13.17-amd64.zip", "SCIAutoOpenSSH.zip"):
+            (dest / name).write_bytes(source.read("SCIAuto/" + name))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3:
+        extract_inputs(Path(sys.argv[1]), Path(sys.argv[2]))
+    else:
+        for filename, sha in verify(Path(sys.argv[1])).items():
+            print(sha, filename)

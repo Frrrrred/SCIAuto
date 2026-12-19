@@ -88,7 +88,8 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
             self.assertIn(f"v{release_catalog.PRODUCT_VERSION}", doc)
 
             # The source repository includes guides outside the standalone distribution.
-            guides = {"docs/program-checkpoints.md", "docs/docker-reproduction.md", "docs/hindsight-local.md", "release/desktop/MACOS.md"}
+            guides = {"docs/program-checkpoints.md", "docs/docker-reproduction.md", "docs/hindsight-local.md",
+                      "docs/portable-desktop.md", "release/desktop/MACOS.md"}
             refs = _extract_relative_file_refs(doc)
             self.assertGreaterEqual(len(refs), 8)
             self.assertTrue(guides.issubset(refs), f"Missing setup or checkpoint guide in {label}")

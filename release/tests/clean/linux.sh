@@ -8,9 +8,15 @@ unset DOCKER_HOST DOCKER_CONTEXT
 test -z "$(docker image ls --format '{{.Repository}}' | grep -E 'sciauto' || true)"
 test ! -e "$HOME/.cc-switch"
 test ! -e "$HOME/.config/sciauto"
-echo '63a3a95dafcfff6c2d38f45b58fdf3de73f46e6b5f48a6c4f4ad01d7f29b70f4  clean.zip' | sha256sum -c -
+echo "${SCIAUTO_TEST_ZIP_SHA:?missing tested package digest}  clean.zip" | sha256sum -c -
 python3 -IB -m zipfile -e clean.zip ./clean
 R=$PWD/clean/SCIAuto
+python3 -IB - "$R" <<'PY'
+from pathlib import Path
+import os, sys, json
+manifest = json.loads((Path(sys.argv[1]) / 'components.json').read_bytes())
+assert manifest['applicationCommit'] == manifest['distributionCommit'] == os.environ['GITHUB_SHA']
+PY
 S=$PWD/fresh-state
 project=sciauto-desktop-$(id -u)
 engine=unix:///var/run/docker.sock

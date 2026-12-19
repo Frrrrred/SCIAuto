@@ -18,6 +18,8 @@ Keep the original data and scripts alongside each figure so you can redraw it du
 
 **Windows r13 · 2026-12-17** lets you diagnose the official Codex connection in model settings. Choose literature sources in chat and check matches, empty results and rate limits for each. [Release notes](CHANGELOG.md)
 
+**Development build r14**　See [clean setup, independent Codex access and offline science packages](docs/portable-desktop.md#english) for Windows candidates built from this branch. Public downloads above still point to r13.
+
 SCIAuto verifies eligible numeric CSV/TSV inputs in chunks. The copy records Python, Conda and CUDA settings for this run. That snapshot cannot establish the original environment, GPU availability or independent reproduction. Local Python runs without an OS sandbox. Run only trusted scripts.
 
 [SCIAutoMemory 1.1.0-r1 (Linux amd64)](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1) remains a separate download. You can keep an existing compatible service. [Memory setup guide in Chinese](docs/hindsight-local.md) · [Troubleshoot workbench and model connections](docs/docker-reproduction.md#loopback)

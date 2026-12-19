@@ -18,6 +18,8 @@
 
 **Windows r13 · 2026-12-17**　在模型设置中排查 Codex 官方渠道的连接问题。在会话中指定文献来源，核对各站点的命中、空结果与限流提示。[更新记录](CHANGELOG.md)
 
+**开发分支 r14**　[干净安装、独立 Codex 接入与离线科研组件](docs/portable-desktop.md) 适用于本分支构建的 Windows 候选包。上方公开下载仍为 r13。
+
 符合条件的数值 CSV/TSV 可分块核验。副本记录本次 Python、Conda 和 CUDA 配置摘要，无法据此证明原实验环境一致、GPU 可用或结论已独立复现。本机 Python 没有系统级沙箱，请只运行可信脚本。
 
 [SCIAutoMemory 1.1.0-r1（Linux amd64）](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1) 仍可单独下载。已有兼容服务可继续使用。[安装记忆服务](docs/hindsight-local.md) · [检查工作台和模型连接](docs/docker-reproduction.md#loopback)
