@@ -54,11 +54,13 @@ def workbench(python, state, root, expected, selected):
 
 def exercise(tool, state, python, kit, root, events):
     pin = ["--sha256", PIN]
-    bundle = ["--bundle", kit, *pin]
+    bundle = ["--bundle", kit]
     check(desktop(tool, state, "status")["status"] == "missing", "Requires a blank test profile")
     workbench(python, state, root, python, False)
-    desktop(tool, state, "verify", bundle)
-    imported = desktop(tool, state, "import", [*bundle, "--trusted-wheels"])
+    verified = desktop(tool, state, "verify", bundle)
+    check(verified["trustSource"] == "builtin", "Expected built-in science package")
+    imported = desktop(tool, state, "import", [*bundle, "--expected-sha256", verified["sha256"], "--trusted-wheels"])
+    check(imported["trustSource"] == "builtin", "Import did not revalidate the built-in package")
     check(imported["installed"] and not imported["active"], "Import switched runtimes")
     target, = (state/"science").glob("env-*")
     ready = target/"sciauto-science-ready.json"

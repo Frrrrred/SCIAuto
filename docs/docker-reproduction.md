@@ -47,19 +47,26 @@ if ($setup.ExitCode -ne 0) { throw "构建失败，请在向导中检查失败�
 python -I -S -B .\environment_bundle.py export ..\lab-environment --trusted-images
 ~~~
 
-命令默认导出全部组件。若只需要工作台和计算沙箱，可追加 `--roles "workbench,science"`。将整个目录和对应的 SCIAuto 安装包交给接收者。**另用独立可信渠道传递导出回执中 sha256 字段的 64 位值。** 此值校验 environment-lock.json，仅从收到的目录重新计算摘要无法确认来源。
+命令默认导出全部组件。若只需要工作台和计算沙箱，可追加 `--roles "workbench,science"`。示例会生成两个独立的交付项。
 
-**在目标电脑导入。** 安装相同的发行构建，仅版本号相同仍可能不匹配。选择「Docker 容器」，勾选包内已有的组件，点击「导入环境包…」，选择 environment-lock.json，粘贴独立收到的 SHA-256，点击「校验并导入」并确认。程序只补齐缺失镜像，遇到冲突会停止，不会自动改为联网构建。
+- 将 `lab-environment` 目录和对应的 SCIAuto 安装包交给接收者。目录里包含 `environment-lock.json` 和各组件镜像。
+- **通过另一个可信渠道单独发送 `lab-environment.environment-trust.json`**。该文件默认保存在环境包目录旁。导出时也可用 `--verification-file` 指定包外的新文件路径，父目录需已存在。导出不会覆盖已有校验文件。
+
+校验文件记录导出时的清单摘要，不能单独证明导出者身份。请通过可信渠道核实来源，保留原文件，不要自行编辑、从环境包中选取校验文件或把随包提供的副本挪到包外使用。
+
+**在目标电脑导入。** 安装相同的发行构建，仅版本号相同仍可能不匹配。将单独收到的校验文件保存在本机、环境包目录之外。选择「Docker 容器」，勾选包内已有的组件，点击「导入环境包…」，选择 `environment-lock.json`。在「校验文件」一行点「选择…」，选择独立收到的校验文件。点击「校验并导入」，核对两条路径并确认来源。遇到文件变化或校验失败时，请向导出者重新获取匹配的文件。程序只补齐缺失镜像，遇到冲突会停止，不会自动改为联网构建。
 
 也可以在发行目录中使用命令行。将示例中的路径改成接收目录。第一条校验命令不需要运行 Docker，导入命令会写入本机 Docker 镜像库。
 
 ~~~powershell
-$digest = Read-Host "请输入独立收到的清单 SHA-256"
-python -I -S -B .\environment_bundle.py verify ..\lab-environment --sha256 $digest
+$proof = "..\trusted\lab-environment.environment-trust.json"
+python -I -S -B .\environment_bundle.py verify ..\lab-environment --verification-file $proof
 if ($LASTEXITCODE -eq 0) {
-    python -I -S -B .\environment_bundle.py import ..\lab-environment --sha256 $digest
+    python -I -S -B .\environment_bundle.py import ..\lab-environment --verification-file $proof
 }
 ~~~
+
+已有旧版环境包及导出者独立提供的清单摘要时，命令行仍支持 `--sha256`。同一次校验或导入只能选择一种凭据。程序不会自动采用环境包旁的文件。
 
 命令行导入后仍需在向导中配置并启动所选服务。环境包最多包含四个核心科研镜像，SCIAutoMemory 需单独准备。它不迁移 Docker 卷、工程、宿主工具、配对文件或账户配置。外部模型和在线检索各自需要配置与网络。
 

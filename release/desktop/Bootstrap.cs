@@ -649,13 +649,88 @@ internal static class Setup {
     }
 
     const string KeepEnvironment = "--keep-desktop-env";
-    internal static string EnvironmentApproval(string[] args) {
+    const string KeepApproval = "--keep-desktop-env-approval=";
+    const string ExportApproval = "--export-desktop-env-approval=";
+
+    static string ApprovalPath(string root, string path) {
+        if (path.Length<4 || path[1]!=':' || path[2]!='\\' || path.IndexOf(':',2)>=0 ||
+            !String.Equals(path,Path.GetFullPath(path),StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith(Path.GetFullPath(root).TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase) ||
+            path.Contains("~") || new DriveInfo(Path.GetPathRoot(path)).DriveType!=DriveType.Fixed)
+            throw new ArgumentException("请指定安装目录以外的本地审批文件绝对路径。");
+        return UserInstall.SafePath(Path.GetPathRoot(path),path.Substring(3));
+    }
+
+    // Bind a receipt to a specific installation and Windows user. Protect only the
+    // fingerprint, never a copy of the private Compose settings.
+    static byte[] ApprovalScope(string root) {
+        return Encoding.UTF8.GetBytes("SCIAuto desktop.env approval v1\n"+WindowsIdentity.GetCurrent().User.Value+
+            "\n"+Path.GetFullPath(root).TrimEnd('\\').ToUpperInvariant());
+    }
+
+    internal static void ExportEnvironmentApproval(string[] args, string root, Func<string,bool> confirm) {
+        if (args.Length!=1 || !args[0].StartsWith(ExportApproval,StringComparison.Ordinal))
+            throw new ArgumentException("请单独运行审批导出命令并确认已有配置。");
+        string output=ApprovalPath(root,args[0].Substring(ExportApproval.Length));
+        if (File.Exists(output) || Directory.Exists(output))
+            throw new IOException("审批文件已存在，请使用新文件名。");
+        if (!LoopbackProbe.SafeFile(Path.Combine(root,"desktop.env")))
+            throw new IOException("未找到可安全沿用的 desktop.env。");
+        using (var held=UserInstall.HoldEnvironment(root,null,confirm))
+        using (var hash=SHA256.Create()) {
+            if (held==null) throw new IOException("未找到 desktop.env。");
+            byte[] token=ProtectedData.Protect(hash.ComputeHash(held),ApprovalScope(root),DataProtectionScope.CurrentUser);
+            using (var file=new FileStream(output,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+            using (var writer=new BinaryWriter(file)) {
+                writer.Write(token.Length);
+                writer.Write(token);
+            }
+        }
+    }
+
+    static string ReadEnvironmentApproval(string root, string receipt) {
+        string path=ApprovalPath(root,receipt);
+        const string error="审批文件无效，请在当前 Windows 用户下重新批准沿用配置。";
+        if (!LoopbackProbe.SafeFile(path)) throw new IOException(error);
+        using (var reader=new BinaryReader(File.OpenRead(path))) {
+            if (reader.BaseStream.Length<5 || reader.BaseStream.Length>4096) throw new IOException(error);
+            int size=reader.ReadInt32();
+            if (size!=reader.BaseStream.Length-4) throw new IOException(error);
+            try {
+                byte[] digest=ProtectedData.Unprotect(reader.ReadBytes(size),ApprovalScope(root),DataProtectionScope.CurrentUser);
+                if (digest.Length!=32) throw new IOException(error);
+                return BitConverter.ToString(digest).Replace("-","");
+            } catch (CryptographicException) { throw new IOException(error); }
+        }
+    }
+
+    internal static string EnvironmentApproval(string[] args, string root=null) {
         string option=args.FirstOrDefault(a=>a.StartsWith(KeepEnvironment,StringComparison.OrdinalIgnoreCase));
         if (option==null) return null;
-        if (args.Length!=2 || !args.Contains("--quiet") || !option.StartsWith(KeepEnvironment+"=",StringComparison.Ordinal) ||
+        if (args.Length!=2 || !args.Contains("--quiet"))
+            throw new ArgumentException("仅在静默重装时可单独指定审批文件。");
+        if (option.StartsWith(KeepApproval,StringComparison.Ordinal))
+            return ReadEnvironmentApproval(root ?? InstallDirectory,option.Substring(KeepApproval.Length));
+        if (!option.StartsWith(KeepEnvironment+"=",StringComparison.Ordinal) ||
             option.Length!=KeepEnvironment.Length+65 || !option.Skip(KeepEnvironment.Length+1).All(Uri.IsHexDigit))
-            throw new ArgumentException("静默沿用现有配置需使用 --quiet --keep-desktop-env=<SHA-256>。");
+            throw new ArgumentException("静默沿用现有配置请使用 --quiet --keep-desktop-env-approval=<审批文件绝对路径>。");
         return option.Substring(KeepEnvironment.Length+1);
+    }
+
+    static int ExportApprovalOnly(string[] args) {
+        try {
+            return Locked(()=>{
+                ExportEnvironmentApproval(args,InstallDirectory,path=>MessageBox.Show(
+                    "是否批准今后静默重装时沿用这份 Docker 配置？仅在确认来源可信时批准。\n\n"+path+
+                    "\n\n审批文件将保存到\n"+args[0].Substring(ExportApproval.Length)+
+                    "\n\n本次不安装软件。配置变化后需重新批准。","批准沿用 desktop.env",
+                    MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)==DialogResult.Yes);
+                return 0;
+            });
+        } catch (Exception error) {
+            Console.Error.WriteLine(error.Message);
+            return 1;
+        }
     }
 
     static bool ConfirmEnvironment(string path) {
@@ -710,6 +785,10 @@ internal static class Setup {
         if (!ValidExtraction(args) || !LegacyMigration.ValidRequest(args)) return 1;
         if (args.Contains("--uninstall")) return args.Length == 1 ? Maintain(GetCurrentDesktopName()) : 1;
         if (typeof(Setup).Assembly.GetManifestResourceInfo("SCIAuto.maintenance") == null) return 1;
+        if (args.Any(a=>a.StartsWith("--export-desktop-env",StringComparison.OrdinalIgnoreCase)))
+            return ExportApprovalOnly(args);
+        if (args.Any(a=>a.StartsWith(KeepEnvironment,StringComparison.OrdinalIgnoreCase)) && !args.Contains("--quiet"))
+            return 1;
         if (args.Length > 0 && args[0] == "--extract-quick") {
             try { return Run(args, true, true, null, delegate { }, args[1]); }
             catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
@@ -784,7 +863,8 @@ internal static class Setup {
     static int Deploy(string[] args, bool extract, bool quiet, string desktopName, Action<string> report, string portableFolder, string expectedSource=null) {
         string expectedEnv=EnvironmentApproval(args);
         var forwardArgs = args.Where(a => a != "--extract-msi" && a != "--msi" && a != "--repair" && a!="--migrate"
-            && !a.StartsWith(KeepEnvironment+"=",StringComparison.Ordinal)).ToList();
+            && !a.StartsWith(KeepEnvironment+"=",StringComparison.Ordinal)
+            && !a.StartsWith(KeepApproval,StringComparison.Ordinal)).ToList();
         bool standard = !extract && portableFolder == null;
         string previous=null;
         string source=standard ? LegacyMigration.Find(ReadEmbeddedProductCode(),MsiInstalled(),out previous) : null;

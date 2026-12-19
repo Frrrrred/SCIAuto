@@ -32,6 +32,7 @@ class DesktopScience(unittest.TestCase):
             wheel(self.source, name)
         self.kit = self.root / "kit"
         self.digest = science.export_bundle(self.source, self.kit, trusted=True)["sha256"]
+        self.proof = self.root / "kit.science-trust.json"
 
     def fake_child(self, folder, command, phase):
         if "venv" in command:
@@ -46,12 +47,16 @@ class DesktopScience(unittest.TestCase):
             return json.dumps(dict.fromkeys(names, "1.0")).encode()
         return b""
 
-    def command(self, action, *, expect=True, trust=True, digest=None):
+    def command(self, action, *, expect=True, trust=True, digest=None, automatic=False, proof=None, expected=None):
         args = ["desktop", action, "--state", str(self.state)]
         if action in ("verify", "import"):
             args += ["--bundle", str(self.kit)]
-        if action in ("verify", "import", "activate", "check"):
+        if action in ("verify", "import", "activate", "check") and not automatic:
             args += ["--sha256", digest or self.digest]
+        if proof is not None:
+            args += ["--verification-file", str(proof)]
+        if expected is not None:
+            args += ["--expected-sha256", expected]
         if action == "import" and trust:
             args += ["--trusted-wheels"]
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
@@ -65,9 +70,56 @@ class DesktopScience(unittest.TestCase):
         self.assertEqual((reply["ok"], reply["action"]), (expect, action))
         self.assertNotIn(str(self.root), json.dumps(reply, ensure_ascii=False))
         self.assertNotIn(str(self.root), err.getvalue())
+        self.assertNotRegex(reply["message"] + err.getvalue(), r"SHA|哈希|摘要|[a-f0-9]{64}")
         if expect and action == "import":
             self.assertIn("PROGRESS ", err.getvalue())
         return reply
+
+    def test_custom_package_requires_independently_chosen_file_even_if_adjacent(self):
+        reply = self.command("verify", automatic=True, expect=False)
+        self.assertEqual(reply["errorCode"], "verification_required")
+        self.assertFalse(self.installations)
+        verified = self.command("verify", automatic=True, proof=self.proof)
+        self.assertEqual(verified["trustSource"], "file")
+        self.command("import", automatic=True, proof=self.proof, expect=False)
+        self.command("import", automatic=True, expected=self.digest, expect=False)
+        self.assertFalse(self.installations)
+        installed = self.command("import", automatic=True, proof=self.proof, expected=verified["sha256"])
+        self.assertEqual(installed["trustSource"], "file")
+        self.assertEqual(installed["profile"], verified["profile"])
+        self.assertRegex(installed["candidateName"], r"^科研环境 \d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
+        selected = self.command("activate")
+        self.assertEqual(selected["activeName"], installed["candidateName"])
+        self.assertEqual(self.command("reset")["activeName"], "")
+
+    def test_built_in_trust_and_wheel_mismatch(self):
+        with patch.object(science, "BUILTIN_MANIFESTS", {self.digest}):
+            verified = self.command("verify", automatic=True)
+            self.assertEqual(verified["trustSource"], "builtin")
+            self.command("import", automatic=True, expected="f" * 64, expect=False)
+            self.command("import", automatic=True, expected=self.digest, trust=False, expect=False)
+            self.assertFalse(self.installations)
+            installed = self.command("import", automatic=True, expected=verified["sha256"])
+            self.assertEqual(installed["trustSource"], "builtin")
+            self.assertEqual(installed["packages"], 4)
+            next(self.kit.glob("*.whl")).write_bytes(b"corrupt")
+            self.command("import", automatic=True, expected=self.digest, expect=False)
+            self.assertEqual(len(self.installations), 1)
+
+    def test_reject_self_proof_and_replacement_of_both_kit_and_proof(self):
+        verified = self.command("verify", automatic=True, proof=self.proof)
+        inside = self.kit / self.proof.name
+        inside.write_bytes(self.proof.read_bytes())
+        failure = self.command("verify", automatic=True, proof=inside, expect=False)
+        self.assertIn("包外", failure["message"])
+        wheel(self.source, "extra")
+        self.kit = self.root / "replacement"
+        other = science.export_bundle(self.source, self.kit, trusted=True)["sha256"]
+        self.assertNotEqual(other, verified["sha256"])
+        self.command("verify", automatic=True, proof=self.proof, expect=False)
+        replacement = self.root / "replacement.science-trust.json"
+        self.command("import", automatic=True, proof=replacement, expected=verified["sha256"], expect=False)
+        self.assertFalse(self.installations)
 
     def activate(self):
         self.assertFalse(self.command("import")["selected"])

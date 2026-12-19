@@ -263,6 +263,30 @@ print(json.dumps(dict(action='import',sha256=arg('--sha256'),roles=roles)))");
         options.Expected = Digest(index).ToUpperInvariant();
         apply();
         string originalHelper = File.ReadAllText(helper);
+        string proof = Path.Combine(root, "独立传递 & 核验.environment-trust.json");
+        File.WriteAllText(proof, "synthetic proof");
+        options.Expected = null;
+        options.VerificationFile = proof;
+        options.VerificationFileHash = Digest(proof);
+        string fileHelper = originalHelper.Replace("sha256=arg('--sha256')",
+            "sha256='" + Digest(index) + "', trustSource='file'") +
+            "\nassert '--sha256' not in sys.argv and Path(arg('--verification-file')).read_text()=='synthetic proof'";
+        File.WriteAllText(helper, fileHelper);
+        manifest["environmentBundleSHA256"] = Digest(helper);
+        apply();
+        File.WriteAllText(proof, "changed after confirmation");
+        bool changed = false;
+        try { apply(); } catch (InvalidDataException) { changed = true; }
+        Require(changed, "Swapped verification file accepted");
+        File.WriteAllText(proof, "synthetic proof");
+        File.WriteAllText(helper, fileHelper.Replace("trustSource='file'", "trustSource='unknown'"));
+        manifest["environmentBundleSHA256"] = Digest(helper);
+        bool unbound = false;
+        try { apply(); } catch (InvalidDataException) { unbound = true; }
+        Require(unbound, "Missing file verification accepted");
+        options.VerificationFile = null;
+        options.VerificationFileHash = null;
+        options.Expected = Digest(index);
         File.WriteAllText(helper, "print('{}')");
         manifest["environmentBundleSHA256"] = Digest(helper);
         bool rejected = false;

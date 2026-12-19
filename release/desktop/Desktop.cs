@@ -639,7 +639,7 @@ internal static partial class Desktop {
     }
 
     sealed class DockerOptions {
-        internal string Python, Bundle, Expected;
+        internal string Python, Bundle, Expected, VerificationFile, VerificationFileHash;
         internal bool FromSource, Hindsight;
         internal Action<string> Phase;
         internal bool Importing { get { return !String.IsNullOrEmpty(Bundle); } }
@@ -730,19 +730,32 @@ internal static partial class Desktop {
                                   string dockerBin, string endpoint) {
         string expected = (options.Expected ?? "").Trim().ToLowerInvariant();
         string index = Path.Combine(options.Bundle, "environment-lock.json");
-        if (!Regex.IsMatch(expected, @"\A[a-f0-9]{64}\z") || !File.Exists(index) || Digest(index) != expected)
-            throw new InvalidDataException("环境清单 SHA-256 不符，请向导出者核对可信摘要。");
+        bool fromFile = !String.IsNullOrEmpty(options.VerificationFile);
+        if (!File.Exists(index) || new FileInfo(index).Length > (4 << 20) ||
+            (fromFile ? expected.Length != 0 : !Regex.IsMatch(expected, @"\A[a-f0-9]{64}\z") || Digest(index) != expected))
+            throw new InvalidDataException("环境清单无法核对，请检查环境包及独立校验信息。");
+        string proof = fromFile ? IndependentProof(ScienceLocalPath(options.Bundle, true), options.VerificationFile) : null;
+        // Only the helper's file-verification path establishes trust. The
+        // local manifest hash binds its receipt to the selected package.
+        if (fromFile) expected = Digest(index);
         string helper = Path.Combine(root, "environment_bundle.py");
         VerifyHelper(manifest, Setup, "localSetupSHA256");
         VerifyHelper(manifest, helper, "environmentBundleSHA256");
         string python = HostPython(options.Python, allowBundled: true);
         if (python == null) throw new IOException(MissingHostPython);
-        string output = RunPythonTool(python, new[] { "-ISB", "-X", "utf8", helper, "import", options.Bundle,
-            "--sha256", expected, "--roles", String.Join(",", roles), "--docker-bin", dockerBin, "--docker-host", endpoint },
-            "import", "环境包导入失败", null);
+        string output;
+        using (var held = fromFile ? File.OpenRead(proof) : null) {
+            if (fromFile && (held.Length > 2048 || Digest(proof) != options.VerificationFileHash))
+                throw new InvalidDataException("校验文件已改变，请重新选择。");
+            output = RunPythonTool(python, new[] { "-ISB", "-X", "utf8", helper, "import", options.Bundle,
+                fromFile ? "--verification-file" : "--sha256", fromFile ? proof : expected,
+                "--roles", String.Join(",", roles), "--docker-bin", dockerBin, "--docker-host", endpoint },
+                "import", "环境包导入失败", null);
+        }
         var receipt = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(output);
-        object action, digest, imported;
+        object action, digest, imported, trust;
         if (receipt == null || !receipt.TryGetValue("action", out action) || !Object.Equals(action, "import")
+            || (fromFile && (!receipt.TryGetValue("trustSource", out trust) || !Object.Equals(trust, "file")))
             || !receipt.TryGetValue("sha256", out digest) || !Object.Equals(digest, expected)
             || !receipt.TryGetValue("roles", out imported) || !(imported is System.Collections.IList)
             || !((System.Collections.IList)imported).Cast<object>().SequenceEqual(roles.Cast<object>()))
@@ -1168,7 +1181,46 @@ internal static partial class Desktop {
         return Environment.GetEnvironmentVariable("SCIAUTO_PYTHON") ?? "";
     }
 
-    static void ConfigureLocalPython(string pythonExe, int port, string projectsDir, Action<string> log) {
+    sealed class PythonEnvironmentConflict : IOException {
+        internal readonly string RecoveryId;
+        internal PythonEnvironmentConflict(string message, string id) : base(message) { RecoveryId = id; }
+    }
+
+    static PythonEnvironmentConflict ParsePythonConflict(string output) {
+        // The serializer tolerates duplicate keys, so require exactly three string fields first.
+        const string field = @"""(?:error|message|recoveryId)""\s*:\s*""(?:[^""\\\p{Cc}]|\\(?:[""\\/bfnrt]|u[0-9a-fA-F]{4}))*""";
+        if (output.Length > 4096 || output.IndexOfAny(new[] { '\r', '\n' }) >= 0 ||
+            !Regex.IsMatch(output, @"\A\{\s*" + field + @"(?:\s*,\s*" + field + @"){2}\s*\}\z")) return null;
+        try {
+            var data = new JavaScriptSerializer().Deserialize<Dictionary<string, string>>(output);
+            if (data.Count != 3 || data["error"] != "environment_conflict") return null;
+            string id = data["recoveryId"], reason = data["message"];
+            if (!Regex.IsMatch(id, @"\A[0-9a-f]{64}\z") || String.IsNullOrWhiteSpace(reason) ||
+                reason.Length > 300 || reason.Any(Char.IsControl) || reason.Contains(id)) return null;
+            return new PythonEnvironmentConflict(reason, id);
+        } catch (ArgumentException) { return null; }
+        catch (InvalidOperationException) { return null; }
+    }
+
+    static string RecoverySummary(string output) {
+        var failure = new IOException("无法核对恢复后的项目目录和端口，请检查已保存的配置再启动。");
+        Dictionary<string, object> result;
+        try { result = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(output); }
+        catch (ArgumentException) { throw failure; }
+        catch (InvalidOperationException) { throw failure; }
+        var profile = ReadJson(Path.Combine(stateDir, "setup-profile.json"));
+        object projects, port;
+        if (result == null || !result.TryGetValue("projectsDir", out projects) ||
+            String.IsNullOrWhiteSpace(projects as string) || !result.TryGetValue("port", out port) ||
+            !(port is int) || (int)port < 1 || (int)port > 65535 ||
+            SavedMode(profile) != "local-python" || !profile.ContainsKey("projectsDir") ||
+            !Equals(profile["projectsDir"], projects) || !profile.ContainsKey("port") ||
+            !Equals(profile["port"], port)) throw failure;
+        return "已启用新的 Python 环境，原环境已保留。\n\n项目目录  " + projects + "\n配置端口  " + port;
+    }
+
+    static bool ConfigureLocalPython(string pythonExe, int port, string projectsDir, Action<string> log,
+                                     Func<string, bool> confirmRecovery = null, Action<string> recovered = null) {
         var previous = GuardRunningConfiguration("local-python", port, IsLoopbackPortListening);
         if (port == 0) port = LaunchPort(previous);
         if (projectsDir == null && previous.ContainsKey("projectsDir")) projectsDir = Convert.ToString(previous["projectsDir"]);
@@ -1189,8 +1241,21 @@ internal static partial class Desktop {
             "--projects-dir", proj
         };
         if (log != null) log("正在使用本机 Python 离线配置虚拟环境并安装内置组件...");
-        RunPythonSetup(pythonExe, "configure", "本机 Python 环境配置失败", cmdArgs);
+        try {
+            RunPythonSetup(pythonExe, "configure", "本机 Python 环境配置失败", cmdArgs);
+        } catch (PythonEnvironmentConflict conflict) {
+            if (confirmRecovery == null)
+                throw new IOException(conflict.Message + "请打开环境配置向导确认是否新建环境。");
+            if (!confirmRecovery(conflict.Message)) return false;
+            GuardRunningConfiguration("local-python", port, IsLoopbackPortListening);
+            if (log != null) log("正在新建独立的 Python 环境，保留原环境…");
+            string result = RunPythonSetup(pythonExe, "configure", "新建 Python 环境失败",
+                cmdArgs.Concat(new[] { "--recover-environment", conflict.RecoveryId }).ToArray());
+            string summary = RecoverySummary(result);
+            if (recovered != null) recovered(summary);
+        }
         if (log != null) log("本机 Python 虚拟环境离线配置完成。");
+        return true;
     }
 
     static string ConfiguredPython(Dictionary<string, object> profile, string failure) {
@@ -1228,9 +1293,18 @@ internal static partial class Desktop {
             string stderr = errors.GetAwaiter().GetResult().Trim();
             if (p.ExitCode != 0) {
                 if (operation == "acceptance") throw new IOException(InstallationFailure(stdout));
-                string detail = stderr.Length > 0 ? stderr : stdout;
-                if (operation != "configure")
-                    detail = detail.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
+                if (operation == "configure" && p.ExitCode == 23 && stderr.Length == 0) {
+                    var conflict = ParsePythonConflict(stdout);
+                    if (conflict != null) throw conflict;
+                    throw new IOException(failure + "。无法确认能否安全新建环境，请检查本机环境后重试。");
+                }
+                string detail = stderr.Length == 0 && operation != "configure" ? stdout : stderr;
+                detail = detail.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
+                if ((operation == "configure" || operation == "start-python") && detail != null) {
+                    detail = Regex.Replace(detail.Trim(), @"^(?:ValueError|RuntimeError|OSError):\s*", "");
+                    if (detail.Length > 300 || detail.Any(Char.IsControl) ||
+                        Regex.IsMatch(detail, @"^(?:Traceback|File |[\{\[])|recoveryId|[a-fA-F0-9]{64}")) detail = null;
+                }
                 throw new IOException(failure + "。" + (String.IsNullOrEmpty(detail) ? "退出码 " + p.ExitCode : detail));
             }
             return stdout;
@@ -1427,6 +1501,15 @@ internal static partial class Desktop {
             (id == LoopbackTarget || id == ScienceTarget || EnvironmentTargets.ContainsKey(id));
     }
 
+    static bool ConfirmPythonRecovery(Form form, string reason) {
+        if (form.InvokeRequired)
+            return (bool)form.Invoke(new Func<Form, string, bool>(ConfirmPythonRecovery), form, reason);
+        return MessageBox.Show(form, reason + "\n\n将在本机状态目录新建独立 Python 环境，保留原环境、原项目目录和端口配置。" +
+            "本次修改的目录和端口不会应用。\n\n是否继续？",
+            "新建独立 Python 环境", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button2) == DialogResult.OK;
+    }
+
     static Form CreateStudioWizardForm(Action<SetupResult> onConfigured, string target = null) {
         uint defaultPort = DefaultUserPort();
         string defaultProj = DefaultProjectsDir();
@@ -1589,8 +1672,13 @@ internal static partial class Desktop {
         foreach (string mk in mirrorKeys) mirrorCombo.Items.Add(Mirrors[mk][2]);
         mirrorCombo.SelectedIndex = Math.Max(0, Array.IndexOf(mirrorKeys, existingMirror));
         var sourceLabel = label("构建软件源", box(18, 194, 92, 26), muted);
-        var hash = new TextBox { Name = "dockerBundleHash", AccessibleName = "导出者独立提供的清单 SHA-256",
-            Bounds = box(114, 194, panelWidth - 132, 30), BackColor = field, ForeColor = ink, Visible = false };
+        var proofName = new TextBox { Name = "dockerBundleVerification", AccessibleName = "独立校验文件",
+            Bounds = box(114, 194, panelWidth - 222, 30), BackColor = field, ForeColor = ink,
+            ReadOnly = true, Visible = false };
+        var proofBrowse = button("dockerVerificationBrowse", "选择…", box(panelWidth - 98, 191, 80, 31), false);
+        proofBrowse.AccessibleName = "选择独立校验文件";
+        proofBrowse.Visible = false;
+        string proofFile = null, proofHash = null;
         var host = new ComboBox { Name = "dockerPython", AccessibleName = "宿主模型连接使用的 Python 3.11+",
             Bounds = box(114, 235, panelWidth - 222, 30), DropDownStyle = ComboBoxStyle.DropDownList,
             DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = px(23),
@@ -1621,7 +1709,8 @@ internal static partial class Desktop {
         cbBuildNow.Width = px(fieldWidth - 138);
         dockerPanel.Controls.AddRange(new Control[] { cbWb,
             label("科研工作台（必选）", box(36, 11, fieldWidth - 156, 26), muted),
-            cbPaper, cbSci, cbTs, selectAll, sourceBuild, hindsight, downloadMemory, sourceLabel, mirrorCombo, hash, cbBuildNow, bundle,
+            cbPaper, cbSci, cbTs, selectAll, sourceBuild, hindsight, downloadMemory, sourceLabel, mirrorCombo,
+            proofName, proofBrowse, cbBuildNow, bundle,
             label("宿主连接", box(18, 235, 92, 26), muted), host, hostBrowse, prerequisites });
         body.Controls.AddRange(new Control[] { pyPanel, dockerPanel });
 
@@ -1780,13 +1869,13 @@ internal static partial class Desktop {
             else {
                 bool importing = bundleDir != null;
                 downloadMemory.Enabled = !importing && !hindsight.Checked;
-                prerequisites.Text = importing ? "请粘贴导出者独立提供的清单 SHA-256。只补缺失镜像，不联网构建。" :
+                prerequisites.Text = importing ? "请选择通过独立可信渠道取得的校验文件。只补缺失镜像，不联网构建。" :
                     sourceBuild.Checked ? (hindsight.Checked ? "含 SCIAutoMemory，需额外下载依赖。" : "") +
                     "联网下载基础层和依赖。首次启动用宿主 Python 验收工作台和配对。" :
                     "首次构建需要联网，也可导入同版环境包。连接本机模型需宿主 Python。";
                 tips.SetToolTip(prerequisites, prerequisites.Text);
                 tips.SetToolTip(host, host.Text);
-                btnApply.Enabled = true;
+                btnApply.Enabled = !importing || proofFile != null;
                 btnApply.Text = sourceBuild.Checked ? (downloadHost() ? "下载并构建" : "从零构建") :
                     downloadHost() ? (importing ? "下载并导入" : "下载并配置") :
                     importing ? "校验并导入" : cbBuildNow.Checked ? "保存并配置" : "保存设置";
@@ -1817,23 +1906,54 @@ internal static partial class Desktop {
         };
         hindsight.CheckedChanged += (s,e) => syncModeUi();
         bool priorBuild = true;
+        proofBrowse.Click += (s,e) => {
+            if (bundleDir == null) return;
+            using (var file = new OpenFileDialog { Title = "请选择由可信渠道单独提供的环境校验文件",
+                    Filter = "环境校验文件|*.environment-trust.json|JSON 文件|*.json", RestoreDirectory = true }) {
+                if (file.ShowDialog(form) != DialogResult.OK) return;
+                try {
+                    string independent = IndependentProof(ScienceLocalPath(bundleDir, true), file.FileName);
+                    if (new FileInfo(independent).Length > 2048) throw new InvalidDataException();
+                    proofHash = Digest(independent);
+                    proofFile = independent;
+                    proofName.Text = Path.GetFileName(independent);
+                    tips.SetToolTip(proofName, independent);
+                    syncModeUi();
+                } catch (Exception) {
+                    proofFile = proofHash = null;
+                    proofName.Clear();
+                    tips.SetToolTip(proofName, "");
+                    syncModeUi();
+                    showStatus("请从环境包目录外选择独立校验文件", true);
+                }
+            }
+        };
         bundle.Click += (s,e) => {
             bool selecting = bundleDir == null;
             if (selecting) {
-                using (var file = new OpenFileDialog { Filter = "科研环境清单|environment-lock.json" }) {
+                using (var file = new OpenFileDialog { Filter = "科研环境清单|environment-lock.json", RestoreDirectory = true }) {
                     if (file.ShowDialog(form) != DialogResult.OK) return;
-                    bundleDir = Path.GetDirectoryName(file.FileName);
+                    try {
+                        if (!String.Equals(Path.GetFileName(file.FileName), "environment-lock.json", StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException();
+                        bundleDir = Path.GetDirectoryName(ScienceLocalPath(file.FileName, false));
+                    } catch (Exception) {
+                        showStatus("请选择本机环境包中的 environment-lock.json", true);
+                        return;
+                    }
                 }
                 priorBuild = cbBuildNow.Checked;
             } else bundleDir = null;
             mirrorCombo.Visible = cbBuildNow.Enabled = sourceBuild.Enabled = !selecting;
-            hash.Visible = selecting;
-            hash.Text = "";
-            sourceLabel.Text = selecting ? "SHA-256" : "构建软件源";
+            proofName.Visible = proofBrowse.Visible = selecting;
+            proofFile = proofHash = null;
+            proofName.Clear();
+            tips.SetToolTip(proofName, "");
+            sourceLabel.Text = selecting ? "校验文件" : "构建软件源";
             bundle.Text = selecting ? "取消导入" : "导入环境包…";
             cbBuildNow.Checked = selecting || priorBuild;
             syncModeUi();
-            if (selecting) hash.Focus();
+            if (selecting) proofBrowse.Focus();
         };
         logToggle.Click += (s, e) => {
             expanded = !expanded;
@@ -1964,7 +2084,8 @@ internal static partial class Desktop {
             if (cbPaper.Checked) roles.Add("paper");
             if (cbSci.Checked) roles.Add("science");
             if (cbTs.Checked) roles.Add("typesetter");
-            var options = new DockerOptions { Bundle = bundleDir, Expected = hash.Text.Trim(), Phase = report,
+            var options = new DockerOptions { Bundle = bundleDir, VerificationFile = proofFile,
+                VerificationFileHash = proofHash, Phase = report,
                 FromSource = !usePy && sourceBuild.Checked, Hindsight = !usePy && hindsight.Checked };
             if (!memoryOnly && options.FromSource) {
                 string details = "将在本机从零构建工作台、文献、计算与排版镜像。" +
@@ -1976,13 +2097,14 @@ internal static partial class Desktop {
                                     MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
             }
             if (!usePy && options.Importing) {
-                if (!Regex.IsMatch(options.Expected, @"\A[a-fA-F0-9]{64}\z")) {
-                    showStatus("请填写 64 位可信 SHA-256", true);
-                    hash.Focus();
+                if (String.IsNullOrEmpty(options.VerificationFile)) {
+                    showStatus("请选择独立校验文件", true);
+                    proofBrowse.Focus();
                     return;
                 }
-                string question = "请确认摘要来自导出者的独立可信渠道。\n\n" + bundleDir + "\n" +
-                    options.Expected + "\n\n将核验并导入所选镜像，不替换已有镜像。";
+                string question = "请确认校验文件由导出者通过独立可信渠道提供。\n\n环境包  " + bundleDir +
+                    "\n校验文件  " + options.VerificationFile +
+                    "\n\n将核验并导入所选镜像，不替换已有镜像。";
                 if (MessageBox.Show(form, question, "确认导入科研环境", MessageBoxButtons.OKCancel,
                                     MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
             }
@@ -2032,16 +2154,27 @@ internal static partial class Desktop {
                         "SCIAutoMemory", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
-                await Task.Run(() => {
+                string recoverySummary = null;
+                bool configured = await Task.Run(() => {
                     if (usePy) {
-                        ConfigureLocalPython(chosenPy, chosenPort, chosenProj, report);
-                    } else {
-                        options.Python = chosenPy;
-                        ConfigureLocalDocker(roles, chosenMirror, chosenPort, chosenProj, buildNow, appendLog, options);
+                        return ConfigureLocalPython(chosenPy, chosenPort, chosenProj, report,
+                            reason => ConfirmPythonRecovery(form, reason), summary => recoverySummary = summary);
                     }
+                    options.Python = chosenPy;
+                    ConfigureLocalDocker(roles, chosenMirror, chosenPort, chosenProj, buildNow, appendLog, options);
+                    return true;
                 });
                 if (form.IsDisposed) return;
+                if (!configured) {
+                    restoreWizard();
+                    appendLog("已取消新建环境，原环境和配置保持不变。");
+                    showStatus("已取消，可重新配置", false);
+                    return;
+                }
                 busy = false;
+                if (recoverySummary != null)
+                    MessageBox.Show(form, recoverySummary, "SCIAuto 环境配置", MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
                 if (!usePy && buildNow && (options.Importing || hostPairWarning != null)) {
                     string summary = options.Importing ? "所选镜像已经通过版本校验，可启动工作台。\n" : "";
                     MessageBox.Show(form, summary + (hostPairWarning ?? "宿主配对服务已就绪。"),
@@ -2394,6 +2527,7 @@ internal static partial class Desktop {
         readonly Label statusLabel;
         readonly ActivityMark loading;
         readonly Button retryButton;
+        readonly Button configureButton;
         readonly Button diagnosticsButton;
         readonly Button browserButton;
         readonly Button runtimeButton;
@@ -2504,13 +2638,21 @@ internal static partial class Desktop {
             retryButton.Click += (s, e) => {
                 if (retryCallback != null) retryCallback();
             };
+            configureButton = StartupAction("重新配置环境", () => {
+                try {
+                    if (ConfigureEnvironment(null) == SetupResult.Configured && retryCallback != null) retryCallback();
+                } catch (Exception ex) {
+                    MessageBox.Show(this, ex.Message, "SCIAuto", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            });
+            configureButton.Name = "startupConfigure";
             diagnosticsButton = StartupAction("本机连接诊断", () => ConfigureEnvironment(LoopbackTarget),
                 "无法打开本机连接诊断。可从下载助手重试。");
             diagnosticsButton.Name = "startupLoopback";
             browserButton = StartupAction("在浏览器中打开", () => OpenBrowserRoute(currentBaseUrl, currentRoute));
             runtimeButton = StartupAction("获取 WebView2", () => Process.Start(new ProcessStartInfo(
                 "https://developer.microsoft.com/microsoft-edge/webview2/#download") { UseShellExecute = true }));
-            actionBar.Controls.AddRange(new Control[] { retryButton, diagnosticsButton, browserButton, runtimeButton });
+            actionBar.Controls.AddRange(new Control[] { retryButton, configureButton, diagnosticsButton, browserButton, runtimeButton });
             statusOverlay.Controls.Add(statusLabel);
             statusOverlay.Controls.Add(actionBar);
 
@@ -2540,7 +2682,7 @@ internal static partial class Desktop {
             statusLabel.ForeColor = Color.FromArgb(212, 212, 216);
             loading.Visible = true;
             loading.AccessibleName = statusLabel.Text = message;
-            retryButton.Visible = diagnosticsButton.Visible = false;
+            retryButton.Visible = configureButton.Visible = diagnosticsButton.Visible = false;
             runtimeButton.Visible = browserButton.Visible = false;
             statusOverlay.Visible = true;
             statusOverlay.BringToFront();
@@ -2559,7 +2701,7 @@ internal static partial class Desktop {
             statusLabel.ForeColor = Color.FromArgb(248, 113, 113);
             statusLabel.Text = "SCIAuto 启动遇到问题：\r\n" + message;
             retryButton.Visible = onRetry != null;
-            diagnosticsButton.Visible = !missingRuntime && ConfigureEnvironment != null;
+            configureButton.Visible = diagnosticsButton.Visible = !missingRuntime && ConfigureEnvironment != null;
             runtimeButton.Visible = missingRuntime;
             browserButton.Visible = currentBaseUrl != null;
             statusOverlay.Visible = true;

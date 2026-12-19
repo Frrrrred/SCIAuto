@@ -21,10 +21,15 @@ import subprocess
 import sys
 import sysconfig
 from tempfile import TemporaryDirectory
+import time
 import zipfile
 
 
 LOCK = "science-lock.json"
+# R14 CPython 3.13, Windows AMD64. This pins the complete 45-wheel manifest.
+# Never obtain a pin from the kit being checked, including adjacent files.
+BUILTIN_MANIFESTS = frozenset({"0785196b0e457a72302eff62a2a16e19bc9dd132533ee2c4c69162b7146d1267"})
+VERIFICATION_SUFFIX = ".science-trust.json"
 READY = "sciauto-science-ready.json"
 SCIENCE = {"numpy", "scipy", "pandas", "matplotlib"}
 NOTEBOOK = {"nbformat", "jupyter-client", "ipykernel"}
@@ -225,10 +230,54 @@ def _result(action, digest, lock, **extra):
                 notebook=lock["notebook"], **extra)
 
 
-def export_bundle(wheels, directory, *, notebook=False, trusted=False):
+class _VerificationRequired(ValueError):
+    """No independently trusted source was supplied for a custom kit."""
+
+
+def _verification_bytes(digest):
+    return _encoded(dict(schemaVersion=1, kind="sciauto-science-verification", manifestSHA256=digest))
+
+
+def _verification_path(directory, filename):
+    path = Path(filename).absolute()
+    _require(not path.is_relative_to(directory), "请选择组件包外独立提供的校验文件。")
+    _require(path.suffix.lower() == ".json" and ":" not in path.name, "请选择有效的独立校验文件。")
+    _local(path.parent)
+    return path
+
+
+def _read_verification(directory, filename):
+    path = _verification_path(directory, filename)
+    message = "校验文件无效，请向发布者单独获取对应文件。"
+    _require(_plain(path) <= 2048, message)
+    raw = path.read_bytes()
+    data = json.loads(raw)
+    digest = data.get("manifestSHA256") if isinstance(data, dict) else None
+    _require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), message)
+    _require(raw == _verification_bytes(digest), message)
+    return digest
+
+
+def _trusted_manifest(directory, explicit, verification_file):
+    if explicit is not None:
+        _require(not verification_file and re.fullmatch("[0-9a-f]{64}", explicit), "请只选择一种校验方式。")
+        return explicit, "explicit"
+    source = _local(directory)
+    if verification_file:
+        return _read_verification(source, verification_file), "file"
+    actual = _sha(_read(source / LOCK))
+    if actual not in BUILTIN_MANIFESTS:
+        raise _VerificationRequired("未匹配内置组件清单。自定义包请选择从可信渠道单独获取的校验文件。")
+    return actual, "builtin"
+
+
+def export_bundle(wheels, directory, *, notebook=False, trusted=False, verification_file=None):
     _require(trusted, "请先确认所有 wheel 来源可信且不含私人数据。")
     source, directory = _local(wheels), _local(directory, new=True)
     _require(not directory.is_relative_to(source), "输出必须位于输入目录之外。")
+    proof = _verification_path(directory, verification_file or directory.with_name(directory.name + VERIFICATION_SUFFIX))
+    _require(not proof.is_relative_to(source), "请在输入目录之外保存独立校验文件。")
+    _local(proof, new=True)
     with TemporaryDirectory(dir=directory.parent) as tmp:
         folder = Path(tmp)
         lock = _snapshot(source, folder, notebook, False)
@@ -238,15 +287,19 @@ def export_bundle(wheels, directory, *, notebook=False, trusted=False):
         for row in lock["wheels"]:
             (folder / row["file"]).rename(directory / row["file"])
         (directory / LOCK).write_bytes(data)
-    return _result("export", _sha(data), lock)
+    digest = _sha(data)
+    # Send separately through a trusted channel. The file is not a signature.
+    with proof.open("xb") as handle:
+        handle.write(_verification_bytes(digest))
+    return _result("export", digest, lock, verificationFile=proof.name)
 
 
 @contextmanager
 def _verified(directory, digest):
-    _progress("核对平台、组件清单及逐文件 SHA-256")
+    _progress("核对系统平台和清单，逐个校验组件文件")
     source = _local(directory)
     data = _read(source / LOCK)
-    _require(_sha(data) == digest, "组件清单摘要不匹配。")
+    _require(_sha(data) == digest, "组件包与可信清单不匹配，请重新获取对应组件包。")
     parsed = json.loads(data)
     _require(parsed["profile"] == _profile(), "请使用对应平台、Python 次版本和 ABI。")
     _require(isinstance(parsed["notebook"], bool), "组件清单无效。")
@@ -263,7 +316,7 @@ def verify_bundle(directory, digest):
         return _result("verify", digest, lock)
 
 
-def import_bundle(directory, digest, venv, *, trusted=False, retain_lock=False):
+def import_bundle(directory, digest, venv, *, trusted=False, retain_lock=False, trust_source=None):
     _require(trusted, "导入会执行所选组件，请先确认来源可信。")
     target = _local(venv, new=True)
     _require(not target.is_relative_to(_local(directory)), "请在组件包之外创建项目环境。")
@@ -274,6 +327,8 @@ def import_bundle(directory, digest, venv, *, trusted=False, retain_lock=False):
         _install(folder, target, lock)
         probe = _probe(folder, target, lock)
         result = _result("import", digest, lock, python=INTERPRETER, checks=probe)
+        if trust_source is not None:
+            result["trustSource"] = trust_source
         if retain_lock:
             with (target / LOCK).open("xb") as handle:
                 handle.write(_encoded(lock))
@@ -334,7 +389,7 @@ def _pointer(state, name):
     if record is None and name == _ACTIVE:
         return None
     _require(re.fullmatch("env-[a-f0-9]{16}", record["id"]), "环境标识异常，请重新导入。")
-    _require(re.fullmatch("[0-9a-f]{64}", record["sha256"]), "组件摘要异常，请重新导入。")
+    _require(re.fullmatch("[0-9a-f]{64}", record["sha256"]), "组件记录异常，请重新导入。")
     return record
 
 
@@ -397,6 +452,13 @@ def _desktop_item(state, name):
     return entry or {}, lock or {}, broken
 
 
+def _environment_name(entry):
+    created = entry.get("createdAt")
+    if isinstance(created, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}", created):
+        return "科研环境 " + created
+    return ""  # R15 pointers have no display name.
+
+
 def _desktop_status(state):
     # A failed check of candidate B does not revoke the still-running selection A.
     candidate, lock, broken = _desktop_item(state, _CANDIDATE)
@@ -411,19 +473,22 @@ def _desktop_status(state):
         status = "broken"
     digest = candidate.get("sha256", "")
     return dict(status=status, installed=bool(lock), selected=selected, active=active, overridden=overridden,
+                activeName=_environment_name(current), candidateName=_environment_name(candidate),
                 sha256=digest, candidateSha256=digest, activeSha256=current.get("sha256", ""),
                 packages=len(lock.get("wheels", ())), notebook=lock.get("notebook", False))
 
 
-def _import_candidate(args):
+def _import_candidate(args, digest, source):
     _require(args.trusted_wheels, "请确认离线组件来源可信后再导入。")
     root = args.state / "science"
     root.mkdir(exist_ok=True)
     target = _local(root) / ("env-" + secrets.token_hex(8))
-    result = import_bundle(args.bundle, args.sha256, target, trusted=True, retain_lock=True)
-    entry = dict(id=target.name, sha256=result["sha256"], stamp=_stamp(target))
+    result = import_bundle(args.bundle, digest, target, trusted=True, retain_lock=True, trust_source=source)
+    entry = dict(id=target.name, sha256=result["sha256"], stamp=_stamp(target),
+                 createdAt=time.strftime("%Y-%m-%d %H:%M:%S"))
     _bound(args.state, entry)
     _save_pointer(args.state, _CANDIDATE, entry)
+    return result
 
 
 def _review_candidate(args):
@@ -443,17 +508,28 @@ def _review_candidate(args):
         _save_pointer(args.state, _ACTIVE, candidate)
 
 
+def _desktop_transfer(args):
+    digest, source = _trusted_manifest(args.bundle, args.sha256, args.verification_file)
+    if args.operation == "verify":
+        result = verify_bundle(args.bundle, digest)
+        return {**_desktop_status(args.state), **result, "trustSource": source}
+    # The old CLI supplied its own independent pin. New dialogs bind the user's
+    # confirmation to the previous verification, then check the input again.
+    if source != "explicit" or args.expected_sha256 is not None:
+        _require(args.expected_sha256 == digest, "所选组件或校验文件已变化，请重新校验后再导入。")
+    with _desktop_writer(args.state):
+        result = _import_candidate(args, digest, source)
+        return {**_desktop_status(args.state), **result}
+
+
 def _desktop_action(args):
     args.state = _local(args.state)
     if args.operation == "status":
         return _desktop_status(args.state)
-    if args.operation == "verify":
-        result = verify_bundle(args.bundle, args.sha256)
-        return {**_desktop_status(args.state), **result}
+    if args.operation in ("verify", "import"):
+        return _desktop_transfer(args)
     with _desktop_writer(args.state):
-        if args.operation == "import":
-            _import_candidate(args)
-        elif args.operation == "reset":
+        if args.operation == "reset":
             _save_pointer(args.state, _ACTIVE, None)
         else:
             _review_candidate(args)
@@ -465,8 +541,9 @@ def _desktop_cli(args):
     try:
         result = _desktop_action(args)
     except _ERRORS as exc:
-        message = str(exc) if type(exc) is ValueError else "请检查本地路径、磁盘空间与读写权限后重试。"
-        print(json.dumps(dict(ok=False, action=args.operation, status="broken", message=message)))
+        code = "verification_required" if isinstance(exc, _VerificationRequired) else "operation_failed"
+        message = str(exc) if type(exc) in (ValueError, _VerificationRequired) else "请检查本地路径、磁盘空间与读写权限后重试。"
+        print(json.dumps(dict(ok=False, action=args.operation, status="broken", message=message, errorCode=code)))
         raise SystemExit(1) from exc
     finally:
         _DESKTOP.reset(token)
@@ -491,10 +568,28 @@ def _desktop_args(actions):
         sub.add_argument("--state", type=Path, required=True)
         if action in ("verify", "import"):
             sub.add_argument("--bundle", type=Path, required=True)
-        if action not in ("status", "reset"):
+            sub.add_argument("--verification-file", type=Path)
+            sub.add_argument("--sha256", type=str.lower)
+        elif action in ("check", "activate"):
             sub.add_argument("--sha256", type=str.lower, required=True)
         if action == "import":
+            sub.add_argument("--expected-sha256", type=str.lower)
             sub.add_argument("--trusted-wheels", action="store_true")
+
+
+def _bundle_action(args):
+    if args.action == "export":
+        return export_bundle(args.wheels, args.directory, notebook=args.notebook, trusted=args.trusted_wheels,
+                             verification_file=args.verification_file)
+    digest, source = _trusted_manifest(args.directory, args.sha256, args.verification_file)
+    if args.action == "verify":
+        result = verify_bundle(args.directory, digest)
+    elif args.action == "import":
+        return import_bundle(args.directory, digest, args.venv, trusted=args.trusted_wheels,
+                             trust_source=source if source != "explicit" else None)
+    else:
+        result = check_bundle(args.directory, digest, args.venv)
+    return result if source == "explicit" else dict(result, trustSource=source)
 
 
 def main(argv=None):
@@ -504,11 +599,12 @@ def main(argv=None):
     for action in ("export", "verify", "import", "check"):
         sub = actions.add_parser(action)
         sub.add_argument("directory", type=Path)
+        sub.add_argument("--verification-file", type=Path, help="包外独立校验文件。请通过可信渠道单独交付。")
         if action == "export":
             sub.add_argument("--wheels", type=Path, required=True)
             sub.add_argument("--notebook", action="store_true")
         else:
-            sub.add_argument("--sha256", type=str.lower, required=True)
+            sub.add_argument("--sha256", type=str.lower)
         if action in ("import", "check"):
             sub.add_argument("--venv", type=Path, required=True)
         if action in ("export", "import"):
@@ -517,20 +613,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.action == "desktop":
         return _desktop_cli(args)
-    if args.action == "export":
-        result = export_bundle(args.wheels, args.directory, notebook=args.notebook, trusted=args.trusted_wheels)
-    elif args.action == "verify":
-        result = verify_bundle(args.directory, args.sha256)
-    elif args.action == "import":
-        result = import_bundle(args.directory, args.sha256, args.venv, trusted=args.trusted_wheels)
-    else:
-        result = check_bundle(args.directory, args.sha256, args.venv)
-    print(json.dumps(result))
+    print(json.dumps(_bundle_action(args)))
 
 
 if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
-        message = str(exc) if type(exc) is ValueError else "请核对组件、可信摘要、磁盘空间和目录权限。"
+        message = str(exc) if type(exc) in (ValueError, _VerificationRequired) else "请核对组件、独立校验文件、磁盘空间和目录权限。"
         sys.exit("科研组件操作失败，" + message)

@@ -25,10 +25,21 @@ internal static partial class Desktop {
         public string sha256 { get; set; }
         public string activeSha256 { get; set; }
         public string candidateSha256 { get; set; }
+        public string activeName { get; set; }
+        public string candidateName { get; set; }
+        public string trustSource { get; set; }
         public string message { get; set; }
 
         internal string Summary {
             get { return packages + " 个包" + (notebook ? "，含 Notebook" : "，不含 Notebook"); }
+        }
+
+        internal string Verification {
+            get { return trustSource == "builtin" ? "内置可信清单" : "独立校验文件"; }
+        }
+
+        internal string CandidateLabel {
+            get { return String.IsNullOrWhiteSpace(candidateName) ? (selected ? "已选用" : "待选用") : candidateName; }
         }
     }
 
@@ -63,18 +74,35 @@ internal static partial class Desktop {
         return ScienceLocalPath(python, false);
     }
 
-    static ScienceInfo RunScience(string action, string folder, string hash, IProgress<string> progress) {
+    static string IndependentProof(string folder, string path) {
+        string file = ScienceLocalPath(path, false);
+        if (file.StartsWith(folder.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+            throw new IOException("请从组件目录外选择通过独立可信渠道获取的校验文件。");
+        return file;
+    }
+
+    static ScienceInfo RunScience(string action, string folder, ScienceInfo expected, IProgress<string> progress,
+                                  string verificationFile = null) {
         string python = SciencePython();
         string script = ScienceLocalPath(Path.Combine(root, "science_bundle.py"), false);
         VerifyHelper(ReadJson(Path.Combine(root, "components.json")), script, "scienceBundleSHA256");
         var args = new List<string> { "-IB", "-X", "utf8", script, "desktop", action, "--state", ScienceLocalPath(stateDir, true) };
         bool bundle = action == "verify" || action == "import";
-        bool pinned = bundle || action == "check" || action == "activate";
-        if (bundle) args.AddRange(new[] { "--bundle", ScienceLocalPath(folder, true) });
+        bool pinned = action == "import" || action == "check" || action == "activate";
+        string source = verificationFile == null ? "builtin" : "file";
+        if (bundle) {
+            folder = ScienceLocalPath(folder, true);
+            args.AddRange(new[] { "--bundle", folder });
+            if (verificationFile != null)
+                args.AddRange(new[] { "--verification-file", IndependentProof(folder, verificationFile) });
+        }
+        string hash = expected == null ? null : bundle ? expected.sha256 : expected.candidateSha256;
         if (pinned) {
-            if (!ValidScienceHash(hash)) throw new IOException("请重新核对清单的 SHA-256。");
-            args.AddRange(new[] { "--sha256", hash });
-        } else if (action != "status" && action != "reset") throw new ArgumentException("未知组件操作。");
+            if (!ValidScienceHash(hash) || (bundle && source != expected.trustSource))
+                throw new IOException("先前的校验已失效，请重新校验组件包。");
+            args.AddRange(new[] { bundle ? "--expected-sha256" : "--sha256", hash });
+        } else if (action != "verify" && action != "status" && action != "reset")
+            throw new ArgumentException("未知组件操作。");
         if (action == "import") args.Add("--trusted-wheels");
         var info = new ProcessStartInfo(python, String.Join(" ", args.Select(Quote))) {
             WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
@@ -105,7 +133,8 @@ internal static partial class Desktop {
             if (result == null || result.action != action) throw new IOException("组件助手返回了无法核对的操作结果。");
             if (!result.ok || proc.ExitCode != 0) throw new IOException(String.IsNullOrWhiteSpace(result.message)
                 ? "操作未完成，请刷新并复核组件。" : result.message);
-            if (pinned && (hash != result.sha256 || result.packages < 1))
+            if ((bundle && (!ValidScienceHash(result.sha256) || result.trustSource != source || result.packages < 1)) ||
+                (pinned && (hash != result.sha256 || result.packages < 1)))
                 throw new IOException("组件回执与所选清单不一致，请刷新并重试。");
             if ((pinned && !bundle && result.candidateSha256 != hash) ||
                 (action == "import" && (!result.installed || result.candidateSha256 != hash)) ||
@@ -117,11 +146,12 @@ internal static partial class Desktop {
     }
 
     sealed class ScienceDialog : Form {
-        readonly Func<string> choose;
+        readonly Func<string> choose, chooseProof;
         readonly Func<string, bool> consent;
-        readonly TextBox folder, hash;
+        readonly TextBox folder, proof;
+        string verificationFile;
         readonly Label feedback, selection, contents;
-        readonly Button verify, import, check, activate, reset, pick, refresh, finish;
+        readonly Button verify, import, check, activate, reset, pick, pickProof, builtin, refresh, finish;
         readonly ToolTip hints = new ToolTip();
         readonly Color normal = Color.FromArgb(250, 250, 250);
         readonly Color muted = Color.FromArgb(181, 181, 181);
@@ -131,8 +161,9 @@ internal static partial class Desktop {
         internal SetupResult Result { get; private set; }
 
         internal ScienceDialog(Func<string> picker = null, Func<string,bool> confirm = null,
-                               float dpi = 0, Size? available = null) {
+                               float dpi = 0, Size? available = null, Func<string> proofPicker = null) {
             choose = picker ?? PickDirectory;
+            chooseProof = proofPicker ?? PickProof;
             consent = confirm ?? Confirm;
             Result = SetupResult.Cancelled;
             Text = "SCIAuto · 科研组件";
@@ -152,8 +183,12 @@ internal static partial class Desktop {
             folder = Field("bundle", 119, 450);
             folder.ReadOnly = true;
             pick = ActionButton("pick", "选择目录…", 486, 116, 126);
-            Caption("shaLabel", "清单 SHA-256（从可信发布渠道独立获取）", 162, 23, normal);
-            hash = Field("sha", 190, 586);
+            Caption("proofLabel", "自定义组件包请使用从独立可信渠道获取的校验文件", 162, 23, normal);
+            proof = Field("proof", 190, 323);
+            proof.ReadOnly = true;
+            proof.Text = "自动匹配内置可信清单";
+            pickProof = ActionButton("pickProof", "选择校验文件…", 359, 187, 141);
+            builtin = ActionButton("builtin", "使用内置", 510, 187, 102);
             verify = ActionButton("verify", "校验组件包", 26, 229, 120);
             import = ActionButton("import", "导入新环境…", 156, 229, 131, true);
             Controls.Add(new Panel { Bounds = new Rectangle(26, 279, 586, 1), BackColor = Color.FromArgb(56,56,56) });
@@ -168,8 +203,9 @@ internal static partial class Desktop {
             feedback.Width = 480;
             finish = ActionButton("finish", "关闭", 524, 443, 88);
             CancelButton = finish;
-            hash.TextChanged += (s,e) => InvalidatePackage();
-            pick.Click += (s,e) => Browse();
+            pick.Click += async (s,e) => await Browse(false);
+            pickProof.Click += async (s,e) => await Browse(true);
+            builtin.Click += async (s,e) => await VerifySource(null);
             refresh.Click += async (s,e) => await Execute("status");
             verify.Click += async (s,e) => await Execute("verify");
             import.Click += async (s,e) => await Execute("import");
@@ -202,8 +238,6 @@ internal static partial class Desktop {
                 Rectangle bounds = item.Bounds;
                 if (item.Name == "title")
                     item.Font = new Font(Font.FontFamily, px(21), FontStyle.Bold, GraphicsUnit.Pixel);
-                else if (item == hash)
-                    item.Font = new Font("Consolas", px(13), FontStyle.Regular, GraphicsUnit.Pixel);
                 else if (item is Button) item.Font = Font;
                 item.Bounds = new Rectangle(px(bounds.X), px(bounds.Y), px(bounds.Width),
                     px(item is TextBox ? 27 : bounds.Height));
@@ -260,8 +294,9 @@ internal static partial class Desktop {
         void UpdateButtons() {
             bool ready = candidate != null && candidate.installed && ValidScienceHash(candidate.candidateSha256) &&
                 (candidate.status == "active" || candidate.status == "ready" || candidate.status == "broken");
-            pick.Enabled = hash.Enabled = refresh.Enabled = !busy;
-            verify.Enabled = !busy && folder.Text.Length > 0 && ValidScienceHash(hash.Text.Trim());
+            pick.Enabled = refresh.Enabled = !busy;
+            pickProof.Enabled = verify.Enabled = !busy && folder.Text.Length > 0;
+            builtin.Enabled = verify.Enabled && verificationFile != null;
             import.Enabled = !busy && verified != null;
             check.Enabled = !busy && ready;
             activate.Enabled = check.Enabled && (!candidate.selected || candidate.status == "broken");
@@ -269,10 +304,19 @@ internal static partial class Desktop {
             finish.Enabled = !busy;
         }
 
-        void InvalidatePackage() {
+        string PickProof() {
+            using (var dialog = new OpenFileDialog {
+                Title = "选择独立可信渠道提供的校验文件", Filter = "组件校验文件|*.science-trust.json|JSON 文件|*.json",
+                CheckFileExists = true, RestoreDirectory = true, DereferenceLinks = false
+            }) return dialog.ShowDialog(this) == DialogResult.OK ? dialog.FileName : null;
+        }
+
+        Task VerifySource(string file) {
             verified = null;
-            Notice("请先核对独立获取的 SHA-256，再校验所选组件包。");
-            UpdateButtons();
+            verificationFile = file;
+            proof.Text = file == null ? "自动匹配内置可信清单" : Path.GetFileName(file);
+            hints.SetToolTip(proof, file ?? proof.Text);
+            return Execute("verify");
         }
 
         string PickDirectory() {
@@ -280,14 +324,20 @@ internal static partial class Desktop {
                 return dialog.ShowDialog(this) == DialogResult.OK ? dialog.SelectedPath : null;
         }
 
-        void Browse() {
+        async Task Browse(bool selectingProof) {
             try {
-                string chosen = choose();
+                string chosen = selectingProof ? chooseProof() : choose();
                 if (chosen == null) return;
-                folder.Text = ScienceLocalPath(chosen, true);
-                hints.SetToolTip(folder, folder.Text);
-                InvalidatePackage();
-            } catch (Exception ex) { Notice(ex.Message, true); }
+                if (!selectingProof) {
+                    folder.Text = ScienceLocalPath(chosen, true);
+                    hints.SetToolTip(folder, folder.Text);
+                }
+                await VerifySource(selectingProof ? chosen : null);
+            } catch (Exception ex) {
+                verified = null;
+                UpdateButtons();
+                Notice(ex.Message, true);
+            }
         }
 
         bool Confirm(string text) {
@@ -297,26 +347,27 @@ internal static partial class Desktop {
 
         bool Approved(string action) {
             if (action == "import") return verified != null && consent(
-                "确认组件来自可信发布者？\n\n" + folder.Text + "\n" + verified.Summary + "\n清单 SHA-256\n" +
-                verified.sha256 + "\n\n导入会以当前用户权限运行组件代码。虚拟环境不能阻止文件访问。" +
+                "确认导入已验证的组件包？\n\n" + folder.Text + "\n" + verified.Summary + "\n已通过" +
+                verified.Verification + "校验。\n\n导入会以当前用户权限运行组件代码。虚拟环境不能阻止文件访问。" +
                 "将新建环境并复核，不覆盖原环境，也不自动选用。");
             if (action == "activate") return consent("复核后为新建本地任务选用此候选环境？\n\n" +
-                candidate.Summary + "\n" + candidate.candidateSha256 + "\n\n已运行的内核不变。显式设置的 SCIAUTO_PYTHON 仍优先。");
+                candidate.CandidateLabel + "\n" + candidate.Summary + "\n\n已运行的内核不变。显式设置的 SCIAUTO_PYTHON 仍优先。");
             if (action == "reset") return consent("新建任务切回原有解释器？已导入的组件、已有内核和项目文件均保留。");
             return true;
         }
 
         void Display(ScienceInfo value) {
             candidate = value;
-            string current = ValidScienceHash(value.activeSha256) ? value.activeSha256.Substring(0, 16) + "…" :
+            string current = ValidScienceHash(value.activeSha256) ?
+                (!String.IsNullOrWhiteSpace(value.activeName) ? value.activeName : value.selected ? "当前候选环境" : "上次选用的科研环境") :
                 value.status == "broken" ? "状态异常" : "原有解释器";
             selection.Text = "当前选择    " + current + (value.overridden ? "   SCIAUTO_PYTHON 优先" :
                 value.active ? "   已启用" : ValidScienceHash(value.activeSha256) ? "   暂不可用" : "");
             contents.Text = "候选环境    " + (value.installed && ValidScienceHash(value.candidateSha256) ?
-                value.candidateSha256.Substring(0, 16) + "…   " + value.Summary :
+                value.CandidateLabel + "   " + value.Summary :
                 value.status == "broken" ? "无法验证，请重新导入或切回原环境。" : "尚未导入本机科研组件。");
-            hints.SetToolTip(selection, value.activeSha256 ?? "");
-            hints.SetToolTip(contents, value.candidateSha256 ?? "");
+            hints.SetToolTip(selection, selection.Text);
+            hints.SetToolTip(contents, contents.Text);
         }
 
         static string Completion(ScienceInfo info) {
@@ -332,8 +383,8 @@ internal static partial class Desktop {
             if (busy || !Approved(action)) return;
             DesktopDispatcher();
             string folderPath = folder.Text;
-            string digest = action == "verify" || action == "import" ? hash.Text.Trim().ToLowerInvariant() :
-                candidate == null ? null : candidate.candidateSha256;
+            var expected = action == "import" ? verified : candidate;
+            string proofPath = verificationFile;
             busy = true;
             int token = ++operation;
             UpdateButtons();
@@ -342,12 +393,12 @@ internal static partial class Desktop {
                 if (!IsDisposed && busy && token == operation) Notice(text);
             });
             try {
-                var result = await Task.Run(() => RunScience(action, folderPath, digest, progress));
+                var result = await Task.Run(() => RunScience(action, folderPath, expected, progress, proofPath));
                 if (IsDisposed) return;
                 if (action == "verify") {
                     verified = result;
                     if (Result == SetupResult.Cancelled || Result == SetupResult.Error) Result = SetupResult.Opened;
-                    Notice("组件包校验通过。" + result.Summary + "。请确认发布来源可信后再导入。");
+                    Notice("已通过" + result.Verification + "校验。" + result.Summary + "。");
                 } else {
                     Display(result);
                     if (action == "import") { verified = null; Result = SetupResult.Installed; }

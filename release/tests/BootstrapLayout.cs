@@ -231,6 +231,59 @@ internal static class BootstrapLayout {
         throw new Exception("Missing installation feedback: " + name);
     }
 
+    static void RejectApproval(Action operation) {
+        try { operation(); }
+        catch (IOException) { return; }
+        catch (ArgumentException) { return; }
+        throw new Exception("Unexpected approval success");
+    }
+
+    internal static void CheckEnvironmentApproval(string folder) {
+        var parent=Path.Combine(folder ?? Path.GetTempPath(), "approval-"+Guid.NewGuid().ToString("N"));
+        string app=Directory.CreateDirectory(Path.Combine(parent,"应用")).FullName;
+        string env=Path.Combine(app,"desktop.env");
+        string proof=Path.Combine(parent,"独立 审批.approval");
+        string save="--export-desktop-env-approval=";
+        string keep="--keep-desktop-env-approval=";
+        string[] approved={"--quiet",keep+proof};
+        Func<string,bool> yes=path=>path==env;
+        RejectApproval(()=>Setup.ExportEnvironmentApproval(new[]{save+proof}, app, yes));
+        File.WriteAllText(env,"synthetic-test-config-4192");
+        RejectApproval(()=>Setup.ExportEnvironmentApproval(new[]{save+proof}, app, p=>false));
+        RejectApproval(()=>Setup.ExportEnvironmentApproval(new[]{"--quiet",save+proof}, app, yes));
+        RejectApproval(()=>Setup.ExportEnvironmentApproval(new[]{save+Path.Combine(app,"internal")}, app, yes));
+        RejectApproval(()=>Setup.ExportEnvironmentApproval(new[]{save+"relative.approval"}, app, yes));
+        RejectApproval(()=>Setup.ExportEnvironmentApproval(new[]{save+@"\\example.invalid\share\receipt"}, app, yes));
+        Check(!File.Exists(proof),"approval declined or missing input");
+        int prompts=0;
+        Setup.ExportEnvironmentApproval(new[]{save+proof}, app, p=>{
+            prompts++;
+            try { File.WriteAllText(env,"concurrent edit"); throw new Exception("unlocked environment"); }
+            catch (IOException) { }
+            return yes(p);
+        });
+        Check(prompts==1,"approval must require explicit confirmation");
+        byte[] raw=File.ReadAllBytes(proof);
+        Check(!System.Text.Encoding.ASCII.GetString(raw).Contains("synthetic-test-config"),"private configuration leaked");
+        RejectApproval(()=>Setup.ExportEnvironmentApproval(new[]{save+proof}, app, yes));
+        Check(raw.SequenceEqual(File.ReadAllBytes(proof)),"must not overwrite a receipt");
+        string pin=Setup.EnvironmentApproval(approved,app);
+        using (UserInstall.HoldEnvironment(app,pin,null)) { }
+        Check(Setup.EnvironmentApproval(new[]{"--quiet","--keep-desktop-env="+pin})==pin,"old contract");
+        RejectApproval(()=>Setup.EnvironmentApproval(new[]{keep+proof},app));
+        RejectApproval(()=>Setup.EnvironmentApproval(new[]{"--quiet",keep+proof,"--repair"},app));
+        RejectApproval(()=>Setup.EnvironmentApproval(new[]{"--quiet",keep+proof,"--keep-desktop-env="+pin},app));
+        RejectApproval(()=>Setup.EnvironmentApproval(approved,Directory.CreateDirectory(Path.Combine(parent,"other")).FullName));
+        File.WriteAllText(env,"changed");
+        RejectApproval(()=>{ using (UserInstall.HoldEnvironment(app,pin,null)) { } });
+        raw[raw.Length/2]^=1;
+        File.WriteAllBytes(proof,raw);
+        RejectApproval(()=>Setup.EnvironmentApproval(approved,app));
+        File.WriteAllBytes(proof,new byte[8192]);
+        RejectApproval(()=>Setup.EnvironmentApproval(approved,app));
+        Check(File.ReadAllText(env)=="changed","the approved file must never be restored or overwritten");
+    }
+
     static void CheckUserInstall(string folder) {
         Check(Setup.UseMsi(false, false, true), "existing MSI must keep its installer");
         Check(!Setup.UseMsi(false, false, false), "new standard installation");
@@ -585,6 +638,7 @@ internal static class BootstrapLayout {
         CheckWaitAndRetry(folder);
         CheckQuickLaunch(folder);
         CheckUserInstall(folder);
+        CheckEnvironmentApproval(folder);
         UserRegistrationTests.Run();
         CheckResume(folder);
         CheckDeferredSetup(folder);

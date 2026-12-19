@@ -88,7 +88,55 @@ docker inspect --format '{{.State.Health.Status}}' sciautomemory-local
 3. 规则只允许本机 IPv4 回环。程序会重新检查容器归属和服务响应。API 必须报告数据库已连接，控制台须返回可识别的页面。验证不通过时会尝试移除新增规则。遇到撤销失败提示，请核对 Windows 防火墙。检查过程不带密钥，不请求模型。
 4. 停用服务或更改映射时，在「已保存的规则」中按程序路径及端口选择「撤销所选规则…」。规则绑定 Docker 后端，同一进程将来复用端口也会受影响。
 
-API 端口依次取自宿主进程的 `SCIAUTO_MEMORY_PORT`、`SCIAUTO_HINDSIGHT_PORT` 和默认值 `8888`。控制台检查只适用同一容器的默认 `8888`、`9999` 组合。支持已知发行镜像与本版助手从源码构建的镜像。自行用 Compose 构建的镜像可能没有助手写入的配方摘要。对这类镜像及本地迁移用的定制镜像，须另行核对来源并在桌面状态目录登记该镜像的完整 `sha256:` 标识（`sciautomemory-image.id`），切勿登记未知镜像。
+API 端口依次取自宿主进程的 `SCIAUTO_MEMORY_PORT`、`SCIAUTO_HINDSIGHT_PORT` 和默认值 `8888`。控制台检查只适用同一容器的默认 `8888`、`9999` 组合。已知发行镜像与本版助手从源码构建的镜像无需手工登记。
+
+### 登记已核实的定制记忆镜像
+
+自行用 Compose 构建或本地迁移的镜像可能缺少助手的配方记录。请向可信构建者通过独立渠道索取该构建的 `IMAGE-ID.txt`，其中应只含完整镜像 ID。不要使用随待核实镜像一起收到的文件，也不要从待核实镜像反向生成凭证。缺少独立记录时请改用下载助手或从可信源码重新构建。
+
+确保已用同一 Windows 用户启动过桌面版，并在同一状态目录配置下运行以下 PowerShell。按提示输入可信记录的本机文件路径。脚本只查询本机 Docker Desktop Linux 引擎，核实镜像身份、平台和来源标签后创建登记文件，已有登记会阻止写入。
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $source = Get-Item -LiteralPath (Read-Host '独立取得的 IMAGE-ID.txt 的完整路径')
+    $state = $env:SCIAUTO_DESKTOP_STATE
+    if ($null -eq $state) {
+        $state = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'SCIAuto\state'
+    }
+    if ($state -notmatch '^[A-Za-z]:[\\/]') { throw '请核对桌面状态目录' }
+    $target = Get-Item -LiteralPath $state
+    if ($source -isnot [IO.FileInfo] -or $source.Length -gt 80 -or $target -isnot [IO.DirectoryInfo]) {
+        throw '请核对可信文件和已有桌面状态目录'
+    }
+    foreach ($entry in @($source, $target)) {
+        if ($entry.FullName -notmatch '^[A-Za-z]:\\') { throw '请使用本机路径' }
+        while ($entry) {
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '请勿使用链接' }
+            $entry = if ($entry -is [IO.FileInfo]) { $entry.Directory } else { $entry.Parent }
+        }
+    }
+    $id = [IO.File]::ReadAllText($source.FullName).Trim()
+    if ($id -cnotmatch '\Asha256:[0-9a-f]{64}\z') { throw '记录格式不符' }
+    $format = '{{.Id}} {{.Os}}/{{.Architecture}} {{json .Config.Labels}}'
+    $row = docker.exe --host npipe:////./pipe/dockerDesktopLinuxEngine image inspect $id --format $format
+    if ($LASTEXITCODE -ne 0 -or $row -isnot [string]) { throw '未找到唯一匹配的本机镜像' }
+    $observed, $platform, $labelsJson = $row -split ' ', 3
+    $labels = ConvertFrom-Json -InputObject $labelsJson
+    if ($observed -cne $id -or $platform -cne 'linux/amd64' -or
+        $labels.'org.opencontainers.image.title' -cne 'SCIAutoMemory' -or
+        $labels.'org.opencontainers.image.source' -cne 'https://github.com/Frrrrred/SCIAuto') {
+        throw '镜像身份、平台或来源标签不符'
+    }
+    $path = Join-Path $target.FullName 'sciautomemory-image.id'
+    $data = [Text.Encoding]::ASCII.GetBytes($id)
+    $file = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
+    try { $file.Write($data, 0, $data.Length) } finally { $file.Dispose() }
+    Write-Output "已登记 $path，请重新运行本机连接诊断。"
+}
+```
+
+此操作不会启动服务或修改端口。连接诊断仍会检查容器健康、回环映射和监听进程。已有登记不匹配时，请先核对原服务与迁移来源，保留原登记。
 
 <a id="connect"></a>
 

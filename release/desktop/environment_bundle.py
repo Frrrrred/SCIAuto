@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -27,6 +28,8 @@ LOCK = "environment-lock.json"
 LIMIT = 4 << 20
 LABEL = "io.sciauto.role-input"
 HEX = re.compile(r"[0-9a-f]{64}")
+PROOF_KIND = "sciauto-environment-verification"
+PROOF_LIMIT = 2048
 
 
 def _require(condition, message="科研环境包内容与清单不一致。"):
@@ -242,19 +245,84 @@ def _result(action, digest, roles):
     return dict(action=action, sha256=digest, roles=roles)
 
 
-def export_bundle(runtime, directory, engine, roles=None):
+def _proof_bytes(digest):
+    record = dict(kind=PROOF_KIND, manifestSHA256=digest, schemaVersion=1)
+    return (json.dumps(record, sort_keys=True, indent=2) + "\n").encode("ascii")
+
+
+def _external_file(directory, path):
+    # Check both the selected location and the physical path. A link inside
+    # the package cannot be used to nominate its own trust record.
+    folder = Path(os.path.abspath(directory))
+    file = Path(os.path.abspath(path))
+    _require(not file.is_relative_to(folder) and not file.resolve().is_relative_to(folder.resolve()),
+             "请选择通过独立可信渠道取得、位于环境包目录外的校验文件。")
+    return file
+
+
+def _regular_proof(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= PROOF_LIMIT
+            and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+def verification_digest(directory, path):
+    file = _external_file(directory, path)
+    info = file.lstat()
+    _require(_regular_proof(info), "校验文件必须是独立的小型普通文件，不支持链接。")
+    with file.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        _require(os.path.samestat(info, opened) and _regular_proof(opened), "校验文件已改变，请重新选择。")
+        data = stream.read(PROOF_LIMIT + 1)
+    try:
+        record = json.loads(data.decode("ascii"))
+    except (ValueError, RecursionError):
+        raise ValueError("校验文件格式无效，请向导出者索取原文件。") from None
+    digest = record.get("manifestSHA256") if isinstance(record, dict) else None
+    # Require the exact export format, rejecting duplicate fields and files
+    # for another product or trust purpose.
+    _require(isinstance(digest, str) and HEX.fullmatch(digest) and data == _proof_bytes(digest),
+             "请选择导出者独立提供的原始环境校验文件。")
+    return digest
+
+
+def _publish(stage, directory, proof, digest):
+    # Never replace a separately delivered proof. If publishing the directory
+    # fails, remove only our own newly created file, never an existing path.
+    owned = None
+    try:
+        with proof.open("xb") as stream:
+            owned = os.fstat(stream.fileno())
+            stream.write(_proof_bytes(digest))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.path.lexists(directory):
+            raise FileExistsError(directory)
+        stage.rename(directory)
+    except BaseException:
+        if owned is not None and os.path.lexists(proof) and os.path.samestat(owned, proof.lstat()):
+            proof.unlink()
+        raise
+
+
+def export_bundle(runtime, directory, engine, roles=None, *, verification_file=None):
     manifest, release = _release(runtime)
     selected = _selected(roles)
-    if directory.exists():
+    if os.path.lexists(directory):
         raise FileExistsError(directory)
+    proof = _external_file(directory, verification_file or directory.with_name(directory.name + ".environment-trust.json"))
+    if not proof.parent.is_dir():
+        raise FileNotFoundError(proof.parent)
+    if os.path.lexists(proof):
+        raise FileExistsError(proof)
     with tempfile.TemporaryDirectory(prefix=".sciauto-", dir=directory.parent) as tmp:
         stage = Path(tmp)/"payload"
         stage.mkdir()
         images = {r:_export_one(stage,manifest,r,engine) for r in selected}
         data = json.dumps(dict(schemaVersion=1, release=release, images=images), indent=2).encode()
         (stage/LOCK).write_bytes(data)
-        stage.rename(directory)
-    return _result("export",_sha(data),selected)
+        digest = _sha(data)
+        _publish(stage, directory, proof, digest)
+    return dict(_result("export", digest, selected), verificationFile=proof.name)
 
 
 def _verify(runtime, directory, digest, roles):
@@ -345,32 +413,51 @@ def import_bundle(runtime, directory, engine, digest, roles=None):
     return _result("import", digest, list(images))
 
 
+def _trusted_digest(parser, args):
+    if args.action == "export":
+        if not args.trusted_images:
+            parser.error("请先确认所有镜像层均来自可信基础构建且不含私密数据，再使用 --trusted-images。")
+        if args.sha256 is not None:
+            parser.error("导出时请用 --verification-file 指定校验文件保存位置。")
+        return None
+    digest = (verification_digest(args.directory, args.verification_file)
+              if args.verification_file is not None else (args.sha256 or "").lower())
+    if not HEX.fullmatch(digest):
+        parser.error("请通过 --verification-file 指定独立取得的环境校验文件，或使用旧版 --sha256。")
+    # Fail before contacting the engine. Import rechecks the same digest
+    # against the bytes it actually parses before staging images.
+    with (args.directory / LOCK).open("rb") as stream:
+        _require(_sha(_metadata(stream)) == digest, "环境包清单与独立校验信息不匹配。")
+    return digest
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="传输同一 SCIAuto 发行版的可信基础镜像，不迁移卷、账户或工程。")
     parser.add_argument("action",choices=("export","verify","import"))
     parser.add_argument("directory", type=Path, help="环境包目录，导出时须为新目录。")
     parser.add_argument("--runtime", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--roles", help="逗号分隔的组件名，自动包含 workbench，默认全部。")
-    parser.add_argument("--sha256", help="验证和导入必须独立核对导出者提供的 environment-lock.json SHA-256。")
+    trust = parser.add_mutually_exclusive_group()
+    trust.add_argument("--verification-file", type=Path, help="包外独立校验文件。导入和验证时须通过可信渠道单独取得。")
+    trust.add_argument("--sha256", help="兼容旧流程，使用导出者独立提供的 environment-lock.json SHA-256。")
     parser.add_argument("--trusted-images",action="store_true",
                         help="确认仅导出可信、无凭据和个人数据的基础镜像。镜像自身所有层都会被复制。")
     parser.add_argument("--docker-bin", default="docker")
     parser.add_argument("--docker-host")
     args = parser.parse_args(argv)
-    if args.action == "export" and not args.trusted_images:
-        parser.error("请先确认所有镜像层均来自可信基础构建且不含私密数据，再使用 --trusted-images。")
-    if args.action != "export" and not args.sha256:
-        parser.error("请提供来自可信渠道的 --sha256。")
-    digest = (args.sha256 or "").lower()
+    digest = _trusted_digest(parser, args)
     if args.action == "verify":
         result = verify_bundle(args.runtime,args.directory,digest,args.roles)
     else:
         manifest,_ = _release(args.runtime)
         engine = Docker(args.docker_bin,args.docker_host,manifest["platform"])
         if args.action == "export":
-            result = export_bundle(args.runtime,args.directory,engine,args.roles)
+            result = export_bundle(args.runtime, args.directory, engine, args.roles,
+                                   verification_file=args.verification_file)
         else:
             result = import_bundle(args.runtime,args.directory,engine,digest,args.roles)
+    if args.action != "export" and args.verification_file is not None:
+        result["trustSource"] = "file"
     print(json.dumps(result))
 
 

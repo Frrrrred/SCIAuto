@@ -10,7 +10,7 @@ internal static class ScienceComponentsDialogTest {
         Console.OutputEncoding = new UTF8Encoding(false);
         Control.CheckForIllegalCrossThreadCalls = true;
         try {
-            Desktop.TestScienceComponents(args[0], args[1]);
+            Desktop.TestScienceComponents(args[0], args[1], args[2], args[3]);
             Console.WriteLine("PASS");
             return 0;
         } catch (Exception ex) {
@@ -35,13 +35,13 @@ internal static partial class Desktop {
         return false;
     }
 
-    internal static void TestScienceComponents(string python, string productionHelper) {
+    internal static void TestScienceComponents(string python, string productionHelper, string kit, string verification) {
         string id;
         var msg = new Dictionary<string, object> {
             { "type", "configure-environment" }, { "reqId", "1" }, { "id", "science-components" }
         };
         AssertScience(TryEnvironmentTarget(msg, out id) && id == "science-components", "Cannot open the native dialog");
-        foreach (string key in new[] { "bundle", "sha256", "python", "path", "action", "trusted" }) {
+        foreach (string key in new[] { "bundle", "sha256", "python", "path", "action", "trusted", "verificationFile" }) {
             msg[key] = "web";
             AssertScience(!TryEnvironmentTarget(msg, out id), "Web supplied native option " + key);
             msg.Remove(key);
@@ -65,6 +65,19 @@ internal static partial class Desktop {
         WriteJson(Path.Combine(root, "components.json"), new { scienceBundleSHA256 = Digest(script) });
         var empty = RunScience("status", null, null, new Progress<string>());
         AssertScience(empty.status == "missing" && !empty.installed && !empty.active, "Unexpected fresh status");
+        if (verification == "builtin") {
+            var official = RunScience("verify", kit, null, new Progress<string>());
+            AssertScience(official.trustSource == "builtin" && official.packages == 45 && official.notebook,
+                          "Packaged kit did not match the built-in manifest");
+        } else {
+            bool refused = false;
+            try { RunScience("verify", kit, null, new Progress<string>()); }
+            catch (IOException ex) { refused = ex.Message.Contains("校验文件"); }
+            AssertScience(refused, "Helper trusted a neighboring file");
+            var custom = RunScience("verify", kit, null, new Progress<string>(), verification);
+            AssertScience(custom.trustSource == "file" && custom.packages == 4 && !custom.notebook,
+                          "Native verification rejected exported custom kit");
+        }
         File.WriteAllText(Path.Combine(stateDir,"previous"), "older");
         File.WriteAllText(script, @"import json, pathlib, sys
 assert sys.flags.isolated and sys.flags.utf8_mode and sys.argv[1]=='desktop'
@@ -75,7 +88,17 @@ installed, active = state/'installed', state/'selected'
 previous = state/'previous'
 if action in ('verify','import'):
     assert pathlib.Path(option('--bundle')).name=='科研 & 组件'
-if action in ('verify','import','check','activate'):
+    assert '--sha256' not in sys.argv
+    if '--verification-file' in sys.argv:
+        trusted = pathlib.Path(option('--verification-file')).read_bytes()==b'trusted'
+    else:
+        trusted = not (state/'custom').exists()
+    if not trusted:
+        print(json.dumps(dict(ok=False,action=action,status='broken',message='请选择独立校验文件')))
+        sys.exit(1)
+if action=='verify': assert '--expected-sha256' not in sys.argv
+if action=='import': assert option('--expected-sha256')=='a'*64
+if action in ('check','activate'):
     assert option('--sha256')=='a'*64
 assert ('--trusted-wheels' in sys.argv)==(action=='import')
 if action=='import': installed.touch()
@@ -92,13 +115,20 @@ print('PROGRESS 测试中',file=sys.stderr)
 print(json.dumps(dict(ok=True,action=action,status='active' if active.exists() else 'ready' if installed.exists() else 'missing',
     installed=installed.exists(),active=active.exists() or previous.exists(),selected=active.exists(),overridden=False,sha256='a'*64,
     candidateSha256='a'*64 if installed.exists() else '',activeSha256='a'*64 if active.exists() else 'b'*64 if previous.exists() else '',
-    packages=45,notebook=True,message='')))");
+    trustSource='file' if '--verification-file' in sys.argv else 'builtin',
+    activeName='科研环境 2026-12-19 18:00:00' if active.exists() else '科研环境 2026-12-19 16:00:00',
+    candidateName='科研环境 2026-12-19 18:00:00',packages=45,notebook=True,message='')))");
         WriteJson(Path.Combine(root, "components.json"), new { scienceBundleSHA256 = Digest(script) });
         string chosen = source;
+        string proof = source + ".science-trust.json";
+        File.WriteAllText(proof, "trusted");
         bool confirm = false;
         var confirmations = new List<string>();
         using (var form = new ScienceDialog(() => chosen, text => { confirmations.Add(text); return confirm; },
-                                            144, new System.Drawing.Size(1514, 730))) {
+                                            144, new System.Drawing.Size(1514, 730), () => proof)) {
+            AssertScience(form.Controls.Find("sha", true).Length == 0 &&
+                          form.Controls.OfType<TextBox>().All(field => field.ReadOnly),
+                          "Native science setup still requests manual hashes");
             form.ShowInTaskbar = false;
             form.Opacity = 0;
             form.Show();
@@ -119,14 +149,12 @@ print(json.dumps(dict(ok=True,action=action,status='active' if active.exists() e
             };
             wait();
             AssertScience(form.Height <= 730 && form.Width <= 1514, "150% window exceeds available display");
-            foreach (string key in new[] { "title", "hint", "pathLabel", "shaLabel", "pick", "verify", "import", "check", "activate", "reset" }) {
+            foreach (string key in new[] { "title", "hint", "pathLabel", "proofLabel", "pick", "pickProof", "verify", "import", "check", "activate", "reset" }) {
                 var item = control(key);
                 var size = TextRenderer.MeasureText(item.Text, item.Font);
                 AssertScience(size.Width + (item is Button ? 12 : 0) <= item.Width && size.Height <= item.Height,
                               "150% clipped " + key);
             }
-            AssertScience(TextRenderer.MeasureText(new string('A', 64), control("sha").Font).Width + 8 <= control("sha").Width,
-                          "150% obscured digest");
             AssertScience(!control("import").Enabled && !control("activate").Enabled, "Unverified actions available");
             if (!SystemInformation.HighContrast)
                 AssertScience(ReadableDisabledAction(control("activate")), "Unreadable disabled action in dark theme");
@@ -135,34 +163,48 @@ print(json.dumps(dict(ok=True,action=action,status='active' if active.exists() e
             AssertScience(control("bundle").Text == "", "Network path accepted");
             chosen = source;
             click("pick");
-            control("sha").Text = new string('a', 65);
-            AssertScience(!control("verify").Enabled, "Truncated hash accepted");
-            control("sha").Text = new string('A', 64);
-            click("verify");
-            AssertScience(control("import").Enabled && form.Result == SetupResult.Opened,
+            AssertScience(control("import").Enabled && form.Result == SetupResult.Opened && control("feedback").Text.Contains("内置"),
                           "No validation receipt. " + control("feedback").Text);
-            control("sha").Text = new string('b', 64);
-            AssertScience(!control("import").Enabled, "Verification was not bound to the digest");
-            control("sha").Text = new string('a', 64);
-            click("verify");
             click("import");
             AssertScience(confirmations.Count == 1 && confirmations[0].Contains("45") &&
                           !File.Exists(Path.Combine(stateDir, "installed")), "Import without informed consent");
+            File.WriteAllText(Path.Combine(stateDir, "custom"), "fixture");
+            click("pick");
+            AssertScience(!control("import").Enabled && control("feedback").Text.Contains("独立校验文件"),
+                          "A neighboring file was silently trusted");
+            proof = Path.Combine(source, "inside.science-trust.json");
+            File.WriteAllText(proof, "trusted");
+            click("pickProof");
+            AssertScience(!control("import").Enabled, "Proof inside component package was accepted");
+            proof = source + ".science-trust.json";
+            click("pickProof");
+            AssertScience(control("import").Enabled && control("feedback").Text.Contains("独立校验文件"),
+                          "Independent proof did not verify the selected package");
             confirm = true;
+            File.WriteAllText(proof, "changed");
+            click("import");
+            AssertScience(!control("import").Enabled && !File.Exists(Path.Combine(stateDir, "installed")),
+                          "Changed verification file permitted an import");
+            File.WriteAllText(proof, "trusted");
+            click("verify");
             click("import");
             AssertScience(form.Result == SetupResult.Installed && !File.Exists(Path.Combine(stateDir,"selected")),
                           "Import changed current selection");
             AssertScience(control("feedback").Text.Contains("导入"), "Missing import receipt");
             click("check");
             AssertScience(File.Exists(Path.Combine(stateDir,"checked")), "No recheck");
-            AssertScience(control("check").Text.Contains("候选") && control("selection").Text.Contains("bbbbbbbb") &&
-                          control("contents").Text.Contains("aaaaaaaa") && control("feedback").Text.Contains("候选"),
+            AssertScience(control("check").Text.Contains("候选") && control("selection").Text.Contains("16:00:00") &&
+                          control("contents").Text.Contains("18:00:00") && control("feedback").Text.Contains("候选"),
                           "Review did not separate the selected and candidate environments");
             foreach (string key in new[] { "selection", "contents", "hint", "check", "activate", "reset" }) {
                 var item = control(key);
                 AssertScience(TextRenderer.MeasureText(item.Text, item.Font).Width <= item.Width, "Truncated " + key);
             }
             click("activate");
+            foreach (string text in confirmations.Concat(form.Controls.Cast<Control>().Select(c => c.Text))) {
+                AssertScience(!text.Contains("SHA") && !text.Contains("哈希") && !text.Contains("摘要") &&
+                              !text.Contains("aaaaaaaa") && !text.Contains("bbbbbbbb"), "Digest leaked into UI");
+            }
             AssertScience(form.Result == SetupResult.Saved && File.Exists(Path.Combine(stateDir,"selected")),
                           "Selection not persisted");
             using (var image = new System.Drawing.Bitmap(form.Width, form.Height)) {

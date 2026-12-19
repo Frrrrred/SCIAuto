@@ -156,6 +156,63 @@ class ScienceBundle(unittest.TestCase):
             bundle.main(["import", str(self.dest), "--venv", str(self.target), "--sha256", "1" * 64])
         self.assertFalse(self.dest.exists())
 
+    def test_export_writes_independent_verification_file_and_cli_accepts_it(self):
+        proof = self.root / "外部途径" / "trusted.science-trust.json"
+        proof.parent.mkdir()
+        with patch.object(bundle, "_resolve"), contextlib.redirect_stdout(io.StringIO()) as out:
+            bundle.main(["export", str(self.dest), "--wheels", str(self.wheels),
+                         "--trusted-wheels", "--verification-file", str(proof)])
+            for_export = json.loads(out.getvalue())
+            self.assertNotIn(str(self.root), proof.read_text(encoding="utf8"))
+            self.assertLess(proof.stat().st_size, 2048)
+            self.assertEqual(json.loads(proof.read_bytes())["manifestSHA256"], for_export["sha256"])
+            self.assertFalse((self.root / "transfer.science-trust.json").exists())
+            bundle.main(["verify", str(self.dest), "--verification-file", str(proof)])
+            self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["trustSource"], "file")
+
+    def test_proof_is_not_overwritten_hidden_in_wheels_or_imported_through_link(self):
+        proof = self.root / "transfer.science-trust.json"
+        proof.write_bytes(b"user-owned")
+        with self.assertRaises(FileExistsError):
+            self.export()
+        self.assertEqual(proof.read_bytes(), b"user-owned")
+        self.assertFalse(self.dest.exists())
+        with self.assertRaises(ValueError):
+            bundle.export_bundle(self.wheels, self.dest, trusted=True, verification_file=self.wheels / "file.json")
+        proof.unlink()
+        with patch.object(bundle, "_resolve"):
+            self.export()
+        link = self.root / "link.json"
+        os.link(proof, link)
+        with self.assertRaises(ValueError):
+            bundle.main(["verify", str(self.dest), "--verification-file", str(link)])
+
+    def test_reject_bad_verification_data_without_reading_wheels(self):
+        with patch.object(bundle, "_resolve"):
+            self.export()
+        proof = self.root / "transfer.science-trust.json"
+        original = proof.read_bytes()
+        for data in (self.lock.read_bytes(), b"{}", b" " * 2049, original + b" ", original.replace(b"1", b"2")):
+            proof.write_bytes(data)
+            with self.subTest(size=len(data)), patch.object(bundle, "_snapshot", side_effect=AssertionError), \
+                    self.assertRaises(ValueError):
+                bundle.main(["verify", str(self.dest), "--verification-file", str(proof)])
+
+    def test_file_verified_import_cli_matches_readiness_receipt_and_check(self):
+        proof = self.root / "transfer.science-trust.json"
+        with patch.object(bundle, "_resolve"), patch.object(bundle, "_install"), patch.object(bundle, "_run") as probe:
+            self.export()
+            probe.return_value = json.dumps(dict.fromkeys(sorted(bundle.SCIENCE), "1.0")).encode()
+            args = [str(self.dest), "--verification-file", str(proof), "--venv", str(self.target)]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                bundle.main(["import", *args, "--trusted-wheels"])
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["trustSource"], "file")
+            self.assertEqual(json.loads((self.target / bundle.READY).read_bytes()), result)
+            with contextlib.redirect_stdout(io.StringIO()) as check:
+                bundle.main(["check", *args])
+            self.assertEqual(json.loads(check.getvalue())["trustSource"], "file")
+
     def test_receipt_requires_successful_real_inventory_and_bound_interpreter(self):
         compile(bundle._PROBE, "<science-probe>", "exec")
         with patch.object(bundle, "_resolve"), patch.object(bundle, "_install"), \

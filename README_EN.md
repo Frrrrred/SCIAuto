@@ -259,7 +259,9 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 **Upgrade or roll back.** Unsaved manuscript drafts live in window memory. Save them, wait for jobs to finish, stop the service from the tray and exit normally. Back up projects, provider settings and `desktop.env`. Protect memory volumes separately. You can keep your existing memory service. Check SHA256SUMS for the chosen tag before installing. Unpack portable ZIPs into a fresh directory. To roll back, save new work separately and restore [Windows v1.0.0-r11](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r11) with a copy of the pre-upgrade backup. Keep the originals.
 
-**Reinstalling?** Uninstalling preserves projects and any edited Docker settings in `desktop.env`. Choose **Yes** to reuse that file only if you trust its source. **No** stops the installation and keeps the file intact. For an unattended reinstall, independently verify the file’s SHA-256 before passing `--quiet --keep-desktop-env=<64-hex-digit-digest>`.
+**Reinstalling?** Uninstalling preserves projects and any edited Docker settings in `desktop.env`. Choose **Yes** to reuse that file only if you trust its source. **No** stops the installation and keeps the file intact.
+
+To reuse the settings during an unattended reinstall, run the Windows installer once with `--export-desktop-env-approval=<absolute-path>`. Choose a new local file outside the installation folder. Confirmation exports the approval without installing anything. Run the installer again under the same Windows account with `--quiet --keep-desktop-env-approval=<absolute-path>`. The installer checks the file at the original location and stops if its contents have changed. Approve the updated settings before retrying. Keep the approval file private. It contains no copy of the settings. Existing scripts can still use the legacy option.
 
 <details>
 <summary><strong>Install and start on Linux</strong></summary>
