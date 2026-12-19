@@ -107,8 +107,40 @@ class LocalSetupInstallerTest(unittest.TestCase):
             zf.writestr(record_name, buf)
         return wheel_path
 
+    def _synthetic_tools(self, root):
+        from release.desktop import build_slim_runtime as build
+
+        pins = {}
+        for tool in build.DESKTOP_TOOLS:
+            module = tool.split("-")[0]
+            wheel = root / tool
+            with zipfile.ZipFile(wheel, "w") as z:
+                z.writestr(module + "/__init__.py", "source = 'offline'")
+            pins[wheel.name] = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        self.enterContext(mock.patch.object(build, "DESKTOP_TOOLS", pins))
+        return pins
+
+    def test_windows_packaging_blocks_missing_unpinned_and_fictitious_tools(self):
+        from types import SimpleNamespace
+        from release.desktop import build_slim_runtime as build, windows_package
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = root / "runtime"
+            manifest = build.populate_slim_runtime_dir(
+                repo_root=_REPO, raw_wheel=self._make_synthetic_wheel(root), out_dir=rt,
+                version="1.0.0", application_commit="a"*40, distribution_commit="b"*40, platform="linux/amd64")
+            pins = build.DESKTOP_TOOLS
+            self.assertEqual({name.split("-")[0] for name in pins}, {"pypdf", "tzdata"})
+            for declaration in (None, {}, dict([next(iter(pins.items()))]), dict.fromkeys(pins, "a"*64), pins):
+                with self.subTest(declaration=declaration), mock.patch.object(windows_package, "_build_snapshot") as stage:
+                    manifest["desktopTools"] = declaration
+                    (rt / "components.json").write_text(json.dumps(manifest), "utf8")
+                    with self.assertRaisesRegex(ValueError, "desktop tools"):
+                        windows_package.build(SimpleNamespace(runtime=rt))
+                    stage.assert_not_called()
+
     def test_desktop_tools_are_verified_before_build_and_load_without_pip(self):
-        from unittest.mock import patch
         from release.desktop import build_slim_runtime as build, local_setup
 
         with TemporaryDirectory() as tmp:
@@ -118,19 +150,12 @@ class LocalSetupInstallerTest(unittest.TestCase):
             args = dict(repo_root=_REPO, raw_wheel=source, out_dir=runtime, version="1.0.0",
                         application_commit="a"*40, distribution_commit="b"*40,
                         platform="linux/amd64", desktop_tools=root)
-            pins = {}
-            for tool in build.DESKTOP_TOOLS:
-                module = tool.split("-")[0]
-                wheel = root / tool
-                with zipfile.ZipFile(wheel, "w") as z:
-                    z.writestr(module + "/__init__.py", "source = 'offline'")
-                pins[wheel.name] = hashlib.sha256(wheel.read_bytes()).hexdigest()
-            with patch.object(build, "DESKTOP_TOOLS", pins):
-                manifest = build.populate_slim_runtime_dir(**args)
-                self.assertEqual(manifest["desktopTools"], pins)
-                wheel.write_bytes(b"invalid")
-                with self.assertRaisesRegex(ValueError, "SHA-256"):
-                    build.populate_slim_runtime_dir(**args)
+            pins = self._synthetic_tools(root)
+            manifest = build.populate_slim_runtime_dir(**args)
+            self.assertEqual(manifest["desktopTools"], pins)
+            (root / next(iter(pins))).write_bytes(b"invalid")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                build.populate_slim_runtime_dir(**args)
             projects = root / "projects"
             projects.mkdir()
             profile = local_setup.provision_local_python_env(
@@ -712,8 +737,9 @@ class LocalSetupInstallerTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             rt = root / "runtime"
+            self._synthetic_tools(root)
             manifest = build_slim_runtime.populate_slim_runtime_dir(
-                repo_root=_REPO, raw_wheel=self._make_synthetic_wheel(root), out_dir=rt,
+                repo_root=_REPO, raw_wheel=self._make_synthetic_wheel(root), out_dir=rt, desktop_tools=root,
                 version="1.0.0", application_commit="a"*40, distribution_commit="b"*40, platform="linux/amd64")
             (rt/"docker-recipe/Dockerfile.retired").write_bytes(b"obsolete")
             package_unix.stage(rt,root/"unix","amd64")
@@ -929,6 +955,7 @@ class LocalSetupInstallerTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows installer compilation test")
     def test_windows_package_builds_slim_exe_and_desktop_cli_setup_works(self):
+        from release.desktop import windows_package
         from release.desktop.build_slim_runtime import populate_slim_runtime_dir
 
         repo = Path(__file__).resolve().parents[2]
@@ -938,10 +965,12 @@ class LocalSetupInstallerTest(unittest.TestCase):
             raw_dir.mkdir()
             raw_whl = self._make_synthetic_wheel(raw_dir)
             rt = root / "slim-rt"
+            self._synthetic_tools(root)
             populate_slim_runtime_dir(
                 repo_root=repo,
                 raw_wheel=raw_whl,
                 out_dir=rt,
+                desktop_tools=root,
                 version="1.0.0",
                 application_commit="1ae1530a3533c25d563f7d1f69dbef6bfd61fbb4",
                 distribution_commit="d62450557fa7fce31c354dc415042ad8c15b9a29",
@@ -949,20 +978,7 @@ class LocalSetupInstallerTest(unittest.TestCase):
             )
             work_dir = root / "win-work"
             out_dir = root / "win-out"
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-B",
-                    str(repo / "release/desktop/windows_package.py"),
-                    "--runtime",
-                    str(rt),
-                    "--work",
-                    str(work_dir),
-                    "--out",
-                    str(out_dir),
-                ],
-                check=True,
-            )
+            windows_package.main(["--runtime", str(rt), "--work", str(work_dir), "--out", str(out_dir)])
             exe = out_dir / "SCIAuto-1.0.0-windows-x64.exe"
             with zipfile.ZipFile(out_dir / "SCIAuto-1.0.0-windows-x64-quick.zip") as quick:
                 for relative in ("SCIAuto.exe", "SCIAutoAskPass.exe", "WebView2Loader.dll", "SCIAutoTray.ico", "components.json",

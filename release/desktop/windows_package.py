@@ -13,11 +13,9 @@ import tempfile
 import uuid
 import zipfile
 
-if __package__:
-    from . import runtime_payload
-else:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import runtime_payload
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from release.desktop import build_slim_runtime, local_setup, runtime_payload
 
 HERE = Path(__file__).resolve().parent
 FAMILY = uuid.UUID("07e68a26-09eb-4f98-9a5c-f52a23c622ec")
@@ -174,11 +172,23 @@ def compile_exe(
     sp.run(cmd, check=True)
 
 
+def verify_windows_tools(manifest: dict, wheel: bytes) -> None:
+    """Require both pinned wheels in the exact payload used to build the EXE and ZIP."""
+    pins = build_slim_runtime.DESKTOP_TOOLS
+    if not pins or manifest.get("desktopTools") != pins:
+        raise ValueError("Missing or unpinned Windows desktop tools. Build the runtime with --desktop-tools.")
+    try:
+        local_setup._wheel_files(io.BytesIO(wheel), desktop_tools=pins)
+    except (ValueError, zipfile.BadZipFile) as exc:
+        raise ValueError("Invalid Windows desktop tools or application wheel") from exc
+
+
 def build(args) -> None:
     raw = json.loads((args.runtime / "components.json").read_bytes())
     if raw["platform"] != "linux/amd64":
         raise ValueError("Required Linux x64 runtime")
     files = runtime_payload.slim_payload(args.runtime, raw, windows=True)
+    verify_windows_tools(raw, files[raw["wheel"]])
     with tempfile.TemporaryDirectory(prefix="sciauto-payload-") as folder:
         runtime = Path(folder)
         runtime_payload.materialize(runtime, files)
@@ -376,10 +386,14 @@ def wrap(msi: Path, stub: Path, output: Path, version: str, *, offline: bool = F
     print(dest)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("runtime", "work", "out"):
         p.add_argument("--" + key, type=Path, required=True)
     p.add_argument("--python-archive", type=Path, help="Bundle the pinned official PythonCore x64 ZIP for offline setup")
     p.add_argument("--openssh-archive", type=Path, help="Pinned OpenSSH-Win64.zip or verified SCIAutoOpenSSH.zip from the previous offline package")
-    build(p.parse_args())
+    build(p.parse_args(argv))
+
+
+if __name__ == "__main__":
+    main()

@@ -13,6 +13,12 @@ from release.desktop import build_slim_runtime as slim
 
 
 class SlimWorkbenchAssets(unittest.TestCase):
+    def test_science_tool_is_shipped_without_shipping_build_drivers(self):
+        manifest = tomllib.loads((slim.ROOT / "pyproject.toml").read_text("utf8"))
+        self.assertIn("desktop/science_bundle.py", manifest["tool"]["setuptools"]["package-data"]["release"])
+        self.assertFalse(slim._should_strip_wheel_member("release/desktop/science_bundle.py"))
+        self.assertTrue(slim._should_strip_wheel_member("release/desktop/build_windows_release.py"))
+
     def test_renderer_adapter_names_only_apply_to_top_level_frontend_files(self):
         self.assertTrue(slim._should_strip_wheel_member("frontend/local_panels.py"))
         self.assertFalse(slim._should_strip_wheel_member("frontend/plugins/local_panels.py"))

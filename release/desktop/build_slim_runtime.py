@@ -56,6 +56,7 @@ KEEP_RELEASE_FILES = {
     "release/SCIAutoTray.ico",
     "release/desktop/__init__.py",
     "release/desktop/local_setup.py",
+    "release/desktop/science_bundle.py",
 }
 
 # Source-only adapters for the restored renderer. Do not filter by a broad
