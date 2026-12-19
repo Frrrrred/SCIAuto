@@ -1,6 +1,6 @@
-# Windows 候选版的安装与迁移
+# Windows 安装与迁移
 
-本页适用于 R19 Windows x64 候选版。请从可信的发布渠道取得安装程序。左下角只保留「更新」。单击后检查 GitHub 正式版。发现同系列更高修订时，自动核对发布清单与离线安装包，在工作台空闲后安装并重新打开。请先保存草稿、结束任务和终端。遇到占用或无法核实时，处理提示的问题后再点一次。历史版本资料在「设置 → 关于与更新」。
+本页适用于 [Windows x64 v1.0.0-r19](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r19)。首次安装推荐[离线 EXE](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline.exe)，请先核对[同版 SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SHA256SUMS)。左下角只保留「更新」。单击后检查 GitHub 正式版。发现同系列更高修订时，自动核对发布清单与离线安装包，在工作台空闲后安装并重新打开。请先保存草稿、结束任务和终端。遇到占用或无法核实时，处理提示的问题后再点一次。历史版本资料在「设置 → 关于与更新」。
 
 一键安装适用于当前用户默认安装和状态目录下的 Windows EXE 本机 Python 模式。旧客户端需要先安装含该功能的版本。便携版、MSI、Docker 模式和自定义状态目录沿用原来的更新方式。没有后台联网轮询。仅在近期有效检查发现更高正式版本时亮起，离线、来源不明或结果过期时不亮。
 
@@ -149,7 +149,7 @@ python -IB -X utf8 release/desktop_gate.py --commit $commit --artifact-id $artif
 
 ## English
 
-Use the Windows x64 offline candidate from a trusted distributor for a fresh local Python setup. Public R13 downloads do not include these changes. The desktop requires WebView2. The offline candidate includes private CPython, PDF text extraction and time zone data. Network access, model accounts, GPU runtimes, Docker and scientific libraries have separate prerequisites.
+For a fresh local Python setup, download the [Windows x64 v1.0.0-r19 offline EXE](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline.exe) and check the [matching SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SHA256SUMS). The desktop requires WebView2. The offline installer includes private CPython, PDF text extraction and time zone data. Network access, model accounts, GPU runtimes, Docker and scientific libraries have separate prerequisites.
 
 To use Codex directly, install the CLI and run `codex login` with ChatGPT under the host user. Enable the dedicated Codex option in model settings, check the catalog and select a model explicitly. No account files need to be transferred. Existing gateway settings can stay in place.
 

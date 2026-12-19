@@ -83,9 +83,9 @@ function Test-Desktop {
  if(!(Select-String -LiteralPath "$outDir\scientific.txt" -SimpleMatch 'offline capabilities verified')){throw 'no offline proof'}
  Write-Check 'offlinePython'
  Write-Proof 'MCP and computation passed'
- & $py -ISB -X utf8 "$PSScriptRoot\upgrade.py" "$env:RUNNER_TEMP\seed.zip" $homeDir
+ & python -IB -X utf8 "$PSScriptRoot\baseline.py" "$env:RUNNER_TEMP\inputs" $py $homeDir
  if($LASTEXITCODE -ne 0){throw 'R13 workspace upgrade failed'}
- Write-Proof 'verified R13 Python workspace upgrade'
+ Write-Proof 'verified Python workspace upgrade from pinned R13 source'
  Write-Check 'upgradeR13'
  & $py -IB -X utf8 "$PSScriptRoot\science.py" $homeDir $stateDir --wheels "$env:RUNNER_TEMP\science-wheels" --events "$env:RUNNER_TEMP\windows.events"
  if($LASTEXITCODE -ne 0){throw 'desktop science selection'}

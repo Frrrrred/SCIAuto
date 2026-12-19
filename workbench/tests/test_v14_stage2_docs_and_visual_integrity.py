@@ -105,7 +105,12 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
     def test_windows_and_linux_downloads_track_their_own_revisions(self) -> None:
         version = release_catalog.PRODUCT_VERSION
         releases = "https://github.com/Frrrrred/SCIAuto/releases"
-        windows = f"v{version}-r13"
+        windows = f"v{version}-r19"
+        self.assertEqual(release_catalog.WINDOWS_TAG, windows)
+        for path in ("README.md","README_EN.md","CHANGELOG.md","docs/portable-desktop.md","docs/docker-reproduction.md"):
+            body = (REPO_ROOT / path).read_text("utf-8")
+            self.assertNotRegex(body, r"/releases/(?:download|tag)/v1\.0\.0-r(?:[3-9]|1[0-3])\b", path)
+            self.assertIn(windows, body)
         prefix = f"{windows}/SCIAuto-{version}-windows-x64"
         downloads = {
             prefix + "-offline.exe", prefix + ".exe", prefix + "-offline-quick.zip", prefix + "-quick.zip",
@@ -117,8 +122,8 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
                 targets = re.findall(r"\]\(" + re.escape(releases) + r"/download/([^)]+)\)", doc)
                 self.assertEqual(set(targets), downloads)
                 self.assertIn(f'{releases}/tag/{windows}"', doc)
-                self.assertIn(f"]({releases}/tag/v{version}-r11)", doc)
-                self.assertIn("Windows r13 · 2026-12-17", doc)
+                self.assertIn(f"](https://github.com/Frrrrred/SCIAuto/tree/v{version}-r13)", doc)
+                self.assertIn("Windows r19 · 2026-12-19", doc)
                 self.assertIn("正常退出" if label == "README.md" else "exit normally", doc)
                 for item in ("Conda", "CUDA", "Linux amd64", "CSV", "TSV", "SCIAUTO_CODEX_EXE",
                              "Crossref", "arXiv", "Wiby", "SCIAUTO_USE_SYSTEM_PROXY"):

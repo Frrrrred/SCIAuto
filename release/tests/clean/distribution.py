@@ -12,7 +12,13 @@ import zipfile
 
 STEM = "SCIAuto-1.0.0-windows-x64"
 FILES = tuple(STEM + suffix for suffix in (".exe", "-quick.zip", "-offline.exe", "-offline-quick.zip"))
-R13_INPUT = "2a094a2c759df9d670fd88067d96e27644a8a143ea75ebf8c000fb13c49c5a52"
+# Change this release pin together after publication. It supplies no application code.
+RUNTIME_TAG = "v1.0.0-r13"
+RUNTIME_SHA256 = "2a094a2c759df9d670fd88067d96e27644a8a143ea75ebf8c000fb13c49c5a52"
+
+
+def runtime_url():
+    return f"https://github.com/Frrrrred/SCIAuto/releases/download/{RUNTIME_TAG}/{STEM}-offline-quick.zip"
 
 
 def verify(root: Path) -> dict[str, str]:
@@ -57,9 +63,9 @@ def verify_revision(root: Path, commit: str) -> dict:
 
 
 @contextmanager
-def prior_release(archive: Path):
+def runtime_seed(archive: Path):
     with archive.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != R13_INPUT:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != RUNTIME_SHA256:
             raise ValueError("Unexpected bootstrap archive")
         stream.seek(0)
         with zipfile.ZipFile(stream) as source:
@@ -67,15 +73,17 @@ def prior_release(archive: Path):
 
 
 def extract_inputs(archive: Path, dest: Path) -> None:
-    # Reuse only the two pinned runtime archives. No application source from R13.
-    with prior_release(archive) as source:
+    # The upgrade test independently builds the old application from a pinned Git commit.
+    with runtime_seed(archive) as source:
         dest.mkdir()
         for name in ("python-3.13.17-amd64.zip", "SCIAutoOpenSSH.zip"):
             (dest / name).write_bytes(source.read("SCIAuto/" + name))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3:
+    if sys.argv[1:] == ["--runtime-url"]:
+        print(runtime_url())
+    elif len(sys.argv) == 3:
         extract_inputs(Path(sys.argv[1]), Path(sys.argv[2]))
     else:
         for filename, sha in verify(Path(sys.argv[1])).items():

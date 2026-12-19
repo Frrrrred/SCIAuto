@@ -14,7 +14,7 @@ from typing import Any
 
 
 PRODUCT_VERSION = "1.0.0"
-WINDOWS_TAG = f"v{PRODUCT_VERSION}-r13"
+WINDOWS_TAG = f"v{PRODUCT_VERSION}-r19"
 _WINDOWS_BASE = "https://github.com/Frrrrred/SCIAuto/releases/download/"
 _WINDOWS_ASSETS = (
     (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline.exe", "离线安装包（含 Python）", "Offline installer with Python"),
@@ -88,10 +88,83 @@ _WINDOWS_UPDATE = {
     "version": PRODUCT_VERSION,
     "tag": WINDOWS_TAG,
     "memoryTag": "sciautomemory-v1.1.0-r1",
+    "date": "2026-12-19",
+    "channel": "stable",
+    "zh": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Windows 更新、工程交接与依赖复现",
+        "tagline": "在新电脑上核对工程、偏好和科研依赖，确认后再选用新环境。",
+        "highlights": [
+            "初次安装推荐 Windows x64 离线 EXE，内含独立 Python、PDF 文本提取和时区数据。请先确认 WebView2 可用，科学计算包和 Docker 镜像另行准备。",
+            "左下角「更新」仅在手动检查确认有新版时亮起。支持的安装可在保存草稿、结束任务和终端后检查并安装新版。设置中的「关于与更新」可单独查看记录和检查发布信息。",
+            "换电脑时，可用「SCIAuto 迁移与空间」交接符合条件的文本工程与已完成问答。语言、音效和通知偏好可在设置中单独核对和导入。",
+            "科研组件中心可导出候选依赖清单，将其与可信离线包比对，在独立环境复现并复核。选用候选需要另行确认。",
+            "可在模型设置中直接连接已登录 ChatGPT 的本机 Codex。使用 ChatGPT Official 时请核实账号可用的模型。Crossref、arXiv、Wiby、Wikipedia 和 MCP 工具仍受网络、来源和授权限制。",
+            "SCIAutoMemory 1.1.0-r1 默认关闭。可用 SCIAuto.exe --download-memory 单独导入 Linux amd64 Docker 镜像。",
+        ],
+        "breakthroughs": [
+            dict(title="核对更新条件", pain="同为 1.0.0 的安装可能来自不同修订。",
+                 mechanism="核对本机安装、正式发布和离线安装包。未发送的内容、附件或活动任务会阻止更新。",
+                 result="更新后重新打开工作台，核对实际运行的构建信息。", route="settings", routeTab="about", routeLabel="查看版本信息"),
+            dict(title="在新机器重建科研依赖", pain="包名和版本相同，安装文件仍可能不同。",
+                 mechanism="逐项检查 Python 平台、ABI、包版本和组件文件。", result="复核新候选后选择是否切换，保留原有环境。",
+                 route="settings", routeTab="environment", routeLabel="打开环境管理"),
+        ],
+        "benchmarks": [
+            dict(scenario="侧栏更新入口", before="先进入版本面板", after="一个更新按钮", change="版本说明保留在设置页"),
+            dict(scenario="Windows 下载清单", before="r13 的 4 个安装文件和 SHA256SUMS", after="r19 的 2 个 EXE、2 个 ZIP 和 SHA256SUMS", change="同名文件需按修订分别核对"),
+        ],
+        "securityAndDataSafety": [
+            "手动升级前保存草稿、结束任务和终端，从托盘停止服务并正常退出。备份工程、设置和 desktop.env，单独保护记忆数据卷。",
+            "跨用户交接包为明文。共享前检查敏感内容，独立传递回执并确认发送者身份。请保留原件。",
+        ],
+        "limitations": [
+            "一键更新适用于当前用户默认路径和默认状态目录中的 Windows EXE 本机 Python 模式。旧客户端请先手动安装。ZIP、MSI、Docker 模式和自定义目录须按各自方式升级。",
+            "复现依赖需要匹配的可信离线包。代码、数据、驱动和实验结论仍须单独核对。",
+        ],
+    },
+    "en": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Windows updates, project transfer and dependency reproduction",
+        "tagline": "Check your project, preferences and Python packages on a new computer before switching environments.",
+        "highlights": [
+            "For a first install, use the Windows x64 offline EXE. It includes private Python, PDF text extraction and time zone data. Check WebView2 first. Scientific packages and Docker images are separate.",
+            "The Update button lights up only after a manual check confirms a newer release. Save drafts and finish jobs and terminal sessions before updating. Settings retains the release history and a separate check for release information.",
+            "Use the migration utility to transfer eligible text projects and completed conversations. Review and import language, sound and notification preferences separately in Settings.",
+            "Export the candidate dependency list, compare it with a trusted offline package and recreate the dependencies in a separate environment. Review the new candidate before selecting it.",
+            "Connect directly to a local Codex client signed in with ChatGPT. Check model availability for ChatGPT Official. Crossref, arXiv, Wiby, Wikipedia and MCP tools depend on connectivity, source availability and permissions.",
+            "SCIAutoMemory 1.1.0-r1 is off by default. Use SCIAuto.exe --download-memory to import the separate Linux amd64 Docker image.",
+        ],
+        "breakthroughs": [
+            dict(title="Check the installed revision", pain="Different Windows revisions share the 1.0.0 product version.",
+                 mechanism="Check the installed build, public release and offline installer. Unsent text, attachments and running tasks block the update.",
+                 result="Reopen SCIAuto and verify the running build.", route="settings", routeTab="about", routeLabel="View release information"),
+            dict(title="Recreate dependencies on a new computer", pain="The same name and version can identify different package files.",
+                 mechanism="Compare Python platform, ABI, package versions and files.", result="Review the candidate before switching. The previous environment remains available.",
+                 route="settings", routeTab="environment", routeLabel="Manage environments"),
+        ],
+        "benchmarks": [
+            dict(scenario="Sidebar updates", before="Open the release panel first", after="One Update button", change="Release notes remain in Settings"),
+            dict(scenario="Windows downloads", before="4 packages and SHA256SUMS in r13", after="2 EXEs, 2 ZIPs and SHA256SUMS in r19", change="Verify each file against its own revision"),
+        ],
+        "securityAndDataSafety": [
+            "Before a manual upgrade, save drafts, finish jobs and terminal sessions, stop the tray service and exit normally. Back up projects, settings and desktop.env. Protect memory volumes separately.",
+            "Cross-account transfer packages contain plaintext. Review sensitive content before sharing, send the receipt separately and verify the sender. Keep the originals.",
+        ],
+        "limitations": [
+            "One-click updates require a per-user Windows EXE installation with default application and state paths in local Python mode. Upgrade older clients manually first. Use the corresponding manual process for ZIP, MSI, Docker mode and custom paths.",
+            "Recreating dependencies requires a matching trusted offline package. Verify code, data, drivers and research conclusions separately.",
+        ],
+    },
+}
+
+
+_WINDOWS_R13 = {
+    "version": PRODUCT_VERSION,
+    "tag": "v1.0.0-r13",
+    "memoryTag": "sciautomemory-v1.1.0-r1",
     "date": "2026-12-17",
     "channel": "stable",
     "zh": {
-        "title": f"SCIAuto {WINDOWS_TAG} — 连接 Codex，在会话中检索论文",
+        "title": "SCIAuto v1.0.0-r13 — 连接 Codex，在会话中检索论文",
         "tagline": "检查官方模型的连接条件，在对话里指定检索来源，逐项核对结果。",
         "highlights": [
             "Windows 可从独立安装、桌面应用、PATH 和 npm 包定位原生 Codex。使用 ChatGPT Official 前，在模型设置中检查程序、登录和聚合配置。",
@@ -122,7 +195,7 @@ _WINDOWS_UPDATE = {
         ],
     },
     "en": {
-        "title": f"SCIAuto {WINDOWS_TAG} — Connect Codex and search papers in chat",
+        "title": "SCIAuto v1.0.0-r13 — Connect Codex and search papers in chat",
         "tagline": "Check the official model connection, choose literature sources and review results by source.",
         "highlights": [
             "Windows locates native Codex in standalone installations, the desktop app, PATH and npm packages. Check the executable, sign-in and aggregation settings before using ChatGPT Official.",
@@ -697,6 +770,11 @@ _WINDOWS_R4 = {
 
 def _windows_links(lang: str, entry: dict[str, Any]) -> str:
     tag = entry["tag"]
+    if tag != WINDOWS_TAG:
+        label = "历史版本源码" if lang == "zh" else "Historical source"
+        source = f"[{label} · {tag}](https://github.com/Frrrrred/SCIAuto/tree/{tag})"
+        memory = entry.get("memoryTag")
+        return f"{source} · SCIAutoMemory {memory}" if memory else source
     links = [f"[{zh if lang == 'zh' else en}]({_WINDOWS_BASE}{tag}/{name})" for name, zh, en in _WINDOWS_ASSETS]
     if memory_tag := entry.get("memoryTag"):
         label = "单独下载 SCIAutoMemory" if lang == "zh" else "Download SCIAutoMemory separately"
@@ -704,7 +782,7 @@ def _windows_links(lang: str, entry: dict[str, Any]) -> str:
     return " · ".join(links)
 
 
-_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R11, _WINDOWS_R10, _WINDOWS_R9, _WINDOWS_R8, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
+_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R13, _WINDOWS_R11, _WINDOWS_R10, _WINDOWS_R9, _WINDOWS_R8, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
 _WINDOWS_TAGS = {entry["tag"] for entry in _WINDOWS_EDITIONS}
 
 _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (

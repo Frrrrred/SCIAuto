@@ -19,25 +19,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0 # The Python upgrade fixture uses the exact R13 ancestor.
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Fetch the pinned upgrade fixture
+      - name: Fetch only the two pinned runtime inputs for a candidate build
+        if: github.event_name != 'release'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference=$true
           $seed=Join-Path $env:RUNNER_TEMP 'seed.zip'
-          curl.exe -fsSL --retry 2 --max-filesize 42000000 -o $seed https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r13/SCIAuto-1.0.0-windows-x64-offline-quick.zip
+          $url=python -IB release/tests/clean/distribution.py --runtime-url
+          curl.exe -fsSL --retry 2 --max-filesize 42000000 -o $seed $url
+          python -IB release/tests/clean/distribution.py $seed "$env:RUNNER_TEMP/inputs"
+      - name: Prepare wheel builder and pinned offline tools for both upgrade and candidate
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference=$true
+          $inputs=Join-Path $env:RUNNER_TEMP 'inputs'
+          python -m pip install "setuptools>=68" wheel
+          python -m pip download --no-deps --only-binary=:all: --dest $inputs pypdf==5.9.0 tzdata==2026.6
       - name: Build candidate from the checked out commit and pinned inputs
         if: github.event_name != 'release'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference=$true
           $inputs=Join-Path $env:RUNNER_TEMP 'inputs'
-          $seed=Join-Path $env:RUNNER_TEMP 'seed.zip'
-          python -IB release/tests/clean/distribution.py $seed $inputs
-          python -m pip install "setuptools>=68" wheel
-          python -m pip download --no-deps --only-binary=:all: --dest $inputs pypdf==5.9.0 tzdata==2026.6
           python -IB -X utf8 release/desktop/build_windows_release.py --commit $env:GITHUB_SHA --inputs $inputs --out "$env:RUNNER_TEMP/candidate"
       - name: Download all public release files without credentials
         if: github.event_name == 'release'

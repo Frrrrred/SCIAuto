@@ -309,13 +309,15 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
     doc.body.appendChild(fallback);
     rtMod.createRoot(fallback).render(h(relMod.ReleaseCenterPanel, {}));
     await tick();
-    assert.match(fallback.textContent, /v1\.0\.0-r13/);
+    assert.match(fallback.textContent, /v1\.0\.0-r19/);
+    assert.match(fallback.textContent, /依赖清单/);
+    assert.match(fallback.textContent, /草稿/);
     for (const feature of ["Codex", "ChatGPT Official", "Crossref", "arXiv", "MCP", "Wiby", "Wikipedia"]) {
       assert.ok(fallback.textContent.includes(feature));
     }
     assert.match(fallback.textContent, /正常退出/);
     assert.match(fallback.textContent, /Linux amd64/);
-    assert.match(fallback.textContent, /2026-12-17/);
+    assert.match(fallback.textContent, /2026-12-19/);
     assert.match(fallback.textContent, /SCIAutoMemory/);
     assert.match(fallback.textContent, /--download-memory/);
     assert.match(fallback.textContent, /SHA-256/);
@@ -354,11 +356,11 @@ test("V14 Stage 3.1: ReleaseCenterPanel renders offline zero-telemetry release l
     // Runtime integrity badges & Chinese content
     const links = box.findAll(n => n.tagName === "A").map(n => n.getAttribute("href"));
     for (const suffix of [".exe", "-offline.exe", "-quick.zip", "-offline-quick.zip"]) {
-      assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r13/SCIAuto-1.0.0-windows-x64" + suffix));
+      assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64" + suffix));
     }
-    assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r13/SHA256SUMS"));
+    assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SHA256SUMS"));
     assert.ok(links.includes("https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1"));
-    assert.ok(!links.some(href => href?.includes("/download/v1.0.0-r11/")));
+    assert.ok(!links.some(href => /\/releases\/(?:download|tag)\/v1\.0\.0-r(?:[3-9]|1[0-3])\b/.test(href)));
     assert.match(box.textContent, /desktop\.env/);
     assert.match(box.textContent, /1\.0\.0/);
     assert.match(box.textContent, /2c84924c15ce/);

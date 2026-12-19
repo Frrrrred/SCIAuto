@@ -18,7 +18,7 @@ const LayersSvg = iconsMod.LayersSvg || SparklesSvg;
 const TerminalSvg = iconsMod.TerminalSvg || SparklesSvg;
 
 const RELEASES = "https://github.com/Frrrrred/SCIAuto/releases";
-const WINDOWS_TAG = "v1.0.0-r13"; // Archived offline notes only. Never an update signal.
+const WINDOWS_TAG = "v1.0.0-r19"; // Published Windows build for offline notes. Never an update signal.
 const WINDOWS_DOWNLOADS = [
   {"name": "SCIAuto-1.0.0-windows-x64-offline.exe", "zh": "离线安装包（含 Python）", "en": "Offline installer with Python"},
   {"name": "SCIAuto-1.0.0-windows-x64.exe", "zh": "轻量安装包", "en": "Lightweight installer"},
@@ -60,32 +60,30 @@ const OFFLINE_FALLBACK_PAYLOAD = {
     {
       version: "1.0.0",
       tag: WINDOWS_TAG,
-      date: "2026-12-17",
+      date: "2026-12-19",
       channel: "stable",
       zh: {
-        title: "SCIAuto v1.0.0-r13 — 连接 Codex，在会话中检索论文",
-        tagline: "检查官方模型的连接条件，在对话里指定检索来源，逐项核对结果。",
+        title: "SCIAuto v1.0.0-r19 — Windows 更新、工程交接与依赖复现",
+        tagline: "在新电脑上核对工程、偏好和科研依赖，确认后再选用新环境。",
         highlights: [
-          "Windows 可从独立安装、桌面应用、PATH 和 npm 包定位原生 Codex。使用 ChatGPT Official 前，在模型设置中检查程序、登录和聚合配置。",
-          "选用支持工具调用的模型和单智能体逐步确认模式。试试“联网检索 machine learning，只查 Crossref 和 arXiv，每个来源一条，列出标题和标识符”。",
-          "原生文献检索默认并行查询 Crossref、OpenAlex、Europe PMC 和 arXiv。展开步骤查看每个来源的命中、空结果、限流或超时。",
-          "技能提供检索指引。需要外部工具时，先核对可信连接器，再从「本轮 MCP」选择并按提示批准。发送后清除选择。",
-          "SCIAutoMemory 1.1.0-r1 默认关闭。Docker 的 Linux amd64 镜像可用 SCIAuto.exe --download-memory 单独导入。",
-          "离线安装包包含 Python，官方渠道另需本机 Codex、有效登录和已启用的聚合。Docker 容器网络与宿主独立。快速响应、单轮直答和容器沙箱权限下不可使用上述科研联网工具。",
-          "网页搜索默认使用 Wiby 的独立静态网站索引，可指定 Wikipedia。覆盖有限，遇到登录或验证页时停止读取。",
+          "初次安装推荐 Windows x64 离线 EXE，内含独立 Python、PDF 文本提取和时区数据。请先确认 WebView2 可用，科学计算包和 Docker 镜像另行准备。",
+          "左下角「更新」仅在手动检查确认有新版时亮起。支持的安装可在保存草稿、结束任务和终端后检查并安装新版。设置中的「关于与更新」可单独查看记录和检查发布信息。",
+          "换电脑时，可用「SCIAuto 迁移与空间」交接符合条件的文本工程与已完成问答。语言、音效和通知偏好可在设置中单独核对和导入。",
+          "科研组件中心可导出候选依赖清单，将其与可信离线包比对，在独立环境复现并复核。选用候选需要另行确认。",
+          "可在模型设置中直接连接已登录 ChatGPT 的本机 Codex。使用 ChatGPT Official 时请核实账号可用的模型。Crossref、arXiv、Wiby、Wikipedia 和 MCP 工具仍受网络、来源和授权限制。",
+          "SCIAutoMemory 1.1.0-r1 默认关闭。可用 SCIAuto.exe --download-memory 单独导入 Linux amd64 Docker 镜像。",
         ],
       },
       en: {
-        title: "SCIAuto v1.0.0-r13 — Connect Codex and search papers in chat",
-        tagline: "Check the official model connection, choose literature sources and review results by source.",
+        title: "SCIAuto v1.0.0-r19 — Windows updates, project transfer and dependency reproduction",
+        tagline: "Check your project, preferences and Python packages on a new computer before switching environments.",
         highlights: [
-          "Windows locates native Codex in standalone installations, the desktop app, PATH and npm packages. Check the executable, sign-in and aggregation settings before using ChatGPT Official.",
-          "Choose a tool-capable model and single-agent mode with step-by-step approval. Try “Search Crossref and arXiv for machine learning. Give one title and identifier per source.”",
-          "Native literature search queries Crossref, OpenAlex, Europe PMC and arXiv concurrently by default. Expand a step to see matches, empty results, rate limits or timeouts for each source.",
-          "Skills guide searches. To use an external tool, verify the trusted connector, select it for this turn in MCP and approve when prompted. Sending clears the selection.",
+          "For a first install, use the Windows x64 offline EXE. It includes private Python, PDF text extraction and time zone data. Check WebView2 first. Scientific packages and Docker images are separate.",
+          "The Update button lights up only after a manual check confirms a newer release. Save drafts and finish jobs and terminal sessions before updating. Settings retains the release history and a separate check for release information.",
+          "Use the migration utility to transfer eligible text projects and completed conversations. Review and import language, sound and notification preferences separately in Settings.",
+          "Export the candidate dependency list, compare it with a trusted offline package and recreate the dependencies in a separate environment. Review the new candidate before selecting it.",
+          "Connect directly to a local Codex client signed in with ChatGPT. Check model availability for ChatGPT Official. Crossref, arXiv, Wiby, Wikipedia and MCP tools depend on connectivity, source availability and permissions.",
           "SCIAutoMemory 1.1.0-r1 is off by default. Use SCIAuto.exe --download-memory to import the separate Linux amd64 Docker image.",
-          "The offline installer includes Python. The official route requires local Codex, sign-in and active aggregation. Docker networking is separate. Quick responses, single-turn direct answers and container sandbox permissions exclude these online research tools.",
-          "Web search uses Wiby for independent static sites or Wikipedia on request. Coverage is limited. Reading stops at sign-in and verification pages.",
         ],
       },
     },
@@ -140,7 +138,7 @@ const UI_COPY = {
     check: "检查更新",
     browse: "在 GitHub 选择版本",
     notes: "更新日志",
-    archive: "历史版本下载",
+    archive: "Windows 安装包",
     downloads: "Windows x64 安装包与校验清单",
     updateText: {
       unchecked:"尚未检查更新。",
@@ -202,7 +200,7 @@ const UI_COPY = {
     check: "Check for updates",
     browse: "Choose a release on GitHub",
     notes: "Release notes",
-    archive: "Archived downloads",
+    archive: "Windows packages",
     downloads: "Windows x64 packages and checksums",
     updateText: {
       unchecked:"No check yet.",

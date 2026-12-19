@@ -8,11 +8,14 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-def upgrade(seed, runtime, root):
-    prior_release = runpy.run_path(str(Path(__file__).with_name("distribution.py")))["prior_release"]
-    with prior_release(seed) as source:
-        source.extractall(root)
+def upgrade(baseline, runtime, root, digest):
+    fixture = runpy.run_path(str(Path(__file__).with_name("baseline.py")))
+    files = fixture["verified_payload"](baseline, digest)
     previous = root / "SCIAuto"
+    previous.mkdir()
+    for name, data in files.items():
+        with (previous / name).open("xb") as stream:
+            stream.write(data)
     state = root / "profile" / "state"
     library = root / "测试 项目"
     library.mkdir()
@@ -25,6 +28,7 @@ def upgrade(seed, runtime, root):
                    cwd=root, check=True, timeout=120)
     profile = state / "setup-profile.json"
     before = json.loads(profile.read_bytes())
+    assert before["applicationCommit"] == fixture["COMMIT"] and before["mode"] == "local-python"
     assert before["port"] == 49271 and Path(before["projectsDir"]) == library
     assert before["wheelSHA256"] == json.loads((previous / "components.json").read_bytes())["wheelSHA256"]
     # Select the installed helper by path. An unrelated checkout must not supply it.
@@ -33,6 +37,9 @@ def upgrade(seed, runtime, root):
     assert Path(local_setup.__file__).resolve() == runtime / "local_setup.py"
     after = local_setup._python_profile(runtime, state, None)
     assert after == json.loads(profile.read_bytes())
+    release = json.loads((runtime / "components.json").read_bytes())
+    assert after["applicationCommit"] == release["applicationCommit"] != fixture["COMMIT"]
+    assert after["wheelSHA256"] == release["wheelSHA256"]
     for key in ("basePython", "venvPython", "venvDir", "port", "projectsDir"):
         assert before[key] == after[key], key
     assert after["wheelSHA256"] != before["wheelSHA256"]
@@ -40,6 +47,11 @@ def upgrade(seed, runtime, root):
     receipt = profile.read_bytes()
     local_setup._python_profile(runtime, state, None)
     assert profile.read_bytes() == receipt
+    return before, after
+
+
+def exercise(baseline, runtime, root, digest):
+    before, after = upgrade(baseline, runtime, root, digest)
     subprocess.run([after["venvPython"], "-IB", "-X", "utf8", Path(__file__).with_name("offline_suite.py"),
                     runtime], check=True, timeout=90, cwd=root)
     print("upgrade accepted", before["wheelSHA256"], after["wheelSHA256"])
@@ -55,4 +67,4 @@ if __name__ == "__main__":
                 del os.environ[key]
         for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOME"):
             os.environ[key] = str(root)
-        upgrade(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), root)
+        exercise(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), root, sys.argv[3])

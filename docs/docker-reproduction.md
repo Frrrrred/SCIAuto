@@ -1,6 +1,6 @@
 # 在新电脑上安装和复现 SCIAuto 科研环境
 
-本文以 [Windows x64 v1.0.0-r13](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r13) 为例。从零构建和环境包导入从 r8 开始提供。本文的「本机连接诊断」需要 r9 或更高版本。Linux 和 macOS 发行包请参照各自的版本说明。
+本文以 [Windows x64 v1.0.0-r19](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r19) 为例。从零构建和环境包导入从 r8 开始提供。本文的「本机连接诊断」需要 r9 或更高版本。Linux 和 macOS 发行包请参照各自的版本说明。
 
 | 你的目标 | 选择 |
 |---|---|

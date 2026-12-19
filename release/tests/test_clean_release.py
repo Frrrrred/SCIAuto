@@ -1,5 +1,6 @@
 """Contracts for the artifacts delivered to a fresh machine."""
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -69,20 +70,67 @@ class PublishedPackages(unittest.TestCase):
         self.assertIn("venvPython", source)
         self.assertIn("-Encoding UTF8", source)
 
-    def test_upgrade_rejects_changed_prior_release_before_unpack(self):
+    def test_runtime_seed_is_independent_of_upgrade_and_verified_before_unpack(self):
         bundle = self.root / "prior.zip"
         bundle.write_bytes(b"untrusted")
         with self.assertRaisesRegex(ValueError, "bootstrap"):
-            with distribution.prior_release(bundle):
+            with distribution.runtime_seed(bundle):
                 self.fail("Unverified previous release opened")
 
-    def test_build_only_takes_the_two_archives_from_verified_prior_release(self):
+    def test_build_only_takes_the_two_archives_from_verified_runtime_seed(self):
         bundle = self.root / "prior.zip"
         names = {"python-3.13.17-amd64.zip", "SCIAutoOpenSSH.zip"}
         with ZipFile(bundle, "w") as archive:
             for name in names | {"local_setup.py", "legacy.whl"}:
                 archive.writestr("SCIAuto/" + name, name.encode("ascii"))
         inputs = self.root / "inputs"
-        with patch.object(distribution, "R13_INPUT", hashlib.sha256(bundle.read_bytes()).hexdigest()):
+        with patch.object(distribution, "RUNTIME_SHA256", hashlib.sha256(bundle.read_bytes()).hexdigest()):
             distribution.extract_inputs(bundle, inputs)
         self.assertEqual({p.name: p.read_bytes() for p in inputs.iterdir()}, {n: n.encode("ascii") for n in names})
+
+    def test_upgrade_is_built_from_a_fixed_commit_for_push_and_release(self):
+        from release.tests.clean import baseline
+        self.assertEqual(baseline.COMMIT, "a224062abe514e82703a5abd93b0b8b803fed300")
+        self.assertRegex(distribution.RUNTIME_SHA256, "^[0-9a-f]{64}$")
+        self.assertEqual(distribution.runtime_url(), "https://github.com/Frrrrred/SCIAuto/releases/download/"
+                         + distribution.RUNTIME_TAG + "/" + distribution.STEM + "-offline-quick.zip")
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/fresh-desktop.yml").read_text(encoding="utf8")
+        self.assertIn("fetch-depth: 0", workflow)
+        self.assertIn("distribution.py --runtime-url", workflow)
+        self.assertNotIn("/download/v1.0.0-r13/", workflow)
+        self.assertIn("pypdf==5.9.0 tzdata==2026.6", workflow)
+        windows = (root / "release/tests/clean/windows.ps1").read_text(encoding="utf8")
+        self.assertNotIn("seed.zip", windows)
+        self.assertLess(windows.index("baseline.py"), windows.index("Write-Check 'upgradeR13'"))
+
+    def test_rebuilt_payload_must_match_its_source_manifest_and_helper(self):
+        from release.tests.clean import baseline
+        sha = lambda data: hashlib.sha256(data).hexdigest()
+        helper = b"synthetic setup"
+        def fixture(inner=helper, revision=baseline.COMMIT):
+            wheel = io.BytesIO()
+            with ZipFile(wheel, "w") as archive:
+                archive.writestr("release/desktop/local_setup.py", inner)
+            manifest = dict(version="1.0.0", applicationCommit=revision, distributionCommit=revision,
+                            wheel=baseline.WHEEL, wheelSHA256=sha(wheel.getvalue()), localSetupSHA256=sha(helper))
+            data = json.dumps(manifest).encode()
+            (self.root / "components.json").write_bytes(data)
+            (self.root / baseline.WHEEL).write_bytes(wheel.getvalue())
+            (self.root / "local_setup.py").write_bytes(helper)
+            return sha(data)
+        with patch.object(baseline, "SETUP_SHA256", sha(helper)):
+            digest = fixture()
+            self.assertEqual(set(baseline.verified_payload(self.root, digest)),
+                             {"components.json", "local_setup.py", baseline.WHEEL})
+            for name in ("components.json", "local_setup.py", baseline.WHEEL):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    digest = fixture()
+                    (self.root / name).write_bytes(b"changed")
+                    baseline.verified_payload(self.root, digest)
+            with self.assertRaises(ValueError):
+                baseline.verified_payload(self.root, fixture(revision="b" * 40))
+            with self.assertRaises(ValueError):
+                baseline.verified_payload(self.root, fixture(inner=b"other script"))
+        with self.assertRaises(ValueError):
+            baseline.verified_payload(self.root, fixture())
