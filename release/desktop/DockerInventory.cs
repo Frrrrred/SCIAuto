@@ -19,7 +19,7 @@ internal sealed class DockerInventory {
     };
     const string VolumeFormat = "{{.Name}}|{{.Driver}}|{{.Scope}}|{{.CreatedAt}}|" +
         "{{index .Labels \"com.docker.compose.project\"}}|{{index .Labels \"com.docker.compose.volume\"}}|" +
-        "{{if .Options}}custom{{else}}plain{{end}}";
+        "{{if .Options}}custom{{else if .Labels}}plain{{else}}unlabelled{{end}}";
     const string ContainerFormat = "{\"Id\":{{json .Id}},\"Image\":{{json .Image}},\"Tag\":{{json .Config.Image}}," +
         "\"Project\":{{json (index .Config.Labels \"com.docker.compose.project\")}}," +
         "\"Service\":{{json (index .Config.Labels \"com.docker.compose.service\")}}," +
@@ -115,13 +115,22 @@ internal sealed class DockerInventory {
     internal string VolumeIdentity() {
         var expected = volumes.ToDictionary(x => x.Value, x => "sciauto_" + x.Key);
         var rows = Read("volume", VolumeFormat, expected.Keys);
+        int legacy = 0;
         foreach (string row in rows) {
             string[] v = row.Split('|');
             Require(v.Length == 7 && expected.ContainsKey(v[0]) && v[1] == "local" && v[2] == "local" &&
-                Created(v[3]) && v[4] == project && v[5] == expected[v[0]] && v[6] == "plain", "数据卷归属或创建记录");
+                Created(v[3]), "数据卷归属或创建记录");
+            // Pre-Compose installations created all four core volumes together
+            // without labels. Never adopt a mixed group, restore alias or custom
+            // driver. Inspect also requires the exact mounts on the live services.
+            if (v[6]=="unlabelled") {
+                Require(v[4]=="" && v[5]=="" && expected[v[0]]!="sciauto_packages" &&
+                    v[0]==project+"_"+expected[v[0]], "旧版数据卷");
+                legacy++;
+            } else Require(v[4]==project && v[5]==expected[v[0]] && v[6]=="plain", "数据卷归属");
             expected.Remove(v[0]);
         }
-        Require(expected.Count == 0, "数据卷清单");
+        Require(expected.Count == 0 && (legacy==0 || legacy==4), "数据卷清单");
         return String.Join("\n", rows.OrderBy(row => row, StringComparer.Ordinal));
     }
 

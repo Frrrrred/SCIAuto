@@ -1,6 +1,7 @@
 """Stand-alone Docker gate against synthetic procfs and SQLite fixtures."""
 from contextlib import closing, redirect_stderr, redirect_stdout
 import io
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -98,7 +99,6 @@ class DockerActivityTest(unittest.TestCase):
             "research_goals": ("state", tuple('{"status":"%s"}' % s for s in ("ready", "resume", "running", "unknown"))),
             "notebook_events": ("ended", (None,)),
             "turn_pending": ("unused", ("any",)),
-            "ssh_terminal_tabs": ("unused", ("secret remote address",)),
             "replay_tasks": ("state", ("queued", "running", "paused", "finishing")),
         }
         self.assertFalse(upgrade_preflight._PROJECT_QUERIES.keys() - states.keys())
@@ -112,6 +112,59 @@ class DockerActivityTest(unittest.TestCase):
                     db.execute(f"DELETE FROM {table}")
                     db.commit()
         self.check(0)
+
+    def test_blocked_only_after_no_steps_are_in_flight(self):
+        self.project("CREATE TABLE research_goals(state)")
+        quiet = dict(status="blocked", inflight=False, owner=[1, 123], toolInflight=None,
+                     inflightNodes={}, subInflight=[], nodeStates={"task": "failed"})
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("INSERT INTO research_goals VALUES(?)", (json.dumps(quiet),))
+            db.commit()
+            self.check(0)
+            uncertain = ({"status":"blocked"}, {"inflight":0}, {"inflight":True},
+                         {"toolInflight":"tool"}, {"toolInflight":["id"]}, {"subInflight":["child"]},
+                         {"inflightNodes":{"id":{}}}, {"inflightNodes":"{}"}, {"pendingExport":{}},
+                         {"preparedFile":{}}, {"nodeStates":{"x":"running"}}, {"nodeStates":{"x":"effect_unknown"}})
+            for change in uncertain:
+                with self.subTest(change=change):
+                    state = change if "status" in change else dict(quiet, **change)
+                    db.execute("UPDATE research_goals SET state=?", (json.dumps(state),))
+                    db.commit()
+                    self.check(1)
+
+    def test_persistent_tmux_metadata_is_not_an_ssh_process(self):
+        self.project("CREATE TABLE ssh_terminal_tabs(copy TEXT NOT NULL,id TEXT NOT NULL,"
+                     "number INTEGER NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(copy,id))")
+        with closing(sqlite3.connect(self.db)) as db:
+            for n in range(1, 6):
+                db.execute("INSERT INTO ssh_terminal_tabs VALUES(?,?,?,?)", ("a"*32, str(n)*32, n, n-1))
+                db.commit()
+                self.check(0 if n <= 4 else 1)
+        write(self.db, "DELETE FROM ssh_terminal_tabs WHERE number>2")
+        self.process(721, "ssh")
+        self.check(1)
+
+    def test_invalid_tab_values_or_schema_block_even_without_process(self):
+        self.project("CREATE TABLE ssh_terminal_tabs(copy TEXT NOT NULL,id TEXT NOT NULL,"
+                     "number INTEGER NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(copy,id))")
+        with closing(sqlite3.connect(self.db)) as db:
+            legacy = "shell:" + "a"*32 + ":ssh-password-" + "b"*64
+            db.execute("INSERT INTO ssh_terminal_tabs VALUES(?,?,?,?)", (legacy, "c"*32, 1, 1))
+            db.commit()
+            self.check(0)
+            db.execute("DELETE FROM ssh_terminal_tabs")
+            for row in (("bad", "b"*32, 1, 0), ("a"*32, "g"*32, 1, 0), ("a"*32, "b"*32, 0, 0),
+                        (legacy[:-1]+"z", "b"*32, 1, 0), (legacy+"a", "b"*32, 1, 0),
+                        (legacy.replace("password","unknowns"), "b"*32, 1, 0),
+                        (legacy.replace("a"*32, "x"*32), "b"*32, 1, 0),
+                        ("a"*32, "b"*32, 1, -1), ("a"*32, "b"*32, 1, "none")):
+                with self.subTest(row=row):
+                    db.execute("INSERT OR REPLACE INTO ssh_terminal_tabs VALUES(?,?,?,?)", row)
+                    db.commit()
+                    self.check(1)
+                    db.execute("DELETE FROM ssh_terminal_tabs")
+        write(self.db, "DROP TABLE ssh_terminal_tabs", "CREATE TABLE ssh_terminal_tabs(unused)")
+        self.check(2)
 
     def test_automation(self):
         self.schedule_db()

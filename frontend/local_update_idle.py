@@ -102,7 +102,66 @@ def _optional_tasks(hold):
         _reject(scans._ACTIVE or any(task["expires"] > time.monotonic() for task in scans._PAUSED.values()))
 
 
-def _check_tables(db):
+# DockerActivity is sent to an isolated interpreter. Keep these predicates in
+# sync with local_update_idle via test_embedded_and_pid_one_docker_rules_match.
+# An owner identifies the last worker, not a live operation. A blocked goal
+# may still have pending tools, unfinished children, or uncertain effects.
+_DOCKER_GOAL = """
+CASE WHEN json_extract(state,'$.status') = 'blocked' THEN
+    json_type(state,'$.inflight') IS NOT 'false'
+    OR coalesce(json_type(state,'$.toolInflight'),'null') NOT IN ('null','array')
+    OR coalesce(json_type(state,'$.subInflight'),'null') NOT IN ('null','array')
+    OR coalesce(json_type(state,'$.pending'),'array') != 'array'
+    OR coalesce(json_type(state,'$.inflightNodes'),'object') != 'object'
+    OR coalesce(json_type(state,'$.nodeStates'),'object') != 'object'
+    OR coalesce(json_array_length(state,'$.toolInflight'),0) != 0
+    OR coalesce(json_array_length(state,'$.subInflight'),0) != 0
+    OR coalesce(json_array_length(state,'$.pending'),0) != 0
+    OR coalesce(json_extract(state,'$.inflightNodes'),'{}') != '{}'
+    OR json_type(state,'$.pendingExport') IS NOT NULL
+    OR json_type(state,'$.preparedFile') IS NOT NULL
+    OR EXISTS (SELECT 1 FROM json_each(state,'$.nodeStates')
+               WHERE type != 'text' OR value NOT IN ('failed','done','cancelled','stopped'))
+ELSE coalesce(json_extract(state,'$.status'),'') NOT IN ('complete','failed','cancelled','stopped')
+END"""
+
+# local_ssh_terminal.remember stores up to four resumable tmux tabs per copy.
+# This metadata does not prove a connection. The mandatory PID 1 hold also
+# checks all live terminal spaces under lock, independent of these tab IDs.
+_TAB_COLUMNS = (
+    (0, "copy", "TEXT", 1, None, 1, 0), (1, "id", "TEXT", 1, None, 2, 0),
+    (2, "number", "INTEGER", 1, None, 0, 0), (3, "position", "INTEGER", 1, None, 0, 0),
+)
+_UNSAFE_TABS = """
+SELECT 1 FROM ssh_terminal_tabs GROUP BY copy
+HAVING count(*) > 4 OR count(DISTINCT number) != count(*)
+    OR max(typeof(copy) != 'text' OR length(cast(copy AS blob)) != length(copy)
+           OR NOT ((length(copy) = 32 AND copy NOT GLOB '*[^0-9a-f]*')
+               OR (length(copy) = 116 AND substr(copy,1,6) = 'shell:'
+                   AND substr(copy,7,32) NOT GLOB '*[^0-9a-f]*'
+                   AND substr(copy,39,14) = ':ssh-password-'
+                   AND substr(copy,53) NOT GLOB '*[^0-9a-f]*'))
+           OR typeof(id) != 'text' OR length(id) != 32
+           OR length(cast(id AS blob)) != 32 OR id GLOB '*[^0-9a-f]*'
+           OR typeof(number) != 'integer' OR number < 1
+           OR typeof(position) != 'integer' OR position < 0)
+LIMIT 1"""
+
+
+def _docker_records(db):
+    rows = db.execute("SELECT lower(name),type,rootpage FROM sqlite_master "
+                      "WHERE lower(name) IN ('research_goals','ssh_terminal_tabs')")
+    for name, kind, page in rows:
+        _reject(kind != "table" or not page, "unknown")
+        if name == "ssh_terminal_tabs":
+            columns = tuple(tuple(row) for row in db.execute("PRAGMA table_xinfo(ssh_terminal_tabs)"))
+            _reject(columns != _TAB_COLUMNS, "terminal")
+            _reject(db.execute(_UNSAFE_TABS).fetchone(), "terminal")
+        else:
+            _reject(db.execute("SELECT 1 FROM research_goals WHERE " + _DOCKER_GOAL + " LIMIT 1").fetchone())
+
+
+def _check_tables(db, docker_hold=False):
     try:
         check_quiet(db)
     except Busy as exc:
@@ -110,13 +169,15 @@ def _check_tables(db):
     _reject(db.execute("SELECT 1 FROM jobs WHERE status IS NULL OR status NOT IN ('done','failed','stopped') LIMIT 1").fetchone())
     if exists(db, "turn_pending"):
         _reject(db.execute("SELECT 1 FROM turn_pending LIMIT 1").fetchone())
-    if exists(db, "ssh_terminal_tabs"):
+    if docker_hold:
+        _docker_records(db)
+    elif exists(db, "ssh_terminal_tabs"):
         _reject(db.execute("SELECT 1 FROM ssh_terminal_tabs LIMIT 1").fetchone(), "terminal")
     if exists(db, "dag_operations"):
         _reject(db.execute("SELECT 1 FROM dag_operations WHERE state IS NULL OR state NOT IN ('done','failed') LIMIT 1").fetchone())
 
 
-def _projects(lib, stack, deadline):
+def _projects(lib, stack, deadline, docker_hold=False):
     sid = current_sid()
     roots = lib.directories()
     for root in roots:
@@ -134,7 +195,7 @@ def _projects(lib, stack, deadline):
         db.execute("BEGIN")
         db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
         _reject(not _belongs_to_user(db, sid, identity[0]), "unknown")
-        _check_tables(db)
+        _check_tables(db, docker_hold)
         _reject(identity != _identity(root, path, sid), "unknown")
     _reject(roots != lib.directories(), "unknown")
 
@@ -154,7 +215,7 @@ def idle(server, deadline, *, scheduler_guard=None):
         _kernels(lib.notebooks, hold)
         _tasks(lib, hold)
         _optional_tasks(hold)
-        _projects(lib, stack, deadline)
+        _projects(lib, stack, deadline, docker_hold=scheduler_guard is not None)
         yield
 
 

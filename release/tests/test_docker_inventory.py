@@ -191,6 +191,29 @@ class Inventory(unittest.TestCase):
         f["Containers"][1]["Tmpfs"]["/run"] = "rw"
         self.assertEqual(self.inspect(f), "refused")
 
+    def test_pre_compose_default_mounts_require_the_complete_original_group(self):
+        def original(restored=False):
+            f = fixture(restored)
+            for i, row in enumerate(f["Volumes"]):
+                fields = row.split("|")
+                if fields[5] != "sciauto_packages":
+                    fields[4:] = ["", "", "unlabelled"]
+                    f["Volumes"][i] = "|".join(fields)
+            return f
+
+        old = original()
+        self.assertEqual(self.inspect(old), "4|" + "1"*64)
+        self.assertNotEqual(self.inspect(old, "volumes"), self.inspect(fixture(), "volumes"))
+        self.assertEqual(self.inspect(original(True)), "refused")
+        old["Volumes"][0] = fixture()["Volumes"][0]
+        self.assertEqual(self.inspect(old), "refused")
+        old = original()
+        old["Volumes"] = [row.replace("|||unlabelled", "||sciauto_projects|plain") for row in old["Volumes"]]
+        self.assertEqual(self.inspect(old), "refused")
+        old = original()
+        old["Containers"][1]["Mounts"][0]["Name"] = "foreign"
+        self.assertEqual(self.inspect(old), "refused")
+
     def test_volume_integrity(self):
         f = fixture(True)
         a = self.inspect(f, "volumes")

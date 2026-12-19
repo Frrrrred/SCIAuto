@@ -1,6 +1,8 @@
 """Synthetic PID 1 and docker-exec peers. No network listener or scheduler."""
+from contextlib import closing
 from pathlib import Path
 import os
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -13,6 +15,8 @@ ensure_test_paths()
 from local_backend import Library
 from local_server import DesktopServer
 import local_update_idle as gate
+import local_ssh_terminal
+from local_terminal import Terminals
 from workbench import automations
 
 
@@ -23,7 +27,7 @@ class DockerGateTest(TestCase):
                                      SCIAUTO_CONTAINER_MODE="1", SCIAUTO_BLIND_VAULT_DIR=str(folder/"vault")))
         s = self.server = DesktopServer.__new__(DesktopServer)
         lib = s.library = Library(folder/"projects", [])
-        lib.create("合成空闲项目")
+        self.path = Path(lib.create("合成空闲项目")["workdir"])/".sciauto/project.sqlite3"
         s._shutting_down = s._closed = False
         s.active_lock = Lock()
         s.active_requests, s.idle_connections, s.event_waiters = set(), set(), set()
@@ -101,6 +105,43 @@ class DockerGateTest(TestCase):
         lib.live.pending["test"] = object()
         self.reserve().sendall.assert_called_once_with(b"busy")
         self.assertFalse(self.scheduler.update_lock.locked())
+
+    def test_detached_tabs_only_during_authorized_hold_not_live_sessions_or_connections(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            local_ssh_terminal.remember(db, "a"*32, "b"*32)
+            local_ssh_terminal.remember(db, "a"*32, "c"*32)
+            local_ssh_terminal.reorder(db, "a"*32, "c"*32, None)
+            local_ssh_terminal.remember(db, "shell:" + "a"*32 + ":ssh-password-" + "b"*64, "c"*32)
+            db.commit()
+        remote = Terminals()
+        self.server.library.remote_terminals.spaces[("version", "a"*32)] = remote
+        for registry in (remote.connections, remote.sessions):
+            registry["b"*32] = object()
+            self.reserve().sendall.assert_called_once_with(b"busy")
+            registry.clear()
+        self.reserve().sendall.assert_called_once_with(b"held-v1")
+        self.assertTrue(self.scheduler.update_lock.locked())
+
+    def test_invalid_persistent_metadata_or_blocked_with_tool_activity_prevents_hold(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("CREATE TABLE ssh_terminal_tabs(unrecognised)")
+            db.commit()
+            self.reserve().sendall.assert_called_once_with(b"busy")
+            db.execute("DROP TABLE ssh_terminal_tabs")
+            db.execute("CREATE TABLE research_goals(state)")
+            db.execute("""INSERT INTO research_goals VALUES('{"status":"blocked","inflight":false,"toolInflight":"id"}')""")
+            db.commit()
+            self.reserve().sendall.assert_called_once_with(b"busy")
+            db.execute("""UPDATE research_goals SET state='{"status":"blocked","inflight":false}'""")
+            db.commit()
+        self.reserve().sendall.assert_called_once_with(b"held-v1")
+
+    def test_embedded_and_pid_one_docker_rules_match(self):
+        from release.desktop import DockerActivity as snapshot
+        self.assertEqual(snapshot._DOCKER_GOAL, gate._DOCKER_GOAL)
+        self.assertEqual(snapshot._TAB_COLUMNS, gate._TAB_COLUMNS)
+        self.assertEqual(snapshot._UNSAFE_TABS, gate._UNSAFE_TABS)
 
     def test_wrong_uid_pid_parent_or_protocol_cannot_authorize_hold(self):
         for bad in (dict(uid=0), dict(pid=0), dict(pid=1), dict(command=b"hold-v1\0"), dict(command=b"held-v1")):

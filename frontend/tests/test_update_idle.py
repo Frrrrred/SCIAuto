@@ -174,6 +174,14 @@ class IdleGate(TestCase):
         remote.connections.clear()
         self.assertTrue(self.attempt(False)["idle"])
 
+    def test_native_python_keeps_refusing_even_well_formed_persisted_tmux_tabs(self):
+        import local_ssh_terminal
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            local_ssh_terminal.remember(db, "a"*32, "b"*32)
+            db.commit()
+        self.refused("terminal")
+
     def test_notebook_and_agent_kernel_even_when_no_cell_is_executing(self):
         slot = self.library.notebooks.slot(("synthetic",))
         slot.intent = "pending"
