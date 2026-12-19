@@ -63,6 +63,41 @@ class IdleGate(TestCase):
         self.assertTrue(self.server._shutting_down)
         self.thread.return_value.start.assert_called_once()
 
+    def test_real_setup_and_server_http_protocol_over_in_memory_transport(self):
+        import io
+        import local_server
+        from release.desktop import local_setup
+        s = self.server
+        self.library.new_personal_chat()
+        s.server_port = 50987
+        s.RequestHandlerClass = local_server.WorkbenchHandler
+        self.library.login_startup = Mock()
+        with patch.object(automations,"start_scheduler",return_value=s._automation_scheduler):
+            _, url = local_server._configure_server(s,self.library)
+        wire = next(iter(s.active_requests))
+        handler = local_server.WorkbenchHandler.__new__(local_server.WorkbenchHandler)
+        handler.server = s
+        handler.inbound = handler.connection = Mock()
+        handler.log_message = Mock()
+        data = bytearray()
+        def read(*args):
+            handler.rfile = io.BytesIO(data)
+            data.clear()
+            handler.wfile = io.BytesIO()
+            handler.handle_one_request()
+            return io.BytesIO(handler.wfile.getvalue())
+        transport = Mock(makefile=Mock(side_effect=read),sendall=Mock(side_effect=data.extend))
+        def connect(client):
+            client.sock = transport
+        info = dict(pid=os.getpid(),port=s.server_port)
+        with patch.object(local_setup.HTTPConnection,"connect",connect):
+            self.assertIn(wire,s.active_requests)
+            local_setup._request_idle(info,url,False)
+            self.assertFalse(s.closing.is_set())
+            local_setup._request_idle(info,url,True)
+            self.assertTrue(s.closing.is_set())
+            self.assertEqual(transport.makefile.call_count,4)
+
     def test_active_stream_or_additional_request_refuses_but_idle_keepalive_is_safe(self):
         connection = object()
         self.server.active_requests.add(connection)

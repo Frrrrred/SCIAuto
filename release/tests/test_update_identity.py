@@ -38,6 +38,23 @@ class Fixture {
         if (mode=="wrong-start") registration["UninstallString"]="SCIAuto.exe";
         uint msi=mode=="msi" ? 0U : mode=="msi-error" ? 5U : 259U;
         try {
+            if (mode=="cycle") {
+                Func<string> verify=()=>UpdateIdentity.Verify(root,state,local,registration,msi);
+                Console.WriteLine(verify());
+                Console.WriteLine(verify());
+                string next=Path.Combine(local,"next");
+                string maintenance="SCIAutoMaintenance.exe";
+                File.Copy(Path.Combine(next,maintenance),Path.Combine(root,maintenance),true);
+                try { Console.WriteLine("unexpected "+verify()); }
+                catch (IOException) { Console.WriteLine("rejected"); }
+                foreach (string name in File.ReadAllLines(Path.Combine(next,"names")))
+                    File.Copy(Path.Combine(next,name),Path.Combine(root,name),true);
+                File.Copy(Path.Combine(next,"setup-profile.json"),Path.Combine(state,"setup-profile.json"),true);
+                registration["Files"]=File.ReadAllLines(Path.Combine(next,"index"));
+                Console.WriteLine(verify());
+                Console.WriteLine(verify());
+                return;
+            }
             using(var shared=File.OpenRead(Path.Combine(local,"Programs","SCIAuto","SCIAuto.exe")))
                 Console.Write(UpdateIdentity.Verify(root+"\\",state,local,registration,msi));
         } catch(IOException e) { Console.Write("拒绝 " + e.Message); }
@@ -131,6 +148,23 @@ class Stub { static void Main(){ System.IO.File.WriteAllText("executed", "unexpe
         before = {p: p.read_bytes() for p in self.local.rglob("*") if p.is_file()}
         self.check(valid=True)
         self.assertEqual(before, {p: p.read_bytes() for p in self.local.rglob("*") if p.is_file()})
+
+    def test_repeat_and_replace_same_named_maintenance_in_one_process(self):
+        # Revisions retain the same EXE name and assembly version, including
+        # when the installer verifies an upgrade before and after publication.
+        next_root = self.local/"next"
+        commit = "deadbeef"*5
+        data = json.dumps(dict(self.manifest, applicationCommit=commit)).encode()
+        write(next_root/"components.json", data)
+        write(next_root/"names", b"components.json\n")
+        write(next_root/"setup-profile.json", json.dumps(dict(self.profile, applicationCommit=commit)).encode())
+        previous = digest((self.root/"components.json").read_bytes()).encode()
+        index = write(next_root/"index", self.index.replace(previous, digest(data).encode()))
+        self.compile(next_root/"SCIAutoMaintenance.exe", self.stub, f"/resource:{index},SCIAuto.installed.sha256")
+        result = subprocess.run([self.exe, self.local, "cycle"], cwd=self.local, capture_output=True,
+                                text=True, encoding="utf8", timeout=30, check=True)
+        self.assertEqual(result.stdout.splitlines(), [COMMIT, COMMIT, "rejected", commit, commit])
+        self.assertFalse((self.local/"executed").exists())
 
     def test_missing_registration_or_msi_or_override(self):
         for mode in ("msi", "msi-error", "msi-pending", "missing:Publisher", "missing:SCIAutoOwner",

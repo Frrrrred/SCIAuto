@@ -4,6 +4,79 @@ import { h, loadShell, mount, tick } from "./tests/shell_dom.mjs";
 
 const [{createWindowDrafts, draftScope, useWindowDrafts}]=await loadShell("store/window-drafts.js");
 
+async function composer(t) {
+  const [{OpenWorkbenchApp}]=await loadShell("open-workbench.js");
+  const previous=globalThis.window;
+  const win=globalThis.window=Object.assign(new EventTarget(),{location:{pathname:"/",search:""}});
+  t.after(()=>{if(previous===undefined)delete globalThis.window;else globalThis.window=previous;});
+  const {root,find}=mount(t), pending=Promise.withResolvers();
+  const request=async op=>op==="stage-attachment" ? pending.promise : {items:[]};
+  const show=chat=>root.render(h(OpenWorkbenchApp,{initialSnapshot:{
+    activeProject:{id:"p",chats:chat?[{id:chat}]:[]},catalog:{version:"1",items:[]},
+    session:chat ? {project:"p",id:chat,messages:[]} : null},customRequest:request}));
+  const blocked=()=>{
+    const ready=new Event("sciauto-draft-guard");
+    win.dispatchEvent(ready);
+    assert.equal(ready.present,true);
+    const cancel=type=>!win.dispatchEvent(new Event(type,{cancelable:true}));
+    const result=cancel("sciauto-check-drafts");
+    assert.equal(cancel("beforeunload"),result);
+    return result;
+  };
+  const text=()=>find("aria-label","研究指令输入框");
+  const type=value=>{text().value=value;text().fire("input");};
+  show("");
+  await tick();
+  return {show,blocked,text,type,pending,find};
+}
+
+test("first-run model-free composer prevents update until every chat draft is cleared",async t=>{
+  const v=await composer(t);
+  assert.equal(v.blocked(),false);
+  v.type("KeepDraft19");
+  assert.equal(v.blocked(),true);
+  await tick();
+  v.show("other");
+  await tick();
+  assert.equal(v.text().value,"");
+  assert.equal(v.blocked(),true);
+  v.show("");
+  await tick();
+  assert.equal(v.text().value,"KeepDraft19");
+  v.type("");
+  await tick();
+  assert.equal(v.blocked(),false);
+});
+
+test("an uncommitted IME composition blocks updates and cancellation clears the guard",async t=>{
+  const v=await composer(t);
+  v.text().fire("compositionstart");
+  assert.equal(v.blocked(),true);
+  v.text().fire("compositionend",{data:""});
+  assert.equal(v.blocked(),false);
+  v.text().fire("compositionstart");
+  v.type("研究");
+  v.text().fire("compositionend",{data:"研究"});
+  assert.equal(v.blocked(),true);
+  v.type("");
+  await tick();
+  assert.equal(v.blocked(),false);
+});
+
+test("attachment-only drafts prevent updates through staging and release on removal",async t=>{
+  const v=await composer(t);
+  const file={name:"draft.png",type:"image/png",arrayBuffer:async()=>new ArrayBuffer(1)};
+  v.text().fire("paste",{clipboardData:{files:[file]}});
+  await tick();
+  assert.equal(v.blocked(),true);
+  v.pending.resolve({attachment:{id:"asset"}});
+  await tick();await tick();
+  assert.equal(v.blocked(),true);
+  v.find("aria-label","移除附件 draft.png").fire("click");
+  await tick();
+  assert.equal(v.blocked(),false);
+});
+
 test("one beforeunload warning protects all unsaved scopes but never view state or a disposed workbench",()=>{
   const target=new EventTarget(), drafts=createWindowDrafts(target);
   const updateReady=()=>{

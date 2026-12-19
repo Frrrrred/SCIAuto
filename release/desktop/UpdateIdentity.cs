@@ -123,7 +123,32 @@ internal static class UpdateIdentity {
         // The maintenance EXE is not itself listed in Files. Read only embedded
         // managed metadata from the already checked handle, never run the EXE.
         Require(input.Length>0 && input.Length<=32*1024*1024,FileError);
-        var assembly=Assembly.ReflectionOnlyLoad(new BinaryReader(input).ReadBytes((int)input.Length));
+        byte[] image=new BinaryReader(input).ReadBytes((int)input.Length);
+        Require(image.Length==input.Length,FileError);
+        // .NET Framework binds a reflection-only image once per assembly identity
+        // per AppDomain. New releases reuse that identity even when their manifest
+        // changes. Isolate each read and discard all bindings before publication.
+        var type=typeof(MaintenanceReader);
+        string host=type.Assembly.Location;
+        var domain=AppDomain.CreateDomain("SCIAuto.Update.Manifest",null,new AppDomainSetup {
+            ApplicationBase=Path.GetDirectoryName(host), DisallowCodeDownload=true
+        });
+        try {
+            // The updater may be a renamed bootstrap EXE. Resolve our own reader
+            // by its actual host file, never by a path from the installed index.
+            var reader=(MaintenanceReader)domain.CreateInstanceFromAndUnwrap(host,type.FullName);
+            reader.Verify(image,version,rows);
+        } finally { AppDomain.Unload(domain); }
+    }
+
+    internal sealed class MaintenanceReader : MarshalByRefObject {
+        public MaintenanceReader() { }
+        public void Verify(byte[] image,string version,string[] rows) {
+            CheckManifest(Assembly.ReflectionOnlyLoad(image),version,rows);
+        }
+    }
+
+    static void CheckManifest(Assembly assembly,string version,string[] rows) {
         var info=assembly.GetManifestResourceInfo(Index);
         Require(assembly.GetName().Name=="SCIAutoMaintenance" &&
             assembly.GetName().Version.ToString()==version+".0" && info!=null &&

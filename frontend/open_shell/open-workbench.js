@@ -47,13 +47,23 @@ const subscribeEvents = eventStreamMod.subscribeEvents || (() => () => {});
 export const SURFACE_TABS = [["/", "对话"], ["/lab", "工作流"], ["/manuscript", "文稿"], ["/settings", "设置"], ["/skills", "技能"], ["/agents", "智能体"], ["/hosts", "主机"], ["/images", "图表"]];
 export { PRIMARY_WORKSPACES, rpcRequest };
 
-function useComposerDraft(loader, draftStore, store, state) {
+function useComposerDraft(loader, draftStore, store, state, windowDrafts) {
   React.useSyncExternalStore(draftStore.subscribe, draftStore.getSnapshot);
   const [attachmentsByChat, setAttachmentsByChat] = React.useState({});
   const editorPid = loader.draftProjectId, editorCid = loader.draftChatId;
   const attachmentKey = draftKey(editorPid, editorCid);
   const { files: stagedFiles = [], folder: stagedFolder = null } = attachmentsByChat[attachmentKey] || {};
   const {session,activeProject,stagingBatches}=state;
+  // The home editor has no session yet. Guard all editors without copying their text or files.
+  React.useLayoutEffect(()=>{
+    const sync=()=>windowDrafts.set("composer:text",Object.keys(draftStore.getSnapshot()).length ? true : null);
+    sync();
+    return draftStore.subscribe(sync);
+  },[draftStore,windowDrafts]);
+  React.useLayoutEffect(()=>{
+    const pending=stagingBatches.length || Object.keys(attachmentsByChat).length;
+    windowDrafts.set("composer:files",pending ? true : null);
+  },[attachmentsByChat,stagingBatches,windowDrafts]);
   React.useEffect(()=>{
     recoverHomeDraft(draftStore,{session,activeProject,stagingBatches},editorPid,editorCid,attachmentsByChat,setAttachmentsByChat);
   },[session,activeProject,stagingBatches,editorPid,editorCid,draftStore,attachmentsByChat]);
@@ -170,7 +180,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
     || (routeState.surface==="/hosts" && routeState.subSection!=="ssh");
   const {settingsView,fileView} = React.useMemo(() => ({settingsView:createSettingsView(),fileView:{path:""}}),[store,req,curPid]);
   const { editorCid, attachmentKey, draft, setDraft, stagedFiles, stagedFolder, setStagedFiles, sending } =
-    useComposerDraft(loader, draftStore, store, state);
+    useComposerDraft(loader, draftStore, store, state, windowDrafts);
   const hasPendingFiles = () => store.getSnapshot().stagingBatches.some(batch=>batch.key===attachmentKey);
   const preparingFiles = hasPendingFiles();
   const conversationScroll = useConversationScroll(state,attachmentKey);
@@ -413,6 +423,7 @@ export function OpenWorkbenchApp({ initialSnapshot = null, customRequest = null 
       ),
       conversationScroll.jump,
       routeState.surface === "/" && h(ResearchComposerDock, { // Scope [data-mention-popover] to the verified selection.
+        windowDrafts,
         showSetup: isHomeEmpty && !!curPid && !!catalog && writable,
         submitBlocked: Boolean(stopping || state.switchingModel || preparingFiles) || (requiresModelCatalog(draft, session) && !canSendModel()),
         preparingFiles,

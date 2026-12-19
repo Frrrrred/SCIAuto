@@ -1914,6 +1914,7 @@ function useComposerChoices({ draft, onSetDraft, projectId, sessionId, writable,
 }
 
 export function ResearchComposerDock({
+  windowDrafts,
   draft,
   stagedFiles = [],
   mentionHits = [],
@@ -1976,6 +1977,7 @@ export function ResearchComposerDock({
   const [dragOver, setDragOver] = React.useState(false);
   const [activeMenu, setActiveMenu] = React.useState(""); // "" | "session" | "context"
   const sessionMenuRef = React.useRef(null);
+  React.useLayoutEffect(()=>()=>windowDrafts?.set("composer:ime",null),[windowDrafts,projectId,sessionId]);
   React.useLayoutEffect(()=>setActiveMenu(""),[projectId,sessionId]);
   const [craft, setCraft] = React.useState(() => syncProseCraftDom(readProseCraft()));
   const choices = useComposerChoices({ draft, onSetDraft, projectId, sessionId, writable, mentionOwner, mentionClient, mentionHits });
@@ -2152,6 +2154,12 @@ export function ResearchComposerDock({
         "aria-expanded": choices.expanded,
         rows: 1,
         value: draft,
+        onCompositionStart: () => windowDrafts?.set("composer:ime",true),
+        onCompositionEnd: (event) => {
+          const value=event.target?.value;
+          if (typeof value==="string" && value!==draft) onSetDraft?.(value);
+          windowDrafts?.set("composer:ime",null);
+        },
         onPaste: (event) => {
           if (!writable || !onDropFiles) return;
           // Let the browser insert any accompanying text normally.
