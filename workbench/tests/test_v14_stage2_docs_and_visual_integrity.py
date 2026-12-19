@@ -105,7 +105,7 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
     def test_windows_and_linux_downloads_track_their_own_revisions(self) -> None:
         version = release_catalog.PRODUCT_VERSION
         releases = "https://github.com/Frrrrred/SCIAuto/releases"
-        windows = f"v{version}-r19"
+        windows = f"v{version}-r20"
         self.assertEqual(release_catalog.WINDOWS_TAG, windows)
         for path in ("README.md","README_EN.md","CHANGELOG.md","docs/portable-desktop.md","docs/docker-reproduction.md"):
             body = (REPO_ROOT / path).read_text("utf-8")
@@ -123,7 +123,8 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
                 self.assertEqual(set(targets), downloads)
                 self.assertIn(f'{releases}/tag/{windows}"', doc)
                 self.assertIn(f"](https://github.com/Frrrrred/SCIAuto/tree/v{version}-r13)", doc)
-                self.assertIn("Windows r19 · 2026-12-19", doc)
+                self.assertIn("Windows r20 · 2026-12-20", doc)
+                self.assertIn(f"badge/Windows-v{version}--r20-", doc)
                 self.assertIn("正常退出" if label == "README.md" else "exit normally", doc)
                 for item in ("Conda", "CUDA", "Linux amd64", "CSV", "TSV", "SCIAUTO_CODEX_EXE",
                              "Crossref", "arXiv", "Wiby", "SCIAUTO_USE_SYSTEM_PROXY"):
@@ -136,6 +137,21 @@ class TestV14Stage2DocsAndVisualIntegrity(unittest.TestCase):
                     self.assertIn(token, doc)
                 for topic in ("CC Switch", "Docker Desktop", "WSL 2", "Python 3.11", "desktop.env", "WebView2"):
                     self.assertIn(topic, doc)
+
+    def test_docker_upgrade_requires_manual_first_step_and_compatible_images(self) -> None:
+        for path in ("README.md", "README_EN.md", "docs/portable-desktop.md", "docs/docker-reproduction.md"):
+            with self.subTest(path=path):
+                body = (REPO_ROOT / path).read_text("utf-8")
+                self.assertNotRegex(body, r"/releases/(?:download|tag)/v1\.0\.0-r19\b")
+                self.assertNotRegex(body, r"r18 (?:开发版|development build)|Docker 模式可以检查版本，升级仍需手动")
+                if path == "README_EN.md":
+                    self.assertRegex(body, r"R19.{0,60}Docker.{0,60}install R20 manually")
+                    self.assertIn("compatible workbench image", body)
+                    self.assertIn("Update", body)
+                else:
+                    self.assertRegex(body, r"R19.{0,24}Docker.{0,24}手动安装 R20")
+                    self.assertIn("工作台镜像", body)
+                    self.assertIn("「更新」", body)
 
     def test_03_changelog_md_tracks_all_release_catalog_versions_with_governance_sections(self) -> None:
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text("utf-8")

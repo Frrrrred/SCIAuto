@@ -10,13 +10,13 @@ Check sources, run Python or R, and write your paper in LaTeX or Typst in one pr
 
 Keep the original data and scripts alongside each figure so you can redraw it during peer review.
 
-<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r19"><img alt="Windows v1.0.0-r19" src="https://img.shields.io/badge/Windows-v1.0.0--r19-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r20"><img alt="Windows v1.0.0-r20" src="https://img.shields.io/badge/Windows-v1.0.0--r20-2563eb"></a>
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Linux amd64" src="https://img.shields.io/badge/Linux-amd64-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac preview](release/desktop/MACOS.md#apple-silicon-preview) · [All releases](https://github.com/Frrrrred/SCIAuto/releases) · [中文](README.md)
+**[Windows offline](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac preview](release/desktop/MACOS.md#apple-silicon-preview) · [All releases](https://github.com/Frrrrred/SCIAuto/releases) · [中文](README.md)
 
-**Windows r19 · 2026-12-19** transfers eligible text projects and conversations and lets you compare preferences and dependencies on a new computer. On supported installations, select **Update** to check for and install a newer release. [Release notes](CHANGELOG.md)
+**Windows r20 · 2026-12-20** If you use R19 in Docker mode, install R20 manually and update the workbench image. For later compatible releases, select **Update** in the lower left. [Release notes](CHANGELOG.md)
 
 [Windows installation, direct Codex access and offline science packages](docs/portable-desktop.md#english) · [Docker setup and reproduction](docs/docker-reproduction.md)
 
@@ -41,7 +41,7 @@ SCIAuto verifies eligible numeric CSV/TSV inputs in chunks. The copy records Pyt
 
 ## Quick start
 
-1. **Open the workbench.** Run the [Windows offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline.exe), choose **Local Python** and check the project folder. Use **One-click setup** for the bundled Python, or select an existing Python 3.11+ interpreter and choose **Save and configure**.
+1. **Open the workbench.** Run the [Windows offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline.exe), choose **Local Python** and check the project folder. Use **One-click setup** for the bundled Python, or select an existing Python 3.11+ interpreter and choose **Save and configure**.
 2. **Connect a model.** In **Settings → Model services**, choose a local Codex client signed in with ChatGPT or add a provider. You can also use local Ollama or [connect CC Switch](#models-and-tools).
 3. **Try an analysis.** In your project chat, open **Conversation options**, choose **Single agent** and send the example below.
 
@@ -240,13 +240,13 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 | Download | When to use it |
 | --- | --- |
-| **[Windows x64 offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline.exe)** | Recommended for first use. Includes Python 3.13.17. |
-| [Windows x64 lightweight installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64.exe) | Select an existing Python 3.11+ interpreter. If none is available, choose **Download and configure** to fetch one. |
-| [Windows x64 offline portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | Includes Python. Extract to an empty folder and run `SCIAuto/SCIAuto.exe`. |
-| [Windows x64 lightweight portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-quick.zip) | Use Python 3.11+ or download it during setup. Extract and run `SCIAuto/SCIAuto.exe`. |
+| **[Windows x64 offline installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline.exe)** | Recommended for first use. Includes Python 3.13.17. |
+| [Windows x64 lightweight installer](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64.exe) | Select an existing Python 3.11+ interpreter. If none is available, choose **Download and configure** to fetch one. |
+| [Windows x64 offline portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | Includes Python. Extract to an empty folder and run `SCIAuto/SCIAuto.exe`. |
+| [Windows x64 lightweight portable ZIP](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-quick.zip) | Use Python 3.11+ or download it during setup. Extract and run `SCIAuto/SCIAuto.exe`. |
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | Requires Python 3.11+ and venv. |
 
-**[Windows v1.0.0-r19](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r19)** requires WebView2. The offline package includes Python for local setup without internet access. It **does not include Docker images**. The first container build usually requires a connection. Cloud models and online searches still need a connection. [Verify the Windows files](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SHA256SUMS)
+**[Windows v1.0.0-r20](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r20)** requires WebView2. The offline package includes Python for local setup without internet access. It **does not include Docker images**. The first container build usually requires a connection. Cloud models and online searches still need a connection. [Verify the Windows files](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SHA256SUMS)
 
 **Connecting over SSH?** Windows r7 removed Slurm integration. Existing jobs never turn into SSH commands automatically. In Hosts, add a host and paste a login command such as `ssh -p 22022 user@vm.example.org`, a URI such as `ssh://user@[2001:db8::2]:22022`, or a single OpenSSH Host block. Fill the form, review the fields, choose an alias and save. Parsing never runs a command or loads your SSH config. Keep passwords, keys and tokens out of this field.
 
@@ -257,11 +257,15 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 **Using an Apple Silicon Mac?** [Get the preview and installation guide](release/desktop/MACOS.md#apple-silicon-preview). The DMG includes Python. Drag SCIAuto into Applications to install it. Preview builds are available through GitHub Actions and have yet to be notarized by Apple, so macOS may block them.
 
-**Update.** Starting with R19, select **Update** on a per-user Windows EXE installation with the default application and state paths in local Python mode. Save drafts and finish jobs and terminal sessions first. Install R19 manually on older versions. Portable ZIPs, MSI, Docker mode and custom paths still require manual upgrades.
+**Update.** On a per-user Windows EXE installation with the default application and state paths, select **Update** (更新) to check for and install a newer release. To check without installing, use **Settings → About and updates → Check for updates**. Local Python mode supports one-click updates from R19. Docker mode requires the R20 or later desktop app, a compatible workbench image and a target installer that supports the same handoff. Upgrade portable ZIPs, MSI installations, custom paths and custom container configurations manually.
+
+Save drafts, finish jobs, close terminal sessions and pause scheduled runs first. In Docker mode, keep Docker Desktop and the workbench running. The desktop app checks the release and verifies the offline EXE. The installer keeps the previous images and configuration, builds changed components as needed and restarts services with the original volumes. Image builds may require network access. After the workbench reopens, check the version, components and projects. An installer launch message alone cannot confirm success.
+
+**Docker recovery.** If startup checks fail, the installer tries to restore the previous application, images and settings. If it cannot verify the Docker engine, original volumes or shutdown of the new services, keep all volumes, images and recovery records intact. Restoring the application cannot undo data changes or safely downgrade incompatible data formats.
 
 **Manual upgrades and rollback.** Stop the service from the tray and exit normally. Back up projects, provider settings and `desktop.env`. Protect memory volumes separately. Check SHA256SUMS for the chosen revision before installing. Extract portable ZIPs into fresh directories. For rollback, keep the trusted original installer and pre-upgrade backup and save new work separately. The [R13 source tag](https://github.com/Frrrrred/SCIAuto/tree/v1.0.0-r13) is for reference only.
 
-**Uninstall on Windows (r18 development build).** These options apply only to per-user EXE installations. Save your work and wait for jobs to finish. The uninstaller won’t stop the service or close the tray app for you. Do both before choosing **Settings → Apps → Installed apps → SCIAuto → Uninstall**. Older MSI installations and portable ZIPs retain their separate removal procedures.
+**Uninstall on Windows.** These options apply only to per-user EXE installations. Save your work and wait for jobs to finish. The uninstaller won’t stop the service or close the tray app for you. Do both before choosing **Settings → Apps → Installed apps → SCIAuto → Uninstall**. Older MSI installations and portable ZIPs retain their separate removal procedures.
 
 - **Uninstall the app only** is the default. It preserves your data and changes.
 - **Prepare for reinstallation** records a rebuild request only if the saved local Python configuration is valid. After reinstalling, confirm the request during setup to create a new environment. The previous environment stays in place.

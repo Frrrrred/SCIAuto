@@ -57,6 +57,10 @@ jobs:
           python -B -m unittest -v workbench/test_r21_s1_clean_arch_and_sandbox.py workbench/test_r21_s2_registries_and_subpackages.py workbench/test_r21_s3_live_turn_orchestrator.py
           python -B release/tests/ci_science.py portable
           python -B -m unittest -v release.tests.test_promotion
+          python -B -m unittest -v frontend.tests.test_desktop_updates frontend.tests.test_update_idle frontend.tests.test_docker_update_gate release.tests.test_docker_update_activity
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -B -m unittest -v release.tests.test_docker_inventory release.tests.test_docker_update_snapshot release.tests.test_installer_docker_update release.tests.test_update_registration release.tests.test_update_identity release.tests.test_update_handoff release.tests.test_official_update
+          fi
           python -B -m unittest -v release.tests.test_clean_release release.tests.test_desktop_gate release.tests.test_build_windows_release release.tests.test_science_bundle release.tests.test_fresh_windows_setup release.tests.test_slim_workbench_assets release.tests.test_saved_interpreter
           python -B -m unittest -v release.tests.test_live_official release.tests.test_desktop_science release.tests.test_science_components_dialog workbench.tests.test_r15_native_isolation workbench.tests.test_r15_literature_doi
           python -B -m unittest -v workbench.tests.test_r14_portable_defaults workbench.tests.test_r14_native_codex frontend.tests.test_remediation_harness frontend.tests.test_remaining_evidence.RemainingIssues.test_h16_preserves_both_versioned_texts frontend.tests.test_environment_cards
@@ -74,11 +78,12 @@ jobs:
           python -B -m unittest -v workbench/tests/test_r22_s2_deep_research.py workbench/tests/test_r22_e2e_live_loop.py workbench/tests/test_r22_s4_mechanisms.py workbench/tests/test_r22_s4b_remaining.py workbench/tests/test_r22_s5_engineering_metrics.py workbench/tests/test_jobs.py workbench/tests/test_agent_exchange.py
 
       - name: Run frontend ESM UI suites
+        shell: bash
         env:
           NO_PROXY: "127.0.0.1,localhost"
           PYTHONUTF8: "1"
         run: |
-          node --test frontend/test_v14_stage3_in_app_release_center.mjs
+          node --test frontend/test_release_updates.mjs frontend/test_v14_stage3_in_app_release_center.mjs
           node --test frontend/test_r13_connector.mjs frontend/test_r13_network_receipt.mjs
           node --test frontend/test_ccswitch_entry.mjs frontend/test_ccswitch_recovery.mjs
           node --test frontend/test_loopback_diagnostics.mjs frontend/test_environment_management.mjs frontend/test_hindsight_workspace.mjs frontend/test_memory_sources.mjs

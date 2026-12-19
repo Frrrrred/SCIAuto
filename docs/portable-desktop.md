@@ -1,8 +1,13 @@
 # Windows 安装与迁移
 
-本页适用于 [Windows x64 v1.0.0-r19](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r19)。首次安装推荐[离线 EXE](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline.exe)，请先核对[同版 SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SHA256SUMS)。左下角只保留「更新」。单击后检查 GitHub 正式版。发现同系列更高修订时，自动核对发布清单与离线安装包，在工作台空闲后安装并重新打开。请先保存草稿、结束任务和终端。遇到占用或无法核实时，处理提示的问题后再点一次。历史版本资料在「设置 → 关于与更新」。
+本页适用于 [Windows x64 v1.0.0-r20](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r20)。首次安装推荐[离线 EXE](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline.exe)，请先核对[同版 SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SHA256SUMS)。
 
-一键安装适用于当前用户默认安装和状态目录下的 Windows EXE 本机 Python 模式。旧客户端需要先安装含该功能的版本。便携版、MSI、Docker 模式和自定义状态目录沿用原来的更新方式。没有后台联网轮询。仅在近期有效检查发现更高正式版本时亮起，离线、来源不明或结果过期时不亮。
+## 选择更新方式
+
+- **只查询版本**　在「设置 → 关于与更新」点击「检查更新」。这里也可以查看历史版本。没有后台联网轮询。
+- **从 R19 的 Docker 模式升级**　先[手动安装 R20 并更新工作台镜像](docker-reproduction.md#升级与回退)。离线 EXE 不含 Docker 镜像。后续一键更新需要桌面程序、工作台镜像和目标安装包都支持更新交接。本机 Python 模式从 R19 起支持一键更新。
+- **检查并安装**　当前用户的 Windows EXE 使用默认安装目录和状态目录时，先保存草稿、结束任务和终端、暂停定时运行，再点击左下角「更新」。使用 Docker 时请保持 Docker Desktop 和工作台运行。发现同系列更高修订时，桌面端核对正式发布和离线 EXE，在确认空闲后启动安装器。遇到占用或无法核实时，按提示处理后再试。工作台重新打开后请核对版本、组件状态及原工程。
+- **手动升级**　便携版、MSI、自定义目录或自定义容器配置请按原安装方式升级。先备份数据并停止服务、正常退出。便携版解压到新目录，保留旧目录以便回退。
 
 ## 核对旧安装与修复
 
@@ -135,13 +140,11 @@ if ($LASTEXITCODE -ne 0) { throw 'import failed' }
 
 成功导入后，目标目录中有 `sciauto-science-ready.json`。以 `C:\Lab\project-env\Scripts\python.exe` 运行项目脚本。校验覆盖包版本清单、小型线性求解、PNG 输出及所选的 Notebook 文档往返。没有执行 Notebook 内核，也不能据此认定用户实验已经复现。失败可能留下没有成功回执的目录，先保留现场排查，重试请另选新目录。
 
-## Windows 更新检查的本地修订
-
-此节描述 R19 发布后的源码改动。已经发布的 R19 安装包仍使用原检查方式。
+## Windows 如何检查正式版
 
 在支持宿主机检查的 Windows 版本中，手动点击侧栏「更新」时，桌面会优先调用标准安装目录下签名经核验的 GitHub CLI。它使用当前用户已有的 GitHub 登录，仅请求 `Frrrrred/SCIAuto` 的最新正式发布信息。SCIAuto 不索取令牌，也不向容器传递 GitHub 登录信息。没有可用 CLI 时，桌面会尝试公开接口。限流时请稍后手动重试，无需反复点击。安装前仍会重新获取并校验正式发布及安装包。
 
-Docker 模式可以检查版本，升级仍需手动运行正式安装程序。工具 `ReleaseCheck.cs` 可单独编译进行只读检查，不能作为正式发布的额外附件。运行 `--cli-only` 可验证宿主机登录查询，这种检查不使用公开接口回退。
+开发者可单独编译 `ReleaseCheck.cs` 进行只读检查。运行 `--cli-only` 可验证宿主机登录查询，这种检查不使用公开接口回退。正式发布不附带这个检查工具。
 
 ## 发布前复核
 
@@ -157,7 +160,9 @@ python -IB -X utf8 release/desktop_gate.py --commit $commit --artifact-id $artif
 
 ## English
 
-For a fresh local Python setup, download the [Windows x64 v1.0.0-r19 offline EXE](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline.exe) and check the [matching SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SHA256SUMS). The desktop requires WebView2. The offline installer includes private CPython, PDF text extraction and time zone data. Network access, model accounts, GPU runtimes, Docker and scientific libraries have separate prerequisites.
+For a fresh local Python setup, download the [Windows x64 v1.0.0-r20 offline EXE](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline.exe) and check the [matching SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SHA256SUMS). The desktop requires WebView2. The offline installer includes private CPython, PDF text extraction and time zone data. Network access, model accounts, GPU runtimes, Docker and scientific libraries have separate prerequisites.
+
+If you use R19 in Docker mode, install R20 manually with the offline EXE and update the workbench image. Back up projects, configuration and volumes and exit via the tray before manual installation. For later releases, the desktop app, workbench image and target installer must all support Docker updates. Only per-user EXE installations with default paths and a managed container configuration qualify. To check without installing, use **Check for updates** in Settings. To install, save drafts, finish jobs, close terminals, pause scheduled runs and select **Update** in the sidebar. Keep Docker Desktop running and verify your original projects after restart.
 
 To use Codex directly, install the CLI and run `codex login` with ChatGPT under the host user. Enable the dedicated Codex option in model settings, check the catalog and select a model explicitly. No account files need to be transferred. Existing gateway settings can stay in place.
 

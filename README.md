@@ -10,13 +10,13 @@
 
 把图和生成它的数据、脚本放在一起，返修时随时可以重画。
 
-<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r19"><img alt="Windows v1.0.0-r19" src="https://img.shields.io/badge/Windows-v1.0.0--r19-2563eb"></a>
+<a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r20"><img alt="Windows v1.0.0-r20" src="https://img.shields.io/badge/Windows-v1.0.0--r20-2563eb"></a>
 <a href="https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r2"><img alt="Linux amd64" src="https://img.shields.io/badge/Linux-amd64-475569"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0f766e"></a>
 
-**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac 预览版](release/desktop/MACOS.md) · [所有版本](https://github.com/Frrrrred/SCIAuto/releases) · [English](README_EN.md)
+**[Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline.exe)** · [Linux](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) · [Mac 预览版](release/desktop/MACOS.md) · [所有版本](https://github.com/Frrrrred/SCIAuto/releases) · [English](README_EN.md)
 
-**Windows r19 · 2026-12-19**　在新电脑上交接文本工程和问答，核对偏好与依赖清单。支持的安装可从左下角「更新」检查并安装后续正式版。[更新记录](CHANGELOG.md)
+**Windows r20 · 2026-12-20**　使用 R19 的 Docker 用户请先手动安装 R20，并更新工作台镜像。以后可从左下角「更新」安装兼容的正式版。[更新记录](CHANGELOG.md)
 
 [Windows 安装、Codex 直连与离线科研组件](docs/portable-desktop.md) · [Docker 环境复现](docs/docker-reproduction.md)
 
@@ -41,7 +41,7 @@
 
 ## 快速开始
 
-1. **打开工作台。** 运行 [Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline.exe)，选择「本机 Python」，核对项目目录。使用内置 Python 时点击「一键配置」，使用已有 Python 3.11+ 时选择解释器并点击「保存并配置」。
+1. **打开工作台。** 运行 [Windows 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline.exe)，选择「本机 Python」，核对项目目录。使用内置 Python 时点击「一键配置」，使用已有 Python 3.11+ 时选择解释器并点击「保存并配置」。
 2. **连接模型。** 在「设置 → 模型服务 · 套餐」中选择已登录 ChatGPT 的本机 Codex，或添加其他服务。也可以使用本机 Ollama 或 [CC Switch](#模型与扩展)。
 3. **试跑一次分析。** 在项目对话的「会话选项」里选择「单智能体 · 直接执行」，用下面的虚构数据试一试。
 
@@ -238,13 +238,13 @@ Windows 会查找官方独立安装、当前用户注册的桌面应用、PATH �
 
 | 下载安装包 | 适用场景 |
 | --- | --- |
-| **[Windows x64 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline.exe)** | 首次安装推荐，内含 Python 3.13.17。 |
-| [Windows x64 轻量版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64.exe) | 选择已有的 Python 3.11+。缺少解释器时，可点击「下载并配置」。 |
-| [Windows x64 离线免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | 内含 Python。解压到空目录后运行 `SCIAuto/SCIAuto.exe`。 |
-| [Windows x64 轻量免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-quick.zip) | 使用已有的 Python 3.11+ 或联网配置。解压后运行 `SCIAuto/SCIAuto.exe`。 |
+| **[Windows x64 离线版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline.exe)** | 首次安装推荐，内含 Python 3.13.17。 |
+| [Windows x64 轻量版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64.exe) | 选择已有的 Python 3.11+。缺少解释器时，可点击「下载并配置」。 |
+| [Windows x64 离线免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline-quick.zip) | 内含 Python。解压到空目录后运行 `SCIAuto/SCIAuto.exe`。 |
+| [Windows x64 轻量免安装版](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-quick.zip) | 使用已有的 Python 3.11+ 或联网配置。解压后运行 `SCIAuto/SCIAuto.exe`。 |
 | [Debian / Ubuntu amd64](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r2/sciauto_1.0.0_amd64.deb) | 需要 Python 3.11+ 和 venv。 |
 
-**[Windows v1.0.0-r19](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r19)** 需要 WebView2。离线版含 Python，可断网配置本机 Python 模式，**不含 Docker 镜像**。首次构建容器通常需要联网，云模型和在线检索也需要网络。[校验 Windows 下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SHA256SUMS)
+**[Windows v1.0.0-r20](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r20)** 需要 WebView2。离线版含 Python，可断网配置本机 Python 模式，**不含 Docker 镜像**。首次构建容器通常需要联网，云模型和在线检索也需要网络。[校验 Windows 下载文件](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SHA256SUMS)
 
 **连接远程服务器**　在「主机 → 添加 SSH 主机」粘贴云平台登录命令、SSH 地址或单个 OpenSSH Host 配置，点击「填入表单」，检查地址、端口和用户名，填写别名后保存。例如 `ssh -p 22022 user@vm.example.org` 或 `ssh://user@[2001:db8::2]:22022`。解析不会执行命令、读取本机配置或自动连接。请勿粘贴密码、私钥或令牌。
 
@@ -255,15 +255,15 @@ Windows 会查找官方独立安装、当前用户注册的桌面应用、PATH �
 
 **使用 M 系列 Mac？** [下载 Apple Silicon 预览版并查看安装说明](release/desktop/MACOS.md)。DMG 自带 Python，把应用拖入「应用程序」即可安装。预览版通过 GitHub Actions 提供，尚未经过 Apple 公证，系统可能阻止打开。
 
-**更新**　使用当前用户默认安装路径和默认状态目录的 Windows EXE，可以在工作台左下角点击「更新」。本机 Python 模式从 R19 起支持。Docker 模式需要桌面程序、工作台镜像和目标安装包均支持 Docker 更新交接。R19 的 Docker 用户需要先用包含此功能的完整安装包升级一次。免安装版、MSI、自定义目录或自定义容器配置请手动升级。
+**更新**　为当前用户安装 Windows EXE，并使用默认安装路径和状态目录时，可用左下角「更新」检查并安装新版。只想查询版本，请在「设置 → 关于与更新」选「检查更新」。本机 Python 模式从 R19 起支持一键更新。Docker 模式从 R20 起需要桌面程序、工作台镜像和目标安装包均支持更新交接。首次升级请按[手动升级步骤](docs/docker-reproduction.md#升级与回退)操作。免安装版、MSI、自定义目录或自定义容器配置请手动升级。
 
-开始前请保存草稿，结束作业和终端，暂停定时运行，并保持 Docker Desktop 运行。点击后桌面端检查正式发布、下载并验证离线 EXE。安装器保留原镜像和运行配置，按需构建变化的组件，再用原数据卷启动服务。构建镜像可能需要联网。工作台窗口重新打开且组件验收通过后，更新才完成。
+开始前请保存草稿，结束作业和终端，暂停定时运行。使用 Docker 时保持 Docker Desktop 和工作台运行。点击后桌面端检查正式发布、下载并验证离线 EXE。Docker 安装器保留原镜像和运行配置，按需构建变化的组件，再用原数据卷启动服务。构建镜像可能需要联网。工作台重新打开后，请核对版本、组件状态和原工程。仅看到「已启动」时，安装尚未确认完成。
 
 **Docker 更新失败时**　新版未通过验收时，安装器尝试恢复原应用、镜像和配置，重新检查并打开旧版。若 Docker 引擎不可达、原卷身份变化或无法确认新版服务停止，安装器会暂停自动恢复并提示恢复记录的位置。请勿重建空卷、清理镜像或删除恢复记录。此功能不会复制或回写项目数据，不支持跨不兼容的数据格式自动降级。
 
 **手动升级与回退**　从托盘停止服务并正常退出，备份工程、渠道设置和 `desktop.env`，单独保护记忆数据卷。核对同版 SHA256SUMS 后安装，免安装版请解压到新目录。回退需提前保留可信的原安装包和升级前备份，先另存新增工作。[R13 源码标签](https://github.com/Frrrrred/SCIAuto/tree/v1.0.0-r13) 仅供查阅。
 
-**Windows 卸载（r18 开发版）**　以下选项仅适用于用 EXE 为当前用户安装的 SCIAuto。请先保存工作，等待任务结束，手动停止服务并退出托盘程序，再打开 Windows「设置 → 应用 → 已安装的应用 → SCIAuto → 卸载」。卸载助手不会自动停止服务或退出托盘。旧 MSI 和免安装版沿用各自的移除方式。
+**Windows 卸载**　以下选项仅适用于用 EXE 为当前用户安装的 SCIAuto。请先保存工作，等待任务结束，手动停止服务并退出托盘程序，再打开 Windows「设置 → 应用 → 已安装的应用 → SCIAuto → 卸载」。卸载助手不会自动停止服务或退出托盘。旧 MSI 和免安装版沿用各自的移除方式。
 
 - **仅卸载应用**（默认）保留数据和用户修改。
 - **为重新安装做准备** 仅在本机 Python 配置记录有效时登记重建请求。重新安装后，需在配置时再次确认才会创建新环境，旧环境保留。

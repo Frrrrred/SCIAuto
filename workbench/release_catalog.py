@@ -14,7 +14,7 @@ from typing import Any
 
 
 PRODUCT_VERSION = "1.0.0"
-WINDOWS_TAG = f"v{PRODUCT_VERSION}-r19"
+WINDOWS_TAG = f"v{PRODUCT_VERSION}-r20"
 _WINDOWS_BASE = "https://github.com/Frrrrred/SCIAuto/releases/download/"
 _WINDOWS_ASSETS = (
     (f"SCIAuto-{PRODUCT_VERSION}-windows-x64-offline.exe", "离线安装包（含 Python）", "Offline installer with Python"),
@@ -88,10 +88,81 @@ _WINDOWS_UPDATE = {
     "version": PRODUCT_VERSION,
     "tag": WINDOWS_TAG,
     "memoryTag": "sciautomemory-v1.1.0-r1",
+    "date": "2026-12-20",
+    "channel": "stable",
+    "zh": {
+        "title": f"SCIAuto {WINDOWS_TAG} — Windows Docker 一键更新与数据卷保护",
+        "tagline": "R19 的 Docker 用户首次升级到 R20 需要手动安装完整 EXE，并更新工作台镜像。",
+        "highlights": [
+            "从 R20 起，桌面端、工作台镜像和目标安装包都支持更新交接时，可点左下角「更新」检查并安装后续兼容版本。设置中的「检查更新」只查询发布信息。",
+            "先保存草稿，结束任务和终端。更新时保持 Docker Desktop 运行，等待镜像准备和重启。工作台会在切换前暂停接收新任务。",
+            "升级前核对原有数据卷、镜像和运行状态。发现缺卷或挂载变化会中止，避免误用空卷。新版启动验证失败时，安装程序会在确认可以安全停止后尝试回退。",
+            "首次安装建议使用 Windows x64 离线 EXE。它包含 Python、PDF 文本提取和时区数据，仍需 WebView2。Docker 镜像与科研依赖另行准备。",
+            "Codex 官方模型仍需本机客户端和有效登录。SCIAutoMemory 默认关闭，可用 SCIAuto.exe --download-memory 单独导入 Linux amd64 镜像。",
+        ],
+        "breakthroughs": [
+            dict(title="从桌面端检查正式版", pain="容器内可能无法确认 Windows 安装修订。",
+                 mechanism="桌面端独立核对版本，区分限流、离线和手动升级。", result="检查失败时保留原环境，按提示重试。",
+                 route="settings", routeTab="about", routeLabel="查看版本信息"),
+            dict(title="保留原有挂载", pain="原卷缺失时，新建空卷会让工程看似丢失。",
+                 mechanism="按原卷名和身份复核挂载，使用已有外部卷启动。", result="无法确认原卷时暂停启动，保留现场供核对。",
+                 route="settings", routeTab="environment", routeLabel="打开环境管理"),
+        ],
+        "benchmarks": [
+            dict(scenario="隔离测试中缺少指定卷", before="指定一个不存在的外部卷", after="启动被拒绝，未创建该卷", change="原容器未被替换"),
+            dict(scenario="隔离测试中候选服务退出", before="替换 4 个测试镜像标签", after="还原 4 个标签和 2 份配置", change="5 个合成卷的数据标记保留"),
+        ],
+        "securityAndDataSafety": [
+            "手动安装前，从托盘停止服务并正常退出。备份工程、设置、desktop.env 和数据卷，单独保存记忆数据。镜像回退不能代替数据备份。",
+            "如果无法确认恢复结果，请保留原卷、镜像和恢复记录，检查 Docker Desktop。不要重新初始化或清理数据卷。",
+        ],
+        "limitations": [
+            "一键更新适用于当前用户默认安装和状态目录下符合条件的 Windows EXE。ZIP、MSI、自定义目录或自定义容器配置请手动升级。",
+            "首次构建镜像通常需要联网。换机时请另行核对科研依赖清单、Python ABI 和可信离线包。",
+        ],
+    },
+    "en": {
+        "title": f"SCIAuto {WINDOWS_TAG} — One-click Docker updates and volume protection on Windows",
+        "tagline": "R19 Docker users need a manual upgrade to R20 with the full EXE and an updated workbench image.",
+        "highlights": [
+            "From R20, click Update in the sidebar for later compatible releases when the desktop app, workbench image and target installer all support the handoff. Check for updates in Settings only queries release information.",
+            "Save drafts and finish jobs and terminal sessions first. Keep Docker Desktop running through image preparation and restart. The workbench pauses new requests before switching versions.",
+            "The installer checks existing volumes, images and running services. A missing volume or changed mount blocks startup. If startup validation fails, the installer attempts to roll back once it can safely stop the candidate.",
+            "For a first install, use the Windows x64 offline EXE. It includes Python, PDF text extraction and time zone data. WebView2, Docker images and scientific packages are separate.",
+            "Official Codex models require the local client and a valid sign-in. SCIAutoMemory is off by default. Use SCIAuto.exe --download-memory to import the separate Linux amd64 image.",
+        ],
+        "breakthroughs": [
+            dict(title="Check releases from Windows", pain="The container may not know the installed Windows revision.",
+                 mechanism="The desktop app checks the revision and distinguishes rate limits, offline checks and manual upgrades.",
+                 result="A failed check leaves the installation in place.", route="settings", routeTab="about", routeLabel="View release information"),
+            dict(title="Keep the existing mounts", pain="A new empty volume can make projects appear missing.",
+                 mechanism="Verify volume names and identities and start with existing external volumes.",
+                 result="Startup stops if an original volume cannot be verified.", route="settings", routeTab="environment", routeLabel="Open environments"),
+        ],
+        "benchmarks": [
+            dict(scenario="Missing volume in an isolated test", before="Specified an absent external volume", after="Startup blocked without creating it", change="Original containers unchanged"),
+            dict(scenario="Candidate service exited in an isolated test", before="Reassigned 4 test image tags", after="Restored 4 tags and 2 settings files", change="Markers retained on 5 synthetic volumes"),
+        ],
+        "securityAndDataSafety": [
+            "Before a manual install, stop services from the tray and exit. Back up projects, settings, desktop.env, data volumes and memory data. Keep independent backups even when image rollback is available.",
+            "If recovery is uncertain, keep the original volumes, images and recovery records. Check Docker Desktop before proceeding. Do not reinitialize or delete volumes.",
+        ],
+        "limitations": [
+            "One-click updates require an eligible Windows EXE installation in the current user's default install and state directories. Upgrade ZIP, MSI, custom paths and custom container configurations manually.",
+            "Initial image builds usually need network access. On a new computer, check the scientific dependency list, Python ABI and trusted offline bundle separately.",
+        ],
+    },
+}
+
+
+_WINDOWS_R19 = {
+    "version": PRODUCT_VERSION,
+    "tag": "v1.0.0-r19",
+    "memoryTag": "sciautomemory-v1.1.0-r1",
     "date": "2026-12-19",
     "channel": "stable",
     "zh": {
-        "title": f"SCIAuto {WINDOWS_TAG} — Windows 更新、工程交接与依赖复现",
+        "title": "SCIAuto v1.0.0-r19 — Windows 更新、工程交接与依赖复现",
         "tagline": "在新电脑上核对工程、偏好和科研依赖，确认后再选用新环境。",
         "highlights": [
             "初次安装推荐 Windows x64 离线 EXE，内含独立 Python、PDF 文本提取和时区数据。请先确认 WebView2 可用，科学计算包和 Docker 镜像另行准备。",
@@ -123,7 +194,7 @@ _WINDOWS_UPDATE = {
         ],
     },
     "en": {
-        "title": f"SCIAuto {WINDOWS_TAG} — Windows updates, project transfer and dependency reproduction",
+        "title": "SCIAuto v1.0.0-r19 — Windows updates, project transfer and dependency reproduction",
         "tagline": "Check your project, preferences and Python packages on a new computer before switching environments.",
         "highlights": [
             "For a first install, use the Windows x64 offline EXE. It includes private Python, PDF text extraction and time zone data. Check WebView2 first. Scientific packages and Docker images are separate.",
@@ -782,7 +853,7 @@ def _windows_links(lang: str, entry: dict[str, Any]) -> str:
     return " · ".join(links)
 
 
-_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R13, _WINDOWS_R11, _WINDOWS_R10, _WINDOWS_R9, _WINDOWS_R8, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
+_WINDOWS_EDITIONS = (_WINDOWS_UPDATE, _WINDOWS_R19, _WINDOWS_R13, _WINDOWS_R11, _WINDOWS_R10, _WINDOWS_R9, _WINDOWS_R8, _WINDOWS_R7, _WINDOWS_R6, _WINDOWS_R5, _WINDOWS_R4)
 _WINDOWS_TAGS = {entry["tag"] for entry in _WINDOWS_EDITIONS}
 
 _RELEASE_LEDGER: tuple[dict[str, Any], ...] = (

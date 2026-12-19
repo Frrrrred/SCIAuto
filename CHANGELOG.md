@@ -6,9 +6,56 @@
 
 ---
 
+## [v1.0.0-r20] - 2026-12-20
+
+[离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r20/SHA256SUMS) · [单独下载 SCIAutoMemory](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1)
+
+### SCIAuto v1.0.0-r20 — Windows Docker 一键更新与数据卷保护
+*SCIAuto v1.0.0-r20 — One-click Docker updates and volume protection on Windows*
+
+> R19 的 Docker 用户首次升级到 R20 需要手动安装完整 EXE，并更新工作台镜像。
+
+#### 核心亮点 (Highlights)
+
+- 从 R20 起，桌面端、工作台镜像和目标安装包都支持更新交接时，可点左下角「更新」检查并安装后续兼容版本。设置中的「检查更新」只查询发布信息。
+- 先保存草稿，结束任务和终端。更新时保持 Docker Desktop 运行，等待镜像准备和重启。工作台会在切换前暂停接收新任务。
+- 升级前核对原有数据卷、镜像和运行状态。发现缺卷或挂载变化会中止，避免误用空卷。新版启动验证失败时，安装程序会在确认可以安全停止后尝试回退。
+- 首次安装建议使用 Windows x64 离线 EXE。它包含 Python、PDF 文本提取和时区数据，仍需 WebView2。Docker 镜像与科研依赖另行准备。
+- Codex 官方模型仍需本机客户端和有效登录。SCIAutoMemory 默认关闭，可用 SCIAuto.exe --download-memory 单独导入 Linux amd64 镜像。
+
+#### 关键能力演进（痛点 → 机制 → 可核对收益）
+
+1. **从桌面端检查正式版**
+   - **科研痛点**：容器内可能无法确认 Windows 安装修订。
+   - **核心机制**：桌面端独立核对版本，区分限流、离线和手动升级。
+   - **可核对结果**：检查失败时保留原环境，按提示重试。
+2. **保留原有挂载**
+   - **科研痛点**：原卷缺失时，新建空卷会让工程看似丢失。
+   - **核心机制**：按原卷名和身份复核挂载，使用已有外部卷启动。
+   - **可核对结果**：无法确认原卷时暂停启动，保留现场供核对。
+
+#### 实测基线 (Measured Baseline)
+
+| 实测场景 | 优化前 / 传统方案 | 当前实测表现 | 关键变化 |
+| :--- | :--- | :--- | :--- |
+| 隔离测试中缺少指定卷 | 指定一个不存在的外部卷 | 启动被拒绝，未创建该卷 | **原容器未被替换** |
+| 隔离测试中候选服务退出 | 替换 4 个测试镜像标签 | 还原 4 个标签和 2 份配置 | **5 个合成卷的数据标记保留** |
+
+#### 安全加固、数据保护与溯源保证 (Security, Data Protection & Provenance)
+
+- 手动安装前，从托盘停止服务并正常退出。备份工程、设置、desktop.env 和数据卷，单独保存记忆数据。镜像回退不能代替数据备份。
+- 如果无法确认恢复结果，请保留原卷、镜像和恢复记录，检查 Docker Desktop。不要重新初始化或清理数据卷。
+
+#### 适用边界与已知限制 (Scope & Limitations)
+
+- 一键更新适用于当前用户默认安装和状态目录下符合条件的 Windows EXE。ZIP、MSI、自定义目录或自定义容器配置请手动升级。
+- 首次构建镜像通常需要联网。换机时请另行核对科研依赖清单、Python ABI 和可信离线包。
+
+---
+
 ## [v1.0.0-r19] - 2026-12-19
 
-[离线安装包（含 Python）](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline.exe) · [轻量安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64.exe) · [离线免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-offline-quick.zip) · [轻量免安装包](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SCIAuto-1.0.0-windows-x64-quick.zip) · [SHA256SUMS](https://github.com/Frrrrred/SCIAuto/releases/download/v1.0.0-r19/SHA256SUMS) · [单独下载 SCIAutoMemory](https://github.com/Frrrrred/SCIAuto/releases/tag/sciautomemory-v1.1.0-r1)
+[历史版本源码 · v1.0.0-r19](https://github.com/Frrrrred/SCIAuto/tree/v1.0.0-r19) · SCIAutoMemory sciautomemory-v1.1.0-r1
 
 ### SCIAuto v1.0.0-r19 — Windows 更新、工程交接与依赖复现
 *SCIAuto v1.0.0-r19 — Windows updates, project transfer and dependency reproduction*

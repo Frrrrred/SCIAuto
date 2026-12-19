@@ -18,7 +18,7 @@ const LayersSvg = iconsMod.LayersSvg || SparklesSvg;
 const TerminalSvg = iconsMod.TerminalSvg || SparklesSvg;
 
 const RELEASES = "https://github.com/Frrrrred/SCIAuto/releases";
-const WINDOWS_TAG = "v1.0.0-r19"; // Published Windows build for offline notes. Never an update signal.
+const WINDOWS_TAG = "v1.0.0-r20"; // Published Windows build for offline notes. Never an update signal.
 const WINDOWS_DOWNLOADS = [
   {"name": "SCIAuto-1.0.0-windows-x64-offline.exe", "zh": "离线安装包（含 Python）", "en": "Offline installer with Python"},
   {"name": "SCIAuto-1.0.0-windows-x64.exe", "zh": "轻量安装包", "en": "Lightweight installer"},
@@ -60,28 +60,30 @@ const OFFLINE_FALLBACK_PAYLOAD = {
     {
       version: "1.0.0",
       tag: WINDOWS_TAG,
-      date: "2026-12-19",
+      date: "2026-12-20",
       channel: "stable",
       zh: {
-        title: "SCIAuto v1.0.0-r19 — Windows 更新、工程交接与依赖复现",
-        tagline: "在新电脑上核对工程、偏好和科研依赖，确认后再选用新环境。",
+        title: `SCIAuto ${WINDOWS_TAG} — Windows Docker 一键更新与数据卷保护`,
+        tagline: "R19 的 Docker 用户首次升级到 R20 需要手动安装完整 EXE，并更新工作台镜像。",
         highlights: [
+          "从 R20 起，桌面端、工作台镜像和目标安装包都支持更新交接时，可点左下角「更新」检查并安装后续兼容版本。设置中的「检查更新」只查询发布信息。",
+          "先保存草稿，结束任务和终端。更新时保持 Docker Desktop 运行，等待镜像准备和重启。工作台会在切换前暂停接收新任务。",
+          "原有数据卷缺失或挂载变化会阻止启动。新版验证失败时，安装程序会在确认可以安全停止后尝试回退。无法确认恢复结果时请保留原卷和恢复记录。",
           "初次安装推荐 Windows x64 离线 EXE，内含独立 Python、PDF 文本提取和时区数据。请先确认 WebView2 可用，科学计算包和 Docker 镜像另行准备。",
-          "左下角「更新」仅在手动检查确认有新版时亮起。支持的安装可在保存草稿、结束任务和终端后检查并安装新版。设置中的「关于与更新」可单独查看记录和检查发布信息。",
-          "换电脑时，可用「SCIAuto 迁移与空间」交接符合条件的文本工程与已完成问答。语言、音效和通知偏好可在设置中单独核对和导入。",
-          "科研组件中心可导出候选依赖清单，将其与可信离线包比对，在独立环境复现并复核。选用候选需要另行确认。",
+          "ZIP、MSI、自定义路径或自定义容器配置请手动升级。换机时，可用「SCIAuto 迁移与空间」交接工程，另行核对偏好和科研依赖清单。",
           "可在模型设置中直接连接已登录 ChatGPT 的本机 Codex。使用 ChatGPT Official 时请核实账号可用的模型。Crossref、arXiv、Wiby、Wikipedia 和 MCP 工具仍受网络、来源和授权限制。",
           "SCIAutoMemory 1.1.0-r1 默认关闭。可用 SCIAuto.exe --download-memory 单独导入 Linux amd64 Docker 镜像。",
         ],
       },
       en: {
-        title: "SCIAuto v1.0.0-r19 — Windows updates, project transfer and dependency reproduction",
-        tagline: "Check your project, preferences and Python packages on a new computer before switching environments.",
+        title: `SCIAuto ${WINDOWS_TAG} — One-click Docker updates and volume protection on Windows`,
+        tagline: "R19 Docker users need a manual upgrade to R20 with the full EXE and an updated workbench image.",
         highlights: [
+          "From R20, click Update in the sidebar for later compatible releases when the desktop app, workbench image and target installer all support the handoff. Check for updates in Settings only queries release information.",
+          "Save drafts and finish jobs and terminal sessions first. Keep Docker Desktop running through image preparation and restart. The workbench pauses new requests before switching versions.",
+          "A missing volume or changed mount blocks startup. If validation fails, the installer attempts to roll back once it can safely stop the candidate. Keep the original volumes and recovery records if recovery is uncertain.",
           "For a first install, use the Windows x64 offline EXE. It includes private Python, PDF text extraction and time zone data. Check WebView2 first. Scientific packages and Docker images are separate.",
-          "The Update button lights up only after a manual check confirms a newer release. Save drafts and finish jobs and terminal sessions before updating. Settings retains the release history and a separate check for release information.",
-          "Use the migration utility to transfer eligible text projects and completed conversations. Review and import language, sound and notification preferences separately in Settings.",
-          "Export the candidate dependency list, compare it with a trusted offline package and recreate the dependencies in a separate environment. Review the new candidate before selecting it.",
+          "Upgrade ZIP, MSI, custom paths and custom container configurations manually. When moving computers, transfer eligible projects with the migration utility and check preferences and scientific dependencies separately.",
           "Connect directly to a local Codex client signed in with ChatGPT. Check model availability for ChatGPT Official. Crossref, arXiv, Wiby, Wikipedia and MCP tools depend on connectivity, source availability and permissions.",
           "SCIAutoMemory 1.1.0-r1 is off by default. Use SCIAuto.exe --download-memory to import the separate Linux amd64 Docker image.",
         ],

@@ -103,14 +103,15 @@ class UpdateTests(TestCase):
         import local_update as updates
 
         revision = int(updates.TAG.fullmatch(updates.BUILD_TAG)[1])
-        self.assertGreaterEqual(revision, 19)
+        self.assertEqual(revision, 20)
+        self.assertEqual(updates.BUILD_TAG, updates.release_catalog.WINDOWS_TAG)
         native = Path(__file__).resolve().parents[2]/"release/desktop/DesktopRevision.cs"
         self.assertIn(f'const string Tag = "{updates.BUILD_TAG}";', native.read_text("utf-8"))
         profile = dict(mode="local-python", version=updates.VERSION,
                        applicationCommit="a"*40, wheelSHA256="b"*64)
         (self.state/"setup-profile.json").write_text(json.dumps(profile))
         with mock.patch.object(sys, "platform", "win32"), mock.patch.object(updates, "_owned", return_value=True):
-            for number in (16, revision, revision+1):
+            for number in (16, 19, revision, revision+1):
                 tag = f"v{updates.VERSION}-r{number}"
                 self.send(release(tag))
                 result = self.request()
