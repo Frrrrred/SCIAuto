@@ -43,7 +43,9 @@ def candidate(root):
 
 class ReleaseTests(TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        # Hosted Windows TEMP may contain a short name (e.g. RUNNER~1).
+        # Production ROOT is canonical before verify_sources checks descendants.
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve(strict=True)
         self.packages = candidate(self.root)
         self.live = dict(schemaVersion=1, sourceCommit=COMMIT, packages=self.packages,
                          testedAt="2026-12-19T12:00:00Z", challenge=NONCE, provider="codex-official",

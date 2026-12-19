@@ -17,7 +17,7 @@ import { canReleaseTurn, releaseUnconfirmedTurn, revealPendingDraft } from "./ap
 import { useConversationScroll } from "./components/live-turn.js";
 import { createWorkbenchStore, computeContextBreakdown } from "./store/workbench-store.js";
 import { createDraftStore, draftKey, recoverHomeDraft } from "./store/draft-store.js";
-import { useWindowDrafts } from "./store/window-drafts.js";
+import { useComposerDraftGuard, useWindowDrafts } from "./store/window-drafts.js";
 import { PRIMARY_WORKSPACES, RIGHT_TABS, parseRoute, currentRoute, navigateTo, navigateWorkspace } from "./router/spa-router.js";
 import { AccessibleTabs } from "./components/tabs.js";
 import { SplitResizer } from "./components/split-resizer.js";
@@ -54,16 +54,7 @@ function useComposerDraft(loader, draftStore, store, state, windowDrafts) {
   const attachmentKey = draftKey(editorPid, editorCid);
   const { files: stagedFiles = [], folder: stagedFolder = null } = attachmentsByChat[attachmentKey] || {};
   const {session,activeProject,stagingBatches}=state;
-  // The home editor has no session yet. Guard all editors without copying their text or files.
-  React.useLayoutEffect(()=>{
-    const sync=()=>windowDrafts.set("composer:text",Object.keys(draftStore.getSnapshot()).length ? true : null);
-    sync();
-    return draftStore.subscribe(sync);
-  },[draftStore,windowDrafts]);
-  React.useLayoutEffect(()=>{
-    const pending=stagingBatches.length || Object.keys(attachmentsByChat).length;
-    windowDrafts.set("composer:files",pending ? true : null);
-  },[attachmentsByChat,stagingBatches,windowDrafts]);
+  useComposerDraftGuard(windowDrafts, draftStore, attachmentsByChat, stagingBatches);
   React.useEffect(()=>{
     recoverHomeDraft(draftStore,{session,activeProject,stagingBatches},editorPid,editorCid,attachmentsByChat,setAttachmentsByChat);
   },[session,activeProject,stagingBatches,editorPid,editorCid,draftStore,attachmentsByChat]);

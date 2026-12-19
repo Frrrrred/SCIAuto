@@ -52,6 +52,24 @@ export function createWindowDrafts(target=globalThis.window) {
   };
 }
 
+// The home editor has no session yet. Guard all editors without copying their text or files.
+export function useComposerDraftGuard(windowDrafts, draftStore, attachmentsByChat, stagingBatches) {
+  React.useLayoutEffect(()=>{
+    const sync=()=>windowDrafts.set("composer:text",Object.keys(draftStore.getSnapshot()).length ? true : null);
+    sync();
+    const unsubscribe=draftStore.subscribe(sync);
+    return ()=>{
+      unsubscribe();
+      windowDrafts.set("composer:text",null);
+      windowDrafts.set("composer:files",null);
+    };
+  },[draftStore,windowDrafts]);
+  React.useLayoutEffect(()=>{
+    const pending=stagingBatches.length || Object.keys(attachmentsByChat).length;
+    windowDrafts.set("composer:files",pending ? true : null);
+  },[attachmentsByChat,stagingBatches,windowDrafts,draftStore]);
+}
+
 export function useWindowDrafts(shared,owner,request) {
   const drafts=React.useMemo(()=>shared||createWindowDrafts(),[shared,owner,request]);
   React.useLayoutEffect(()=>{
