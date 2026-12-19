@@ -4,6 +4,7 @@ if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'F
 $outDir=Join-Path $env:RUNNER_TEMP 'receipts'
 New-Item -Type Directory -Path $outDir | Out-Null
 function Write-Proof([string]$s){Add-Content -LiteralPath "$outDir\steps.txt" -Value ((Get-Date -Format HH:mm:ss)+' '+$s) -Encoding UTF8}
+function Write-Check([string]$name){Add-Content -LiteralPath "$env:RUNNER_TEMP\windows.events" -Value $name -Encoding ASCII}
 function Invoke-Guest([string]$bin, [string[]]$opts,[int]$timeout=100) {
  $p=Start-Process -FilePath $bin -ArgumentList $opts -PassThru -WindowStyle Hidden
  if(!$p.WaitForExit(1000*$timeout)){throw "timeout $($opts[0])"}
@@ -26,13 +27,15 @@ $setup=Join-Path $env:SCIAUTO_TEST_PACKAGES 'SCIAuto-1.0.0-windows-x64-offline.e
 function Invoke-NewInstall {
  if((Test-Path $app) -or (Test-Path $stateDir) -or (Test-Path "$env:USERPROFILE\.cc-switch")){throw 'not empty'}
  Write-Proof "SCIAuto and CC Switch initially absent; OS=$([Environment]::OSVersion.Version); webview=$([bool](Test-Path 'C:\Program Files (x86)\Microsoft\EdgeWebView\Application'))"
- & python -IB "$PSScriptRoot\distribution.py" $env:SCIAUTO_TEST_PACKAGES
+ & python -IB "$PSScriptRoot\check_portables.py" $env:SCIAUTO_TEST_PACKAGES
  if($LASTEXITCODE -ne 0){throw 'distribution digest'}
+ Write-Check 'bothPayloads'
  Assert-Guest $setup @('--quiet')
  if(!(Test-Path $app)){throw 'install missing'}
  $manifest=Get-Content "$homeDir\components.json" -Encoding UTF8 -Raw|ConvertFrom-Json
  if($manifest.distributionCommit -ne $env:GITHUB_SHA -or $manifest.applicationCommit -ne $env:GITHUB_SHA){throw 'identity'}
  Write-Proof "installed $($manifest.distributionCommit)"
+ Write-Check 'emptyInstall'
 }
 function Get-Python {
  $py=Join-Path $stateDir 'runtimes\python-3.13.17\python.exe'
@@ -65,6 +68,7 @@ function Test-Desktop {
   throw 'window self test'
  }
  Write-Proof 'desktop window self test passed'
+ Write-Check 'window'
  Assert-Guest $app @('--stop')
  $tcp=[Net.Sockets.TcpClient]::new()
  try{$t=$tcp.ConnectAsync('127.0.0.1',$port);try{$null=$t.Wait(1800)}catch{};if($tcp.Connected){throw 'still listening'}}finally{$tcp.Dispose()}
@@ -73,16 +77,23 @@ function Test-Desktop {
  if($client.DownloadString("http://127.0.0.1:$port/") -notmatch 'sciauto-boot' -or
     (Get-FileHash -LiteralPath $profileFile).Hash -ne $firstHash){throw 'cold restart mismatch'}
  Assert-Guest $app @('--stop')
+ Write-Check 'restart'
  & $venv -IB -X utf8 "$PSScriptRoot\offline_suite.py" $homeDir > "$outDir\scientific.txt" 2>&1
  if($LASTEXITCODE -ne 0){throw 'MCP check'}
+ if(!(Select-String -LiteralPath "$outDir\scientific.txt" -SimpleMatch 'offline capabilities verified')){throw 'no offline proof'}
+ Write-Check 'offlinePython'
  Write-Proof 'MCP and computation passed'
  & $py -ISB -X utf8 "$PSScriptRoot\upgrade.py" "$env:RUNNER_TEMP\seed.zip" $homeDir
  if($LASTEXITCODE -ne 0){throw 'R13 workspace upgrade failed'}
  Write-Proof 'verified R13 Python workspace upgrade'
+ Write-Check 'upgradeR13'
+ & $py -IB -X utf8 "$PSScriptRoot\science.py" $homeDir $stateDir --wheels "$env:RUNNER_TEMP\science-wheels" --events "$env:RUNNER_TEMP\windows.events"
+ if($LASTEXITCODE -ne 0){throw 'desktop science selection'}
  Assert-Guest $app @('--configure','--quiet','--mode=local-docker','--defer-build',"--python=$py","--port=$port",'--library=C:\Synthetic')
  $profile=Get-Content "$stateDir\setup-profile.json" -Encoding UTF8 -Raw|ConvertFrom-Json
  if($profile.roles.Count -ne 4 -or $profile.imagesBuilt -or $profile.port -ne $port){throw 'deferred mode mismatch'}
  Write-Proof 'deferred Docker mode verified'
+ Write-Check 'deferredDocker'
 }
 function Test-RealCC {
  $py=Get-Python
@@ -93,12 +104,18 @@ function Test-RealCC {
  & $py -IB -X utf8 "$PSScriptRoot\cc_real.py" $homeDir $exe[0].FullName > "$outDir\real.txt" 2> "$outDir\real-error.txt"
  if($LASTEXITCODE -ne 0 -or !(Select-String -LiteralPath "$outDir\real.txt" -SimpleMatch '"event": "PASS"')){throw "CC real test $LASTEXITCODE"}
  Write-Proof 'real CC and synthetic provider passed'
+ Write-Check 'ccSwitch'
 }
 function Invoke-Stage([string]$label,[scriptblock]$fn){
  Write-Proof "start $label"
  try{ & $fn;Write-Proof "complete $label" }catch{Write-Proof ("FAIL $label line="+$_.InvocationInfo.ScriptLineNumber+' '+$_.Exception.Message.Substring(0,[Math]::Min(180,$_.Exception.Message.Length)))}
 }
-function Test-Loop { $null=Get-Python; & "$PSScriptRoot\loop.ps1" > "$outDir\loop.txt" }
+function Test-Loop {
+ $null=Get-Python
+ & "$PSScriptRoot\loop.ps1" > "$outDir\loop.txt"
+ if(!(Select-String -LiteralPath "$outDir\loop.txt" -SimpleMatch 'PASS controlled connection')){throw 'loopback proof'}
+ Write-Check 'loopback'
+}
 function Test-Probe {
  $asm=[Reflection.Assembly]::LoadFrom($app)
  $type=$asm.GetType('LoopbackProbe',$true)
@@ -125,4 +142,5 @@ if ($MyInvocation.InvocationName -ne '.') {
  }
  $results=Get-Content "$outDir\steps.txt" -Encoding UTF8 -Raw
  if($results -match 'FAIL ' -or $results -notmatch 'probe kind=cc .*reachable=True' -or $results -notmatch 'complete cc'){throw 'Windows acceptance incomplete'}
+ Write-Check 'ccProbe'
 }

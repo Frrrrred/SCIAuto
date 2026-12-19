@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import json
 from pathlib import Path
 import re
 import sys
@@ -27,6 +28,32 @@ def verify(root: Path) -> dict[str, str]:
     if found.keys() != set(FILES):
         raise ValueError("Incomplete release")
     return found
+
+
+def _manifest(path: Path, offline: bool) -> dict:
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        if len(names) != len({n.casefold() for n in names}):
+            raise ValueError("Duplicate portable member")
+        if ("SCIAuto/python-3.13.17-amd64.zip" in names) != offline:
+            raise ValueError("Wrong Python payload for portable variant")
+        data = json.loads(archive.read("SCIAuto/components.json"))
+        wheel = archive.read("SCIAuto/" + data["wheel"])
+        if hashlib.sha256(wheel).hexdigest() != data["wheelSHA256"]:
+            raise ValueError("Application wheel digest mismatch")
+        return data
+
+
+def verify_revision(root: Path, commit: str) -> dict:
+    """Bind both portable payloads to the same full revision and application wheel."""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("Expected a full Git commit")
+    data = _manifest(root / (STEM + "-quick.zip"), False)
+    if data != _manifest(root / (STEM + "-offline-quick.zip"), True):
+        raise ValueError("Portable manifests differ")
+    if data["applicationCommit"] != commit or data["distributionCommit"] != commit:
+        raise ValueError("Release does not match commit")
+    return data
 
 
 @contextmanager

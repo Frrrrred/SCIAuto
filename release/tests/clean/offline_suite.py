@@ -10,6 +10,20 @@ from http.client import HTTPConnection
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
+
+attempted = []
+
+
+def loopback_only(event, args):
+    if event in ("socket.connect", "socket.getaddrinfo"):
+        host = args[1][0] if event == "socket.connect" else args[0]
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            attempted.append(event)
+            raise PermissionError("Only loopback is available to the offline Python suite")
+
+
+sys.addaudithook(loopback_only)
+
 from frontend import local_official_inputs
 from workbench import capability_matrix, harness_rules, research_mcp_server as mcp
 from workbench import skill_router, submission_calendar
@@ -76,3 +90,5 @@ a,b=linear_regression(x,y)
 sse=sum((a*z+b-q)**2 for z,q in zip(x,y))
 assert abs(a-2)<1e-6 and abs(b-3)<1e-6 and abs(sse-6)<1e-6
 print('fit',a,b,sse)
+assert not attempted, "Unexpected nonlocal request during offline tests"
+print("offline capabilities verified")

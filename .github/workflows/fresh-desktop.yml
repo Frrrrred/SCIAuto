@@ -11,9 +11,10 @@ jobs:
   windows:
     if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v1.0.0-r')
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     outputs:
       zip_sha: ${{ steps.verified.outputs.zip_sha }}
+      attempt: ${{ steps.verified.outputs.attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,20 +51,30 @@ jobs:
           foreach($file in 'SHA256SUMS','SCIAuto-1.0.0-windows-x64.exe','SCIAuto-1.0.0-windows-x64-quick.zip','SCIAuto-1.0.0-windows-x64-offline.exe','SCIAuto-1.0.0-windows-x64-offline-quick.zip'){
             curl.exe -fsSL --retry 2 --max-filesize 42000000 -o "$dir/$file" "https://github.com/Frrrrred/SCIAuto/releases/download/$env:TAG/$file"
           }
-      - name: Test installer, clean configuration, offline tasks and CC Switch with a local upstream
+      - name: Stage 45 hash-pinned CPython 3.13 science wheels
+        shell: pwsh
+        run: |
+          python -IB -m pip --isolated --disable-pip-version-check download --only-binary=:all: --require-hashes --no-deps --python-version 3.13 --platform win_amd64 --implementation cp --abi cp313 --dest "$env:RUNNER_TEMP/science-wheels" -r release/tests/clean/science-win313.txt
+      - name: Windows clean install, offline suite, restart and R13 upgrade
         shell: powershell
         env:
           SCIAUTO_TEST_PACKAGES: ${{ runner.temp }}\candidate\packages
         run: ./release/tests/clean/windows.ps1
+      - name: Verify science transfer and local computation
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference=$true
+          python -IB release/tests/clean/proof.py windows "$env:RUNNER_TEMP/candidate/packages" "$env:RUNNER_TEMP/windows.events"
       - id: verified
         shell: pwsh
         run: |
           $zip="$env:RUNNER_TEMP/candidate/packages/SCIAuto-1.0.0-windows-x64-quick.zip"
           "zip_sha=$((Get-FileHash $zip).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "attempt=$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         with:
-          name: clean-input
-          path: ${{ runner.temp }}/candidate/packages/SCIAuto-1.0.0-windows-x64-quick.zip
+          name: clean-input-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate/packages/
           if-no-files-found: error
           retention-days: 1
   linux:
@@ -74,13 +85,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Require both jobs in the same workflow attempt
+        env:
+          WINDOWS_ATTEMPT: ${{ needs.windows.outputs.attempt }}
+        run: |
+          if [[ "$WINDOWS_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::Please re-run all jobs. Re-running failed jobs alone cannot certify a release."
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
-          name: clean-input
-          path: ${{ runner.temp }}
-      - name: Build the four local images and import the optional memory service
+          name: clean-input-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/accepted
+      - name: Linux role builds, bridge, memory, restart and CC Switch
         env:
           SCIAUTO_TEST_ZIP_SHA: ${{ needs.windows.outputs.zip_sha }}
         run: |
-          cp "$RUNNER_TEMP/SCIAuto-1.0.0-windows-x64-quick.zip" "$RUNNER_TEMP/clean.zip"
+          python3 -IB release/tests/clean/distribution.py "$RUNNER_TEMP/accepted"
+          cp "$RUNNER_TEMP/accepted/SCIAuto-1.0.0-windows-x64-quick.zip" "$RUNNER_TEMP/clean.zip"
           bash release/tests/clean/linux.sh
+          python3 -IB release/tests/clean/proof.py linux "$RUNNER_TEMP/accepted" "$RUNNER_TEMP/linux.events"
+      - name: Keep exact tested desktop files for local approval
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-accepted-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/accepted/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

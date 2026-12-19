@@ -4,6 +4,7 @@ set -euo pipefail
 [[ $RUNNER_ENVIRONMENT == github-hosted && $GITHUB_REPOSITORY == Frrrrred/SCIAuto ]]
 umask 077
 cd "$RUNNER_TEMP"
+proof() { printf '%s\n' "$1" >> "$RUNNER_TEMP/linux.events"; }
 unset DOCKER_HOST DOCKER_CONTEXT
 test -z "$(docker image ls --format '{{.Repository}}' | grep -E 'sciauto' || true)"
 test ! -e "$HOME/.cc-switch"
@@ -37,11 +38,13 @@ done
 curl -fsS http://127.0.0.1:8888/health/ready | python3 -c 'import sys,json; assert json.load(sys.stdin)["status"]=="healthy"'
 curl -fsSL http://127.0.0.1:9999/ -o "$S/home"
 grep -o '<title>SCIAutoMemory Control Plane</title>' "$S/home"
+proof memory
 python3 -IB local_setup.py configure "${common[@]}" --mode local-docker --build-from-source --projects-dir "$RUNNER_TEMP/synthetic" --port 57981 > "$S/config.out"
 docker image ls --format '{{.Repository}} {{.Tag}} {{.Size}}' | grep sciauto
 python3 -IB local_setup.py ensure-docker "${common[@]}" --apply-project "$project" --verify-installation
 python3 -IB installation_check.py --project "$project" --roles workbench,paper,science,typesetter --port 57981 --docker-host "$engine" --require-pair
 web=$(docker ps -q --filter label=com.docker.compose.service=sciauto-web --filter label=com.docker.compose.project="$project")
+proof fourRoles
 docker exec -i --user sciauto "$web" python3 -IB - <<'PY'
 import json, os
 from workbench import container_rpc
@@ -61,16 +64,23 @@ def call(name,args):
 assert "proseAudit" in call("prose_deai_audit",{"text":"We fitted the linear regression to six observations.","humanize":False})
 assert "reviewConvergence" in call("integrity_failure_audit",{"code_text":"y = 2*x + 3", "manuscript_text":"Six observations were measured."})
 PY
+proof hostBridge
+proof mcp
 docker restart "$web" >/dev/null
 for attempt in {1..30}; do
   if curl -fsS http://127.0.0.1:57981/local/instance -o /dev/null; then break; fi
   sleep 2
 done
 python3 -IB installation_check.py --project "$project" --roles workbench,paper,science,typesetter --port 57981 --docker-host "$engine" --require-pair
+proof restart
 curl -fsSL --retry 3 -o "$RUNNER_TEMP/cc-switch.deb" https://github.com/farion1231/cc-switch/releases/download/v4.0.56/CC-Switch-v4.0.56-Linux-x86_64.deb
 echo "0d82f0543d08da2794a6e6538d01a81e3c987601fe6bf82565560a0c44aab4ff  $RUNNER_TEMP/cc-switch.deb" | sha256sum -c -
 sudo apt-get update -qq
 sudo apt-get install -y --no-install-recommends "$RUNNER_TEMP/cc-switch.deb" xvfb xauth
 dbus-run-session -- xvfb-run -a python3 -B "$GITHUB_WORKSPACE/release/tests/clean/cc_linux.py" "$web"
+proof ccSwitch
 docker stop -t 45 "$mem"
+test "$(docker inspect --format '{{.State.Running}}' "$mem")" = false
+proof memoryStopped
 python3 -IB local_setup.py stop-host-pair --state "$S"
+proof hostPairStopCommand

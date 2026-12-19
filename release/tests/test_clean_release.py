@@ -1,5 +1,6 @@
 """Contracts for the artifacts delivered to a fresh machine."""
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -38,6 +39,28 @@ class PublishedPackages(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.verify(self.lines)
                 (self.root / name).write_bytes(name.encode("ascii"))
+
+    def test_portables_bind_the_application_distribution_and_offline_python(self):
+        revision = "a"*40
+        for name in distribution.FILES:
+            if not name.endswith(".zip"):
+                continue
+            wheel = "app.whl"
+            digest = hashlib.sha256(b"app").hexdigest()
+            manifest = dict(applicationCommit=revision, distributionCommit=revision,
+                            wheel=wheel, wheelSHA256=digest)
+            with ZipFile(self.root/name, "w") as archive:
+                archive.writestr("SCIAuto/components.json", json.dumps(manifest))
+                archive.writestr("SCIAuto/"+wheel, b"app")
+                if "-offline" in name:
+                    archive.writestr("SCIAuto/python-3.13.17-amd64.zip", b"runtime")
+        self.assertEqual(distribution.verify_revision(self.root, revision), manifest)
+        with self.assertRaises(ValueError):
+            distribution.verify_revision(self.root, "b"*40)
+        with ZipFile(self.root/(distribution.STEM+"-quick.zip"), "a") as archive:
+            archive.writestr("SCIAuto/python-3.13.17-amd64.zip", b"runtime")
+        with self.assertRaisesRegex(ValueError, "Python"):
+            distribution.verify_revision(self.root, revision)
 
     def test_test_driver_never_bootstraps_private_runtime(self):
         source = (Path(__file__).parent/"clean/windows.ps1").read_text(encoding="utf8")
