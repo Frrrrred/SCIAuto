@@ -97,7 +97,8 @@ print(json.dumps(dict(ok=True,action=action,status='active' if active.exists() e
         string chosen = source;
         bool confirm = false;
         var confirmations = new List<string>();
-        using (var form = new ScienceDialog(() => chosen, text => { confirmations.Add(text); return confirm; })) {
+        using (var form = new ScienceDialog(() => chosen, text => { confirmations.Add(text); return confirm; },
+                                            144, new System.Drawing.Size(1514, 730))) {
             form.ShowInTaskbar = false;
             form.Opacity = 0;
             form.Show();
@@ -117,6 +118,15 @@ print(json.dumps(dict(ok=True,action=action,status='active' if active.exists() e
                 wait();
             };
             wait();
+            AssertScience(form.Height <= 730 && form.Width <= 1514, "150% window exceeds available display");
+            foreach (string key in new[] { "title", "hint", "pathLabel", "shaLabel", "pick", "verify", "import", "check", "activate", "reset" }) {
+                var item = control(key);
+                var size = TextRenderer.MeasureText(item.Text, item.Font);
+                AssertScience(size.Width + (item is Button ? 12 : 0) <= item.Width && size.Height <= item.Height,
+                              "150% clipped " + key);
+            }
+            AssertScience(TextRenderer.MeasureText(new string('A', 64), control("sha").Font).Width + 8 <= control("sha").Width,
+                          "150% obscured digest");
             AssertScience(!control("import").Enabled && !control("activate").Enabled, "Unverified actions available");
             if (!SystemInformation.HighContrast)
                 AssertScience(ReadableDisabledAction(control("activate")), "Unreadable disabled action in dark theme");
@@ -155,8 +165,8 @@ print(json.dumps(dict(ok=True,action=action,status='active' if active.exists() e
             click("activate");
             AssertScience(form.Result == SetupResult.Saved && File.Exists(Path.Combine(stateDir,"selected")),
                           "Selection not persisted");
-            using (var image = new System.Drawing.Bitmap(form.ClientSize.Width, form.ClientSize.Height)) {
-                form.DrawToBitmap(image, form.ClientRectangle);
+            using (var image = new System.Drawing.Bitmap(form.Width, form.Height)) {
+                form.DrawToBitmap(image, new System.Drawing.Rectangle(System.Drawing.Point.Empty, form.Size));
                 image.Save(Path.Combine(root,"science-dialog.png"), System.Drawing.Imaging.ImageFormat.Png);
             }
             File.WriteAllText(Path.Combine(stateDir,"fail-check"), "fixture");

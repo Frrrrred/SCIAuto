@@ -130,7 +130,8 @@ internal static partial class Desktop {
         int operation;
         internal SetupResult Result { get; private set; }
 
-        internal ScienceDialog(Func<string> picker = null, Func<string,bool> confirm = null) {
+        internal ScienceDialog(Func<string> picker = null, Func<string,bool> confirm = null,
+                               float dpi = 0, Size? available = null) {
             choose = picker ?? PickDirectory;
             consent = confirm ?? Confirm;
             Result = SetupResult.Cancelled;
@@ -141,21 +142,18 @@ internal static partial class Desktop {
             MaximizeBox = MinimizeBox = false;
             BackColor = Color.FromArgb(23, 23, 23);
             ForeColor = normal;
-            Font = new Font("Microsoft YaHei UI", 10);
-            AutoScaleDimensions = new SizeF(96, 96);
-            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
             ClientSize = new Size(638, 504);
             HandleCreated += (s,e) => ApplyImmersiveTitleBar(Handle, true);
-            Caption("title", "科研组件", 18, 32, normal).Font = new Font(Font.FontFamily, 16, FontStyle.Bold);
-            Caption("hint", "离线导入到独立 Python 环境。选择仅影响新建本地任务，已有内核不变。", 53, 24, muted);
+            Caption("title", "科研组件", 18, 32, normal);
+            Caption("hint", "离线导入独立环境。切换仅影响新任务，已有内核不变。", 53, 24, muted);
             Caption("pathLabel", "包含 science-lock.json 的组件包目录", 91, 23, normal);
-            folder = Field("bundle", 119, 473);
+            folder = Field("bundle", 119, 450);
             folder.ReadOnly = true;
-            pick = ActionButton("pick", "选择目录…", 510, 116, 102);
+            pick = ActionButton("pick", "选择目录…", 486, 116, 126);
             Caption("shaLabel", "清单 SHA-256（从可信发布渠道独立获取）", 162, 23, normal);
             hash = Field("sha", 190, 586);
-            hash.Font = new Font("Consolas", 10);
             verify = ActionButton("verify", "校验组件包", 26, 229, 120);
             import = ActionButton("import", "导入新环境…", 156, 229, 131, true);
             Controls.Add(new Panel { Bounds = new Rectangle(26, 279, 586, 1), BackColor = Color.FromArgb(56,56,56) });
@@ -186,7 +184,31 @@ internal static partial class Desktop {
                 }
             };
             Shown += async (s,e) => await Execute("status");
+            if (dpi <= 0) using (var display = Graphics.FromHwnd(IntPtr.Zero)) dpi = display.DpiX;
+            FitControls(dpi, available ?? Screen.FromPoint(Cursor.Position).WorkingArea.Size);
             UpdateButtons();
+        }
+
+        // The native point fonts can scale even when a fixed dialog's bounds do not.
+        // Keep layout and text on the same scale, capped by the monitor work area.
+        void FitControls(float dpi, Size room) {
+            float fit = Math.Min((room.Width - 32) / 638f, (room.Height - 64) / 504f);
+            float scale = Math.Max(1f, Math.Min(dpi / 96f, fit));
+            Func<int, int> px = n => (int)Math.Round(n * scale);
+            SuspendLayout();
+            ClientSize = new Size(px(638), px(504));
+            Font = new Font("Microsoft YaHei UI", px(13), FontStyle.Regular, GraphicsUnit.Pixel);
+            foreach (Control item in Controls) {
+                Rectangle bounds = item.Bounds;
+                if (item.Name == "title")
+                    item.Font = new Font(Font.FontFamily, px(21), FontStyle.Bold, GraphicsUnit.Pixel);
+                else if (item == hash)
+                    item.Font = new Font("Consolas", px(13), FontStyle.Regular, GraphicsUnit.Pixel);
+                else if (item is Button) item.Font = Font;
+                item.Bounds = new Rectangle(px(bounds.X), px(bounds.Y), px(bounds.Width),
+                    px(item is TextBox ? 27 : bounds.Height));
+            }
+            ResumeLayout(true);
         }
 
         Label Caption(string name, string text, int y, int height, Color color) {
@@ -197,7 +219,7 @@ internal static partial class Desktop {
         }
 
         TextBox Field(string name, int y, int width) {
-            var field = new TextBox { Name = name, Bounds = new Rectangle(26, y, width, 30),
+            var field = new TextBox { Name = name, AutoSize = false, Bounds = new Rectangle(26, y, width, 30),
                 BackColor = Color.FromArgb(36,36,36), ForeColor = normal, BorderStyle = BorderStyle.FixedSingle };
             Controls.Add(field);
             return field;
