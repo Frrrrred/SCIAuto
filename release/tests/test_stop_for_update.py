@@ -63,6 +63,21 @@ class StopForUpdate(TestCase):
             self.assertEqual(setup._cli(),0)
         return out.getvalue()
 
+    def test_busy_service_lock_never_queues_a_late_shutdown(self):
+        with setup._local_service_lock(self.base), patch.object(setup.time, "sleep",
+                side_effect=AssertionError("Do not wait for a busy service lock")):
+            with self.assertRaises(RuntimeError):
+                self.invoke()
+        self.http.assert_not_called()
+        self.assertTrue(self.record.exists())
+
+    def test_expired_desktop_request_cannot_stop_even_after_instance_check(self):
+        with patch.dict(os.environ, SCIAUTO_UPDATE_EXPIRY="10"), patch.object(setup.time, "time", return_value=11):
+            with self.assertRaises(RuntimeError):
+                self.invoke()
+        self.assertEqual([call.args[0] for call in self.client.request.call_args_list], ["GET"])
+        self.assertTrue(self.record.exists())
+
     def test_only_remove_stale_state_after_same_process_has_exited(self):
         marker = self.base/"program-stop"
         marker.write_bytes(b"retained")

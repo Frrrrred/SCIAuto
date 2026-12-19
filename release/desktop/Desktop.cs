@@ -1325,6 +1325,11 @@ internal static partial class Desktop {
         };
         info.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
         if (operation == "ensure-host-pair") info.EnvironmentVariables["SCIAUTO_PYTHON"] = python;
+        // A Windows venv launcher may outlive its parent. Expire consent before
+        // the desktop's timeout, including the time needed to drain the server.
+        if (operation == "stop-for-update")
+            info.EnvironmentVariables["SCIAUTO_UPDATE_EXPIRY"] =
+                DateTimeOffset.UtcNow.AddSeconds(12).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
         if (port.HasValue) info.EnvironmentVariables["SCIAUTO_WEB_PORT"] = port.Value.ToString();
         using (var p = Process.Start(info)) {
             var errors = p.StandardError.ReadToEndAsync();

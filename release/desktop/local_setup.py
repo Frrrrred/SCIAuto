@@ -1639,7 +1639,7 @@ def _python_profile(runtime_dir: Path, state_dir: Path, running: dict | None) ->
 
 
 @contextmanager
-def _local_service_lock(state_dir: Path):
+def _local_service_lock(state_dir: Path, *, wait_seconds=45):
     """Serialize launcher and configuration operations for one desktop state directory."""
     if os.name == "nt":
         import msvcrt
@@ -1648,7 +1648,7 @@ def _local_service_lock(state_dir: Path):
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state_dir / "local-server.lock").open("a+b") as handle:
         handle.seek(0)
-        deadline = time.monotonic() + 45
+        deadline = time.monotonic() + wait_seconds
         while True:
             try:
                 if os.name == "nt":
@@ -2118,6 +2118,9 @@ def _update_exchange(info, url, stop):
         client.auto_open = 0
         headers = {"Authorization":"Bearer "+token,"Origin":f"http://127.0.0.1:{port}",
                    "Content-Type":"application/json","Connection":"close"}
+        expiry = os.environ.get("SCIAUTO_UPDATE_EXPIRY")
+        if stop and expiry is not None and time.time() >= int(expiry):
+            raise RuntimeError(_UPDATE_UNKNOWN)
         client.request("POST","/local/stop-for-update",body=json.dumps(dict(pid=info["pid"],stop=stop)),headers=headers)
         return _update_reply(client)
     except (OSError,HTTPException,ValueError,RecursionError):
@@ -2764,7 +2767,7 @@ def _cli() -> int:
         print(json.dumps(res, ensure_ascii=False))
         return 0
     if args.cmd in ("check-stop-for-update","stop-for-update"):
-        with _local_service_lock(state_dir):
+        with _local_service_lock(state_dir,wait_seconds=0):
             print(json.dumps(stop_for_update(state_dir,stop=args.cmd=="stop-for-update")))
         return 0
     if args.cmd in ("start-python", "recover-python", "stop-python"):
