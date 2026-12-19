@@ -902,6 +902,9 @@ def _profile_snapshot(path: Path) -> dict | None:
 def _configured_profile(prior, mode, manifest, port, projects, **runtime):
     # Keep per-mode preferences without importing fields from a different runtime.
     settings = prior.copy() if prior and _saved_mode(prior) == mode else {}
+    # Keep the isolated Python namespace even across a temporary switch to Docker.
+    if prior and "pythonRecoveryRoot" in prior:
+        settings["pythonRecoveryRoot"] = prior["pythonRecoveryRoot"]
     settings.update(schemaVersion=1, mode=mode, version=manifest["version"],
                     applicationCommit=manifest["applicationCommit"], wheelSHA256=manifest["wheelSHA256"],
                     port=int(port), projectsDir=str(projects), configuredAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -978,13 +981,14 @@ def provision_local_python_env(
     port: int = 56543,
     projects_dir: Path | None = None,
     previous_profile: dict | None = None,
+    recovery_id: str | None = None,
 ) -> dict:
     """Create/update an offline local Python venv from the bundled runtime wheel and save setup-profile.json."""
     prior = _guard_reconfiguration(state_dir, "local-python", port)
     if previous_profile is not None:
         _require_same_profile(prior, previous_profile)
     manifest = json.loads((runtime_dir / "components.json").read_text("utf-8"))
-    _guard_python_upgrade(runtime_dir, state_dir, prior, manifest)
+    recovering = _guard_python_upgrade(runtime_dir, state_dir, prior, manifest, recovery_id)
     wheel_name = manifest["wheel"]
     wheel_path = runtime_dir / wheel_name
     if not wheel_path.is_file():
@@ -994,15 +998,32 @@ def provision_local_python_env(
         raise ValueError(f"Bundled wheel SHA-256 mismatch for {wheel_name}")
 
     saved = prior if prior and _saved_mode(prior) == "local-python" else {}
-    custom = _custom_venv(saved, state_dir)
-    chosen_py = _choose_base_python(runtime_dir, base_python, saved, custom)
+    recovery_root = (prior or {}).get("pythonRecoveryRoot")
+    if recovering:
+        # The wizard runs configure with the selected base interpreter. Never
+        # start a saved interpreter or merge files into a supplied directory.
+        chosen_py = Path(sys.executable)
+        if venv_dir is not None or (base_python and Path(base_python).absolute() != chosen_py):
+            raise RuntimeError("恢复时请选择独立的基础 Python，使用自动创建的新目录。")
+        port = int(saved.get("port", 56543))
+        if not 1 <= port <= 65535:
+            raise RuntimeError("原配置的端口无效，已保留原配置。")
+        projects_dir = Path(saved["projectsDir"])
+        recovery_root = _fresh_recovery_directory(state_dir, saved, chosen_py).name
+        custom = None
+    else:
+        custom = _custom_venv(saved, state_dir)
+        chosen_py = _choose_base_python(runtime_dir, base_python, saved, custom)
     if venv_dir is None and custom and (base_python is None or chosen_py == Path(saved.get("basePython") or "")):
         venv_dir = custom
         target_venv, purelib, scripts_dir = _reuse_custom_venv(saved, custom, chosen_py)
     else:
+        if venv_dir is None and recovery_root is not None:
+            venv_dir = _recovery_target(state_dir, recovery_root, chosen_py)
         target_venv, purelib, scripts_dir = _prepare_venv(chosen_py, state_dir, venv_dir)
     target_projects = (projects_dir or default_projects_dir(state_dir)).resolve()
-    target_projects.mkdir(parents=True, exist_ok=True)
+    if not recovering:
+        target_projects.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     venv_py = _venv_python_path(target_venv)
@@ -1011,15 +1032,20 @@ def provision_local_python_env(
         managedVenv=venv_dir is None, venvDir=str(target_venv), venvPython=str(venv_py),
     )
     path = state_dir / "setup-profile.json"
+    expected_profile = _single_file(path) if recovering else ...
     with ExitStack() as rollback:
         record_hash = _install_verified_pure_wheel_into_venv(venv_py, wheel_path, purelib, scripts_dir,
                                                             rollback=rollback, desktop_tools=manifest.get("desktopTools"))
         profile.pop("installedRecordSHA256", None)
         if isinstance(record_hash, str):
             profile["installedRecordSHA256"] = record_hash
+        if recovering:
+            profile["pythonRecoveryRoot"] = recovery_root
+            profile["previousVenvDir"] = saved["venvDir"]
+            _guard_python_upgrade(runtime_dir, state_dir, prior, manifest, recovery_id, profile)
         data = (json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode()
         _check_python_owner(path, prior, rollback)
-        _write_if_changed(path, data)
+        _write_if_changed(path, data, expected=expected_profile)
         rollback.pop_all()
     return profile
 
@@ -2104,6 +2130,8 @@ def _configure_runtime(args, state_dir: Path):
             port=prefs["port"] if args.port is None else args.port, mirror=args.mirror or prefs["mirror"])
     common.update(port=56543 if args.port is None else args.port, projects_dir=args.projects_dir)
     if args.mode == "local-python":
+        if getattr(args, "recover_environment", None) is not None:
+            common["recovery_id"] = args.recover_environment
         return provision_local_python_env(**common, venv_dir=args.venv_dir, base_python=args.python)
     return provision_local_docker_env(**common, **docker, roles=args.roles, mirror=args.mirror or "official",
                                       build_now=not args.defer_build)
@@ -2144,23 +2172,76 @@ def _run_preflight(args):
                 "blockers": ["preflight_integrity"], "candidate": None, "current": None}
 
 
-def _guard_python_upgrade(runtime_dir, state_dir, prior, manifest):
-    """Only guard transitions. Preserve legacy installers and ordinary same-build starts."""
-    if os.name != "nt" or not prior or _saved_mode(prior) != "local-python":
-        return
-    if "upgradePreflightSHA256" not in manifest:
-        return
+class EnvironmentConflict(RuntimeError):
+    def __init__(self, issue, recovery_id):
+        self.reason = {
+            "layout": "原 Python 环境目录或配置缺失，或路径无法安全确认。",
+            "launcher": "原环境的 Python 解释器或启动脚本缺失、异常或无法读取。",
+            "components": "原环境的应用组件缺失、有额外文件或与安装记录不符。",
+            "receipt": "原环境的组件安装记录缺失或与上次配置不符。",
+        }[issue]
+        self.recovery_id = recovery_id
+        super().__init__(self.reason + "已保留原环境。请打开配置向导，在新目录重建 Python 环境。"
+                         "（environment_conflict）")
+
+
+def _fresh_recovery_directory(state, saved, python):
+    old = Path(saved.get("venvDir") or "")
+    if not old.is_absolute() or old.drive.startswith("\\\\") or ".." in old.parts:
+        raise RuntimeError("无法确认原环境路径，已保留原配置。")
+    for parent in (old, Path(saved["projectsDir"])):
+        if state == parent or parent in state.parents:
+            raise RuntimeError("新环境存储区与原目录重叠，请检查本机配置。")
+    if old in python.parents or old in python.resolve().parents or old in Path(sys.prefix).parents or old == Path(sys.prefix):
+        raise RuntimeError("请选择原环境之外的独立基础 Python。")
+    return Path(tempfile.mkdtemp(prefix="python-recovered-", dir=state))
+
+
+def _recovery_target(state, name, python):
+    if not isinstance(name, str) or not re.fullmatch(r"python-recovered-[a-z0-9_]{8}", name):
+        raise RuntimeError("原恢复目录记录无效，请检查本机配置。")
+    home = state / name
+    if not _local_entry(home) or not home.is_dir() or home.resolve() != home:
+        raise RuntimeError("未找到原恢复目录，已保留原配置。")
+    identity = _python_info(python)["identity"]
+    key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+    target = home / ("venv-" + key)
+    _local_entry(target)
+    return target
+
+
+def _guard_python_upgrade(runtime_dir, state_dir, prior, manifest, recovery_id=None, replacement=None):
+    """A challenge is valid only while the same isolated conflict is present."""
+    stale = "升级条件已变化，已保留原配置。请重新打开向导并检查环境。"
     keys = ("version", "applicationCommit", "wheelSHA256")
-    if all(prior.get(key) == manifest.get(key) for key in keys):
-        return
-    args = argparse.Namespace(runtime=runtime_dir, state=state_dir, current_runtime=None, projects_dir=None)
+    if (os.name != "nt" or not prior or _saved_mode(prior) != "local-python"
+            or "upgradePreflightSHA256" not in manifest
+            or all(prior.get(key) == manifest.get(key) for key in keys)):
+        if recovery_id is not None:
+            raise RuntimeError(stale)
+        return False
+    args = argparse.Namespace(runtime=runtime_dir, state=state_dir, current_runtime=None,
+                              projects_dir=None, replacement=replacement)
     report = _run_preflight(args)
-    if not report["ok"]:
+    isolated = (report["blockers"] == ["environment_conflict"]
+                and report["checks"].get("recoveryDisk", {}).get("sufficient"))
+    if not report["ok"] and not isolated:
         reasons = ", ".join(report["blockers"])
         raise RuntimeError(f"本地升级预检未通过（{reasons}）。请保留原环境，关闭实例并核查任务、安装包和磁盘空间。")
     if report["candidate"] != {key: manifest.get(key) for key in keys}:
         raise RuntimeError("预检期间安装包已更改，请重新检查。")
     _require_same_profile(_profile_snapshot(state_dir / "setup-profile.json"), prior)
+    if isolated:
+        issue = report["checks"]["environmentIssue"]
+        binding = [str(state_dir), str(runtime_dir), sys.executable, prior, manifest, issue]
+        token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+        if recovery_id is None:
+            raise EnvironmentConflict(issue, token)
+        if token == recovery_id:
+            return True
+    if recovery_id is not None:
+        raise RuntimeError(stale)
+    return False
 
 
 def _preflight_cli(args):
@@ -2199,6 +2280,7 @@ def _cli() -> int:
     p_cfg.add_argument("--projects-dir", type=Path, default=None)
     p_cfg.add_argument("--python", type=Path, default=None)
     p_cfg.add_argument("--venv-dir", type=Path, default=None)
+    p_cfg.add_argument("--recover-environment", help=argparse.SUPPRESS)
     p_cfg.add_argument("--defer-build", action="store_true")
     p_cfg.add_argument("--docker-bin", default="docker")
     p_cfg.add_argument("--docker-host", default=None)
@@ -2301,8 +2383,18 @@ def _cli() -> int:
         )
         return 0
     if args.cmd in ("configure", "ensure-docker"):
-        with _local_service_lock(state_dir):
-            res = _configure_runtime(args, state_dir)
+        try:
+            if getattr(args, "recover_environment", None) is not None and args.mode != "local-python":
+                raise ValueError("仅本机 Python 模式支持环境重建。")
+            with _local_service_lock(state_dir):
+                res = _configure_runtime(args, state_dir)
+        except EnvironmentConflict as exc:
+            print(json.dumps(dict(error="environment_conflict", message=exc.reason,
+                                  recoveryId=exc.recovery_id), ensure_ascii=False))
+            return 23
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         print(json.dumps(res, ensure_ascii=False))
         return 0
     if args.cmd in ("start-python", "recover-python", "stop-python"):
@@ -2313,7 +2405,11 @@ def _cli() -> int:
                 print(recover_local_python_workbench(args.runtime.resolve(), state_dir,
                                                    args.profile_hash, args.record_hash))
             else:
-                print(start_local_python_workbench(args.runtime.resolve(), state_dir))
+                try:
+                    print(start_local_python_workbench(args.runtime.resolve(), state_dir))
+                except EnvironmentConflict as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 1
         return 0
     return 1
 

@@ -162,16 +162,20 @@ def _activity(setup,projects):
     return {"projects":count,"projectTasks":tasks,"scheduledOrRunning":automation,"active":tasks+automation}
 
 
-def _environment(setup,profile,expected):
+def _environment(setup,profile,expected,checks):
+    checks["environmentIssue"] = "layout"
     folder=_directory(Path(profile["venvDir"]))
     python=Path(profile["venvPython"])
     if python!=folder/"Scripts/python.exe":
         raise ValueError
     setup._single_file(folder/"pyvenv.cfg")
+    checks["environmentIssue"] = "launcher"
     setup._check_entry_points(python,_directory(python.parent))
     setup._single_file(python)
+    checks["environmentIssue"] = "components"
     purelib=_directory(folder/"Lib/site-packages")
     existing, _ = setup._package_plan(purelib, {}, expected=expected)
+    checks["environmentIssue"] = "receipt"
     record = setup._record_path(existing)
     if not record:
         raise ValueError
@@ -179,6 +183,7 @@ def _environment(setup,profile,expected):
     setup._file_unchanged(purelib / record, existing[record])
     if profile.get("installedRecordSHA256", digest) != digest:
         raise ValueError
+    del checks["environmentIssue"]
     return {"files": len(existing), "bytes": sum(item.st_size for item in existing.values()),
             "verifiedAgainstProfile": "installedRecordSHA256" in profile,
             "verifiedAgainstWheel": expected is not None}
@@ -247,13 +252,29 @@ def _inspect_profile(report, setup, args, profile, candidate):
     _status(report, setup, args.state.absolute(), profile)
     current_root = args.current_runtime.absolute() if args.current_runtime else None
     expected = _current_hashes(report, setup, current_root, candidate)
-    environment = _attempt(report, "environment_conflict", _environment, setup, profile, expected)
+    environment = _attempt(report, "environment_conflict", _environment, setup, profile, expected, report["checks"])
     report["checks"]["environment"] = environment
-    if candidate and environment:
-        disk=_attempt(report,"disk_unknown",_disk,args.runtime.absolute(),profile,current_root,candidate[1:3],environment)
-        report["checks"]["disk"]=disk
+    if candidate:
+        # A separate rebuild targets the state volume, never the damaged environment.
+        destination = profile if environment else {"venvDir": str(args.state.absolute())}
+        disk=_attempt(report,"disk_unknown",_disk,args.runtime.absolute(),destination,current_root,
+                      candidate[1:3],environment or {"bytes": 64 * 1024**2})
+        report["checks"]["disk" if environment else "recoveryDisk"]=disk
         if disk and not disk["sufficient"]:
             report["blockers"].append("disk_space")
+
+
+def verify_replacement(setup, profile, candidate):
+    """Require the installed bytes and receipt to agree with the checked release."""
+    if not profile.get("installedRecordSHA256") or _identity(profile) != candidate[0]:
+        raise ValueError
+    _environment(setup, profile, candidate[3], {})
+    python = Path(profile["venvPython"])
+    for path, expected in setup._entry_points(python, python.parent):
+        before = setup._single_file(path)
+        if path.read_bytes() != expected:
+            raise ValueError
+        setup._file_unchanged(path, before)
 
 
 def inspect_upgrade(setup,args):
@@ -264,6 +285,9 @@ def inspect_upgrade(setup,args):
     profile=_attempt(report,"current_profile",_profile,setup,args.state.absolute(),args.projects_dir)
     if profile:
         _inspect_profile(report,setup,args,profile,candidate)
+    replacement = vars(args).get("replacement")
+    if replacement is not None and candidate:
+        _attempt(report, "replacement_integrity", verify_replacement, setup, replacement, candidate)
     report["ok"]=not report["blockers"]
     report["blocked"]=not report["ok"]
     return report
