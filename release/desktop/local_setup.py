@@ -973,12 +973,15 @@ def _reuse_custom_venv(profile: dict, root: Path, chosen: Path) -> tuple[Path, P
 
 
 def _prepare_configured_python(runtime, state, prior, base, venv_dir):
-    saved = prior if prior and _saved_mode(prior) == "local-python" else {}
+    prior = prior or {}
+    saved = prior if _saved_mode(prior) == "local-python" else {}
     custom = _custom_venv(saved, state)
     chosen = _choose_base_python(runtime, base, saved, custom)
-    if venv_dir is None and custom and (base is None or chosen == Path(saved.get("basePython") or "")):
+    if venv_dir is not None:
+        return chosen, False, _prepare_venv(chosen, state, venv_dir)
+    if custom and (base is None or chosen == Path(saved.get("basePython") or "")):
         return chosen, False, _reuse_custom_venv(saved, custom, chosen)
-    if venv_dir is None and prior and "pythonRecoveryRoot" in prior:
+    if "pythonRecoveryRoot" in prior:
         venv_dir = _recovery_target(state, prior["pythonRecoveryRoot"], chosen)
     return chosen, venv_dir is None, _prepare_venv(chosen, state, venv_dir)
 
