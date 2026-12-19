@@ -93,7 +93,7 @@ def locate_science_python() -> str:
     marker = Path(os.environ.get("SCIAUTO_BROWSER_URL_FILE", ""))
     state = marker.parent if marker.name == "browser-url" else os.environ.get("SCIAUTO_DESKTOP_STATE", "")
     if state and Path(state).is_absolute() and os.environ.get("SCIAUTO_CONTAINER_MODE") != "1":
-        from release.desktop.science_bundle import desktop_python
+        from sciauto.science_selection import desktop_python
 
         selected = desktop_python(Path(state))
         if selected is not None:

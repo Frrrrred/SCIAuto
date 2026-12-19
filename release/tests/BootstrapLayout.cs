@@ -444,16 +444,19 @@ internal static class BootstrapLayout {
             File.Delete(wheel);
             Directory.Delete(dir);
         }
-        foreach (bool repair in new[] {false,true}) {
-            int installs=0, resumes=0;
+        foreach (int choice in new[] {0,1,2}) {
+            int installs=0, resumes=0, reviews=0;
             using (var window = Open(report => { installs++; return 0; })) {
                 window.OfferResume(report => { resumes++; return 0; });
-                Check(window.Primary.Text == "继续配置" && window.Dismiss.Text == "修复安装","resume choice");
-                Check(window.CancelButton != window.Dismiss, "Escape must not run repair");
+                Check(window.Primary.Text == "继续配置" && window.Dismiss.Text == "关闭","no implicit reinstall");
+                if (choice==2) {
+                    window.OfferRepair(()=>{reviews++; window.Close();});
+                    Check(window.CancelButton != window.Dismiss && window.Dismiss.Text=="修复安装", "explicit preview only");
+                }
                 CheckLayout(window);
-                if (repair) window.Dismiss.PerformClick(); else window.Primary.PerformClick();
+                if (choice!=0) window.Dismiss.PerformClick(); else window.Primary.PerformClick();
                 Wait(() => !window.Visible);
-                Check(installs == (repair ? 1 : 0) && installs+resumes == 1,"selected action only");
+                Check(installs==0 && resumes==(choice==0 ? 1 : 0) && reviews==(choice==2 ? 1 : 0),"selected action only");
             }
         }
     }

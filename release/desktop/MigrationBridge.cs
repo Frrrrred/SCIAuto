@@ -90,6 +90,8 @@ def transfer():
                      'large':('16 MiB',)}
             for code,words in reasons.items():
                 if any(word in str(exc) for word in words):
+                    if stage=='export' and code=='exists':
+                        stop('export')
                     stop(code)
         stop(stage)
     except Exception:

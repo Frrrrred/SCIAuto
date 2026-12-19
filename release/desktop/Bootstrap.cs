@@ -144,7 +144,7 @@ internal sealed class InstallWindow : Form {
         Dismiss.Click += delegate {
             if (busy) return;
             if (!finished && resume!=null && reviewRepair!=null) { reviewRepair(); return; }
-            if (finished || resume != null) BeginInstall(retryAction ?? install);
+            if (finished) BeginInstall(retryAction ?? install);
             else Close();
         };
         Primary.Click += delegate {
@@ -216,7 +216,12 @@ internal sealed class InstallWindow : Form {
 
     internal void OfferRepair(Action review) {
         reviewRepair=review;
-        if (resume!=null) return;
+        if (resume!=null) {
+            hint.Text="可直接继续配置工作台。需要恢复快捷方式时，选择修复安装。";
+            Dismiss.Text="修复安装";
+            CancelButton=null;
+            return;
+        }
         Primary.Text="检查并修复";
         Stage.Text="已登记同一发行包，可核对应用文件和快捷方式。";
         hint.Text="先预览差异。仅补回缺失的应用文件，不覆盖现有内容。";
@@ -231,10 +236,10 @@ internal sealed class InstallWindow : Form {
         if (busy || finished || IsDisposed) return;
         resume = configure;
         Stage.Text = "已安装相同版本，应用文件校验通过。";
-        hint.Text = "可直接继续配置工作台。需要恢复快捷方式时，选择修复安装。";
+        hint.Text = "可继续配置工作台。如需修复，请核对原始安装方式和安装包。";
         Primary.Text = "继续配置";
-        Dismiss.Text = "修复安装";
-        CancelButton = null;
+        Dismiss.Text = "关闭";
+        CancelButton = Dismiss;
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData) {

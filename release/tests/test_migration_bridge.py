@@ -102,11 +102,13 @@ class MigrationBridge(unittest.TestCase):
                     if deny_publication and local.as_posix() == "workbench/project_transfer.py":
                         # Fault injection only in the disposable wheel. The independent
                         # receipt is already published when the final directory move fails.
+                        fault = (b"dest.mkdir(); raise ValueError('\\u5df2\\u5b58\\u5728')"
+                                 if deny_publication == "occupied" else b"raise PermissionError('fixture')")
                         z.writestr(local.as_posix(), file.read_bytes() + b"""
 original_publish = files._publish
 def fail_folder(stage, dest, parent):
     if stage.is_dir():
-        raise PermissionError('fixture')
+        """ + fault + b"""
     original_publish(stage, dest, parent)
 files._publish = fail_folder
 """)
@@ -187,6 +189,15 @@ files._publish = fail_folder
         chat_only = self.invoke("export", self.project, self.snapshot,
                                 self.receipt.parent / "会话.json", ok=True)
         self.assertIn("0 个用户文件、1 个会话、2 条消息", chat_only)
+
+    @unittest.skipUnless(os.environ.get("SCIAUTO_TEST_BUNDLE"), "requires verified offline Python ZIP")
+    def test_export_reports_receipt_when_target_is_taken(self):
+        self.prepare(deny_publication="occupied")
+        status = self.invoke("export", self.project, self.snapshot, self.receipt)
+        self.assertTrue(self.receipt.is_file())
+        self.assertTrue(self.snapshot.is_dir())
+        self.assertEqual(list(self.snapshot.iterdir()), [])
+        self.assertIn("回执可能已写入", status)
 
     @unittest.skipUnless(os.environ.get("SCIAUTO_TEST_BUNDLE"), "requires verified offline Python ZIP")
     def test_export_reports_receipt_when_final_directory_move_fails(self):

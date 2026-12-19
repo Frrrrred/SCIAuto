@@ -2,6 +2,7 @@
 import re
 
 from sciauto.json_codec import strict_loads
+from sciauto.catalog import EFFORT_LEVELS
 from . import project_recovery_checks as checks
 from .project_recovery_checks import require
 
@@ -21,6 +22,8 @@ _EMPTY = {
 TABLES = {
     **_EMPTY,
     "chat_routing": "chat TEXT PRIMARY KEY REFERENCES chats(id),stage TEXT NOT NULL",
+    "chat_options": "chat TEXT PRIMARY KEY,model TEXT,options TEXT",
+    "context_generations": "chat TEXT,actor TEXT,generation INTEGER,seq INTEGER NOT NULL,PRIMARY KEY(chat,actor,generation)",
     "chat_review_choice": "chat TEXT PRIMARY KEY REFERENCES chats(id),policy TEXT NOT NULL",
     "send_intents": "key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, job TEXT UNIQUE NOT NULL REFERENCES jobs(id)",
     "conversation_turns": ("job TEXT PRIMARY KEY REFERENCES jobs(id), draft TEXT, files TEXT, started INTEGER,"
@@ -83,6 +86,22 @@ def _submission(db, tables):
         require(orphan.fetchone() is None,_UNSUPPORTED)
 
 
+def _scope(db, tables):
+    if "context_generations" in tables:
+        invalid = db.execute("""SELECT 1 FROM context_generations x
+            LEFT JOIN chats c ON c.id=x.chat AND c.actor=x.actor
+            LEFT JOIN grants g ON g.sid=x.actor AND g.generation=x.generation
+            WHERE c.id IS NULL OR g.sid IS NULL OR typeof(x.seq)!='integer' OR x.seq<1 LIMIT 1""")
+        require(invalid.fetchone() is None,_UNSUPPORTED)
+    if "chat_options" in tables:
+        rows = db.execute("""SELECT o.options,c.id FROM chat_options o
+                             LEFT JOIN chats c ON c.id=o.chat AND c.model=o.model""")
+        for options,chat in rows:
+            data = _decode(options)
+            require(chat and isinstance(data,dict) and data.keys()=={"mode","effort"},_UNSUPPORTED)
+            require(data["mode"] in ("quick","solo") and data["effort"] in ("default",*EFFORT_LEVELS),_UNSUPPORTED)
+
+
 def _local_settings(db, tables):
     if "chat_routing" in tables:
         for stage, in db.execute("SELECT stage FROM chat_routing"):
@@ -102,6 +121,7 @@ def validate(db, tables):
         if table in _EMPTY:
             require(not db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone(),_UNSUPPORTED)
     _submission(db,tables)
+    _scope(db,tables)
     _local_settings(db,tables)
     if "conversation_turns" in tables:
         _turns(db)
