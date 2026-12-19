@@ -63,16 +63,30 @@ def _records(fetch, url, source, parse, limit):
     return rows, len(raw), total
 
 
-def _requests(query, limit, fetch, arxiv):
-    cr = "https://api.crossref.org/works?" + urlencode({"query.bibliographic": query, "rows": limit})
+def _requests(query, limit, fetch, arxiv, doi):
+    exact = {"filter": "doi:" + doi} if doi else {}
+    cr = "https://api.crossref.org/works?" + urlencode({**(exact or {"query.bibliographic": query}), "rows": limit})
     oa = "https://api.openalex.org/works?" + urlencode({
-        "search": query, "per_page": limit, "select": "id,doi,display_name,authorships,publication_year,best_oa_location"})
+        **(exact or {"search": query}), "per_page": limit,
+        "select": "id,doi,display_name,authorships,publication_year,best_oa_location"})
+    epmc = europe_url(f'DOI:"{doi}"' if doi else query, limit)
     return {
         "Crossref": partial(_records, fetch, cr, "crossref", _crossref, limit),
         "OpenAlex": partial(_records, fetch, oa, "openalex", _openalex, limit),
-        "EuropePMC": partial(_records, fetch, europe_url(query, limit), "europepmc", _europe, limit),
-        "arXiv": partial(arxiv, query, limit),
+        "EuropePMC": partial(_records, fetch, epmc, "europepmc", _europe, limit),
+        "arXiv": partial(arxiv, doi or query, limit),
     }
+
+
+def _exact_rows(operation, doi, source):
+    rows, count, total = operation()
+    if source == "arXiv":
+        # A free-text match can also refer to a different paper's DOI.
+        rows = [row for row in rows if _norm_doi(row.get("doi")) == doi]
+    for row in rows:
+        _check_doi(row, doi)
+        row["doi"] = doi
+    return rows, count, total
 
 
 def failure(exc):
@@ -137,7 +151,12 @@ def _selected(requests, options):
 
 
 def search(guard, query, limit, fetch, arxiv, options):
-    requests = _selected(_requests(query, limit, fetch, arxiv), options)
+    from workbench.joint_plan import DOI
+    candidate = _norm_doi(query)
+    doi = candidate if DOI.fullmatch(candidate) else ""
+    requests = _selected(_requests(query, limit, fetch, arxiv, doi), options)
+    if doi:
+        requests = {name: partial(_exact_rows, op, doi, name) for name, op in requests.items()}
     responses = _gather(guard, requests)
     papers, attempts, warnings = [], [], []
     for name, (rows, info) in responses.items():
@@ -148,8 +167,12 @@ def search(guard, query, limit, fetch, arxiv, options):
     states = ["failed" if "errorCode" in a else "complete" if a["state"] == "empty" else a["state"]
               for a in attempts]
     status = coverage_status(states)
+    coverage = {"status": status, "attempts": attempts}
+    if doi:
+        # Count works separately from the original, per-provider evidence rows.
+        coverage.update(uniqueCount=int(bool(papers)), sourcesMatched=[a["source"] for a in attempts if a["count"]])
     return dict(ok=status != "failed", query=query, count=len(papers), papers=papers, warnings=warnings,
-                coverage={"status": status, "attempts": attempts})
+                coverage=coverage)
 
 
 def _check_doi(item, doi):

@@ -492,7 +492,7 @@ def _search_arxiv(query, limit):
             {
                 "source": "arXiv",
                 "arxivId": arxiv_id,
-                "doi": "",
+                "doi": entry.findtext("{http://arxiv.org/schemas/atom}doi", "").strip().lower(),
                 "title": " ".join(entry.findtext("a:title", "", ns).split()),
                 "authors": [a.findtext("a:name", "", ns) for a in entry.findall("a:author", ns) if a.findtext("a:name", "", ns)],
                 "year": int(published) if published.isdigit() else None,

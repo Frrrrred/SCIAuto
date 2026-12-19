@@ -14,6 +14,15 @@ from .codex_stdio import Unavailable
 
 PREFIX = "ccs-via-official--~native~"
 
+# Use the existing login and allowed global AGENTS file, but do not mix a
+# host skill catalogue or memory into the selected SCIAuto project. These
+# per-process overrides also apply when no optional context adapter runs.
+_CONTEXT_FLAGS = (
+    "skills.include_instructions=false", "skills.bundled.enabled=false",
+    "memories.use_memories=false", "memories.generate_memories=false",
+    'developer_instructions=""', "include_collaboration_mode_instructions=false",
+)
+
 
 @dataclass(frozen=True, repr=False)
 class Binding:
@@ -62,6 +71,7 @@ def _settings():
     # Native mode always uses the built-in transport and provider. Borrow
     # the same isolation flags as the existing CC Switch official adapter.
     flags = official._command(cfg, binary)[3:]
+    flags.extend(arg for flag in _CONTEXT_FLAGS for arg in ("-c", flag))
     command = [binary, "app-server", "--listen", "stdio://", *flags, "-c", 'model_provider="openai"']
     identity = (binary, source, official._file_identity(Path(binary)), str(path), stamp)
     return command, env, identity
