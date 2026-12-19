@@ -290,10 +290,15 @@ def selection(root):
     return json.loads(path.read_bytes()) if path.is_file() else {"current":None,"previous":None}
 
 
-def activate(root,revision=None):
+def activate(root,revision=None,*,record=None):
     with locked(root):
         old=selection(root)
-        revision=revision or old["previous"]
+        if record is not None:
+            revision=old.get(record)
+            if not isinstance(revision,str) or not revision:
+                raise ValueError("未找到所选本机版本记录")
+        elif revision is None:
+            revision=old["previous"]
         if not revision:raise ValueError("尚无可回退的版本")
         checked(root,revision)
         if old["current"]==revision:return revision
@@ -439,8 +444,10 @@ def main():
     install.add_argument("site",type=Path)
     install.add_argument("--library",type=Path,help="首次安装时绑定已有工程库")
     install.add_argument("--worker-release",type=Path,help="首次安装时绑定已有 Worker 目录")
-    commands.add_parser("select").add_argument("revision")
-    commands.add_parser("rollback")
+    choice=commands.add_parser("select").add_mutually_exclusive_group(required=True)
+    choice.add_argument("revision",nargs="?")
+    choice.add_argument("--record",choices=("current","previous"),help="按已有本机记录选择并重新核验版本")
+    commands.add_parser("rollback").set_defaults(revision=None,record=None)
     commands.add_parser("notify-install")
     commands.add_parser("notify-uninstall")
     notice=commands.add_parser("notify-open")
@@ -478,7 +485,7 @@ def main():
                 print("此通知已失效，或当前无权打开对应的工程会话。", file=sys.stderr)
     elif args.action=="launch":serve(args)
     elif args.action in ("notify-install","notify-uninstall"):register_notifications(args)
-    else:print(activate(args.root,getattr(args,"revision",None)))
+    else:print(activate(args.root,args.revision,record=args.record))
 
 
 if __name__=="__main__":

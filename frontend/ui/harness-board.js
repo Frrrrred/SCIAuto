@@ -62,7 +62,7 @@ function PlanDetails({pkg,run,busy,writable}){
   return h("div",{className:"space-y-2"},
     h("details",{className:"sciauto-disclosure"},h("summary",null,"契约、依赖与验收条件"),
       pkg.scope&&h("p",null,pkg.scope),pkg.nonGoals&&h("p",null,pkg.nonGoals),
-      h("p",null,"恢复时先核对修订、批准摘要与输入输出。若文件改变，重新核验失效阶段及后继。"),
+      h("p",null,"恢复时由系统校验批准记录和文件，请复核修订与输入输出。若文件改变，重新核验失效阶段及后继。"),
       ...tasks.map(t=>h("article",{key:t.id,"data-harness-phase":t.id,className:"my-2 rounded border p-2"},
         h("strong",null,t.title+" · "+t.status),h("p",null,"前置："+(t.dependsOn||[]).join(", ")),
         h("p",null,"输入："+(t.inputs||[]).join(", ")),h("p",null,"产物："+(t.outputs||[]).join(", ")),

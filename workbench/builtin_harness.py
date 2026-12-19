@@ -206,7 +206,7 @@ def _write_package_files(pkg_dir, *, task_id, revision, goal, domain, phases):
     fs_atomic.atomic_write_bytes(pkg_dir / "contract.json", contract_text.encode("utf-8"))
     recovery_text = (
         f"# Recovery: {task_id}\n\n"
-        "恢复执行时先读取 HARNESS.md 与 state.json，核对当前批准摘要与上游文件哈希；若上游产物发生变更，须重新验证被标记为 stale 的下游阶段。\n"
+        "恢复执行时先读取 HARNESS.md 与 state.json，让系统校验批准记录与上游文件，复核修订和实际变化。若上游产物发生变更，须重新验证被标记为 stale 的下游阶段。\n"
     )
     fs_atomic.atomic_write_bytes(pkg_dir / "RECOVERY.md", recovery_text.encode("utf-8"))
     phase_digests = []
