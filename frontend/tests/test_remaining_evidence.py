@@ -90,7 +90,8 @@ class RemainingIssues(unittest.TestCase):
         row=next(r for r in harness_rules.RULES if r["id"]=="H16")
         self.assertIn("follow the same context route",row["historicalText"])
         self.assertIn("for session-only work",row["text"])
-        self.assertEqual(sum(r["text"]==r["historicalText"] for r in harness_rules.RULES),69)
+        self.assertEqual({r["id"] for r in harness_rules.RULES if r["text"]!=r["historicalText"]},
+                         {"G24","H06","H16","H36","H37","E01","E03"})
 
     def test_cc_response_recorded_once_at_framed_end(self):
         import io

@@ -117,11 +117,30 @@ class HarnessContract(unittest.TestCase):
         records=[dict(id=r["id"],definition=r["text"]) for r in rules.RULES]
         self.assertEqual(Counter(r["id"][0] for r in records),dict(G=24,H=42,E=4))
         canonical=json.dumps(records,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
-        self.assertEqual(hashlib.sha256(canonical).hexdigest(),"52802a9ce659fdd978c72021dc9f802591dc1e3e137e1ea0f25dd7f9a14ead4c")
+        self.assertEqual(hashlib.sha256(canonical).hexdigest(),"eacb1c3f87a4d21944e1ba3f0ff3043875c2d8888663efa6fc825f77e5f7852e")
+        self.assertEqual({r["id"] for r in rules.RULES if r["id"].startswith("H") and not r["requiresHarness"]},
+                         {"H01","H02","H03","H14","H17","H29","H31","H39"})
         for name in rules.TRIGGERS:
             prompt=rules.prompt("",name)
             self.assertEqual([r["id"] for r in rules.RULES if "["+r["id"]+"]" in prompt],
-                             [r["id"] for r in rules.RULES if r["trigger"]==name])
+                             [r["id"] for r in rules.RULES if r["trigger"]==name and
+                              (name!="intake" or not r["requiresHarness"])])
+
+    def test_original_projection_survives_host_path_redaction(self):
+        from workbench import harness_rules as rules
+        # Reconstitute the previous projection here only. The distribution
+        # retains a visible redaction marker instead of another user's path.
+        records=[]
+        for rule in rules.RULES:
+            key=rule["id"]
+            text=rule["text"] if key=="H16" else rule["historicalText"]
+            if key=="H06":
+                self.assertIn("[host-specific skill path redacted]", text)
+                text=text.replace("[host-specific skill path redacted]",
+                                  "C:/Users/Administrator/.agents/skills/sciautoharness/SKILL.md")
+            records.append(dict(id=key,definition=text))
+        canonical=json.dumps(records,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
+        self.assertEqual(hashlib.sha256(canonical).hexdigest(),"52802a9ce659fdd978c72021dc9f802591dc1e3e137e1ea0f25dd7f9a14ead4c")
 
     def test_incomplete_revision_recovers_prior_approval(self):
         original=(self.root/"harness/demo/p1.md").read_bytes()

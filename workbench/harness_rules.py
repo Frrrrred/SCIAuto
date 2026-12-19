@@ -1,4 +1,4 @@
-"""Historical R34 rule wording; later text changes are explicit below the source table."""
+"""R34 rules with a redacted H06 host path and explicit portable revisions."""
 SOURCE = 'reports/v2/recovery/originals.json'
 POLICY_SHA256 = '75de8852c061db732b6214278860885dd21e60a2ab69a490e176343c68bd268b'
 HISTORICAL_POLICY_SHA256 = '024c7d68e776c04a4105771d470deb6c949f903d5b154b33fa413e54d39b5347'
@@ -32,7 +32,7 @@ RULES = [
     {'id': 'H03', 'historicalText': 'Without a supplied in-scope Git baseline, do not probe ancestor/sibling metadata or run Git discovery, status or history (including git -C); review current files and mark historical evidence unverified.', 'trigger': 'intake', 'recoveryLine': 204, 'policyLine': 31, 'historicalDefinition': 'Without a supplied in-scope Git baseline（基线L31）'},
     {'id': 'H04', 'historicalText': 'Classify the complete request first.', 'trigger': 'intake', 'recoveryLine': 209, 'policyLine': 33, 'historicalDefinition': 'Classify the complete request first.（基线L33）'},
     {'id': 'H05', 'historicalText': 'Cross-module behavior with dependent tests, comprehensive multi-module reviews, multi-stage deliverables and substantive research require Harness; theoretical research includes dependent definitions, proofs, counterexamples and a manuscript.', 'trigger': 'intake', 'recoveryLine': 214, 'policyLine': 33, 'historicalDefinition': 'Cross-module behavior with dependent tests（基线L33）'},
-    {'id': 'H06', 'historicalText': 'For a complex task, before any project intake, main and delegated agents must separately await reading C:/Users/Administrator/.agents/skills/sciautoharness/SKILL.md and receive its contents. Do not batch this read with SCOPE, README, enumeration or any project operation.', 'trigger': 'intake', 'recoveryLine': 219, 'policyLine': 33, 'historicalDefinition': 'For a complex task, before any project intake（基线L33）'},
+    {'id': 'H06', 'historicalText': 'For a complex task, before any project intake, main and delegated agents must separately await reading [host-specific skill path redacted] and receive its contents. Do not batch this read with SCOPE, README, enumeration or any project operation.', 'trigger': 'intake', 'recoveryLine': 219, 'policyLine': 33, 'historicalDefinition': 'For a complex task, before any project intake（基线L33）'},
     {'id': 'H07', 'historicalText': 'Simple questions, isolated diagnosis and single low-risk edits proceed directly; a domain skill does not replace the Harness review gate.', 'trigger': 'intake', 'recoveryLine': 224, 'policyLine': 33, 'historicalDefinition': 'Simple questions, isolated diagnosis（基线L33）'},
     {'id': 'H08', 'historicalText': 'New task/no associated Harness: read necessary in-scope inputs and follow the skill authoring route to prepare the complete package yourself. Missing formal approval does not block authorized planning.', 'trigger': 'intake', 'recoveryLine': 229, 'policyLine': 35, 'historicalDefinition': 'New task/no associated Harness:（基线L35）'},
     {'id': 'H09', 'historicalText': 'Include the master, substantive major stages, applicable protocols, recovery, deliverables, dependencies, acceptance and unknowns.', 'trigger': 'intake', 'recoveryLine': 234, 'policyLine': 35, 'historicalDefinition': 'Include the master, substantive major stages（基线L35）'},
@@ -75,10 +75,23 @@ RULES = [
     {'id': 'E04', 'historicalText': "Use task-owned Spaces. Do not import browser profiles, passwords, cookies or sessions, clear existing browser data, lower security settings, or enable additional services without the user's specific authorization.", 'trigger': 'browser', 'recoveryLine': 419, 'policyLine': 54, 'historicalDefinition': "Use task-owned Spaces. Do not import browser profiles, passwords, cookies or sessions, clear existing browser data, lower security settings, or enable additional services without the user's specific authorization."},
 ]
 
-CURRENT_REVISIONS = {"H16": 'For an independent read-only subtask within the same valid approval, inherit its ID/revision, approval provenance, current phase, scope, permissions and acceptance; for file-backed work read master/recovery then derive context; for session-only work inherit the complete approved text and accepted dependency summaries without seeking a disk package or invoking disk lifecycle, and return actual evidence without a new approval identity.'}
+CURRENT_REVISIONS = {
+    "G24": "Work directly within the current task's scope. Preserve any existing project approval and review requirements.",
+    "H06": "For a bound Harness task, consult its authorized project instructions and controller before project intake. Delegates follow the same scope.",
+    "H16": 'For an independent read-only subtask within the same valid approval, inherit its ID/revision, approval provenance, current phase, scope, permissions and acceptance; for file-backed work read master/recovery then derive context; for session-only work inherit the complete approved text and accepted dependency summaries without seeking a disk package or invoking disk lifecycle, and return actual evidence without a new approval identity.',
+    "H36": "Use the tools available in this session within the approved scope. Tool availability grants no additional permissions.",
+    "H37": "Follow the active project's handoff protocol for collaboration, transfers and independent verification.",
+    "E01": "Use an available browser tool authorized for the task and follow its operating instructions.",
+    "E03": "Read only relevant page content. Report actual access failures and identify the source used if an authorized alternative succeeds.",
+}
+
+# Project boundaries, evidence integrity and approval rules also apply to
+# ordinary chats. Lifecycle instructions require an active Harness controller.
+_SHARED_BOUNDARIES = {"H01", "H02", "H03", "H14", "H17", "H29", "H31", "H39"}
 for rule in RULES:
     rule["text"] = CURRENT_REVISIONS.get(rule["id"], rule["historicalText"])
     rule["sourceStatus"] = "historical-with-revision" if rule["id"] in CURRENT_REVISIONS else "recovered-full-text"
+    rule["requiresHarness"] = rule["id"].startswith("H") and rule["id"] not in _SHARED_BOUNDARIES
 
 TRIGGERS={"intake":"任务分流与契约拟订","research":"科研数据、来源与方法","execution":"阶段执行与进度核对",
           "review":"审批、验收与恢复","delegation":"协作分工或交接","browser":"浏览器交互"}
@@ -89,5 +102,6 @@ def prompt(draft,stage="intake"):
                         ("delegation",r"协作|委派|交接|子代理|delegate|handoff|collaborat"),
                         ("browser",r"浏览器|网页|browser|web page"),("review",r"审阅|验收|复核|review|verif")):
         if re.search(pattern,draft,re.I):groups.add(key)
-    return "\n参考下列适用纪律。外部宿主专用操作只作参考，任何执行仍受当前授权与可用能力限制。\n"+"\n".join(
-        "["+r["id"]+"] "+r["text"] for r in RULES if r["trigger"] in groups)
+    return "\n参考下列适用纪律。任何执行仍受当前授权与可用能力限制。\n"+"\n".join(
+        "["+r["id"]+"] "+r["text"] for r in RULES
+        if r["trigger"] in groups and (stage != "intake" or not r["requiresHarness"]))

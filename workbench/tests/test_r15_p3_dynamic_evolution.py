@@ -84,7 +84,7 @@ class R15P3RuntimePathsAndZeroHardcodingTests(unittest.TestCase):
             for fp in sorted((ROOT / sub).rglob("*")):
                 if not fp.is_file() or fp.suffix not in (".py", ".js", ".mjs"):
                     continue
-                if "test" in fp.name.lower() or fp.name == "harness_rules.py":
+                if "test" in fp.name.lower():
                     continue
                 txt = fp.read_text(encoding="utf-8", errors="replace")
                 for needle in ("C:\\Users\\Administrator", "C:/Users/Administrator", "E:\\envs\\", "E:/envs/"):

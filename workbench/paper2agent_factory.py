@@ -1,4 +1,4 @@
-"""Paper2Agent factory: converts research papers (PDF/MD/TeX) into SKILL.md packages, code repositories into live-verified stdio MCP servers, or combined Paper+Code agent bundles, reusing research-sci Conda when available."""
+"""Build paper skills and verified stdio MCP bundles using the selected interpreter."""
 import ast
 import hashlib
 import tempfile
@@ -21,7 +21,7 @@ LABELS = {
 
 
 def select_python_runtime():
-    return runtime_paths.locate_science_python()
+    return runtime_paths.execution_python()
 
 
 def _slugify(name):

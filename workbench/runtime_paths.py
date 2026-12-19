@@ -84,51 +84,14 @@ def user_home() -> Path:
     return Path.home()
 
 
-def _python_in_prefix(prefix: Path) -> Path | None:
-    for rel in ("python.exe", "Scripts/python.exe", "bin/python3", "bin/python"):
-        cand = prefix / rel
-        if cand.is_file():
-            return cand
-    return None
-
-
 def locate_science_python() -> str:
+    """Use the configured runtime unless the operator explicitly selected another."""
     override = os.environ.get("SCIAUTO_PYTHON", "").strip()
     if override:
         # A venv launcher may be a symlink. Resolving it selects the base environment.
         return str(Path(override).absolute())
-
-    if "research-sci" in sys.executable.replace("\\", "/").lower() and Path(sys.executable).is_file():
-        return str(Path(sys.executable).absolute())
-
-    conda_pref = os.environ.get("CONDA_PREFIX", "").strip()
-    if conda_pref and "/envs/" in (conda_pref.replace("\\", "/").lower() + "/"):
-        hit = _python_in_prefix(Path(conda_pref))
-        if hit:
-            return str(hit.absolute())
-
-    home = user_home()
-    roots = [
-        home / "miniconda3" / "envs" / "research-sci",
-        home / "Miniconda3" / "envs" / "research-sci",
-        home / "anaconda3" / "envs" / "research-sci",
-        home / "mambaforge" / "envs" / "research-sci",
-        home / ".conda" / "envs" / "research-sci",
-    ]
-    exe_drive = Path(sys.executable).anchor
-    if exe_drive:
-        roots.extend([
-            Path(exe_drive) / "envs" / "research-sci",
-            Path(exe_drive) / "Miniconda3" / "envs" / "research-sci",
-        ])
-    for r in roots:
-        hit = _python_in_prefix(r)
-        if hit:
-            return str(hit.absolute())
-    if conda_pref:
-        hit = _python_in_prefix(Path(conda_pref))
-        if hit:
-            return str(hit.absolute())
+    # An inherited shell or a similarly named environment can belong to a
+    # different project. Run within the interpreter that started the app.
     return sys.executable
 
 
