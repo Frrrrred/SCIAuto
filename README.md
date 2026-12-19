@@ -4,8 +4,6 @@
 
 # SCIAuto
 
-**R19 正在发布验收。** 在发布完成前，请使用[当前正式版](https://github.com/Frrrrred/SCIAuto/releases/latest)。以下 R19 专用链接将随正式发布生效。
-
 **本地优先的 AI 科研工作台**
 
 在同一个项目里查文献、用 Python 或 R 跑分析、用 LaTeX 或 Typst 写论文。

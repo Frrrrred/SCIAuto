@@ -13,8 +13,8 @@ import zipfile
 STEM = "SCIAuto-1.0.0-windows-x64"
 FILES = tuple(STEM + suffix for suffix in (".exe", "-quick.zip", "-offline.exe", "-offline-quick.zip"))
 # Change this release pin together after publication. It supplies no application code.
-RUNTIME_TAG = "v1.0.0-r13"
-RUNTIME_SHA256 = "2a094a2c759df9d670fd88067d96e27644a8a143ea75ebf8c000fb13c49c5a52"
+RUNTIME_TAG = "v1.0.0-r19"
+RUNTIME_SHA256 = "169e98475a7d50313346dc261fc14a7a8d1e933ba4b9d33dbe23a97647b27d73"
 
 
 def runtime_url():

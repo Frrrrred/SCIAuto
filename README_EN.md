@@ -4,8 +4,6 @@
 
 # SCIAuto
 
-**R19 is undergoing release checks.** Use the [current stable release](https://github.com/Frrrrred/SCIAuto/releases/latest) until the R19 download links below go live.
-
 **A local-first AI workbench for research**
 
 Check sources, run Python or R, and write your paper in LaTeX or Typst in one project.
