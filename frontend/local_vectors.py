@@ -287,13 +287,13 @@ def sanitize_llm_svg(raw_text):
 def request_llm_svg(prompt, manager, endpoint=None):
     from sciauto.messages import Round
     from workbench import wire
-    from workbench.models import is_paid_relay_model, message_body, process_key, recommend_model
+    from workbench.models import message_body, process_key, recommend_model
     catalogue = manager.catalogue(endpoint)
-    safe_items = tuple(m for m in catalogue.items if not is_paid_relay_model(m.id, m.display_name))
-    if not safe_items:
-        raise ValueError("当前仅存在第三方计费中转模型，后台矢量图生成已禁止自动调用")
-    rec_id = recommend_model(catalogue)
-    model = next((m for m in safe_items if m.id == rec_id), safe_items[0])
+    # A model in the catalogue can require an explicit choice in chat.
+    rec_id = recommend_model(catalogue, automatic=True)
+    model = next((m for m in catalogue.items if m.id == rec_id), None)
+    if model is None:
+        raise ValueError("没有允许后台自动调用的模型，改用本地矢量图生成")
     body = message_body(model, [{"role": "user", "content": f"请为以下科研主题绘制结构清晰的 SVG 矢量示意图：\n{prompt}"}], _SVG_SYSTEM_PROMPT)
     body.pop("thinking", None)
     body.pop("output_config", None)

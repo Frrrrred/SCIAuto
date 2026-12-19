@@ -389,6 +389,176 @@ const channels=[
 ];
 
 const officialRow={id:"ccs-via-official--gpt-demo",label:"GPT Demo · ChatGPT Official · Codex"};
+const nativeRow={id:"ccs-via-official--~native~bb2277aaaaff1188~gpt-demo",label:"GPT Native · ChatGPT Official · 本机 Codex"};
+const nativeGateway=(state="disabled",proxy={})=>({
+  localProxyStatus:"not_found",localProxyModels:[],...proxy,
+  nativeCodex:{enabled:state!=="disabled",status:state,count:state==="ready"?1:0,models:state==="ready"?[nativeRow]:[]},
+});
+
+test("a clean profile offers native Codex, aggregation and API/Ollama without probing or changing accounts",async t=>{
+  const ui=await panel(t,status(nativeGateway()),{catalogItems:[]});
+  const area=ui.find("data-native-codex","true");
+  assert.ok(area);
+  assert.match(area.textContent,/Codex.*ChatGPT/);
+  assert.match(area.textContent,/无需 CC Switch/);
+  assert.match(area.textContent,/codex login/);
+  assert.match(area.textContent,/不发送.*消息/);
+  assert.match(area.textContent,/Skills.*MCP.*SCIAuto/);
+  assert.match(ui.box.textContent,/API.*Ollama/);
+  for (const doc of ["cli","auth"]) {
+    assert.equal(ui.find("data-codex-help",doc).attrs.href,"https://developers.openai.com/codex/"+doc+"/");
+  }
+  assert.ok(ui.find("data-ccswitch-download","true"));
+  assert.ok(!ui.find("data-native-use","true"));
+  assert.deepEqual(ui.events,[["model-providers","status",{}]]);
+});
+
+test("native toggle is explicit, does not submit proxy keys, and syncs even when aggregation is disabled",async t=>{
+  let enabled=false;
+  const ui=await panel(t,null,{catalogItems:[nativeRow],reply:p=>{
+    if (p.op==="configure_ccswitch") enabled=p.args.nativeCodex;
+    return status(nativeGateway(enabled?"ready":"disabled",{localProxyStatus:"aggregation_required"}));
+  }});
+  await click(ui.find("data-native-toggle","true"));
+  assert.deepEqual(ui.events,[["model-providers","status",{}],["model-providers","configure_ccswitch",{nativeCodex:true}],["refresh"]]);
+  assert.match(ui.find("data-native-codex","true").textContent,/目录.*1 个模型.*尚未验证.*对话/);
+  assert.doesNotMatch(ui.find("data-native-codex","true").textContent,/本机 Codex · Codex|ChatGPT Official · Codex|bb2277aaaaff1188/);
+  assert.ok(!ui.find("data-ccswitch-use","true"));
+  await click(ui.find("data-native-use","true"));
+  assert.deepEqual(ui.events.at(-1),["choose",nativeRow.id]);
+  await click(ui.find("data-native-toggle","false"));
+  assert.deepEqual(ui.events.slice(-2),[["model-providers","configure_ccswitch",{nativeCodex:false}],["refresh"]]);
+  assert.ok(!ui.find("data-native-use","true"));
+});
+
+test("native discovery errors use bounded recovery guidance and never re-offer stale rows",async t=>{
+  for(const [state,reason] of [["cli_missing",/安装/],["login_required",/登录/],["route_mismatch",/路由/],["unavailable",/重新检测/]]){
+    const gateway=nativeGateway(state);
+    Object.assign(gateway.nativeCodex,{stage:"catalog",version:"1.2.3",error:"private",source:"private",models:[nativeRow],count:1});
+    const ui=await panel(t,status(gateway),{catalogItems:[nativeRow]});
+    const area=ui.find("data-native-codex","true");
+    assert.match(area.textContent,reason);
+    assert.match(area.textContent,/v1\.2\.3/);
+    assert.doesNotMatch(area.textContent,/private|已连接|GPT Native/);
+    assert.ok(!ui.find("data-native-use","true"));
+    assert.deepEqual(ui.events,[["model-providers","status",{}]]);
+  }
+});
+
+test("native activation requires a capable writable host and a matching confirmation",async t=>{
+  const snap=nativeGateway();
+  for (const ui of [
+    await panel(t,status(snap),{writable:false}),
+    await panel(t,status({localProxyStatus:"not_found"})),
+    await panel(t,{...status(snap),hostPairReadOnly:true,hostPairActive:true,hostGateway:snap}),
+    await panel(t,{...status(snap),hostPairNotice:"lost",hostPairProblem:"host_unreachable"}),
+  ]) assert.ok(!ui.find("data-native-codex","true"));
+  const paired=await panel(t,{...status(ready),hostPairActive:true,hostGateway:snap});
+  assert.match(paired.find("data-native-codex","true").textContent,/宿主机/);
+  await click(paired.find("data-native-toggle","true"));
+  assert.match(paired.box.textContent,/未确认.*Codex/);
+  assert.ok(!paired.find("data-native-use","true"));
+  assert.equal(paired.events.length,2);
+});
+
+test("an unpaired container cannot enable native Codex on its own",async t=>{
+  const gateway=nativeGateway();
+  gateway.nativeCodex.status="host_required";
+  const ui=await panel(t,status(gateway));
+  assert.match(ui.find("data-native-codex","true").textContent,/配对宿主机/);
+  assert.ok(!ui.find("data-native-toggle","true"));
+  assert.deepEqual(ui.events,[["model-providers","status",{}]]);
+});
+
+test("native setup is discoverable from the empty session, with login recovery on explicit refresh",async t=>{
+  const v=mount(t),events=[];
+  v.root.render(h(StudioModelPicker,{items:[],request:async(_,p)=>{
+    events.push(p.op);
+    return status(nativeGateway(p.op==="status_live" ? "login_required" : "disabled"));
+  },onManageModels:()=>events.push("manage")}));
+  await click(v.find("data-composer-model-trigger","true"));
+  assert.match(v.find("data-open-model-connect","true").textContent,/Codex.*管理模型/);
+  assert.match(v.find("data-model-picker-empty","true").textContent,/API.*Ollama/);
+  assert.doesNotMatch(v.find("data-gateway-summary-bar","true").textContent,/未找到/);
+  await click(v.find("data-refresh-model-catalog","true"));
+  assert.match(v.box.textContent,/codex login/);
+  await click(v.find("data-open-model-connect","true"));
+  assert.deepEqual(events,["status","status_live","manage"]);
+});
+
+test("native sync can be retried without re-enabling, and an offline refresh hides cached choices",async t=>{
+  let attempts=0;
+  const ui=await panel(t,null,{catalogItems:[nativeRow],onCatalogChanged:()=>++attempts>1,reply:p=>{
+    if (p.op==="status_live") throw Error("offline");
+    return status(nativeGateway(p.op==="configure_ccswitch" ? "ready" : "disabled"));
+  }});
+  await click(ui.find("data-native-toggle","true"));
+  assert.ok(!ui.find("data-native-use","true"));
+  assert.match(ui.find("data-native-refresh","true").textContent,/重试同步/);
+  await click(ui.find("data-native-refresh","true"));
+  assert.equal(attempts,2);
+  assert.ok(ui.find("data-native-use","true"));
+  await click(ui.find("data-native-refresh","true"));
+  assert.ok(!ui.find("data-native-use","true"));
+  assert.match(ui.find("data-native-codex","true").textContent,/状态未知/);
+  assert.deepEqual(ui.events.map(e=>e[1]),["status","configure_ccswitch","status_live"]);
+});
+
+test("native and aggregate rows with the same display name retain separate routing controls",async t=>{
+  const same={...nativeRow,label:officialRow.label};
+  const v=mount(t);
+  const gateway=nativeGateway("ready",{localProxyStatus:"ready",localProxyModels:[officialRow]});
+  v.root.render(h(StudioModelPicker,{items:[same,officialRow],request:async()=>status(gateway)}));
+  await click(v.find("data-composer-model-trigger","true"));
+  const group=v.find("data-model-group","codex-native");
+  assert.match(group.textContent,/GPT Demo/);
+  assert.doesNotMatch(group.textContent,/~native~/);
+  await click(v.find("data-filter-proxy","true"));
+  assert.ok(v.find("data-model-choice",officialRow.id));
+  assert.ok(!v.find("data-model-choice",same.id));
+});
+
+test("native identity changes require explicit selection and never become an automatic reviewer or fallback",async t=>{
+  const [{resolveReviewerModel,sendModel}]=await loadShell("api/turn-submit.js");
+  const catalog={items:[nativeRow,items[1]],recommended:nativeRow.id};
+  assert.equal(sendModel({},catalog),"");
+  assert.equal(sendModel({model:nativeRow.id.replace("bb22","aa22")},catalog),"");
+  assert.equal(sendModel({},catalog,nativeRow.id),nativeRow.id);
+  assert.equal(resolveReviewerModel(items[1].id,catalog,"","dual"),null);
+  assert.equal(resolveReviewerModel(items[1].id,catalog,nativeRow.id,"dual"),nativeRow.id);
+  const v=mount(t);
+  v.root.render(h(StudioModelPicker,{items:[nativeRow],activeModelId:nativeRow.id,
+    request:async()=>status(nativeGateway("ready"))}));
+  await click(v.find("data-composer-model-trigger","true"));
+  assert.equal(v.find("data-model-choice",nativeRow.id).attrs["data-sciauto-tip"],"gpt-demo");
+  const trigger=v.find("data-composer-model-trigger","true");
+  assert.doesNotMatch(trigger.attrs["data-sciauto-tip"],/bb2277aaaaff1188|ChatGPT Official · 本机/);
+  const {officialName}= (await loadShell("../ui/local-proxy.js"))[0];
+  assert.equal(officialName({...nativeRow,label:"GPT Native · 本机 Codex"}),"GPT Native");
+  assert.equal(officialName({...nativeRow,label:nativeRow.id}),"gpt-demo");
+});
+
+test("native rows stay independent of proxy readiness and disappear when disabled",async t=>{
+  for (const state of ["ready","disabled","login_required"]){
+    const v=mount(t),events=[];
+    const snap=nativeGateway(state,{localProxyStatus:"aggregation_required",localProxyModels:[officialRow]});
+    v.root.render(h(StudioModelPicker,{items:[nativeRow,officialRow,items[1]],request:async()=>status(snap),
+      onManageModels:()=>{},onReloadModels:()=>events.push("sync"),onChooseModel:id=>events.push(id)}));
+    await click(v.find("data-composer-model-trigger","true"));
+    assert.ok(!v.find("data-model-choice",officialRow.id));
+    assert.ok(v.find("data-model-choice",items[1].id));
+    if(state!=="ready"){
+      assert.ok(!v.find("data-model-choice",nativeRow.id));
+      continue;
+    }
+    const group=v.find("data-model-group","codex-native");
+    assert.match(group.textContent,/Codex.*GPT Native/);
+    assert.doesNotMatch(group.textContent,/~native~/);
+    await click(v.find("data-model-choice",nativeRow.id));
+    assert.equal(events.at(-1),nativeRow.id);
+  }
+});
+
 function checkOfficialCapabilities(text) {
   assert.match(text,/沿用本机 Codex 的全局指令/);
   assert.match(text,/图片.*模型支持/);

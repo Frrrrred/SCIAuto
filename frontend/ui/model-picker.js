@@ -3,10 +3,11 @@
 import * as jsxRt from "./sciauto-jsx-runtime.js";
 import * as iconsMod from "./sciauto-icons.js";
 import {StudioSelect} from "./studio-primitives.js";
-import {effortForModel} from "./chat-state.mjs";
+import {effortForModel,isNativeModel} from "./chat-state.mjs";
 export {reconcileEffortForModel} from "./chat-state.mjs";
 import {
   LocalProxyCard, PROXY_NAME, PROXY_KEYWORDS, HOST_CATALOG_NAME, compactModelId, proxyProblem, proxyReady,
+  NativeCodexCard, NATIVE_LABEL, nativeRows, nativeProblem, displayModelId, canManageNative,
   proxyView, proxySaveError, usePickerGateway, aggregationRequired, sessionModels, emptyCatalogReason, missingAggregate,
   codexOfficial, OfficialStatus, OFFICIAL_LABEL, OFFICIAL_NOTE, isOfficialModel, officialName,
 } from "./local-proxy.js";
@@ -66,6 +67,10 @@ function aggregateSource(id, item) {
 export function classifyModelGroup(item = {}) {
   const rawId = String(item?.id || "");
   const id = rawId.toLowerCase();
+  if (isNativeModel(item)) {
+    return {key:"codex-native",label:NATIVE_LABEL,badge:"CX",channelName:"ChatGPT Official",
+      note:"工具、Skills 和 MCP 遵循 SCIAuto 权限设置。发送消息可能消耗账户额度。"};
+  }
   if (isOfficialModel(item)) {
     return {key:"ccs-codex-official", label:OFFICIAL_LABEL, badge:"CX", channelName:"ChatGPT Official", note:OFFICIAL_NOTE};
   }
@@ -219,7 +224,8 @@ export function GatewayComposerSummaryBar({ gateway, ccSwitch, hostPairActive = 
   const snap = gateway || ccSwitch;
   if (!snap || typeof snap !== "object") return null;
   const isLocalProxy = proxyReady(snap);
-  const hasModels = isLocalProxy || Number(snap.modelCount || modelCount || 0) > 0 ||
+  const nativeOnly = !isLocalProxy && nativeRows(snap).length>0;
+  const hasModels = isLocalProxy || nativeOnly || Number(snap.modelCount || modelCount || 0) > 0 ||
     (!snap.localProxyStatus && Array.isArray(snap.providers) && snap.providers.length > 0);
   const port = snap.listenPort || 15721;
   const today = snap.today || {};
@@ -230,8 +236,9 @@ export function GatewayComposerSummaryBar({ gateway, ccSwitch, hostPairActive = 
   ].filter(Boolean).join(" · ");
   const tiers = Array.isArray(snap.quotaTiers) ? snap.quotaTiers : [];
 
-  const problem = proxyProblem(snap,modelCount);
-  const statusText = snap.catalogOnly ? HOST_CATALOG_NAME : problem || (isLocalProxy && snap.localProxyStatus
+  const optionalProxy = snap.nativeCodex && snap.localProxyStatus==="not_found";
+  const problem = !nativeOnly && !optionalProxy && proxyProblem(snap,modelCount);
+  const statusText = snap.catalogOnly ? HOST_CATALOG_NAME : nativeOnly ? NATIVE_LABEL+" · 已读取目录" : problem || (isLocalProxy && snap.localProxyStatus
     ? PROXY_NAME+(hostPairActive?" · 宿主机":"")
     : isLocalProxy
     ? hostPairActive
@@ -637,7 +644,7 @@ function ProviderSettings({
     try {
       const data = await loadStatus(true);
       const snap=proxyView(data);
-      if (aggregationRequired(snap) || (onReturn && !proxyReady(snap))) return;
+      if ((aggregationRequired(snap) && !snap.nativeCodex?.enabled) || (onReturn && !proxyReady(snap))) return;
       if (data && writable && !data.hostPairNotice) await syncProxy();
     } catch {
       setBanner({tone:"error",text:"当前会话的模型列表未同步。"});
@@ -647,14 +654,19 @@ function ProviderSettings({
   async function saveProxy(args) {
     if (!beginOperation("ccs-save")) return false;
     const version=statusVersion.current;
+    const native=Object.hasOwn(args,"nativeCodex");
     let saved=false;
     try {
       const result = await request("model-providers",{project:projectId || "",op:"configure_ccswitch",args});
       if (version!==statusVersion.current) return false;
       if (result?.ok!==true) throw Object.assign(Error(),{code:result?.code});
-      saved=true;
       let snap = proxyView(result);
-      if (snap?.localProxyStatus) {
+      if (native && snap?.nativeCodex?.enabled!==args.nativeCodex) {
+        setBanner({tone:"error",text:"未确认 Codex 官方接入设置，请重新读取状态。"});
+        return false;
+      }
+      saved=true;
+      if (native || snap?.localProxyStatus) {
         const field = statusData?.hostPairActive ? "hostGateway" : "gateway";
         setStatusData(prev=>({...prev,[field]:snap,ccSwitch:snap}));
       } else {
@@ -662,10 +674,11 @@ function ProviderSettings({
         if (!data || data.hostPairNotice) return true;
         snap=proxyView(data);
       }
-      if (!aggregationRequired(snap)) await syncProxy();
-      if (proxyReady(snap)) setBanner({tone:"ok",proxySaved:true,text:args.reset?"已恢复自动检测。":"已保存连接设置。"});
+      if (native || !aggregationRequired(snap)) await syncProxy();
+      if (!native && proxyReady(snap)) setBanner({tone:"ok",proxySaved:true,text:args.reset?"已恢复自动检测。":"已保存连接设置。"});
     } catch (error) {
-      setBanner({tone:"error",text:saved?"连接设置已保存，当前会话的模型列表未同步。":proxySaveError(error?.code)});
+      setBanner({tone:"error",text:saved?"连接设置已保存，当前会话的模型列表未同步。":
+        native?"未能保存 Codex 官方接入设置，请检查连接和配置权限。":proxySaveError(error?.code)});
     } finally { finishOperation(); }
     return saved;
   }
@@ -903,6 +916,9 @@ function ProviderSettings({
       h("button",{type:"button",className:"sciauto-provider-outline-btn",disabled:loading,
         onClick:()=>loadStatus(false)},"重新读取")),
 
+    h(NativeCodexCard,{data:statusData,loading,failed:loadError,busy:!!busyKey,writable,
+      retrySync:syncNeeded && retrySync,
+      items:catalogItems || [],refresh:refreshProxy,save:saveProxy,choose:onQuickSelectModel && useModel}),
     h(LocalProxyCard,{data:statusData,loading,failed:loadError,busy:!!busyKey,writable,
       retrySync:syncNeeded && retrySync,initialSync:onCatalogChanged && retrySync,
       items:catalogItems || [],refresh:refreshProxy,save:saveProxy,choose:onQuickSelectModel && useModel}),
@@ -1174,7 +1190,7 @@ function ProviderSettings({
           { className: "flex flex-wrap items-center gap-2" },
           h(ServerNodeSvg, { className: "size-3.5 text-muted-foreground" }),
           h("strong", null, `直连渠道 (${statusData ? customProviders.length : "—"})`),
-          h("span", { className: "sciauto-provider-subline" }, "内置多渠道网关 · 云端或本机服务"),
+          h("span", { className: "sciauto-provider-subline" }, "内置多渠道网关 · 云端 API 或本机 Ollama"),
         ),
         writable &&
           h(
@@ -1665,13 +1681,16 @@ export function StudioModelPicker({
   const searchRef = React.useRef(null);
 
   const snapshot=proxyView(liveProviderSnap) || suppliedGateway;
-  const safeItems = sessionModels(items,snapshot,suppliedGateway);
+  const available = sessionModels(items,snapshot,suppliedGateway);
+  const safeItems = problem || (open && request && !snapshot) ? available.filter(m=>!isNativeModel(m)) : available;
   const activeItem = safeItems.find((m) => m.id === activeModelId) || null;
+  const modelLabel=isNativeModel({id:activeModelId})
+    ? officialName(activeItem || {id:activeModelId}) : activeItem?.label || activeLabel;
   const displayLabel = activeModelId
-    ? activeItem?.label || activeLabel || activeModelId
+    ? modelLabel || displayModelId(activeModelId)
     : safeItems.length ? "选择模型" : "连接模型";
   const activeGroup = activeItem ? classifyModelGroup(activeItem) : null;
-  const activeDetail = activeModelId && activeModelId!==displayLabel ? displayLabel+" · "+activeModelId : displayLabel;
+  const activeDetail = activeModelId && activeModelId!==displayLabel ? displayLabel+" · "+displayModelId(activeModelId) : displayLabel;
 
   const updatePosition = React.useCallback(() => {
     const trig = triggerRef.current;
@@ -1759,8 +1778,11 @@ export function StudioModelPicker({
   const emptyReason=!refreshing && writable && !liveProviderSnap?.hostPairReadOnly && emptyCatalogReason(snapshot);
   const effectiveGateway = !problem && !refreshing && snapshot;
   const official=writable && !liveProviderSnap?.hostPairReadOnly && codexOfficial(effectiveGateway);
+  const native=canManageNative(liveProviderSnap,effectiveGateway,writable);
+  const nativeIssue=native && nativeProblem(effectiveGateway);
   const selectableProxy = proxyReady(effectiveGateway);
-  const disconnected = problem || (effectiveGateway && !selectableProxy && proxyProblem(effectiveGateway,safeItems.length));
+  const disconnected = problem || nativeIssue || (effectiveGateway && !selectableProxy &&
+    !nativeRows(effectiveGateway).length && proxyProblem(effectiveGateway,safeItems.length));
   const choicesLocked = Boolean(disabled || !writable || refreshing || syncFailed);
   React.useEffect(()=>{
     if (disconnected) {
@@ -1796,7 +1818,7 @@ export function StudioModelPicker({
     groupIndex.get(grp.key).rows.push(m);
   }
 
-  const balancedTarget = safeItems.find(item => item.id === recommendations?.balanced?.model);
+  const balancedTarget = safeItems.find(item => !isNativeModel(item) && item.id === recommendations?.balanced?.model);
   const popoverNode =
     open &&
     h(
@@ -1810,7 +1832,8 @@ export function StudioModelPicker({
         style: panelStyle || undefined,
         className: `sciauto-studio-model-popover ${panelStyle ? "is-portaled" : ""}`.trim(),
       },
-      official && !safeItems.some(isOfficialModel) && h(OfficialStatus,{official}),
+      official && !safeItems.some(item=>isOfficialModel(item) && !isNativeModel(item)) && h(OfficialStatus,{official}),
+      nativeIssue && h("div",{role:"status",className:"sciauto-provider-banner"},NATIVE_LABEL+" · "+nativeIssue),
       emptyReason && h("div",{role:"alert",className:"sciauto-provider-banner is-error"},emptyReason),
       problem && h("div",{role:"alert",className:"sciauto-provider-banner is-error"},problem),
       refreshing && h("div",{role:"status",className:"sciauto-ccs-summary-bar"},"检测中…"),
@@ -1917,7 +1940,7 @@ export function StudioModelPicker({
                       "data-active": String(isSelected),
                       "data-model-choice": m.id,
                       "data-model-option": m.id,
-                      "data-sciauto-tip": m.id,
+                      "data-sciauto-tip": displayModelId(m.id),
                       disabled: choicesLocked,
                       onClick: async () => {
                         if (!choicesLocked && await onChooseModel?.(m.id)!==false) setOpen(false);
@@ -1929,7 +1952,7 @@ export function StudioModelPicker({
                       { className: "sciauto-studio-model-row-main" },
                       h("span", { className: "sciauto-studio-model-name truncate" },
                         cleanName===m.id ? compactModelId(m.id) : cleanName,
-                        showId && h("small",{className:"block truncate sciauto-provider-subline"},compactModelId(m.id))),
+                        showId && h("small",{className:"block truncate sciauto-provider-subline"},compactModelId(displayModelId(m.id)))),
                     ),
                     h(
                       "div",
@@ -1948,6 +1971,7 @@ export function StudioModelPicker({
               "div",
               { "data-model-picker-empty": "true", className: "sciauto-studio-model-empty" },
               safeItems.length ? "没有匹配的模型名称或渠道。"
+                : native ? "点击下方「管理模型」接入 Codex 官方、聚合网关、云端 API 或本机 Ollama。"
                 : official ? "当前会话暂无可用模型，点「重新检测」同步目录。"
                 : "还没有可用模型。点击下方「管理模型」检查模型目录或添加直连渠道。",
             ),
@@ -1969,7 +1993,8 @@ export function StudioModelPicker({
             className: "sciauto-studio-model-connect-btn",
           },
           h(PlusSvg, { className: "size-3.5 shrink-0" }),
-          h("span", null, effectiveGateway?.catalogOnly ? "管理宿主机授权模型" : "接入 " + PROXY_NAME + " · 管理模型"),
+          h("span", null, effectiveGateway?.catalogOnly ? "管理宿主机授权模型"
+            : native ? "接入 Codex · 管理模型" : "接入 " + PROXY_NAME + " · 管理模型"),
         ),
         h(
           "button",

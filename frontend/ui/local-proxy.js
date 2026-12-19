@@ -1,6 +1,7 @@
 import * as jsxRt from "./sciauto-jsx-runtime.js";
 import { StudioSelect } from "./studio-primitives.js";
 import { LoopbackDiagnostics, supportsLoopback } from "./environment-build.js";
+import { NATIVE_PREFIX, isNativeModel } from "./chat-state.mjs";
 
 const React = jsxRt.n(), h = React.createElement;
 export const PROXY_NAME = "CC Switch";
@@ -77,19 +78,47 @@ export function aggregationRequired(snap) {
   return !snap?.catalogOnly && proxyStatus(snap)==="aggregation_required";
 }
 
+export const NATIVE_LABEL="Codex 官方 · ChatGPT";
+
+export function nativeRows(snap) {
+  const channel=snap?.nativeCodex;
+  if (channel?.enabled!==true || channel.status!=="ready" || !Array.isArray(channel.models)) return [];
+  const models=channel.models.filter(row=>isNativeModel(row) && !row.manual);
+  return models.length===channel.count ? models : [];
+}
+
+function nativeMissing(snap,items) {
+  const ids=new Set(items.map(m=>m.id));
+  return nativeRows(snap).some(m=>!ids.has(m.id));
+}
+
+function visibleNative(items,snap) {
+  // Restricted pairs may supply only an authorized catalog, never account details.
+  const native=snap.catalogOnly && Array.isArray(snap.models) ? snap.models : nativeRows(snap);
+  const allowed=new Set(native.map(row=>row.id));
+  return items.filter(row=>!isNativeModel(row) || (!row.manual && allowed.has(row.id)));
+}
+
 export function sessionModels(items,snap,previous) {
   if (!Array.isArray(items)) return [];
-  if (Object.hasOwn(bridgeMessages,snap?.localProxyStatus)) {
+  if (!snap) return items;
+  if (Object.hasOwn(bridgeMessages,snap.localProxyStatus)) {
     const local=new Set((snap.localModels || []).map(row=>row.id));
     return items.filter(row=>!row.manual && local.has(row.id));
   }
-  if (!Array.isArray(snap?.localProxyModels) || snap.catalogOnly) return items;
+  const visible=visibleNative(items,snap);
+  if (!Array.isArray(snap.localProxyModels) || snap.catalogOnly) return visible;
+  return visibleAggregate(visible,snap,previous);
+}
+
+function visibleAggregate(visible,snap,previous) {
   const published=new Set(snap.localProxyModels.filter(row=>!row.manual).map(row=>row.id));
   const prior=Array.isArray(previous?.localProxyModels) ? previous.localProxyModels : [];
   const known=new Set([...prior,...snap.localProxyModels].map(row=>row.id));
   const inactive=aggregationRequired(snap);
-  return items.filter(row=>{
+  return visible.filter(row=>{
     if (row.manual) return false;
+    if (isNativeModel(row)) return true;
     if (!known.has(row.id) && !row.id?.startsWith("ccs-")) return true;
     return !inactive && published.has(row.id);
   });
@@ -163,10 +192,13 @@ export function isOfficialModel(row) {
 }
 
 export function officialName(row) {
-  return row.label?.replace(/ · ChatGPT Official(?: · Codex)?$/,"") || row.id.slice("ccs-via-official--".length);
+  const fallback=isNativeModel(row)?displayModelId(row.id):row.id.slice("ccs-via-official--".length);
+  if (row.label===row.id) return fallback;
+  return row.label?.replace(/ · 本机 Codex$/,"").replace(/ · ChatGPT Official(?: · Codex)?$/,"") || fallback;
 }
 
 export function officialOptionLabel(row) {
+  if (isNativeModel(row)) return officialName(row)+" · "+NATIVE_LABEL;
   return isOfficialModel(row) ? officialName(row)+" · ChatGPT Official" : "";
 }
 
@@ -197,7 +229,8 @@ function OfficialHelp({login}) {
   return h("div",{className:"flex flex-wrap items-center gap-2"},
     h("a",{"data-codex-help":doc,className:"underline",target:"_blank",rel:"noopener noreferrer",href},
       login?"OpenAI 官方登录指南 ↗":"OpenAI 官方 CLI 安装指南 ↗"),
-    h("button",{type:"button","data-copy-codex-help":doc,className:"sciauto-provider-ghost-btn",onClick:copy},"复制链接"),
+    h("button",{type:"button","data-copy-codex-help":doc,className:"sciauto-provider-ghost-btn",onClick:copy,
+      "aria-label":login?"复制 Codex 登录指南链接":"复制 Codex 安装指南链接"},"复制链接"),
     feedback && h("span",{role:"status",className:"sciauto-provider-subline",style:{userSelect:"text"}},feedback));
 }
 
@@ -241,8 +274,8 @@ async function inspectPicker({request,projectId,onReloadModels,suppliedGateway,i
     return {problem:"无法读取连接状态，请重新检测。"};
   }
   const snap=proxyView(data) || suppliedGateway;
-  if (data?.hostPairNotice || !current() || aggregationRequired(snap)) return {data};
-  if (!live && onManageModels && items.length && !missingAggregate(snap,items)) return {data};
+  if (data?.hostPairNotice || !current() || (aggregationRequired(snap) && !snap.nativeCodex?.enabled)) return {data};
+  if (!live && onManageModels && items.length && !missingAggregate(snap,items) && !nativeMissing(snap,items)) return {data};
   try {
     if (await onReloadModels?.()===false) throw Error();
     return {data};
@@ -354,7 +387,7 @@ function proxyOption(model) {
   return h("option",{key:model.id,value:model.id},label);
 }
 
-function ProxyChoice({models,busy,choose,catalogOnly,count}) {
+function ProxyChoice({models,busy,choose,catalogOnly,count,native=false}) {
   const [id,setId] = React.useState("");
   const [query,setQuery] = React.useState("");
   if (!models.length) return h("div",{className:"sciauto-provider-subline"},
@@ -362,19 +395,105 @@ function ProxyChoice({models,busy,choose,catalogOnly,count}) {
   const q=models.length>1 && query.trim().toLowerCase();
   const matches=q ? models.filter(m=>[m.id,m.label].some(v=>String(v||"").toLowerCase().includes(q))) : models;
   const selected=matches.find(m=>m.id===id) || matches[0];
+  const label=native?"Codex 官方模型":catalogOnly?"宿主机授权模型":"代理模型";
   return h(React.Fragment,null,
     models.length<count && h("div",{role:"status",className:"sciauto-provider-subline"},
       "当前会话仅匹配 "+models.length+" 个模型。请点「检测并同步」或检查模型授权。"),
     models.length>1 && h("label",{className:"sciauto-provider-field"},
-      h("input",{type:"search","aria-label":catalogOnly?"搜索宿主机授权模型":"搜索代理模型",
+      h("input",{type:"search","aria-label":"搜索"+label,
         placeholder:"搜索模型名称或 ID",value:query,disabled:busy,onInput:e=>setQuery(e.target.value)})),
     selected ? h("div",{className:"sciauto-proxy-choice"},
-      h(StudioSelect,{"aria-label":catalogOnly?"选择宿主机授权模型":"选择代理模型",
-        "data-sciauto-tip":selected.id,value:selected.id,disabled:busy,onChange:e=>setId(e.target.value)},
+      h(StudioSelect,{"aria-label":"选择"+label,
+        "data-sciauto-tip":displayModelId(selected.id),value:selected.id,disabled:busy,onChange:e=>setId(e.target.value)},
         matches.map(proxyOption)),
-      h("button",{type:"button","data-ccswitch-use":"true",disabled:busy,
+      h("button",{type:"button",[native?"data-native-use":"data-ccswitch-use"]:"true",disabled:busy,
         className:"sciauto-provider-primary-btn",onClick:()=>choose(selected.id)},"在对话中使用"))
       : h("div",{role:"status",className:"sciauto-provider-subline"},"没有匹配的模型，请修改搜索词。"));
+}
+
+const nativeActions=new Map([
+  ["cli_missing","未找到 Codex CLI。请安装后重启 SCIAuto，再重新检测。"],
+  ["launch_failed","无法启动 Codex。请在同一系统账户下运行 codex --version 检查安装。"],
+  ["login_required","请运行 codex login，选择用 ChatGPT 登录，再重新检测。"],
+  ["config_missing","请检查 Codex 配置目录和 CODEX_HOME，完成登录后重新检测。"],
+  ["catalog_timeout","读取目录超时。请检查网络和 Codex 登录状态后重新检测。"],
+  ["route_mismatch","当前 Codex 路由不指向官方服务。请核对 Codex 设置，或改用 CC Switch 聚合。"],
+  ["proxy_unavailable","无法确认 Codex 官方路由，请检查 Codex 配置后重新检测。"],
+  ["unavailable","无法读取官方模型目录。请检查 Codex CLI 和网络后重新检测。"],
+]);
+
+export function nativeProblem(snap) {
+  const channel=snap?.nativeCodex;
+  if (channel?.enabled!==true || nativeRows(snap).length) return "";
+  return nativeActions.get(channel.status) || officialActions.get(channel.status) || "请重新检测 Codex 登录和模型目录。";
+}
+
+export function displayModelId(id) {
+  return isNativeModel({id}) ? id.slice(NATIVE_PREFIX.length).replace(/^[a-f0-9]{16}~/,"") : id;
+}
+
+function NativeGuide({channel}) {
+  const meta=channel.enabled && officialMetadata(channel);
+  return h("details",{className:"sciauto-provider-usage","data-native-guide":"true"},
+    h("summary",null,"安装、登录与工具权限"),
+    meta && h("div",{className:"sciauto-provider-subline"},meta),
+    h("div",null,"使用运行 SCIAuto 的系统账户安装 Codex CLI，运行 codex login，选择用 ChatGPT 登录。完成后回到这里检测。"),
+    h("div",null,"工具、Skills 和 MCP 遵循 SCIAuto 权限设置，不自动继承 Codex 的工具配置。"),
+    h(OfficialHelp,{login:false}),h(OfficialHelp,{login:true}));
+}
+
+export function canManageNative(data,snap,writable) {
+  return writable && !data?.hostPairNotice && !data?.hostPairReadOnly && !snap?.catalogOnly &&
+    typeof snap?.nativeCodex?.enabled==="boolean";
+}
+
+function nativeLabel(enabled,failed,count) {
+  if (failed) return "状态未知";
+  if (!enabled) return "未启用";
+  return count ? "已读取目录 · "+count+" 个模型" : "待检查";
+}
+
+function NativeHeader({enabled,locked,ready,label,save,refresh,retrySync}) {
+  return h("div",{className:"sciauto-provider-section-head"},
+      h("div",{className:"flex flex-wrap items-center gap-2"},
+        h("strong",null,NATIVE_LABEL),
+        h("span",{role:"status",className:"sciauto-provider-chip"+(ready?" is-ok":"")},label)),
+      h("div",{className:"sciauto-provider-actions"},
+        h("button",{type:"button","data-native-toggle":String(!enabled),disabled:locked,
+          className:enabled?"sciauto-provider-ghost-btn":"sciauto-provider-outline-btn",
+          onClick:()=>save({nativeCodex:!enabled})},enabled?"停用":"启用并检测"),
+        enabled && h("button",{type:"button","data-native-refresh":"true",disabled:locked,
+          className:"sciauto-provider-outline-btn",onClick:retrySync || refresh},
+          retrySync?"重试同步模型列表":"检测并同步")));
+}
+
+function NativeAccess({snap,items,failed,locked,choose,retrySync}) {
+  if (!snap.nativeCodex.enabled || failed) return null;
+  const issue=nativeProblem(snap);
+  const ids=new Set(nativeRows(snap).map(row=>row.id));
+  const models=items.filter(row=>ids.has(row.id) && !row.manual);
+  return h(React.Fragment,null,
+    h("div",{role:"status",className:"sciauto-provider-subline"},
+      issue || "尚未验证对话能力。选择模型后可手动发送简短消息验证，可能消耗额度。"),
+    !issue && choose && !retrySync && h(ProxyChoice,{native:true,models,count:ids.size,busy:locked,choose}));
+}
+
+export function NativeCodexCard({data,loading,failed,busy,writable,items,refresh,save,choose,retrySync}) {
+  const snap=proxyView(data);
+  if (!canManageNative(data,snap,writable)) return null;
+  const channel=snap.nativeCodex;
+  const section={"data-native-codex":"true",className:"sciauto-provider-section"};
+  if (channel.status==="host_required") return h("section",section,h("strong",null,NATIVE_LABEL),
+    h("div",{className:"sciauto-provider-subline"},"请先配对宿主机，在宿主机使用 Codex 登录 ChatGPT。"));
+  const locked=!!(busy || loading || failed);
+  const count=nativeRows(snap).length;
+  const label=nativeLabel(channel.enabled,failed,count);
+  return h("section",section,
+    h(NativeHeader,{enabled:channel.enabled,locked,ready:count>0 && !failed,label,save,refresh,retrySync}),
+    h("div",{className:"sciauto-provider-subline"},
+      "使用"+(data.hostPairActive?"宿主机":"本机")+"的 Codex 登录，无需 CC Switch。启用后检查账户和模型目录，不发送对话消息。"),
+    h(NativeAccess,{snap,items,failed,locked,choose,retrySync}),
+    h(NativeGuide,{channel}));
 }
 
 function statusOf(data, snap, failed) {
@@ -545,9 +664,9 @@ export function LocalProxyCard({data,loading,failed,busy,writable,items,refresh,
     inspected.current=true;
     const official=codexOfficial(snap);
     const missingDefault=official?.status==="ready" && official.count>models?.filter(isOfficialModel).length;
-    if (canEdit && !data.hostPairNotice && count && (models?.length===0 || missingDefault))
+    if (canEdit && !data.hostPairNotice && (nativeMissing(snap,items) || (count && (models?.length===0 || missingDefault))))
       initialSync?.();
-  },[data,locked,canEdit,count,models,snap,initialSync]);
+  },[data,locked,canEdit,count,models,snap,items,initialSync]);
   return h("section",{"data-ccswitch-gateway-card":"true",className:"sciauto-provider-section"},
     h(ProxyHeader,{live,label,count,matched:models?.length,canEdit,editing,toggle:()=>setExpanded(!editing),busy:locked,refresh,loading,writable,catalogOnly:snap.catalogOnly,retry:live && writable && retrySync}),
     h(ProxyConnection,{data,canEdit,editing,hint,status,snap,busy:locked,refresh,save,failed}),

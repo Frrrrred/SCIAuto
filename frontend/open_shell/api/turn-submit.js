@@ -4,7 +4,7 @@ import { teamDraft,teamPayload } from "./team-options.js";
 import { connectorControls,consumeConnector } from "./turn-connector.js";
 import { draftKey } from "../store/draft-store.js";
 import { navigateWorkspace } from "../router/spa-router.js";
-import { catalogModel, effortForModel, reconcileEffortForModel } from "../../ui/chat-state.mjs";
+import { catalogModel, effortForModel, isNativeModel, recommendedModelId, reconcileEffortForModel } from "../../ui/chat-state.mjs";
 
 const RESPONSE_STYLE_ALIASES = {
   concise: "concise",
@@ -77,7 +77,7 @@ export async function createConversation(store,request,project,follow,ownsSelect
 }
 
 export function sendModel(session, catalog, homeModel = "") {
-  const id = session?.model || homeModel || catalog?.recommended;
+  const id = session?.model || homeModel || recommendedModelId(catalog);
   return id && catalog?.items?.some((item) => item.id === id) ? id : "";
 }
 
@@ -177,13 +177,10 @@ export function resolveReviewerModel(selectedModel, catalog, reviewerModel = "",
     return reviewerModel !== selectedModel && items.some(item => item.id === reviewerModel) ? reviewerModel : null;
   }
   if (agentMode === "dual") {
+    const eligible=items.filter(item=>item.id && item.id!==selectedModel && !isNativeModel(item));
     const primaryVendor = String(selectedModel || "").split(/[-/:]/)[0].toLowerCase();
-    const diffVendor = items.find(
-      (item) => item.id && item.id !== selectedModel && String(item.id).split(/[-/:]/)[0].toLowerCase() !== primaryVendor,
-    );
-    if (diffVendor) return diffVendor.id;
-    const diffModel = items.find((item) => item.id && item.id !== selectedModel);
-    if (diffModel) return diffModel.id;
+    const diffVendor = eligible.find(item=>String(item.id).split(/[-/:]/)[0].toLowerCase()!==primaryVendor);
+    return (diffVendor || eligible[0])?.id || null;
   }
   return null;
 }

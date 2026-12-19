@@ -107,6 +107,15 @@ class R7LabMediaTests(unittest.TestCase):
         conv = lib.conversation(launched["project"], launched["chat"])
         self.assertEqual("research", conv["options"]["mode"])
 
+    def test_vector_generation_never_auto_selects_native_codex(self):
+        manager = Mock()
+        native = PublishedModel("ccs-via-official--~native~gpt-test", "Test · 本机 Codex")
+        ep = Endpoint(str(Path(__file__).resolve().with_name("mock.exe")), "f" * 64, 15721)
+        manager.catalogue.return_value = Catalogue(ep, (1, 1), (native,))
+        with self.assertRaisesRegex(ValueError, "自动调用"):
+            local_vectors.request_llm_svg("A -> B", manager)
+        manager.connect.assert_not_called()
+
     def test_llm_vector_generation_sanitizes_unsafe_markup_and_falls_back_cleanly(self):
         raw_llm_output = """```xml
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">

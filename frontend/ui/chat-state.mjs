@@ -4,6 +4,17 @@ const notices = {
   failed: "本轮未完成，草稿已保留。", stopped: "任务已停止。",
 };
 
+// A host login is an explicit choice. It never supplies a default or standby reviewer.
+export const NATIVE_PREFIX="ccs-via-official--~native~";
+export function isNativeModel(row) {
+  return typeof row?.id==="string" && row.id.startsWith(NATIVE_PREFIX);
+}
+
+export function recommendedModelId(catalog) {
+  const id=catalog?.recommended;
+  return isNativeModel({id}) ? "" : id;
+}
+
 export async function readToolEvents(cursor, head, load, append, active) {
   while (cursor < head) {
     const rows = await load(cursor);

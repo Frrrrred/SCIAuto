@@ -5,7 +5,7 @@ import { ProcessMonitorTrigger } from "./sciauto-process-monitor.js";
 import { HealthDiagnostics } from "./health-diagnostics.js";
 import { TurnConnector,ConnectorNotice } from "./turn-connector.js";
 import { connectorHint } from "../api/turn-connector.js";
-import { catalogModel, effortForModel } from "../../ui/chat-state.mjs";
+import { catalogModel, effortForModel, recommendedModelId } from "../../ui/chat-state.mjs";
 import { checkPendingHome, checkPendingTurn, resolveReviewerModel, REVIEWER_UNAVAILABLE,
   promptMode, adaptiveWarning, ADAPTIVE_LIMITS, MAX_EXTRA_MODELS } from "../api/turn-submit.js";
 import { isVisibleProject } from "../api/workbench-loader.js";
@@ -89,7 +89,7 @@ function TaskStatusGlyph({ chat, state = taskState(chat), className = "size-3.5 
 
 function shortModelDisplay(modelId = "", items = []) {
   const found = items.find((m) => m.id === modelId);
-  if (isOfficialModel(found)) return officialName(found);
+  if (isOfficialModel(found || {id:modelId})) return officialName(found || {id:modelId});
   let raw = String(found?.label || modelId || "Auto Model").trim();
   if (!found?.label && raw.includes("--")) raw = raw.split("--").pop() || raw;
   if (raw.length <= 18) return raw;
@@ -2045,7 +2045,7 @@ export function ResearchComposerDock({
   }, [activeMenu]);
 
   const allModels = catalog?.items?.length > 0 ? catalog.items : catalogItems;
-  const activeModelId = sessionModel || catalog?.recommended || "";
+  const activeModelId = sessionModel || recommendedModelId(catalog) || "";
   const activeModelObj = allModels.find((m) => m.id === activeModelId) || null;
   const modelDisplay = shortModelDisplay(activeModelId, allModels);
   const effortInfo = catalogModel(catalog,activeModelId) || activeModelObj;

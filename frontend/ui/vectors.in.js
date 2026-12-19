@@ -1,4 +1,5 @@
 import {downloadFile} from "./sciauto-downloads.js";
+import {recommendedModelId} from "./chat-state.mjs";
 import {SvgEditor as qh} from "./SvgEditor-BGpeHitJ.js";
 import {n as react,t as jsx} from "./sciauto-jsx-runtime.js";
 import {i as je,r as Me,s as Ne,t as Pe} from "./dialog-BEGGaoOE.js";
@@ -59,7 +60,7 @@ export function VectorImages({project,request}){
   const draftCatalog=useRead(request,"draft-models",activeProject?{project:activeProject}:null,generation);
   const writable=state.data?!!state.data.canWrite:true;
   const catData=draftCatalog.data||null;
-  const activeModelObj=catData?.items?.find(m=>m.id===catData.recommended)||catData?.items?.[0]||null;
+  const activeModelObj=catData?.items?.find(m=>m.id===recommendedModelId(catData))||null;
   const dynamicVectorBadge=activeModelObj?.label?`SVG 绘制 · ${activeModelObj.label}`:"可编辑 SVG 矢量图";
 
   async function generate(){

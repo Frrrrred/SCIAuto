@@ -1,4 +1,6 @@
 // A research connector is an explicit one-turn capability, never a draft attachment.
+import { recommendedModelId } from "../../ui/chat-state.mjs";
+
 const INVALID = "本轮 MCP 连接器授权已失效，请重新选择。";
 const METHODS = ["http","sse","stdio"];
 const valid = value => typeof value === "string" && Boolean(value.trim());
@@ -48,7 +50,7 @@ export function connectorHint(draft,mode,{blocked,selected,toolBlock}) {
 }
 
 function currentModel(state) {
-  return state.session?.model || state.homeModel || state.catalog?.recommended;
+  return state.session?.model || state.homeModel || recommendedModelId(state.catalog);
 }
 
 export function matchesConnector(state,selection) {
