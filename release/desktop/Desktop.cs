@@ -801,16 +801,17 @@ internal static partial class Desktop {
     }
 
     // The stop command uses the saved profile. Keep its original target until the user stops it.
-    static void GuardRunningConfiguration(string mode, int port, Func<int, bool> listening) {
+    static Dictionary<string, object> GuardRunningConfiguration(string mode, int port, Func<int, bool> listening) {
         string path = Path.Combine(stateDir, "setup-profile.json");
-        if (!File.Exists(path)) return;
+        if (!File.Exists(path)) return new Dictionary<string, object>();
         var profile = ReadJson(path);
         int previous = SavedPort(profile);
         // Python configuration writes to the active virtual environment even if the port is unchanged.
-        if (mode == "local-docker" && SavedMode(profile) == mode && previous == port) return;
+        if (mode == "local-docker" && SavedMode(profile) == mode && previous == port) return profile;
         int supplied;
         if (listening(previous) || (Int32.TryParse(Environment.GetEnvironmentVariable("SCIAUTO_WEB_PORT"), out supplied) &&
             supplied != previous && listening(supplied))) throw new ActiveServiceException();
+        return profile;
     }
 
     // msvcrt.locking in local_setup.py owns the same byte. Never hold this
@@ -1159,11 +1160,23 @@ internal static partial class Desktop {
         }
     }
 
+    static string PreferredLocalPython(Dictionary<string, object> profile = null) {
+        if (profile != null && SavedMode(profile) == "local-python" && profile.ContainsKey("basePython")) {
+            string saved = Convert.ToString(profile["basePython"]);
+            if (!String.IsNullOrWhiteSpace(saved)) return saved;
+        }
+        return Environment.GetEnvironmentVariable("SCIAUTO_PYTHON") ?? "";
+    }
+
     static void ConfigureLocalPython(string pythonExe, int port, string projectsDir, Action<string> log) {
-        GuardRunningConfiguration("local-python", port, IsLoopbackPortListening);
+        var previous = GuardRunningConfiguration("local-python", port, IsLoopbackPortListening);
+        if (port == 0) port = LaunchPort(previous);
+        if (projectsDir == null && previous.ContainsKey("projectsDir")) projectsDir = Convert.ToString(previous["projectsDir"]);
         if (String.IsNullOrWhiteSpace(pythonExe)) {
-            pythonExe = DiscoverHostPythons().FirstOrDefault();
-            if (pythonExe == null) throw new IOException("未检测到本机 Python 3.11+ 解释器，请手动指定 python.exe 或切换至本地 Docker 模式。");
+            // Quiet setup has no download consent. Reuse the selected interpreter
+            // or verify and prepare the offline archive before host discovery.
+            pythonExe = HostPython(PreferredLocalPython(previous), allowBundled: true);
+            if (pythonExe == null) throw new IOException("未找到 Python 3.11+。请用 --python 指定解释器、使用离线安装包或打开图形向导下载专用版。");
         }
         if (!File.Exists(pythonExe)) throw new FileNotFoundException("指定的 Python 解释器不存在: " + pythonExe);
 
@@ -1315,7 +1328,8 @@ internal static partial class Desktop {
         return btn;
     }
 
-    static void BindPythonDiscovery(Form form, RadioButton mode, ComboBox picker, Button refresh, Action<string> log) {
+    static void BindPythonDiscovery(Form form, RadioButton mode, ComboBox picker, Button refresh,
+                                    bool autoDiscover, Action<string> log) {
         CancellationTokenSource pending = null;
         Action cancel = () => {
             if (pending != null) pending.Cancel();
@@ -1334,7 +1348,7 @@ internal static partial class Desktop {
                     var choices = await Task.Run(() => DiscoverHostPythons(request.Token).ToArray());
                     if (request.IsCancellationRequested || form.IsDisposed || !mode.Checked || !mode.Enabled) return;
                     string selected = picker.Text;
-                    if (!edited && String.IsNullOrEmpty(selected)) selected = choices.FirstOrDefault() ?? "";
+                    if (autoDiscover && !edited && String.IsNullOrEmpty(selected)) selected = choices.FirstOrDefault() ?? "";
                     picker.BeginUpdate();
                     try {
                         picker.Items.Clear();
@@ -1359,10 +1373,13 @@ internal static partial class Desktop {
                 }
             }
         };
-        form.Shown += scan;
+        // A blank field means "use dedicated Python". With an offline runtime,
+        // probe host interpreters only on Refresh and leave that choice intact.
+        if (autoDiscover) form.Shown += scan;
         refresh.Click += scan;
         mode.CheckedChanged += (s, e) => {
-            if (mode.Checked) scan(s, e); else cancel();
+            if (!mode.Checked) cancel();
+            else if (autoDiscover) scan(s, e);
         };
         mode.EnabledChanged += (s, e) => {
             if (!mode.Enabled) { cancel(); refresh.Enabled = true; }
@@ -1410,14 +1427,13 @@ internal static partial class Desktop {
     }
 
     static Form CreateStudioWizardForm(Action<SetupResult> onConfigured, string target = null) {
-        string dockerBin = FindDocker(false);
         uint defaultPort = DefaultUserPort();
         string defaultProj = DefaultProjectsDir();
 
-        string existingMode = dockerBin == null ? "local-python" : "local-docker";
+        string existingMode = "local-python";
         var existingRoles = new HashSet<string>(target == null ? CanonicalRoles : new[] { "workbench" });
         string existingMirror = "official";
-        string existingPy = "";
+        string existingPy = PreferredLocalPython();
         string existingHostPy = "";
         string profilePath = Path.Combine(stateDir, "setup-profile.json");
         if (File.Exists(profilePath)) {
@@ -1428,7 +1444,7 @@ internal static partial class Desktop {
                 if (prof.ContainsKey("port")) defaultPort = Convert.ToUInt32(prof["port"]);
                 if (prof.ContainsKey("projectsDir")) defaultProj = Convert.ToString(prof["projectsDir"]);
                 if (prof.ContainsKey("mirror")) existingMirror = Convert.ToString(prof["mirror"]);
-                if (prof.ContainsKey("basePython")) existingPy = Convert.ToString(prof["basePython"]);
+                existingPy = PreferredLocalPython(prof);
                 existingHostPy = SelectedHostPython(prof);
                 if (prof.ContainsKey("roles") || savedMode == "local-docker")
                     existingRoles = new HashSet<string>(NormalizeRoles(null, prof));
@@ -1476,7 +1492,7 @@ internal static partial class Desktop {
         title.Font = new Font(form.Font.FontFamily, 16, FontStyle.Bold);
         var motion = new ActivityMark(px(38)) { Name="setupMotion", Location=new Point(px(26),px(14)), Visible=false };
         body.Controls.Add(motion);
-        var intro = label("选择工作台的运行方式。首次使用推荐本机 Python。", box(26, 52, panelWidth, 23), muted);
+        var intro = label("", box(26, 52, panelWidth, 23), muted);
         intro.Name = "setupIntro";
         var modes = new Panel { Name = "runtimeMode", AccessibleName = "运行方式",
             Bounds = box(26, 91, panelWidth, 42), BackColor = field };
@@ -1725,7 +1741,7 @@ internal static partial class Desktop {
                 "仅接受 " + ManagedPython.ArchiveName + "，校验通过后离线配置。") :
                 selected ? "使用 Python 3.11 或更高版本，支持离线配置。" :
                 (localOffer ? "离线配置 Python " : "从 python.org 下载 Python ") + ManagedPython.Version +
-                (localOffer ? "。" : "（约 30 MB）。") + "仅供 SCIAuto 使用，不改系统 PATH。";
+                (localOffer ? "。按「刷新」可查找本机解释器。" : "（约 30 MB）。") + "专用版不改系统 PATH。";
             tips.SetToolTip(pyHint, pyHint.Text);
             btnApply.Text = zip && !ready ? "校验并配置" : selected ? "保存并配置" :
                 localOffer ? "一键配置" : retryDownload ? "重试下载" : "下载并配置";
@@ -1743,7 +1759,7 @@ internal static partial class Desktop {
         };
         Action syncModeUi = () => {
             bool python = rbPython.Checked;
-            intro.Text = python ? "选择工作台的运行方式。首次使用推荐本机 Python。" :
+            intro.Text = python ? "基础工作台可离线配置。科研库按项目另配，完整环境可选 Docker。" :
                 "请先启动本机 Docker Desktop，使用 Linux x64 容器与 Compose。";
             if (target != null) {
                 bool switching = python != (existingMode == "local-python");
@@ -1843,7 +1859,7 @@ internal static partial class Desktop {
             if (form.InvokeRequired) form.BeginInvoke(append); else append();
         };
         // A preview has no completion callback and must not probe the user's interpreters.
-        if (onConfigured != null) BindPythonDiscovery(form, rbPython, pyCombo, pyRefresh, message => {
+        if (onConfigured != null) BindPythonDiscovery(form, rbPython, pyCombo, pyRefresh, !bundledHost, message => {
             if (busy || !rbPython.Checked) return;
             appendLog(message);
             showStatus(message, false);
@@ -4345,11 +4361,11 @@ internal static partial class Desktop {
             }
             if (configure) {
                 string mode = null, rolesCsv = null, mirror = "official", pyPath = null, libDir = null;
-                int port = (int)DefaultUserPort();
+                int port = 0;
                 bool deferBuild = args.Any(a => a == "--defer-build");
                 bool fromSource = args.Contains("--build-from-source");
                 bool hindsight = args.Contains("--include-memory") || args.Contains("--include-hindsight");
-                if (fromSource) { mirror = null; port = 0; }
+                if (fromSource) mirror = null;
                 foreach (string a in args) {
                     if (a.StartsWith("--mode=")) mode = a.Substring("--mode=".Length).Trim();
                     else if (a.StartsWith("--roles=")) rolesCsv = a.Substring("--roles=".Length).Trim();
@@ -4368,7 +4384,7 @@ internal static partial class Desktop {
                     if (resolvedMode == "local-python") ConfigureLocalPython(pyPath, port, libDir, null);
                     else if (resolvedMode == "local-docker")
                         ConfigureLocalDocker(String.IsNullOrWhiteSpace(rolesCsv) ? null : NormalizeRoles(rolesCsv),
-                            mirror, port, libDir, !deferBuild, null,
+                            mirror, port == 0 && !fromSource ? (int)DefaultUserPort() : port, libDir, !deferBuild, null,
                             String.IsNullOrWhiteSpace(pyPath) && !fromSource ? null :
                             new DockerOptions { Python = pyPath, FromSource = fromSource, Hindsight = hindsight });
                     else throw new ArgumentException("不支持的部署模式: " + resolvedMode);

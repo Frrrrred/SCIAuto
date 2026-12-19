@@ -7,6 +7,13 @@ using System.Windows.Forms;
 internal static class FreshSetup {
     [STAThread] static int Main(string[] args) {
         try {
+            // A second interpreter fixture records only an explicit configure request.
+            if (Path.GetFileName(Application.ExecutablePath).Equals("python.exe", StringComparison.OrdinalIgnoreCase)) {
+                if (args.Length != 17 || args[0] != "-IB" || args[4] != "configure" || args[5] != "--state" ||
+                    args[11] != "--python" || args[12] != Application.ExecutablePath) return 8;
+                File.WriteAllText(Path.Combine(args[6], "used-override"), "ok");
+                return 0;
+            }
             if (args.Length == 2) return Desktop.DeferredCli(args[0], args[1] == "partial");
             Desktop.TestFreshSetup(args[0]);
             Console.WriteLine("PASS");
@@ -88,6 +95,7 @@ internal static partial class Desktop {
                     "Docker configuration predating mode and roles was expanded");
         }
         TestOfflineWizard();
+        TestLocalPythonChoices(python);
         TestHostBridge(python);
         TestImageImport(python);
         TestMemoryDownload(python);
@@ -99,6 +107,8 @@ internal static partial class Desktop {
     static void TestOfflineWizard() {
         File.WriteAllText(Path.Combine(root, ManagedPython.ArchiveName), "tampered");
         stateDir = Path.Combine(root, "isolated");
+        TestQuietOfflineSelection();
+        TestFreshDefault();
         using (var form = Preview()) {
             Func<string, Control> find = key => form.Controls.Find(key, true).Single();
             Require(find("dockerPython").Text.Contains("内置"), "No bundled Python in Docker setup");
@@ -116,6 +126,89 @@ internal static partial class Desktop {
             Require(find("setupLoopback").Visible && find("setupLoopback").Enabled, "No diagnostics after a failed setup");
             Require(!File.Exists(Path.Combine(stateDir, "setup-profile.json")), "Saved profile after bad archive");
         }
+    }
+
+    static void TestQuietOfflineSelection() {
+        bool refused = false;
+        try { ConfigureLocalPython(null, 57891, Path.Combine(root, "blank"), null); }
+        catch (InvalidDataException ex) { refused = ex.Message.Contains("校验失败"); }
+        Require(refused && !File.Exists(Path.Combine(stateDir, "setup-profile.json")),
+                "Quiet configuration did not check the bundled interpreter before host discovery");
+    }
+
+    static void TestLocalPythonChoices(string python) {
+        string prior = stateDir;
+        string priorPort = Environment.GetEnvironmentVariable("SCIAUTO_WEB_PORT");
+        string projects = Path.Combine(root, "saved projects");
+        try {
+            Environment.SetEnvironmentVariable("SCIAUTO_WEB_PORT", null);
+            stateDir = Path.Combine(root, "saved-cli");
+            const int port = 57891;
+            WriteJson(Path.Combine(stateDir, "setup-profile.json"),
+                      new { mode = "local-python", basePython = python, projectsDir = projects, port = port });
+            string alternate = Path.Combine(stateDir, "python.exe");
+            File.Copy(Application.ExecutablePath, alternate);
+            Environment.SetEnvironmentVariable("SCIAUTO_PYTHON", alternate);
+            File.WriteAllText(Setup, @"import sys
+from pathlib import Path
+def value(key): return sys.argv[sys.argv.index(key)+1]
+if sys.argv[1]=='start-python':
+    Path(value('--state'), 'checked').write_text(sys.executable, encoding='utf-8')
+    print('http://127.0.0.1:57891/#fixture')
+    sys.exit(0)
+assert sys.argv[1]=='configure' and value('--mode')=='local-python'
+assert Path(value('--python')).samefile(sys.executable)
+assert value('--port')=='57891' and Path(value('--projects-dir')).name=='saved projects'
+Path(value('--state'), 'verified').write_text('ok')");
+            using (var form = CreateStudioWizardForm(null)) {
+                Require(form.Controls.Find("pythonPath", true).Single().Text == python, "Saved Python lost");
+            }
+            ConfigureLocalPython(null, 0, null, null);
+            Require(File.Exists(Path.Combine(stateDir, "verified")) && !File.Exists(Path.Combine(stateDir, "used-override")),
+                    "Quiet setup dropped saved Python settings in favor of SCIAUTO_PYTHON");
+            EnsureBackendReady(true);
+            Require(File.ReadAllText(Path.Combine(stateDir, "checked")).Equals(python, StringComparison.OrdinalIgnoreCase),
+                    "--check replaced the saved Python");
+            ConfigureLocalPython(alternate, 0, null, null);
+            Require(File.Exists(Path.Combine(stateDir, "used-override")), "Ignored --python over saved Python");
+            stateDir = Path.Combine(root, "fresh-cli");
+            Directory.CreateDirectory(stateDir);
+            ConfigureLocalPython(python, port, projects, null);
+            Require(File.Exists(Path.Combine(stateDir, "verified")), "Ignored explicit Python");
+            Environment.SetEnvironmentVariable("SCIAUTO_PYTHON", python);
+            using (var form = CreateStudioWizardForm(null)) {
+                Require(form.Controls.Find("pythonPath", true).Single().Text == python, "Explicit Python lost");
+            }
+        } finally {
+            Environment.SetEnvironmentVariable("SCIAUTO_PYTHON", null);
+            Environment.SetEnvironmentVariable("SCIAUTO_WEB_PORT", priorPort);
+            stateDir = prior;
+        }
+    }
+
+    static void TestFreshDefault() {
+        var path = Environment.GetEnvironmentVariable("PATH");
+        File.WriteAllText(Path.Combine(root, "docker.exe"), "not a running engine");
+        try {
+            Environment.SetEnvironmentVariable("PATH", root);
+            using (var form = CreateStudioWizardForm(result => {})) {
+                Func<string, Control> find = key => form.Controls.Find(key, true).Single();
+                Require(((RadioButton)find("modePython")).Checked, "Docker CLI changed the default mode");
+                form.ShowInTaskbar = false;
+                form.Opacity = 0;
+                form.Show();
+                Application.DoEvents();
+                Require(find("setupApply").Enabled && find("setupApply").Text == "一键配置" &&
+                        find("pythonPath").Text == "", "Bundled first run waits for host probes");
+                find("pythonPath").Text = @"C:\已有 Python\python.exe";
+                Require(find("setupApply").Text == "保存并配置", "Manual Python selection ignored");
+                ((Button)find("pythonManaged")).PerformClick();
+                ((RadioButton)find("modeDocker")).Checked = true;
+                ((RadioButton)find("modePython")).Checked = true;
+                Require(find("setupApply").Enabled && find("pythonPath").Text == "",
+                        "Mode change replaced the selected managed Python");
+            }
+        } finally { Environment.SetEnvironmentVariable("PATH", path); }
     }
 
     static void TestHostBridge(string python) {

@@ -937,6 +937,38 @@ def _guard_reconfiguration(state_dir: Path, mode: str, port: int) -> dict | None
     return previous
 
 
+def _require_saved_python(python: Path) -> Path:
+    if not python.is_file():
+        raise FileNotFoundError(
+            f"已保存的 Python 解释器不存在，已保留原配置。请恢复原文件或用 --python 显式指定解释器。路径为 {python}")
+    return python
+
+
+def _choose_base_python(runtime_dir, explicit, saved, custom):
+    if explicit is not None:
+        python = Path(explicit).absolute()
+        if not python.is_file():
+            raise FileNotFoundError(f"Specified Python interpreter not found: {python}")
+        return python
+    if saved.get("basePython"):
+        return _require_saved_python(_profile_base_python(runtime_dir, saved, custom)).absolute()
+    python = _desktop_python(runtime_dir)
+    if python is None:
+        raise RuntimeError("未检测到 Python 3.11 或更高版本解释器，请先安装 Python >= 3.11 或选择本地 Docker 模式。")
+    return python
+
+
+def _reuse_custom_venv(profile: dict, root: Path, chosen: Path) -> tuple[Path, Path, Path]:
+    # An implicit retry may reuse a verified existing environment, never create one
+    # in a saved path that no longer points to the configured interpreter.
+    if (root.is_absolute() and root.resolve() == root
+            and _venv_python_path(root) == Path(profile.get("venvPython") or "")):
+        paths = _matching_venv(root, _python_info(chosen)["identity"])
+        if paths:
+            return root, *paths
+    raise ValueError(f"无法验证已保存的自定义虚拟环境，已保留原配置。请恢复原环境或在 local_setup.py configure 中指定新的 --venv-dir。目录为 {root}")
+
+
 def provision_local_python_env(
     *,
     runtime_dir: Path,
@@ -961,16 +993,14 @@ def provision_local_python_env(
     if actual_sha != manifest["wheelSHA256"]:
         raise ValueError(f"Bundled wheel SHA-256 mismatch for {wheel_name}")
 
-    if base_python is None:
-        chosen_py = _desktop_python(runtime_dir)
-        if chosen_py is None:
-            raise RuntimeError("未检测到 Python 3.11 或更高版本解释器，请先安装 Python >= 3.11 或选择本地 Docker 模式。")
+    saved = prior if prior and _saved_mode(prior) == "local-python" else {}
+    custom = _custom_venv(saved, state_dir)
+    chosen_py = _choose_base_python(runtime_dir, base_python, saved, custom)
+    if venv_dir is None and custom and (base_python is None or chosen_py == Path(saved.get("basePython") or "")):
+        venv_dir = custom
+        target_venv, purelib, scripts_dir = _reuse_custom_venv(saved, custom, chosen_py)
     else:
-        chosen_py = Path(base_python).absolute()
-        if not chosen_py.is_file():
-            raise FileNotFoundError(f"Specified Python interpreter not found: {chosen_py}")
-
-    target_venv, purelib, scripts_dir = _prepare_venv(chosen_py, state_dir, venv_dir)
+        target_venv, purelib, scripts_dir = _prepare_venv(chosen_py, state_dir, venv_dir)
     target_projects = (projects_dir or default_projects_dir(state_dir)).resolve()
     target_projects.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1508,6 +1538,8 @@ def _refresh_desktop_revision(runtime_dir, profile_path, profile, manifest):
               if manifest.get(k) and manifest[k] != profile.get(k)}
     if not update:
         return
+    if profile.get("basePython"):
+        _require_saved_python(Path(profile["basePython"]))
     if sha256_file(runtime_dir / manifest["wheel"]) != profile["wheelSHA256"]:
         raise ValueError("内置组件校验失败，已保留原配置。请重新运行安装包。")
     _require_same_profile(_profile_snapshot(profile_path), profile)
@@ -1555,8 +1587,7 @@ def _python_profile(runtime_dir: Path, state_dir: Path, running: dict | None) ->
     if running:
         raise RuntimeError(_STOP_BEFORE_CHANGE)
     return provision_local_python_env(
-        runtime_dir=runtime_dir, state_dir=state_dir, venv_dir=custom, previous_profile=profile,
-        base_python=python if python.is_file() else None,
+        runtime_dir=runtime_dir, state_dir=state_dir, previous_profile=profile,
         port=int(profile.get("port", 56543)),
         projects_dir=Path(profile["projectsDir"]) if profile.get("projectsDir") else None,
     )
