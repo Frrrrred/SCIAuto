@@ -474,6 +474,7 @@ def _desktop_status(state):
     digest = candidate.get("sha256", "")
     return dict(status=status, installed=bool(lock), selected=selected, active=active, overridden=overridden,
                 activeName=_environment_name(current), candidateName=_environment_name(candidate),
+                candidateId=candidate.get("id", ""),
                 sha256=digest, candidateSha256=digest, activeSha256=current.get("sha256", ""),
                 packages=len(lock.get("wheels", ())), notebook=lock.get("notebook", False))
 
@@ -492,8 +493,11 @@ def _import_candidate(args, digest, source):
 
 
 def _review_candidate(args):
+    # Called under _desktop_writer. Two imports of identical wheels have different IDs.
     candidate = _pointer(args.state, _CANDIDATE)
     _require(candidate and candidate["sha256"] == args.sha256, "待选组件已变化，请刷新并重新核对。")
+    _require(args.expected_candidate_id is None or candidate["id"] == args.expected_candidate_id,
+             "候选环境已更换，请刷新并重新选择。")
     target, lock = _bound(args.state, candidate)
     try:
         with TemporaryDirectory() as tmp:
@@ -503,9 +507,153 @@ def _review_candidate(args):
     except _ERRORS:
         _save_pointer(target.parent, _health_name(candidate), False)
         raise
+    _require(_pointer(args.state, _CANDIDATE) == candidate, "复核期间候选环境已更换，请刷新后重试。")
     _save_pointer(target.parent, _health_name(candidate), True)
     if args.operation == "activate":
         _save_pointer(args.state, _ACTIVE, candidate)
+    return lock, candidate["id"]
+
+
+_DEPENDENCIES = "sciauto-science-dependencies"
+_DEPENDENCY_ACTIONS = ("export-lock", "compare-lock", "reproduce")
+_INVALID_LOCK = "依赖清单格式或内容无效，请从已复核的科研环境重新导出。"
+
+
+def _portable(lock, digest):
+    # Only portable package evidence. Never export launcher/configuration paths,
+    # wheel locations, index URLs, host variables, receipts, or local identities.
+    rows = [{key: row[key] for key in ("name", "version", "sha256")} for row in lock["wheels"]]
+    return dict(schemaVersion=1, kind=_DEPENDENCIES, profile=lock["profile"],
+                notebook=lock["notebook"], manifestSHA256=digest, packages=rows)
+
+
+def _check_platform(profile):
+    _require(set(profile) == {"implementation", "python", "platform", "abi"}, _INVALID_LOCK)
+    _require(re.fullmatch(r"3\.[0-9]{1,2}", profile["python"]), _INVALID_LOCK)
+    for key in ("implementation", "platform", "abi"):
+        if key != "abi" or profile[key] is not None:
+            _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", profile[key]), _INVALID_LOCK)
+
+
+def _check_packages(rows, notebook):
+    _require(isinstance(rows, list) and 0 < len(rows) <= MAX_WHEELS, _INVALID_LOCK)
+    names = []
+    for row in rows:
+        _require(set(row) == {"name", "version", "sha256"}, _INVALID_LOCK)
+        _require(re.fullmatch("[a-z0-9]+(?:-[a-z0-9]+)*", row["name"]), _INVALID_LOCK)
+        _require(re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._+!-]{0,239}", row["version"]), _INVALID_LOCK)
+        _require(re.fullmatch("[a-f0-9]{64}", row["sha256"]), _INVALID_LOCK)
+        names.append(row["name"])
+    required = SCIENCE | (NOTEBOOK if notebook else set())
+    _require(names == sorted(set(names)) and required.issubset(names), _INVALID_LOCK)
+
+
+def _check_dependencies(doc):
+    fields = {"schemaVersion", "kind", "manifestSHA256", "profile", "notebook", "packages"}
+    _require(set(doc) == fields and doc["kind"] == _DEPENDENCIES, _INVALID_LOCK)
+    _require(type(doc["schemaVersion"]) is int and doc["schemaVersion"] == 1, _INVALID_LOCK)
+    _require(re.fullmatch("[a-f0-9]{64}", doc["manifestSHA256"]), _INVALID_LOCK)
+    _require(isinstance(doc["notebook"], bool), _INVALID_LOCK)
+    _check_platform(doc["profile"])
+    _check_packages(doc["packages"], doc["notebook"])
+
+
+def _dependency_path(args):
+    path = args.lock_file.absolute()
+    _require(path.suffix.lower() == ".json" and ":" not in path.name, "请选择本地 JSON 依赖清单。")
+    _local(path.parent)
+    return path
+
+
+def _export_lock_path(args):
+    path = _dependency_path(args)
+    _require(not path.is_relative_to(args.state), "请选择工作台状态目录之外的文件。")
+    _require(not os.path.lexists(path), "目标已存在，请选择新文件。")
+    for parent in path.parents:
+        _require(parent.name.rstrip(" .").casefold() != ".sciauto", "请在工程控制目录之外保存依赖清单。")
+        _require(not os.path.lexists(parent / "pyvenv.cfg"), "请在 Python 环境之外保存依赖清单。")
+        _require(not (os.path.lexists(parent / "manifest.json") and os.path.lexists(parent / "payload")),
+                 "不能在冷备快照内写入依赖清单。")
+        _require(not os.path.lexists(parent / LOCK), "请在离线组件包之外保存依赖清单。")
+    return path
+
+
+def _export_dependencies(args):
+    _export_lock_path(args)
+    with _desktop_writer(args.state):
+        lock, candidate_id = _review_candidate(args)
+        doc = _portable(lock, args.sha256)
+        _check_dependencies(doc)
+        raw = _encoded(doc)
+        status = _desktop_status(args.state)
+        _require(status["candidateId"] == candidate_id and status["candidateSha256"] == args.sha256,
+                 "候选环境已发生变化，请刷新后重试。")
+        with _export_lock_path(args).open("xb") as stream:
+            stream.write(raw)
+    return dict(status, lockSha256=_sha(raw), profile=doc["profile"])
+
+
+def _dependency_diff(doc, actual):
+    expected = {item["name"]: item for item in doc["packages"]}
+    found = {item["name"]: item for item in actual["packages"]}
+    shared = expected.keys() & found.keys()
+    changed = {name for name in shared if expected[name]["version"] != found[name]["version"]}
+    counts = dict(missing=len(expected.keys() - found.keys()), extra=len(found.keys() - expected.keys()),
+                  version=len(changed), artifact=sum(expected[n] != found[n] for n in shared - changed))
+    return ("match" if doc == actual else "different"), counts
+
+
+def _local_match(state, name, doc):
+    if name == _ACTIVE and os.environ.get("SCIAUTO_PYTHON", "").strip():
+        return "overridden", None
+    entry, lock, broken = _desktop_item(state, name)
+    if broken or not entry:
+        return ("broken" if broken else "missing"), None
+    return _dependency_diff(doc, _portable(lock, entry["sha256"]))
+
+
+def _compare_dependencies(args, doc, lock_digest):
+    report = _desktop_status(args.state)
+    report.update(lockSha256=lock_digest, profile=doc["profile"], notebook=doc["notebook"],
+                  packages=len(doc["packages"]), compatible=doc["profile"] == _profile(),
+                  bundleMatch="missing", bundleDiff=None, bundleSha256="", trustSource="")
+    report["activeMatch"], report["activeDiff"] = _local_match(args.state, _ACTIVE, doc)
+    report["candidateMatch"], report["candidateDiff"] = _local_match(args.state, _CANDIDATE, doc)
+    _require(args.bundle or not args.verification_file, "请选择要核对的组件包。")
+    if args.bundle:
+        digest, source = _trusted_manifest(args.bundle, None, args.verification_file)
+        with _verified(args.bundle, digest) as (_, lock):
+            report["bundleMatch"], report["bundleDiff"] = _dependency_diff(doc, _portable(lock, digest))
+        report.update(bundleSha256=digest, trustSource=source)
+    report["canReproduce"] = report["compatible"] and report["bundleMatch"] == "match"
+    return report
+
+
+def _reproduce(args, doc, lock_digest):
+    _require(args.trusted_wheels, "请确认离线组件来源可信后再复现。")
+    _require(doc["profile"] == _profile(), "请在相同平台、Python 次版本和 ABI 上复现。")
+    _require(args.expected_lock_sha256 == lock_digest, "依赖清单已变化，请重新比对。")
+    # A reproduction document is a request, never an independent trust anchor.
+    digest, source = _trusted_manifest(args.bundle, None, args.verification_file)
+    _require(args.expected_sha256 == digest == doc["manifestSHA256"], "组件包与已比对的清单不一致。")
+    raw = _read(_local(args.bundle) / LOCK)
+    _require(_sha(raw) == digest and _portable(json.loads(raw), digest) == doc, "组件依赖不一致，请重新比对。")
+    with _desktop_writer(args.state):
+        # Re-snapshot and verify every wheel under the same pin, then probe before publishing the candidate.
+        result = _import_candidate(args, digest, source)
+        return {**_desktop_status(args.state), **result, "bundleSha256": digest, "lockSha256": lock_digest}
+
+
+def _dependencies(args):
+    if args.operation == "export-lock":
+        return _export_dependencies(args)
+    raw = _read(_dependency_path(args))
+    doc = json.loads(raw)
+    _check_dependencies(doc)
+    _require(_encoded(doc) == raw, _INVALID_LOCK)
+    if args.operation == "compare-lock":
+        return _compare_dependencies(args, doc, _sha(raw))
+    return _reproduce(args, doc, _sha(raw))
 
 
 def _desktop_transfer(args):
@@ -524,6 +672,8 @@ def _desktop_transfer(args):
 
 def _desktop_action(args):
     args.state = _local(args.state)
+    if args.operation in _DEPENDENCY_ACTIONS:
+        return _dependencies(args)
     if args.operation == "status":
         return _desktop_status(args.state)
     if args.operation in ("verify", "import"):
@@ -554,8 +704,11 @@ def _desktop_cli(args):
         "check": "依赖、计算、绘图与包清单复核通过。",
         "activate": "已保存选择。已运行的任务与内核不变。",
         "reset": "已切回原有解释器，保留已导入环境。",
+        "export-lock": "候选环境复核通过，已导出依赖清单。清单不含安装包。",
+        "compare-lock": "已比对本机受管环境记录。实际运行能力请单独复核。",
+        "reproduce": "已在新环境复现并通过计算复核。尚未选用，原环境保留。",
     }[args.operation]
-    if result["status"] == "broken":
+    if result["status"] == "broken" and args.operation not in _DEPENDENCY_ACTIONS:
         message = "组件状态异常，请再次复核、重新导入或切回原有解释器。"
     print(json.dumps(dict(result, ok=True, action=args.operation, message=message)))
 
@@ -563,6 +716,7 @@ def _desktop_cli(args):
 def _desktop_args(actions):
     desktop = actions.add_parser("desktop")
     operations = desktop.add_subparsers(dest="operation", required=True)
+    _dependency_args(operations)
     for action in ("status", "verify", "import", "check", "activate", "reset"):
         sub = operations.add_parser(action)
         sub.add_argument("--state", type=Path, required=True)
@@ -572,8 +726,26 @@ def _desktop_args(actions):
             sub.add_argument("--sha256", type=str.lower)
         elif action in ("check", "activate"):
             sub.add_argument("--sha256", type=str.lower, required=True)
+            sub.add_argument("--expected-candidate-id")
         if action == "import":
             sub.add_argument("--expected-sha256", type=str.lower)
+            sub.add_argument("--trusted-wheels", action="store_true")
+
+
+def _dependency_args(operations):
+    for action in _DEPENDENCY_ACTIONS:
+        sub = operations.add_parser(action)
+        sub.add_argument("--state", type=Path, required=True)
+        sub.add_argument("--lock-file", type=Path, required=True)
+        if action == "export-lock":
+            sub.add_argument("--sha256", type=str.lower, required=True)
+            sub.add_argument("--expected-candidate-id")
+        else:
+            sub.add_argument("--bundle", type=Path, required=action == "reproduce")
+            sub.add_argument("--verification-file", type=Path)
+        if action == "reproduce":
+            sub.add_argument("--expected-sha256", type=str.lower, required=True)
+            sub.add_argument("--expected-lock-sha256", type=str.lower, required=True)
             sub.add_argument("--trusted-wheels", action="store_true")
 
 

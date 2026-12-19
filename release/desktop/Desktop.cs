@@ -1509,7 +1509,7 @@ internal static partial class Desktop {
         form.Disposed += (s, e) => cancel();
     }
 
-    enum SetupResult { Cancelled, Saved, Configured, Busy, Unavailable, Installed, Restart, Error, Opened }
+    enum SetupResult { Cancelled, Saved, Configured, Busy, Unavailable, Installed, Restart, Error, Opened, Compared, Exported }
 
     sealed class ComponentChoice : CheckBox {
         protected override void OnPaint(PaintEventArgs e) {

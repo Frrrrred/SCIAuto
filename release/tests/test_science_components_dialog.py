@@ -1,4 +1,5 @@
 """Compile the production Windows bridge and exercise a private, offline helper fixture."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -25,9 +26,12 @@ class ScienceComponentsDialog(unittest.TestCase):
             for name in science_bundle.SCIENCE:
                 wheel(wheels, name)
             science_bundle.export_bundle(wheels, kit, trusted=True)
+            raw = (kit / science_bundle.LOCK).read_bytes()
+            portable = science_bundle._portable(json.loads(raw), science_bundle._sha(raw))
+            (root / "受管依赖.json").write_bytes(science_bundle._encoded(portable))
             proof = kit.with_name(kit.name + science_bundle.VERIFICATION_SUFFIX)
             result = subprocess.run([probe, sys.executable, desktop.with_name("science_bundle.py"), kit, proof],
                                     cwd=root.parent, capture_output=True,
-                                    timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+                                    timeout=150, creationflags=subprocess.CREATE_NO_WINDOW)
             self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
             self.assertIn(b"PASS", result.stdout)

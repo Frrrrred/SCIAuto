@@ -12,6 +12,8 @@ export const scienceTarget="science-components";
 
 const scienceMessages={
   opened:"离线包校验通过。导入与选用需分别确认。",
+  compared:"已比对依赖清单。本次比对未自动选用环境。",
+  exported:"已复核候选并导出依赖清单。离线组件包须另行提供。",
   installed:"已导入科研组件。请在管理窗口复核并选用所需环境。",
   configured:"科研环境复核通过。请以上方检测的实际选择为准。",
   saved:"已保存环境选择。新建的本地 Python 任务按当前设置运行，已有会话和内核保持原状。需要切换时请先保存工作，再重启对应内核。",

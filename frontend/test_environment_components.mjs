@@ -83,6 +83,7 @@ test("native science management is explicit, single-flight and transmits only a 
 test("package verification, import, environment verification and an override are distinct",async t=>{
   const v=await openSettings(t);
   for (const [result,message] of [["opened",/离线包校验通过/],["installed",/已导入.*选用/],
+    ["compared",/已比对依赖清单.*未.*选用/],["exported",/已复核候选.*导出依赖清单/],
     ["configured",/科研环境复核通过/],["busy",/另一项/],["cancelled",/已取消/],["unavailable",/无法打开/]]) {
     v.replies.push(()=>result);
     await v.click(v.manage());
