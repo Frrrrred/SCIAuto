@@ -498,7 +498,22 @@ function useProviderStatus(enabled,request,apply) {
   },[enabled,request]);
 }
 
-function ImageProviderConfigModal({ open, status, request, onUpdated, onClose }) {
+function storedImageSource(status) {
+  if (status?.migrationRequired === true) return "migration";
+  if (status?.cleanupPending === true) return "cleanup";
+  return status?.source === "saved" && status.configured === true ? "saved" : null;
+}
+
+function clearedImageNotice(status) {
+  if (status?.migrationRequired !== false || status.cleanupPending || status.hubProviderId) return "";
+  if (status.ok === false || status.error || status.success === false) return "";
+  if (status.source === "none" && status.configured === false) return "已清除个人工作台的生图凭据。";
+  if (status.source === "env" && status.configured === true) return "已清除个人工作台的生图凭据。当前仍有环境变量提供的密钥。";
+  if (status.source === "vault" && status.configured === true) return "已清除个人工作台的生图凭据。独立凭据库仍有可用配置。";
+  return "";
+}
+
+function ImageProviderConfigModal({ open, project, status, request, onUpdated, onClose }) {
   const [baseUrl, setBaseUrl] = React.useState("");
   const [apiKey, setApiKey] = React.useState("");
   const [model, setModel] = React.useState("");
@@ -508,6 +523,14 @@ function ImageProviderConfigModal({ open, status, request, onUpdated, onClose })
   const [hubProviderId, setHubProviderId] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [msg, setMsg] = React.useState(null);
+  const [stored, setStored] = React.useState(null);
+  const [review, setReview] = React.useState(null);
+  const active = React.useRef(true);
+  const clearing = React.useRef(false);
+  React.useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
 
   const applyRes = (res) => {
     if (!res) return;
@@ -521,10 +544,59 @@ function ImageProviderConfigModal({ open, status, request, onUpdated, onClose })
   React.useEffect(()=>{if(open)applyRes(status);},[open]);
   useProviderStatus(open,request,res=>{
     applyRes(res);
+    setStored(storedImageSource(res));
     onUpdated?.(res);
   });
 
   if (!open) return null;
+
+  async function clearStored() {
+    if (!active.current || !project?.id || !request || !stored || busy || clearing.current) return;
+    clearing.current = true;
+    setBusy(true);
+    setMsg(null);
+    try {
+      if (!review) {
+        const snapshot = await request("image-provider", {op:"prepare-clear", fields:{}});
+        if (!active.current) return;
+        if (snapshot?.source !== stored || typeof snapshot.clearVersion !== "string" || !snapshot.clearVersion)
+          throw Error("review unavailable");
+        setReview(snapshot.clearVersion);
+        return;
+      }
+      const next = await request("image-provider", {op:"clear", fields:{expectedVersion:review}});
+      if (!active.current) return;
+      const text = clearedImageNotice(next);
+      if (!text) throw Error("unverified result");
+      applyRes(next);
+      setStored(null);
+      setReview(null);
+      setApiKey("");
+      onUpdated?.(next);
+      setMsg({tone:"ok", text});
+    } catch {
+      if (!active.current) return;
+      setReview(null);
+      setStored(null);
+      setMsg({tone:"error",text:"无法确认清除结果。设置可能已变化或操作未完成，请重新打开配置核对后再试。"});
+    } finally {
+      clearing.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
+
+  if (review) return h(ModalDialog, {
+    open:true, title:"清除已存生图凭据？", dataAttr:"data-image-provider-modal",
+    maxWidth:"32rem", onClose:busy ? undefined : () => setReview(null),
+  },
+    h("p", {className:"break-words"}, "当前项目为「", project.name || project.title || project.id, "」。生图设置由个人工作台共享，清除会影响使用它的所有项目。"),
+    h("p", {className:"text-muted-foreground"}, stored === "cleanup"
+      ? "上次清理尚未完成。将重试移除残留的生图凭据，保留图像、模型网关原始密钥、环境变量及独立凭据库。"
+      : "将移除已保存的生图密钥、端点、模型和渠道绑定。已生成的图像、模型网关原始密钥、环境变量及独立凭据库均保留。再次使用此配置需要重新设置。"),
+    h("div", {className:"flex justify-end gap-2 pt-1"},
+      h(Button, {type:"button", size:"sm", variant:"ghost", autoFocus:true, disabled:busy, onClick:()=>setReview(null)}, "取消"),
+      h(Button, {type:"button", size:"sm", variant:"outline", disabled:busy, onClick:clearStored}, busy ? "清除中…" : "确认清除"),
+    ));
 
   async function bindHub(cand) {
     if (!request || busy) return;
@@ -540,6 +612,7 @@ function ImageProviderConfigModal({ open, status, request, onUpdated, onClose })
         },
       });
       if (next) onUpdated?.(next);
+      setStored(storedImageSource(next));
       setHubProviderId(cand.id);
       setConfigured(true);
       setMsg({ tone: "ok", text: `已复用网关渠道「${cand.name}」。` });
@@ -566,6 +639,7 @@ function ImageProviderConfigModal({ open, status, request, onUpdated, onClose })
         },
       });
       if (next) onUpdated?.(next);
+      setStored(storedImageSource(next));
       setApiKey("");
       setConfigured(true);
       setMsg({ tone: "ok", text: "已保存图像生成服务端点与密钥配置。" });
@@ -667,7 +741,9 @@ function ImageProviderConfigModal({ open, status, request, onUpdated, onClose })
       ),
       h(
         "div",
-        { className: "flex justify-end gap-2 pt-1" },
+        { className: "flex flex-wrap justify-end gap-2 pt-1" },
+        stored && h(Button, { type:"button", size:"sm", variant:"ghost", className:"mr-auto", disabled:busy, onClick:clearStored },
+          stored === "cleanup" ? "重试清理生图凭据" : "清除已存凭据"),
         h(Button, { type: "button", size: "sm", variant: "ghost", onClick: onClose }, "关闭"),
         h(Button, { type: "submit", size: "sm", variant: "default", disabled: busy, className: "rounded-full" }, busy ? "保存中…" : "保存配置"),
       ),
@@ -943,6 +1019,7 @@ function ImageGallery({ downloads, project, session, activeArtifact = null, writ
   React.useLayoutEffect(()=>{
     if (!writable) {
       generation.cancel();
+      setProviderOpen(false);
       setBusy(false);
     }
   },[writable]);
@@ -1211,7 +1288,8 @@ function ImageGallery({ downloads, project, session, activeArtifact = null, writ
       h(GalleryPreview,{downloads,key:scriptKey,editor,gallery,project,session,writable,request,onInsertPrompt}),
       h(GalleryList,{gallery,filter,locked:!!plot.busy,draft}),
     ),
-    h(ImageProviderConfigModal, {
+    providerOpen && writable && !!pid && h(ImageProviderConfigModal, {
+      project,
       open: providerOpen,
       status: providerStatus,
       request,

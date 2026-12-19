@@ -109,9 +109,10 @@ def _saved_provider(library, *, include_key=False):
         raise ValueError("图片供应商配置无法读取") from exc
 
 
-def _provider_source(library):
+def _provider_source(library, *, saved=...):
     from sciauto import image_credentials
-    saved = _saved_provider(library)
+    if saved is ...:
+        saved = _saved_provider(library)
     if saved and saved.get("migrationRequired"):
         return ("migration", saved["base_url"], saved["model"] or MODEL, None)
     if saved and saved.get("configured"):
@@ -146,9 +147,9 @@ def _binding(manager, source, *, library=None):
 
 
 def provider_status(library):
-    source = _provider_source(library)
+    saved = _saved_provider(library)
+    source = _provider_source(library, saved=saved)
     kind,origin,model,revision = source
-    saved = _saved_provider(library) if kind == "saved" else None
     allow_custom = bool(kind == "saved" and saved)
     admitted = False
     if revision:
@@ -173,6 +174,7 @@ def provider_status(library):
             "hubCandidates": _list_hub_image_candidates(library),
             "quality": _preferred_quality(library),
             "migrationRequired": kind == "migration",
+            "cleanupPending": bool(saved and saved.get("cleanupPending")),
             "guide": "请在图片设置中完成已有凭据迁移" if kind == "migration" else ("" if configured else PROVIDER_GUIDE), "dispatchStatus":"admitted" if admitted else "unverified",
             "routeNotice":"只有当前配置与型号具备非付费渠道证明才允许发送"}}
 
@@ -260,10 +262,25 @@ def _save_provider(library, fields, use_hub):
     local_image_secrets.manage(library, "save", config=(base_url, model, key, int(admitted)), hub_provider_id=provider_id)
 
 
+def _clear_provider(library, fields):
+    if fields in ({}, None):  # original desktop clients
+        return local_image_secrets.manage(library, "clear")
+    if not isinstance(fields, dict) or set(fields) != {"expectedVersion"}:
+        raise ValueError("请重新确认图片凭据清除范围")
+    version = fields["expectedVersion"]
+    if not isinstance(version, str) or not version:
+        raise ValueError("图片凭据确认已失效，请重新核对")
+    local_image_secrets.manage(library, "clear", expected_version=version)
+
+
 def configure_provider(library, op, fields):
-    if op == "set-quality":
+    if op == "prepare-clear":
+        return local_image_secrets.prepare_clear(library)
+    if op == "clear":
+        _clear_provider(library, fields)
+    elif op == "set-quality":
         local_image_secrets.manage(library, op, quality=_quality(fields))
-    elif op in ("clear", "migrate"):
+    elif op == "migrate":
         local_image_secrets.manage(library, op)
     elif op == "use-hub" and not isinstance(fields, dict):
         raise ValueError("网关渠道选用参数无效")

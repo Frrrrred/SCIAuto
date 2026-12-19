@@ -259,13 +259,13 @@ With a daily or monthly limit, the direct gateway reserves an estimate using ser
 
 **Upgrade or roll back.** Unsaved manuscript drafts live in window memory. Save them, wait for jobs to finish, stop the service from the tray and exit normally. Back up projects, provider settings and `desktop.env`. Protect memory volumes separately. You can keep your existing memory service. Check SHA256SUMS for the chosen tag before installing. Unpack portable ZIPs into a fresh directory. To roll back, save new work separately and restore [Windows v1.0.0-r11](https://github.com/Frrrrred/SCIAuto/releases/tag/v1.0.0-r11) with a copy of the pre-upgrade backup. Keep the originals.
 
-**Uninstall on Windows (r17 development build).** These options apply only to per-user EXE installations. Save your work and wait for jobs to finish. The uninstaller won’t stop the service or close the tray app for you. Do both before choosing **Settings → Apps → Installed apps → SCIAuto → Uninstall**. Older MSI installations and portable ZIPs retain their separate removal procedures.
+**Uninstall on Windows (r18 development build).** These options apply only to per-user EXE installations. Save your work and wait for jobs to finish. The uninstaller won’t stop the service or close the tray app for you. Do both before choosing **Settings → Apps → Installed apps → SCIAuto → Uninstall**. Older MSI installations and portable ZIPs retain their separate removal procedures.
 
 - **Uninstall the app only** is the default. It preserves your data and changes.
 - **Prepare for reinstallation** records a rebuild request only if the saved local Python configuration is valid. After reinstalling, confirm the request during setup to create a new environment. The previous environment stays in place.
 - **Custom** lets you choose independently whether to clear recognized caches, remove startup logs or request an environment rebuild.
 
-All three options preserve projects, credentials, Docker volumes, Python environments and files you edited.
+All three options preserve projects, credentials, Docker volumes, the current Python environment and files you edited. Custom cleanup can also remove verified retired environments and older component staging files. The Start menu entry **SCIAuto 迁移与空间** offers a space report and offline backup, verification and restore for eligible single-owner projects. Keep the unencrypted snapshot private and store its receipt separately. Restore always creates a new directory.
 
 **Reinstalling?** If you kept an edited Docker configuration in `desktop.env`, choose **Yes** to reuse it only if you trust its source. **No** stops the installation and keeps the file intact.
 

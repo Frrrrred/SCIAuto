@@ -1,8 +1,11 @@
 """Transactional personal-library image settings and explicit legacy-key migration."""
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 import hmac
 import secrets
 import sqlite3
+from threading import Lock
+from time import monotonic
 
 from sciauto import image_secret_slots as slots
 from workbench.event_log import host_control_write_scope, host_db_tx_scope
@@ -51,6 +54,60 @@ def _transaction(project, lease, write=False):
         yield db
 
 
+# A review lives only in this process. The UI sees a random, one-use reference,
+# never a vault slot, revision, credential, or digest of an old inline key.
+_reviews = OrderedDict()
+_review_lock = Lock()
+
+
+def _leftovers(db):
+    table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_credential_gc'").fetchone()
+    if not table:
+        return ()
+    return tuple(row[0] for row in db.execute("SELECT slot_ref FROM image_credential_gc ORDER BY slot_ref"))
+
+
+def _clear_snapshot(project, db, columns, row, nonce):
+    legacy = _legacy_token(db, nonce) if "api_key" in columns else None
+    return project.db, columns, row, _pending(db), legacy, _leftovers(db)
+
+
+def _review_source(snapshot):
+    _, columns, row, pending, _, leftovers = snapshot
+    if pending or ("api_key" in columns and row and row["configured"]):
+        return "migration"
+    if row and row["configured"]:
+        return "saved"
+    if not row and leftovers:
+        return "cleanup"
+    raise Busy("图片设置已经变化，请重新核对。")
+
+
+def prepare_clear(library):
+    if not library.personal_path.exists():
+        raise Busy("没有可清除的个人图片设置，请刷新。")
+    nonce = secrets.token_bytes(32)
+    with library.profile_scope(None) as (project, lease), _transaction(project, lease) as db:
+        columns = _columns(db)
+        row = _row(db, columns)
+        snapshot = _clear_snapshot(project, db, columns, row, nonce)
+    source = _review_source(snapshot)
+    version = secrets.token_urlsafe(24)
+    with _review_lock:
+        now = monotonic()
+        while _reviews and (len(_reviews) >= 32 or next(iter(_reviews.values()))[0] <= now):
+            _reviews.popitem(last=False)
+        _reviews[version] = (now + 300, nonce, snapshot)
+    return {"source": source, "clearVersion": version}
+
+
+def _check_review(project, db, columns, previous, version):
+    with _review_lock:
+        review = _reviews.pop(version, None)
+    if not review or review[0] <= monotonic() or review[2] != _clear_snapshot(project, db, columns, previous, review[1]):
+        raise Busy("图片设置已变化或确认已过期，请重新核对。")
+
+
 @contextmanager
 def _vault_operation():
     try:
@@ -72,6 +129,10 @@ def saved(library, include_key=False):
                 raise ValueError("请在图片设置中完成凭据迁移")
             row = row or {"base_url":"https://api.openai.com","model":"gpt-image-2"}
             return dict(row, configured=False, migrationRequired=True, cleanupPending=pending)
+        if not include_key and not row and _leftovers(db):
+            # The configuration switch committed, but removing the retired
+            # vault slot failed. Keep independent environment/vault routes usable.
+            return {"configured": False, "cleanupPending": True}
         if include_key and row and row["configured"]:
             key = slots.slot(project, row["base_url"], row["model"], row["slot_ref"])
             with _vault_operation():
@@ -123,7 +184,7 @@ def _compact(project, lease):
         db.execute("DELETE FROM image_credential_maintenance WHERE compact=1")
 
 
-def manage(library, op, config=None, quality=None, hub_provider_id=None):
+def manage(library, op, config=None, quality=None, hub_provider_id=None, *, expected_version=None):
     library.personal_id()
     with library.profile_scope(None) as (project, lease):
         with _transaction(project, lease, True) as db:
@@ -133,6 +194,8 @@ def manage(library, op, config=None, quality=None, hub_provider_id=None):
                 _collect(project, db)
             columns = _columns(db)
             previous = _row(db, columns)
+            if expected_version is not None:
+                _check_review(project, db, columns, previous, expected_version)
             legacy = "api_key" in columns
             nonce = secrets.token_bytes(32) if legacy else None
             old_token = _legacy_token(db, nonce) if legacy else None
