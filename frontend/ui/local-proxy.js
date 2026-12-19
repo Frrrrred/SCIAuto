@@ -227,7 +227,7 @@ function OfficialHelp({login}) {
     catch { setFeedback("请手动复制 "+href); }
   }
   return h("div",{className:"flex flex-wrap items-center gap-2"},
-    h("a",{"data-codex-help":doc,className:"underline",target:"_blank",rel:"noopener noreferrer",href},
+    h("a",{"data-codex-help":doc,className:"underline",style:{color:"var(--foreground)"},target:"_blank",rel:"noopener noreferrer",href},
       login?"OpenAI 官方登录指南 ↗":"OpenAI 官方 CLI 安装指南 ↗"),
     h("button",{type:"button","data-copy-codex-help":doc,className:"sciauto-provider-ghost-btn",onClick:copy,
       "aria-label":login?"复制 Codex 登录指南链接":"复制 Codex 安装指南链接"},"复制链接"),

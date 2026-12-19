@@ -407,6 +407,7 @@ test("a clean profile offers native Codex, aggregation and API/Ollama without pr
   assert.match(ui.box.textContent,/API.*Ollama/);
   for (const doc of ["cli","auth"]) {
     assert.equal(ui.find("data-codex-help",doc).attrs.href,"https://developers.openai.com/codex/"+doc+"/");
+    assert.match(ui.find("data-codex-help",doc).attrs.style,/color:\s*var\(--foreground\)/);
   }
   assert.ok(ui.find("data-ccswitch-download","true"));
   assert.ok(!ui.find("data-native-use","true"));
