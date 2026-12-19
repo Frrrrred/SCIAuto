@@ -9,6 +9,7 @@ import { triggerBlobDownload } from "../api/rpc-client.js";
 import { ProjectFilesInspector } from "../components/files-workstation.js";
 import { MemberMetrics, TeamFeedback } from "../components/team-performance.js";
 import { ModelComparison } from "../components/model-visual.js";
+import { ChatArchive } from "../components/chat-archive.js";
 import { renderMarkdownBlocks } from "../components/streaming-markdown.js";
 import { CollapsibleThinkingCard } from "../../ui/prose-craft.js";
 import { humanizeToolName } from "../../ui/live-execution-hud.js";
@@ -1312,6 +1313,7 @@ export function ConversationWorkspace({
       recentToolErrors,
       onFallbackToPlan: (prompt) => onSetDraft?.(prompt),
     }),
+    h(ChatArchive, {key:JSON.stringify(["archive",activeProject?.id,session?.id]), project:activeProject?.id, session}),
     h(OpenSessionChangesSummaryBar, {
       project: activeProject?.id || "",
       chat: session?.id || "",

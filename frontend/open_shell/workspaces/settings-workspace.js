@@ -17,6 +17,7 @@ import { ModelProviderManagerPanel } from "../../ui/model-picker.js";
 import { createEnvironmentView, EnvironmentChecks, useEnvironment } from "../../ui/environment-checks.js";
 import { HealthDiagnostics } from "../components/health-diagnostics.js";
 import { ReleaseCenterPanel } from "../../ui/release-center.js";
+import { PreferencesTransfer } from "../../ui/preferences-transfer.js";
 import { parseRoute } from "../router/spa-router.js";
 
 const React = react(),
@@ -422,6 +423,9 @@ export function CapabilitiesAndSettingsWorkspace({
     sectionTab === "environment" && resolvingProject && h("p",{role:"status",className:"text-xs text-muted-foreground"},"正在读取项目权限…"),
     sectionTab === "environment" && !resolvingProject && h(EnvironmentChecks, {
       key:pid, environment, writable, taskReturn, onManageModels:() => selectTab("models"),
+    }),
+    sectionTab === "environment" && !resolvingProject && h(PreferencesTransfer, {
+      key:"preferences:"+pid, request, writable:writable && environment.doctor?.safeMode===false && !environment.problem && !environment.pending,
     }),
     sectionTab === "skills" && h(SkillDirectory, {
       key: pid, project, catalog, request, writable: Boolean(writable), onInsertSkill, onMutated, settingsIcon: pickSkillIcon,

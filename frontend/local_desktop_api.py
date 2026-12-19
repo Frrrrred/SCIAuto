@@ -178,6 +178,7 @@ class DesktopApi:
     import_host = _rpc(_host("import_host"), "version", "fields")
     preferences = _rpc(_host("preferences"))
     set_preference = _rpc(_host("set_preference"), "name", "value", "version")
+    import_preferences = _rpc(_host("import_preferences"), "transfer", "version")
 
     inspect_host_skill = _rpc(_lib_call("local_host_skills", "inspect_skill"), "project", "archive", route="host-skill-inspect")
     install_host_skill = _rpc(

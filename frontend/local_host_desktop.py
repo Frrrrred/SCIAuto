@@ -106,6 +106,23 @@ def set_preference(library, name, value, version):
     return set_preferences(library, {name: value}, version)
 
 
+_PORTABLE = ("locale", "sound", "notifications")
+
+
+def import_preferences(library, transfer, version):
+    """Import only reviewed desktop preferences in a single version-checked transaction."""
+    if not isinstance(transfer, dict) or transfer.keys() != {"format", "schemaVersion", "values"}:
+        raise ValueError("偏好文件结构无效")
+    schema = transfer["schemaVersion"]
+    if transfer["format"] != "sciauto.preferences" or type(schema) is not int or schema != 1:
+        raise ValueError("不支持的偏好文件版本")
+    changes = transfer["values"]
+    if not isinstance(changes, dict) or not changes or set(changes).difference(_PORTABLE):
+        raise ValueError("偏好文件含有不支持的设置")
+    saved = set_preferences(library, changes, version)
+    return {key: saved[key] for key in (*_PORTABLE, "version")}
+
+
 def set_preferences(library, changes, version):
     allowed = {
         "locale": LOCALES,

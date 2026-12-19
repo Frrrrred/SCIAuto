@@ -102,7 +102,7 @@ class UpdateTests(TestCase):
         import local_update as updates
 
         revision = int(updates.TAG.fullmatch(updates.BUILD_TAG)[1])
-        self.assertGreaterEqual(revision, 17)
+        self.assertGreaterEqual(revision, 18)
         profile = dict(mode="local-python", version=updates.VERSION,
                        applicationCommit="a"*40, wheelSHA256="b"*64)
         (self.state/"setup-profile.json").write_text(json.dumps(profile))
