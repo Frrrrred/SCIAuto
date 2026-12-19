@@ -3886,6 +3886,28 @@ form.bg-chat-input .sciauto-studio-model-trigger {
   background-color: rgba(59, 130, 246, 0.14);
 }
 
+.sciauto-release-badges-row a,
+.sciauto-release-timeline a {
+  color: inherit;
+  text-underline-offset: 0.18em;
+}
+
+.sciauto-release-build-details {
+  max-width: 100%;
+  min-width: 0;
+  color: var(--muted-foreground);
+  font-size: 0.72rem;
+}
+
+.sciauto-release-build-details summary {
+  cursor: pointer;
+}
+
+.sciauto-release-build-details summary:hover,
+.sciauto-release-build-details summary:focus-visible {
+  color: var(--foreground);
+}
+
 .sciauto-release-fingerprint {
   display: inline-flex;
   align-items: center;

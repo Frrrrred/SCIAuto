@@ -66,7 +66,12 @@ test("sidebar stays neutral with local notes, then only an explicit check can of
   for (const name of assets) assert.ok(v.links().includes(releases+"/download/"+tags.latestTag+"/"+name));
   assert.match(v.box.textContent,/保存.*草稿.*退出/);
   assert.match(v.box.textContent,/发布信息.*下载.*文件/);
-  assert.match(v.box.textContent,/可选.*SHA-256/);
+  assert.match(v.box.textContent,/可选.*SHA256SUMS/);
+  const details = v.find("data-release-build-details", "true");
+  assert.equal(details?.tagName, "DETAILS");
+  assert.ok(!("open" in details.attrs));
+  assert.equal(details.all().filter(n => n.attrs?.["data-release-fingerprint"]).length, 2);
+  assert.match(v.box.textContent, /自动校验轻量安装包/);
   await v.click(v.find("data-release-modal-close","true"));
   assert.ok(v.dot());
   await v.open();
