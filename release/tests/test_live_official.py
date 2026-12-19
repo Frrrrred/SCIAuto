@@ -39,6 +39,19 @@ class Proof(TestCase):
         with self.assertRaises(ValueError):
             self.verify()
 
+    def test_wrong_tool_source_content_or_scheme(self):
+        for index, keys in ((0, ("source", "slug", "content")), (1, ("server", "tool", "text"))):
+            for key in keys:
+                with self.subTest(index=index, key=key):
+                    original = self.items[index][key]
+                    self.items[index][key] = "unexpected"
+                    with self.assertRaises(ValueError):
+                        self.verify()
+                    self.items[index][key] = original
+        self.items[2]["items"][0]["url"] = "ftp://example.org/"
+        with self.assertRaises(ValueError):
+            self.verify()
+
     def test_duplicate_source_is_not_corroboration(self):
         self.items[-1]["papers"][1]["source"] = live.SOURCES[0]
         with self.assertRaises(ValueError):
